@@ -1,21 +1,12 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import type { ConsoleState } from "@/lib/database-console-session";
-import type { DatabaseTab } from "@/stores/terminals";
 import { DISABLED, buttonTag, text } from "@/components/keychain/test-markup";
+import type { ReadOnlyMode } from "@/bindings/ReadOnlyMode";
 import type { SavedDatabase } from "@/lib/databases";
 import { ConsoleView, statusRecord, type ConsoleActions } from "./DatabaseConsolePane";
+import { ConnectionDetails, ConsoleStatusBar } from "./ConsoleStatusBar";
 
-const TAB: DatabaseTab = {
-  kind: "database",
-  id: "tab-1",
-  databaseId: "00000000000000a1",
-  name: "Orders",
-  address: "orders-pg · acme-prod-123456",
-  environment: "prod",
-  readOnly: "locked",
-  state: "open",
-};
 const state = (patch: Partial<ConsoleState> = {}): ConsoleState => ({
   status: "open",
   message: null,
@@ -42,9 +33,11 @@ const actions = (): ConsoleActions => ({
   exportResult: vi.fn(),
 });
 
-function render(current: ConsoleState, { mac = true, notice = null as string | null, tab = TAB } = {}) {
+function render(current: ConsoleState, { mac = true, notice = null as string | null, readOnly = "locked" as ReadOnlyMode } = {}) {
   return renderToStaticMarkup(
-    <ConsoleView tab={tab} state={current} mac={mac} notice={notice} viewRef={{ current: null }} statusBar={null} actions={actions()} />,
+    <ConsoleView readOnly={readOnly} state={current} mac={mac} notice={notice} viewRef={{ current: null }} actions={actions()}
+      connectionStatus={<ConsoleStatusBar environment="prod" database={null} route={{ alias: null, iap: false }}
+        iamUser={current.opened?.user ?? null} readOnly={current.opened?.read_only ?? null} grant={null} tls={current.opened?.tls ?? null} />} />,
   );
 }
 
@@ -73,7 +66,7 @@ describe("ConsoleView", () => {
     expect(buttonTag(html, "Reconnect")).not.toContain(DISABLED);
   });
 
-  it("the_toolbar_has_run_run_all_and_cancel_only", () => {
+  it("the_toolbar_hides_cancel_until_a_query_runs", () => {
     const html = render(state());
     const words = text(html);
     expect(words).toContain("Run ⌘↩");
@@ -81,7 +74,7 @@ describe("ConsoleView", () => {
     expect(words).toContain("Read-only (locked)");
     expect(words).not.toMatch(/History|Format|Copy/);
     expect(buttonTag(html, "Run ⌘↩")).not.toContain(DISABLED);
-    expect(buttonTag(html, "Cancel")).toContain(DISABLED);
+    expect(words).not.toContain("Cancel");
   });
 
   it("off_macos_the_keys_read_ctrl", () => {
@@ -120,13 +113,21 @@ describe("ConsoleView", () => {
     expect(text(html)).toContain("Read-only (locked)");
   });
 
+  it("keeps the schema toggle and table operations on the same toolbar", () => {
+    const html = render(state({ preview: { schema: "public", relation: "orders" } }));
+    const toolbar = html.slice(html.indexOf('class="console-toolbar"'), html.indexOf('class="console-editor"'));
+    expect(toolbar).toContain('aria-label="Hide schema"');
+    expect(toolbar).toContain("public.orders");
+    expect(toolbar).toContain("Columns");
+    expect(toolbar).toContain("SQL editor");
+  });
+
   it("a_notice_shows_why_nothing_ran", () => {
     expect(text(render(state(), { notice: "Place the cursor in a statement." }))).toContain("Place the cursor in a statement.");
   });
 
   it("a_server_session_never_offers_to_open_without_the_lock", () => {
-    const server: DatabaseTab = { ...TAB, address: "db.example.com:5432", readOnly: "transaction" };
-    const html = render(state({ status: "lock_unsupported", opened: null, message: "The server refused the session." }), { tab: server });
+    const html = render(state({ status: "lock_unsupported", opened: null, message: "The server refused the session." }), { readOnly: "transaction" });
     expect(text(html)).toContain("The server refused the session.");
     expect(text(html)).not.toContain("default_transaction_read_only");
     expect(html).not.toContain("Open read-only (not locked)");
@@ -134,27 +135,28 @@ describe("ConsoleView", () => {
   });
 
   it("a_server_session_says_what_its_read_only_mode_does", () => {
-    const html = render(state({ opened: { read_only: "transaction", user: "app", server_version: "16.3", tls: "verified" } }), { tab: { ...TAB, readOnly: "transaction" } });
+    // What the console's connection button holds for the session, as the pane hands it the opened session.
+    const html = renderToStaticMarkup(<ConnectionDetails environment="dev" database={null} route={{ alias: null, iap: false }} iamUser="app"
+      readOnly="transaction" grant={null} tls="verified" />);
     expect(text(html)).toContain("Read-only (not locked)");
     expect(html).toContain('title="Each statement runs in its own read-only transaction.');
   });
 
-  it("a_server_session_browsing_a_table_keeps_its_read_only_title_and_never_offers_the_lock", () => {
-    const server: DatabaseTab = { ...TAB, address: "db.example.com:5432", readOnly: "transaction" };
+  it("a_server_session_browsing_a_table_keeps_its_read_only_mode_and_never_offers_the_lock", () => {
     const preview = { schema: "public", relation: "orders" };
-    const browsing = render(state({ preview, opened: { read_only: "transaction", user: "app", server_version: "16.3", tls: "verified" } }), { tab: server });
+    const browsing = render(state({ preview, opened: { read_only: "transaction", user: "app", server_version: "16.3", tls: "verified" } }), { readOnly: "transaction" });
     expect(text(browsing)).toContain("public.orders");
     expect(browsing).not.toContain('class="console-banner"');
-    expect(browsing).toMatch(/class="console-read-only" data-mode="transaction" title="Each statement runs in its own read-only transaction\./);
+    const toolbar = browsing.slice(browsing.indexOf('class="console-toolbar"'), browsing.indexOf('class="console-editor"'));
+    expect(toolbar).toMatch(/class="console-status-trigger" data-mode="transaction"/);
 
-    const refused = render(state({ preview, status: "lock_unsupported", opened: null, message: "The server refused the session." }), { tab: server });
+    const refused = render(state({ preview, status: "lock_unsupported", opened: null, message: "The server refused the session." }), { readOnly: "transaction" });
     expect(text(refused)).not.toContain("default_transaction_read_only");
     expect(refused).not.toContain("Open read-only (not locked)");
-    expect(refused).toMatch(/class="console-read-only" data-mode="transaction" title="Each statement runs in its own read-only transaction\./);
   });
 });
 
-describe("the record a console's status bar describes", () => {
+describe("the record a console's connection details describe", () => {
   const CLOUD: SavedDatabase = {
     id: "00000000000000a1", name: "Orders", engine: "postgres", project: "acme-prod-123456", region: "asia-east1", instance: "orders-pg",
     environment: "prod", network: "public", account: "frank@example.com", default_database: "postgres", pam: null, local_port: null,

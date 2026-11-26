@@ -251,7 +251,7 @@ describe("the Databases page", () => {
 
   it("the_library_navigation_lists_databases_after_tunnels", () => {
     const navigation = (panel: WorkspacePanel) => renderToStaticMarkup(
-      <LibraryNavigation overview={recordOverview()} panel={panel} navigate={vi.fn()} changeFilter={vi.fn()} />,
+      <LibraryNavigation collapsed={false} overview={recordOverview()} panel={panel} navigate={vi.fn()} changeFilter={vi.fn()} />,
     );
     const html = navigation("hosts");
     const library = html.slice(html.indexOf('aria-label="Workspace sections"'), html.indexOf('aria-label="Cloud providers"'));
@@ -267,7 +267,7 @@ describe("the Databases page", () => {
 
   it("groups tunnels and databases as connections", () => {
     const html = renderToStaticMarkup(
-      <LibraryNavigation overview={recordOverview()} panel="databases" navigate={vi.fn()} changeFilter={vi.fn()} />,
+      <LibraryNavigation collapsed={false} overview={recordOverview()} panel="databases" navigate={vi.fn()} changeFilter={vi.fn()} />,
     );
     expect(text(html)).toContain("Connections");
     expect(html).toContain('aria-current="page" aria-label="Databases"');
@@ -1102,7 +1102,7 @@ describe("PostgreSQL servers and other kinds on the page", () => {
   });
 
   it("sidebar says Databases", () => {
-    const html = renderToStaticMarkup(<LibraryNavigation overview={recordOverview()} panel="databases" navigate={vi.fn()} changeFilter={vi.fn()} />);
+    const html = renderToStaticMarkup(<LibraryNavigation collapsed={false} overview={recordOverview()} panel="databases" navigate={vi.fn()} changeFilter={vi.fn()} />);
     expect(html).toContain('aria-label="Databases"');
     expect(html).not.toContain("Cloud SQL");
     const page = text(render([row({}, { pam: null })]));
