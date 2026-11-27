@@ -110,17 +110,20 @@ const grantLineTag = (html: string) => html.match(/<span class="mt-1 flex[^"]*"[
 const classesOf = (html: string) => new Set((html.match(/class="([^"]*)"/)?.[1] ?? "").split(/\s+/));
 
 describe("the Databases page", () => {
-  it("keeps per-database AI SQL access beside the selected database even without a local port", () => {
+  it("summarizes direct SQL and links to Settings even without a local port", () => {
     const ai: McpStatus = {
       enabled: true, bridge_active: true, approval_mode: "auto_log", max_transfer_mib: 1024,
       noninteractive_credentials_supported: false, noninteractive_credentials_notice: "", audit_error: null,
       allowed_hosts: [], allowed_groups: [], allowed_databases: [ORDERS.id], pending: [], recent: [], executable: "lunport", last_client_at_ms: null,
     };
     const html = render([row({}, { local_port: null, pam: null })], recordOverview(), ai);
-    expect(html).toContain('aria-label="AI SQL access"');
-    expect(html).toContain('aria-label="Allow AI SQL access to Orders"');
-    expect(html).toContain("Every write asks for confirmation");
-    expect(html).toContain("No local port is shared");
+    expect(text(html)).toContain("Direct SQL Allowed");
+    expect(text(html)).toContain("Local port No port configured");
+    expect(text(html)).toContain("Manage AI access");
+    expect(html).not.toContain('role="switch"');
+    const blocked = text(render([row({ blocked: true }, { pam: null })], recordOverview(), ai));
+    expect(blocked).toContain("Direct SQL Allowed");
+    expect(blocked).toContain("Local port Needs sync review to start");
   });
   it("shows the selected database in a separate details area", () => {
     const html = render([row({}, { pam: null })]);
@@ -1146,7 +1149,7 @@ describe("PostgreSQL servers and other kinds on the page", () => {
       expect(list, database.engine).toContain(`aria-label="Connection details for ${database.name}"`);
       expect(buttonTag(details, "Delete"), database.engine).toContain(`aria-label="Delete ${database.name}"`);
       expect(details, database.engine).not.toMatch(/>(Edit|Copy URL|Open console)<\/button>/);
-      expect(details, database.engine).not.toContain("AI SQL access");
+      expect(details, database.engine).not.toContain("Manage AI access");
     }
   });
 
@@ -1155,20 +1158,11 @@ describe("PostgreSQL servers and other kinds on the page", () => {
     const details = text(html.slice(html.indexOf('aria-label="Database details"')));
     expect(details).toContain("Lunport → web-1 → db.example.com:5432");
     expect(details).toContain("postgresql://app@db.example.com:5432/orders");
-    expect(details).toContain("AI SQL access");
+    // AI access is granted in Settings; the details lead there.
+    expect(details).toContain("Manage AI access");
+    expect(html.slice(html.indexOf('aria-label="Database details"'))).not.toContain('role="switch"');
     expect(details).toContain("Create tunnel…");
     expect(details).not.toMatch(/Start this database|No local port is shared|Copy password|Rotate password|Write lock/);
-  });
-
-  it("says what read-only means for a server once AI SQL access is on", () => {
-    const sentence = "Read queries run in read-only transactions. That stops a statement's own writes, but not everything a statement can do, so use a database user that can only read.";
-    expect(text(render([row({}, SERVER)], library, ai([SERVER.id])))).toContain(sentence);
-    expect(text(render([row({}, SERVER)], library, ai([])))).not.toContain(sentence);
-    // The section of a Cloud SQL database reads as before.
-    const cloud = text(render([row({}, { pam: null })], library, ai([ORDERS.id])));
-    expect(cloud).not.toContain(sentence);
-    expect(cloud).toContain("SQL runs directly over Cloud SQL; no local port or password is shared.");
-    expect(text(render([row({}, SERVER)], library, ai([])))).not.toContain("Cloud SQL; no local port");
   });
 
   it("a selected server asks for nothing that only Cloud SQL has", async () => {

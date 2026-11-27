@@ -29,7 +29,7 @@ import { UNSUPPORTED_KIND } from "./ServerDatabaseRow";
 
 /*
  * The details pane of a database on a PostgreSQL server, beside the list: the way to it, how it is encrypted, the grant of the host it is
- * reached through, the address apps connect with, the password this device holds for it, AI SQL access, a tunnel to it and Edit and
+ * reached through, the address apps connect with, the password this device holds for it, its AI access, a tunnel to it and Edit and
  * Delete. It has no local port, no port password and no write lock: those are Cloud SQL's.
  *
  * `ServerDatabaseDetails` reads the password state and does the work; `ServerDatabaseDetailsView` is the pane without hooks, for the tests.
@@ -99,7 +99,7 @@ function RoutePart({ database, alias }: { database: SavedDatabase; alias: string
 /**
  * The details pane drawn from the database as the list shows it. `alias` is the host it is reached through, none for one the library has
  * not got; `password` is what this device holds for it, none until it is read. `grant` and `aiAccess` are the host's grant line and the
- * AI SQL access section, which the page draws. Create tunnel… shows for a server reached through a host the library has. No hooks:
+ * AI access section, which the page draws. Create tunnel… shows for a server reached through a host the library has. No hooks:
  * exported for the tests.
  */
 export function ServerDatabaseDetailsView({ row, alias, password, passwordError, busy, grant, aiAccess, canCreateTunnel, forgetting, actions }: {
