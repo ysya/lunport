@@ -6,7 +6,7 @@ use crate::{
     state::AppState,
     sync::{
         databases::{DatabaseKind, SavedDatabase, ServerTarget, TlsMode},
-        env::{Keychain, OsKeychain},
+        env::{Keychain, NonInteractiveKeychain, OsKeychain},
     },
 };
 use super::database_ports::DatabasePorts;
@@ -119,6 +119,12 @@ impl DatabaseSecrets {
         Ok(saved.filter(|saved| saved.fresh(&binding)).map(|saved| saved.password))
     }
 
+    /// `password`, read from the keychain without interaction: a keychain that would have to unlock or ask first is not read, and the
+    /// sentence of why is answered. For a request that the person did not make themselves, such as an AI client's.
+    pub(crate) fn password_noninteractive(&self, keychain: &dyn Keychain, db: &SavedDatabase) -> Result<Option<Zeroizing<String>>, String> {
+        self.password(&NonInteractiveKeychain(keychain), db)
+    }
+
     /// Keeps `password` for `db`: with `save`, in the keychain first and then in memory; else in memory only, until Lunport quits, after
     /// the keychain lets go of a password saved for it before, since the person chose not to keep one on disk. When the keychain cannot be
     /// written or emptied, nothing is remembered. A database that is not a PostgreSQL or MySQL server is refused.
@@ -134,6 +140,15 @@ impl DatabaseSecrets {
             remove_saved(keychain, &db.id)?;
         }
         self.remembered.lock().unwrap().insert(db.id.clone(), Remembered { binding, tls, password, saved: save });
+        Ok(())
+    }
+
+    /// Keeps `password` for `db` in memory only, until Lunport quits, and leaves the keychain as it is: for a request the person did not
+    /// make themselves, which must not touch the keychain with interaction, nor take away a saved password it could not read. A database
+    /// that is not a PostgreSQL or MySQL server is refused.
+    pub(crate) fn remember(&self, db: &SavedDatabase, password: Zeroizing<String>) -> Result<(), String> {
+        let (binding, tls) = binding_of(db).ok_or_else(|| NO_LOGIN.to_string())?;
+        self.remembered.lock().unwrap().insert(db.id.clone(), Remembered { binding, tls, password, saved: false });
         Ok(())
     }
 

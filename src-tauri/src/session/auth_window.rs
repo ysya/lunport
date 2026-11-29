@@ -34,6 +34,19 @@ pub struct AuthRequest {
     /// The AI client whose request asks; `None` for a person's connection.
     #[serde(default)]
     pub ai: Option<crate::session::protocol::AiAsker>,
+    /// What the question signs in to when it is not an SSH login; `None` for an SSH login's question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub sign_in_to: Option<SignInTo>,
+}
+/// What a question signs in to, when it is not an SSH login: the window is titled by it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../../src/bindings/"))]
+pub enum SignInTo {
+    /// A saved database server's own sign-in.
+    Database,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -132,6 +145,7 @@ impl NativeOwner {
         text: &str,
         echo: bool,
         deadline: Option<Instant>,
+        sign_in_to: Option<SignInTo>,
     ) -> Reply {
         if self.cancel.is_cancelled() {
             return Reply::Gone;
@@ -173,6 +187,7 @@ impl NativeOwner {
             remaining_ms: deadline.remaining().as_millis() as u64,
             grant,
             ai: self.ai.clone(),
+            sign_in_to,
         };
         {
             let mut p = self.hub.pending.lock().unwrap();
@@ -237,7 +252,7 @@ fn receive_answer(
 }
 impl Owner for NativeOwner {
     fn ask(&self, kind: QuestionKind, text: &str, echo: bool, deadline: Option<Instant>) -> Reply {
-        self.ask_context(None, kind, text, echo, deadline)
+        self.ask_context(None, kind, text, echo, deadline, None)
     }
     fn ask_at(
         &self,
@@ -247,7 +262,19 @@ impl Owner for NativeOwner {
         echo: bool,
         deadline: Option<Instant>,
     ) -> Reply {
-        self.ask_context(Some(hop.into()), kind, text, echo, deadline)
+        self.ask_context(Some(hop.into()), kind, text, echo, deadline, None)
+    }
+    fn host_key_notice(&self, _: &str) {}
+    fn banner(&self, _: &str) {}
+}
+/// A `NativeOwner` whose questions sign in to `to` rather than to an SSH login, and say so to the window.
+pub struct SignInOwner {
+    pub owner: NativeOwner,
+    pub to: SignInTo,
+}
+impl Owner for SignInOwner {
+    fn ask(&self, kind: QuestionKind, text: &str, echo: bool, deadline: Option<Instant>) -> Reply {
+        self.owner.ask_context(None, kind, text, echo, deadline, Some(self.to))
     }
     fn host_key_notice(&self, _: &str) {}
     fn banner(&self, _: &str) {}
@@ -364,7 +391,7 @@ mod tests {
     /// grant anywhere in the queue gets the taller window.
     #[test]
     fn the_window_is_taller_for_a_grant_form_than_for_a_servers_question() {
-        let password = AuthRequest { ai: None, id: "a".into(), request_id: "r".into(), hop: None, kind: "password".into(), text: "pw".into(), echo: false, remaining_ms: 1, grant: None };
+        let password = AuthRequest { ai: None, id: "a".into(), request_id: "r".into(), hop: None, kind: "password".into(), text: "pw".into(), echo: false, remaining_ms: 1, grant: None, sign_in_to: None };
         let grant = AuthRequest { kind: "grant".into(), ..password.clone() };
         assert_eq!(window_size(&[]), (480.0, 360.0));
         assert_eq!(window_size(&[password.clone()]), (480.0, 360.0));
@@ -442,6 +469,30 @@ mod tests {
             hub.resolve(&q.id, None).unwrap();
             assert!(matches!(worker.join().unwrap(), Reply::Cancelled), "{kind:?}");
         }
+    }
+    /// A database server's password question says what it signs in to, so that the window is not titled as an SSH login; the questions
+    /// of an SSH login say nothing.
+    #[test]
+    fn a_sign_in_owners_questions_say_what_they_sign_in_to() {
+        let hub = Arc::new(AuthHub::default());
+        let native = |hub: &Arc<AuthHub>| NativeOwner { ai: None, hub: hub.clone(), surface: Arc::new(Surface::default()), request_id: "database-1".into(), cancel: CancelToken::default() };
+        let owner = SignInOwner { owner: native(&hub), to: SignInTo::Database };
+        let worker = std::thread::spawn(move || owner.ask(QuestionKind::Password, "Password for app on Orders (db.example.com:5432)", false, None));
+        wait(&hub);
+        let q = hub.pending().remove(0);
+        assert_eq!((q.kind.as_str(), q.sign_in_to, q.hop.is_none()), ("password", Some(SignInTo::Database), true));
+        assert_eq!(serde_json::to_value(&q).unwrap()["sign_in_to"], "database");
+        hub.resolve(&q.id, None).unwrap();
+        assert!(matches!(worker.join().unwrap(), Reply::Cancelled));
+
+        let owner = native(&hub);
+        let worker = std::thread::spawn(move || owner.ask(QuestionKind::Password, "deploy@web's password: ", false, None));
+        wait(&hub);
+        let q = hub.pending().remove(0);
+        assert_eq!(q.sign_in_to, None);
+        assert!(serde_json::to_value(&q).unwrap().get("sign_in_to").is_none(), "an SSH login's question carries no such field");
+        hub.resolve(&q.id, None).unwrap();
+        let _ = worker.join();
     }
     #[test]
     fn native_questions_bound_escape_and_cancel_all_interactive_categories() {
@@ -591,6 +642,7 @@ mod expiry_tests {
                 echo: false,
                 remaining_ms: 0,
                 grant: None,
+                sign_in_to: None,
             },
             deadline: InteractionDeadline::from_instant(Instant::now() - Duration::from_secs(1)),
             answer: tx,
@@ -618,6 +670,7 @@ mod expiry_tests {
                 echo: false,
                 remaining_ms: 120000,
                 grant: None,
+                sign_in_to: None,
             },
             deadline: InteractionDeadline {
                 monotonic: Instant::now() + Duration::from_secs(120),

@@ -139,7 +139,7 @@ pub(crate) async fn run_direct(
     recheck().map_err(SqlError::Rejected)?;
     let result = run_on_stream_checked(
         stream,
-        &prepared.iam_user,
+        &prepared.user,
         &database.default_database,
         &sql,
         mode,

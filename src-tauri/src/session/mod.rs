@@ -63,6 +63,7 @@ pub(crate) mod database_console;
 pub(crate) mod database_console_schema;
 pub(crate) mod pgwire;
 pub(crate) mod postgres_tls;
+pub(crate) mod postgres_upstream;
 #[cfg(test)]
 pub(crate) mod pg_fake;
 pub mod embedded;

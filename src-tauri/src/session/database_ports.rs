@@ -36,6 +36,7 @@ use super::auth::{label, printable};
 use super::connect::CancelToken;
 use super::databases::{DatabaseLive, DatabasePhase, DatabaseStep};
 use super::pgwire::{auth_cleartext, error_response, passwords_match, read_first, read_password, read_server_auth, FirstMessage, ReadyTracker, ServerAuth, Startup};
+use super::postgres_tls::TlsState;
 use super::protocol::AiAsker;
 use crate::sync::databases::{DatabaseEnvironment, SavedDatabase};
 use crate::sync::env::Keychain;
@@ -186,6 +187,29 @@ pub(crate) trait Upstream: Send + Sync {
         let _ = db_id;
         None
     }
+    /// Gets a connection to `db` ready for a request of the AI client `ai`, as `prepare` does, with the questions on the way naming it. An
+    /// upstream whose questions name nobody prepares as `prepare` does.
+    fn prepare_for_ai(&self, db: &SavedDatabase, cancel: &CancelToken, ai: &AiAsker) -> Result<Prepared, NotReady> {
+        let _ = ai;
+        self.prepare(db, cancel)
+    }
+    /// Gets what `db`'s connections dial with anew, as `prepare` does, but asks nobody. An upstream with nothing to get has it already.
+    fn refresh_quietly(&self, db: &SavedDatabase, cancel: &CancelToken) -> Result<(), NotReady> {
+        let _ = (db, cancel);
+        Ok(())
+    }
+    /// How the last connection to `db_id` turned out (encrypted with a checked certificate, encrypted, or in clear text), for an upstream
+    /// that dials servers whose TLS mode decides it.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn tls_state(&self, db_id: &str) -> Option<TlsState> {
+        let _ = db_id;
+        None
+    }
+    /// The sign-in was refused as a wrong password: what was remembered for it is dropped.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn wrong_password(&self, db: &SavedDatabase) {
+        let _ = db;
+    }
 }
 
 /// Why a connection could not be got ready (`Upstream::prepare`): the sentence the app is refused with, under the SQLSTATE of its kind.
@@ -218,12 +242,15 @@ impl NotReady {
     }
 }
 
-/// What a connection to a database got ready with.
+/// What a connection to a database got ready with. It has no `Debug`, so that the password is never printed.
 pub(crate) struct Prepared {
     /// The database user it signs in as.
-    pub iam_user: String,
+    pub user: String,
     /// Which of the database's material it dials with (`Upstream::connect`).
     pub material: u64,
+    /// The password it signs in with; `None` for a sign-in without one (Cloud SQL's IAM sign-in, or a server that takes no password).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub password: Option<Zeroizing<String>>,
 }
 
 /// A connection to an instance under way.
@@ -1175,7 +1202,7 @@ async fn serve_app(port: Arc<Port>, mut app: TcpStream, upstream: Arc<dyn Upstre
     };
     // Whether the session carries the lock is decided here, and the port follows the connection from here on.
     let registered = port.register(prod);
-    let startup = startup.with_user(&prepared.iam_user);
+    let startup = startup.with_user(&prepared.user);
     let startup = if registered.connection.locked { startup.with_read_only_lock() } else { startup };
     let message = startup.encode();
     if message.len() - 4 > MAX_CLOUD_SQL_STARTUP_BYTES {

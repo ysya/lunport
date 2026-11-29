@@ -215,21 +215,6 @@ fn cloud_sql(db: &SavedDatabase) -> Result<(), NotReady> {
 }
 
 impl CloudSqlUpstream {
-    /// Prepare a short-lived AI database session while attributing native grant and host questions to its client.
-    pub(crate) fn prepare_for_ai(&self, db: &SavedDatabase, cancel: &CancelToken, ai: &AiAsker) -> Result<Prepared, NotReady> {
-        cloud_sql(db)?;
-        self.ready(db, cancel, Asking::Person(Some(ai)), &|_| {})
-    }
-
-    /// Gets `db`'s connection material anew, as `prepare` does, but asks nobody: a grant that must be asked for is refused
-    /// (`NotReady::Refused`), and a session to the host `db` is reached through is used only while it lives, never opened. A console's
-    /// Cancel calls it when the material it would dial with is gone (a certificate past its use, or one a grant's end took along), so that
-    /// no window opens for a cancel request. It blocks as `prepare` does, so it runs on a blocking thread.
-    pub(crate) fn refresh_quietly(&self, db: &SavedDatabase, cancel: &CancelToken) -> Result<(), NotReady> {
-        cloud_sql(db)?;
-        self.ready(db, cancel, Asking::Nobody, &|_| {}).map(drop)
-    }
-
     /// The owner the questions of a connection that `cancel` cancels are put to.
     fn owner(&self, cancel: &CancelToken, asking: Asking<'_>) -> Box<dyn Owner + Send> {
         match asking {
@@ -493,7 +478,7 @@ impl CloudSqlUpstream {
             if let Some((_opening, alias)) = through {
                 self.forward(db, &route, &alias, ip)?;
             }
-            return Ok(Prepared { iam_user, material });
+            return Ok(Prepared { user: iam_user, material, password: None });
         }
     }
 }
@@ -558,6 +543,21 @@ impl Upstream for CloudSqlUpstream {
     fn warm(&self, db: &SavedDatabase, cancel: &CancelToken, ai: Option<&AiAsker>, step: &(dyn Fn(DatabaseStep) + Sync)) -> Result<(), NotReady> {
         cloud_sql(db)?;
         self.ready(db, cancel, Asking::Person(ai), step).map(drop)
+    }
+
+    /// Prepare a short-lived AI database session while attributing native grant and host questions to its client.
+    fn prepare_for_ai(&self, db: &SavedDatabase, cancel: &CancelToken, ai: &AiAsker) -> Result<Prepared, NotReady> {
+        cloud_sql(db)?;
+        self.ready(db, cancel, Asking::Person(Some(ai)), &|_| {})
+    }
+
+    /// Gets `db`'s connection material anew, as `prepare` does, but asks nobody: a grant that must be asked for is refused
+    /// (`NotReady::Refused`), and a session to the host `db` is reached through is used only while it lives, never opened. A console's
+    /// Cancel calls it when the material it would dial with is gone (a certificate past its use, or one a grant's end took along), so that
+    /// no window opens for a cancel request. It blocks as `prepare` does, so it runs on a blocking thread.
+    fn refresh_quietly(&self, db: &SavedDatabase, cancel: &CancelToken) -> Result<(), NotReady> {
+        cloud_sql(db)?;
+        self.ready(db, cancel, Asking::Nobody, &|_| {}).map(drop)
     }
 
     /// The address the kept material dials, on Cloud SQL's port: the instance's public one, or its private one for a database reached

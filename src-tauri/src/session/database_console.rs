@@ -1340,7 +1340,7 @@ async fn sign_in(
             return Err(OpenError::Failed(SIGN_IN_TIMED_OUT.to_string()));
         }
     };
-    let login = ConsoleLogin { iam_user: prepared.iam_user, database: db.default_database.clone(), read_only };
+    let login = ConsoleLogin { iam_user: prepared.user, database: db.default_database.clone(), read_only };
     let (connecting, refreshing, id, saved) = (upstream.clone(), upstream.clone(), db.id.clone(), db.clone());
     // The cancel dial refreshes with the database as it was opened: one saved anew would take the route, and the host session the
     // console rides on, along.

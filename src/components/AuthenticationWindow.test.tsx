@@ -93,6 +93,18 @@ describe("the Request-a-grant window", () => {
   });
 });
 
+describe("a database server's password question", () => {
+  it("is titled as a database sign-in, not an SSH login", () => {
+    const html = render({
+      request: { ...grant, kind: "password", grant: null, text: "Password for app on Orders (db.example.com:5432)", echo: false, sign_in_to: "database" },
+      answer: "",
+    });
+    expect(html).toContain("Database sign-in");
+    expect(html).not.toContain("SSH authentication");
+    expect(html).toContain("Password for app on Orders (db.example.com:5432)");
+  });
+});
+
 describe("a question an AI client's request asks", () => {
   const password = { ...grant, kind: "password", grant: null, text: "deploy@web's password: ", echo: false };
   it("names the AI client on the grant form, and in Auto-log says its commands then run without review", () => {

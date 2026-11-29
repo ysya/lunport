@@ -87,7 +87,7 @@ export function AuthenticationCardView({
 
   return (
     <DecisionLayout
-      title={isGrant ? "Request a grant" : isSudo ? "Sudo authorization" : "SSH authentication"}
+      title={isGrant ? "Request a grant" : isSudo ? "Sudo authorization" : request.sign_in_to === "database" ? "Database sign-in" : "SSH authentication"}
       icon={isGrant ? <ShieldCheck className="size-5" /> : <KeyRound className="size-5" />}
       meta={meta}
       actions={<>

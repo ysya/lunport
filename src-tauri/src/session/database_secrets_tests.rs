@@ -346,3 +346,56 @@ fn a_login_password_is_checked_before_it_is_kept() {
         assert!(!error.contains(&refused), "the sentence never echoes the password");
     }
 }
+
+/// A keychain read in the background: the saved entries of `inner` without interaction, an interactive read never; `locked` answers that
+/// it would have to ask first, as a locked keychain does.
+struct Background {
+    inner: MemKeychain,
+    locked: bool,
+}
+
+impl Keychain for Background {
+    fn get(&self, _: &str) -> Result<Option<String>, crate::error::AppError> {
+        panic!("an interactive read of the keychain");
+    }
+    fn get_noninteractive(&self, account: &str) -> Result<Option<String>, crate::error::AppError> {
+        if self.locked {
+            return Err(crate::error::AppError::Other("needs interaction: the keychain is locked".into()));
+        }
+        self.inner.get_noninteractive(account)
+    }
+    fn set(&self, account: &str, secret: &str) -> Result<(), crate::error::AppError> {
+        self.inner.set(account, secret)
+    }
+    fn delete(&self, account: &str) -> Result<(), crate::error::AppError> {
+        self.inner.delete(account)
+    }
+}
+
+#[test]
+fn a_background_read_never_reads_the_keychain_interactively() {
+    let db = postgres(ORDERS);
+    let keychain = Background { inner: MemKeychain::default(), locked: false };
+    DatabaseSecrets::new().store(&keychain.inner, &db, secret(PASSWORD), true).unwrap();
+    let read = |keychain: &Background| DatabaseSecrets::new().password_noninteractive(keychain, &db).map(|password| password.map(|password| password.to_string()));
+    assert_eq!(read(&keychain), Ok(Some(PASSWORD.to_string())), "the saved password, read without interaction");
+    let locked = Background { locked: true, ..keychain };
+    let error = read(&locked).unwrap_err();
+    assert!(error.starts_with("The database's sign-in password could not be read from the keychain"), "{error}");
+    // What is remembered in memory needs no keychain at all.
+    let secrets = DatabaseSecrets::new();
+    secrets.store(&locked.inner, &db, secret(PASSWORD), false).unwrap();
+    assert_eq!(secrets.password_noninteractive(&locked, &db).unwrap().as_deref().map(String::as_str), Some(PASSWORD));
+}
+
+#[test]
+fn remembering_leaves_the_keychain_alone() {
+    let (secrets, keychain) = (DatabaseSecrets::new(), MemKeychain::default());
+    let db = postgres(ORDERS);
+    DatabaseSecrets::new().store(&keychain, &db, secret("the saved one"), true).unwrap();
+    let saved = keychain.entry(&login_account(ORDERS));
+    secrets.remember(&db, secret(PASSWORD)).unwrap();
+    assert_eq!(answered(&secrets, &keychain, &db).as_deref(), Some(PASSWORD), "the remembered one is given first");
+    assert_eq!(keychain.entry(&login_account(ORDERS)), saved, "the saved one stays as it was");
+    assert_eq!(secrets.remember(&database("00000000000000a3"), secret(PASSWORD)), Err(NO_LOGIN.to_string()));
+}

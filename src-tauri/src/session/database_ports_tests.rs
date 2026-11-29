@@ -307,7 +307,7 @@ impl Upstream for FakeUpstream {
         }
         match self.refusing.lock().unwrap().clone() {
             Some(not_ready) => Err(not_ready),
-            None => Ok(Prepared { iam_user: IAM_USER.into(), material }),
+            None => Ok(Prepared { user: IAM_USER.into(), material, password: None }),
         }
     }
 

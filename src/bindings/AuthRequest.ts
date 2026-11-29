@@ -2,6 +2,7 @@
 import type { AiAsker } from "./AiAsker";
 import type { AuthHop } from "./AuthHop";
 import type { GrantPrompt } from "./GrantPrompt";
+import type { SignInTo } from "./SignInTo";
 
 export type AuthRequest = { id: string, request_id: string, hop: AuthHop | null, kind: string, text: string, echo: boolean, remaining_ms: number,
 /**
@@ -11,4 +12,8 @@ grant: GrantPrompt | null,
 /**
  * The AI client whose request asks; `None` for a person's connection.
  */
-ai: AiAsker | null, };
+ai: AiAsker | null,
+/**
+ * What the question signs in to when it is not an SSH login; `None` for an SSH login's question.
+ */
+sign_in_to?: SignInTo, };

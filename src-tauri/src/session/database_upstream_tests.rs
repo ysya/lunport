@@ -517,7 +517,7 @@ fn the_instances_name() -> ServerName<'static> {
 
 /// The database user a connection got ready as, or why it could not.
 fn user(prepared: Result<Prepared, NotReady>) -> Result<String, NotReady> {
-    prepared.map(|prepared| prepared.iam_user)
+    prepared.map(|prepared| prepared.user)
 }
 
 #[test]
@@ -1114,12 +1114,12 @@ fn a_connection_dials_the_material_its_preparing_got() {
     // Saved without an account: gcloud's active account signs in.
     let active = SavedDatabase { account: None, ..orders() };
     let frank = upstream.prepare(&active, &cancel).unwrap();
-    assert_eq!(frank.iam_user, IAM_USER);
+    assert_eq!(frank.user, IAM_USER);
     // Before that connection dials, the person makes ops@example.com gcloud's active account, and another connection gets ready as ops.
     *cloud.active.lock().unwrap() = Some("ops@example.com".into());
     *cloud.admin.account.lock().unwrap() = "ops@example.com".into();
     let ops = upstream.prepare(&active, &cancel).unwrap();
-    assert_eq!(ops.iam_user, "ops@example.com");
+    assert_eq!(ops.user, "ops@example.com");
     assert_ne!(ops.material, frank.material);
     // The first connection would sign in as frank@example.com with ops@example.com's certificate: it dials nothing and is told to
     // connect again, and the material of the second stays.
