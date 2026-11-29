@@ -353,3 +353,27 @@ fn no_value_is_echoed_beside_a_password_in_the_query() {
     let parsed = parse("postgresql://app@db.example.com/orders?password=abxx&sslrootcert=/tmp/zzxx-missing", CaFiles::Read).unwrap();
     assert_eq!(parsed.notes, vec!["Could not use the CA file the URL names. Paste the certificate under Advanced."]);
 }
+
+#[test]
+fn nothing_is_quoted_when_the_userinfo_may_have_been_cut() {
+    for scheme in ["postgresql", "jdbc:postgresql"] {
+        for tail in [
+            "app:12?sslmode=zzxx@db.example.com/orders",
+            "app:12?cdxx=efxx@db.example.com/orders",
+            "app:1?cdxx=efxx#ghxx@db.example.com/orders",
+        ] {
+            let url = format!("{scheme}://{tail}");
+            for files in [CaFiles::Read, CaFiles::Refuse] {
+                let said = match parse(&url, files) {
+                    Err(error) => vec![error],
+                    Ok(parsed) => parsed.notes,
+                };
+                assert!(!said.is_empty(), "{url} {files:?}");
+                for sentence in said {
+                    assert!(!["zzxx", "cdxx", "efxx", "ghxx"].iter().any(|part| sentence.contains(part)), "{url}: {sentence}");
+                }
+            }
+        }
+    }
+    assert_eq!(err("postgresql://app@db.example.com/orders?sslmode=zzxx"), "sslmode=zzxx is not supported.");
+}

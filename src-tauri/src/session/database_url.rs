@@ -45,6 +45,8 @@ struct Parts<'a> {
     authority: &'a str,
     path: &'a str,
     query: &'a str,
+    /// Whether an `@` follows the authority, so that the userinfo may have been cut at a `?`, `/` or `#` in a password.
+    cut_userinfo: bool,
 }
 
 /// What the parameters say.
@@ -58,8 +60,8 @@ struct Params {
     ca_pem: Option<String>,
     options: Option<String>,
     notes: Vec<String>,
-    /// Whether a sentence may quote text of the URL beyond a known parameter name. Not when the query holds a password: an unencoded
-    /// `&` in it leaves a piece of it as a parameter of its own.
+    /// Whether a sentence may quote text of the URL beyond a known parameter name. Not when the query holds a password, or the userinfo
+    /// may have been cut: an unencoded `&`, `?` or `#` in a password leaves a piece of it where a parameter would be.
     quote_url: bool,
 }
 
@@ -115,13 +117,15 @@ fn split(text: &str) -> Result<Parts<'_>, String> {
     };
     let rest = ["postgresql://", "postgres://"].iter().find_map(|scheme| strip_prefix_ignore_case(rest, scheme));
     let rest = rest.ok_or(NOT_POSTGRES)?;
+    let whole = rest;
     let rest = rest.split('#').next().unwrap_or("");
     let (before_query, query) = rest.split_once('?').unwrap_or((rest, ""));
     let (authority, path) = match before_query.find('/') {
         Some(at) => before_query.split_at(at),
         None => (before_query, ""),
     };
-    Ok(Parts { jdbc, authority, path, query })
+    let cut_userinfo = whole[authority.len()..].contains('@');
+    Ok(Parts { jdbc, authority, path, query, cut_userinfo })
 }
 
 fn strip_prefix_ignore_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
@@ -165,7 +169,7 @@ fn host_and_port(hostport: &str) -> Result<(String, u16), String> {
 
 fn read_params(parts: &Parts<'_>, files: CaFiles) -> Result<Params, String> {
     let has_password = parts.query.split('&').any(|pair| decode(pair.split('=').next().unwrap_or(""), parts.jdbc).is_ok_and(|name| name == "password"));
-    let mut params = Params { quote_url: !has_password, ..Params::default() };
+    let mut params = Params { quote_url: !has_password && !parts.cut_userinfo, ..Params::default() };
     for pair in parts.query.split('&').filter(|pair| !pair.is_empty()) {
         let Some((name, value)) = pair.split_once('=') else {
             if parts.jdbc && pair == "ssl" {
