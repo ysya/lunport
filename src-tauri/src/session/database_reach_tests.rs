@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::session::database_upstream::tests::{library, soon, FakeLink, FORWARD_PORT};
+use crate::session::protocol::QuestionKind;
 use crate::session::testing::FakeOwner;
 use crate::ssh::forward::{ForwardKind, ForwardSpec};
 use crate::sync::databases::tests::{postgres, state, ROUTE_HOST};
@@ -100,6 +101,38 @@ fn close_ends_the_session() {
     assert_eq!(link.opened().len(), 2, "the next open opens a new one");
     // Closing a direct way, or one never opened, does nothing.
     Reach::new(Arc::clone(&link) as Arc<dyn HostLink>, Arc::new(|| Ok(library()))).close();
+}
+
+#[test]
+fn turning_direct_closes_the_host_path() {
+    let link = Arc::new(FakeLink::new());
+    let reach = reach(&link);
+    open(&reach, &through_web()).0.unwrap();
+    // The record changes to the direct route: the session to the host, and the forward on it that any program here could reach, go.
+    let endpoint = open(&reach, &on("127.0.0.1")).0.unwrap();
+    assert_eq!(endpoint.addr, "127.0.0.1:5432".parse().unwrap(), "the server itself is dialled");
+    assert!(soon(|| link.end(0).closed()), "the session is closed");
+    assert!(link.end(0).stopped(), "after its forward was stopped");
+    assert_eq!(link.opened().len(), 1, "no session is opened for the direct route");
+}
+
+#[test]
+fn a_hosts_grant_question_reports_the_grant_step() {
+    let link = Arc::new(FakeLink::new());
+    link.asking(QuestionKind::Grant);
+    let (opened, steps) = open(&reach(&link), &through_web());
+    assert!(opened.is_ok(), "{opened:?}");
+    assert_eq!(steps, vec![DatabaseStep::Connect, DatabaseStep::Grant, DatabaseStep::Connect]);
+}
+
+#[test]
+fn a_cancelled_open_closes_the_session() {
+    let link = Arc::new(FakeLink::new());
+    link.cancelling();
+    let (opened, _) = open(&reach(&link), &through_web());
+    assert_eq!(opened, Err(NotReady::Failed("The connection was cancelled.".into())));
+    assert_eq!(link.opened().len(), 1);
+    assert!(soon(|| link.end(0).closed()), "the session that opened anyway is closed");
 }
 
 #[test]

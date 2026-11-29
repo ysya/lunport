@@ -74,6 +74,9 @@ impl Reach {
     ) -> Result<Endpoint, NotReady> {
         let server = db.server.as_ref().ok_or_else(|| NotReady::Failed(NOT_A_SERVER.to_string()))?;
         let Some(host) = db.route_host() else {
+            // A database saved anew to be reached directly lets go of the session to the host it went through, and of the forward on it,
+            // which any program on this computer could otherwise still connect to.
+            self.close();
             // Only the direct way resolves the name here; the first address is the one dialled.
             let addr = (server.host.as_str(), server.port).to_socket_addrs().ok().and_then(|mut addrs| addrs.next());
             let addr = addr.ok_or_else(|| NotReady::Failed(format!("Lunport could not find {}.", server.host)))?;

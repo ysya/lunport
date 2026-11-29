@@ -321,6 +321,16 @@ impl FakeLink {
     pub(crate) fn end(&self, index: usize) -> Arc<HostEnd> {
         Arc::clone(&self.ends.lock().unwrap()[index])
     }
+
+    /// Has each open ask its owner a `kind` question before it answers.
+    pub(crate) fn asking(&self, kind: QuestionKind) {
+        *self.asks.lock().unwrap() = Some(kind);
+    }
+
+    /// Has each open cancel the connection it is for before it answers.
+    pub(crate) fn cancelling(&self) {
+        self.cancels.store(true, Ordering::SeqCst);
+    }
 }
 
 impl HostLink for FakeLink {
