@@ -12,8 +12,8 @@ use crate::session::database_ports::WRITABLE_WINDOW;
 use crate::session::transports::pam_status;
 use crate::sync::{
     databases::{
-        tests::{database, state, through_host, ROUTE_HOST},
-        DatabaseEnvironment,
+        tests::{database, mysql, postgres, sqlite, state, through_host, ROUTE_HOST},
+        DatabaseEnvironment, DatabaseNetwork,
     },
     record_runtime, records_v3,
     testkit::{MemKeychain, TestClock, TestDevice},
@@ -926,4 +926,88 @@ fn a_listing_that_fails_reads_as_the_sentence_that_says_why_the_list_is_empty() 
         failing(GcpError::Auth(AuthError::SignInExpired { account: "frank@example.com".into() })),
         Err("Google sign-in for frank@example.com has expired or was revoked; run `gcloud auth login frank@example.com` and connect again.".to_string())
     );
+}
+
+// ---- Sources other than Cloud SQL ----
+
+const NO_PORT_HERE: &str = "This database has no local port. Open its console, or create a tunnel for your other apps.";
+
+/// `Orders` as a PostgreSQL server reached through `web-1`, the host `ROUTE_HOST`.
+fn postgres_through_web() -> SavedDatabase {
+    SavedDatabase { network: DatabaseNetwork::Private, via_host: Some(ROUTE_HOST.into()), ..postgres(ORDERS) }
+}
+
+#[test]
+fn a_postgres_source_is_listed_as_stopped_with_no_port() {
+    let listed = views(&library_of(postgres(ORDERS)), &DatabasePorts::default());
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].database, postgres(ORDERS));
+    assert_eq!(listed[0].live, DatabaseLive::default(), "stopped, with no port");
+    assert!(!listed[0].changed && !listed[0].removed);
+    assert_eq!(listed[0].environment, DatabaseEnvironment::Prod);
+}
+
+#[test]
+fn a_postgres_source_cannot_start_a_port() {
+    for source in [postgres(ORDERS), postgres_through_web(), mysql(ORDERS), sqlite(ORDERS)] {
+        let library = library_of(source.clone());
+        assert_eq!(startable(&library, ORDERS, None), Err(NO_PORT_HERE.to_string()), "{source:?}");
+        assert_eq!(startable(&library, ORDERS, Some(&source)), Err(NO_PORT_HERE.to_string()), "an AI client's start too");
+    }
+    // A Cloud SQL database starts as before: with its local port, and not without one.
+    let ported = SavedDatabase { local_port: Some(15432), ..database(ORDERS) };
+    assert_eq!(startable(&library_of(ported.clone()), ORDERS, None), Ok(ported));
+    let portless = named(ORDERS, "Orders");
+    assert_eq!(startable(&library_of(portless), ORDERS, None), Err("Turn on Let other apps connect and choose a port first.".to_string()));
+    assert_eq!(startable(&state(), ORDERS, None), Err(GONE.to_string()));
+}
+
+#[test]
+fn a_postgres_source_has_no_port_password() {
+    let (ports, keychain) = (DatabasePorts::default(), MemKeychain::default());
+    for source in [postgres(ORDERS), mysql(ORDERS), sqlite(ORDERS)] {
+        let library = || Ok(library_of(source.clone()));
+        assert_eq!(port_password(&ports, &keychain, ORDERS, library), Err(NO_PORT_HERE.to_string()));
+        assert_eq!(rotate_port_password(&ports, &keychain, ORDERS, library), Err(NO_PORT_HERE.to_string()));
+        assert_eq!(keychain.entry(&password_account(ORDERS)), None, "nothing was made or replaced");
+    }
+    // A Cloud SQL database still has one.
+    assert!(port_password(&ports, &keychain, ORDERS, || Ok(library_of(database(ORDERS)))).is_ok());
+}
+
+#[test]
+fn only_a_cloud_sql_database_is_unlocked_locked_or_granted() {
+    for source in [postgres(ORDERS), mysql(ORDERS), sqlite(ORDERS)] {
+        assert_eq!(cloud_sql_only(&library_of(source), ORDERS), Err(NO_PORT_HERE.to_string()));
+    }
+    assert_eq!(cloud_sql_only(&library_of(guarded()), ORDERS), Ok(()));
+    // A database that runs here after its record is gone is a Cloud SQL one, and goes on to the command's own check.
+    assert_eq!(cloud_sql_only(&state(), ORDERS), Ok(()));
+    // The grant of the host a server is reached through is not asked for from here either.
+    assert_eq!(route_host(&library_of(postgres_through_web()), ORDERS), Err(NO_PORT_HERE.to_string()));
+}
+
+#[test]
+fn a_postgres_sources_grant_line_reads_none_without_asking_google() {
+    let gcp = Pam::default();
+    let view = grant_status(&gcp, &library_of(postgres(ORDERS)), ORDERS).unwrap();
+    assert_eq!((view.state.as_str(), view.entitlement, view.active_until_ms, view.message), ("none", None, None, None));
+    assert!(gcp.searched().is_empty(), "PAM saw no call");
+}
+
+#[test]
+fn a_saved_database_keeps_its_type() {
+    let d = device();
+    let cloud = save(&d.env(), database(ORDERS), None).unwrap();
+    let refused = Err("A database's type cannot be changed. Create a new database instead.".to_string());
+    assert_eq!(save(&d.env(), postgres(ORDERS), Some(cloud.clone())), refused);
+    assert_eq!(listed(&d)[0].database, cloud, "nothing was saved");
+    // A server stays a server, and is not turned into another engine or a file.
+    let server = save(&d.env(), postgres(ANALYTICS), None).unwrap();
+    assert_eq!(save(&d.env(), SavedDatabase { id: ANALYTICS.into(), ..database(ANALYTICS) }, Some(server.clone())), refused);
+    assert_eq!(save(&d.env(), mysql(ANALYTICS), Some(server.clone())), refused);
+    assert_eq!(save(&d.env(), sqlite(ANALYTICS), Some(server.clone())), refused);
+    // A change within its type is saved.
+    let renamed = SavedDatabase { name: "Orders (replica)".into(), ..server.clone() };
+    assert_eq!(save(&d.env(), renamed.clone(), Some(server)), Ok(renamed));
 }

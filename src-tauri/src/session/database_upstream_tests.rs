@@ -14,7 +14,7 @@ use crate::session::protocol::{AiAsker, QuestionKind};
 use crate::session::testing::{FakeOwner, Gate};
 use crate::ssh::forward::{ForwardKind, ForwardSpec, ForwardStatus, Forwarder};
 use crate::ssh::{DisconnectReason, ExecResult, Pty, Session, SessionError, ShellChannel};
-use crate::sync::databases::tests::{state, ROUTE_HOST};
+use crate::sync::databases::tests::{mysql, postgres, sqlite, state, ROUTE_HOST};
 use crate::sync::databases::{DatabaseEnvironment, DatabaseNetwork};
 use crate::sync::records_v3::{HostPayload, HostScope};
 use crate::sync::transports::PamCheck;
@@ -1203,6 +1203,29 @@ fn a_database_without_a_grant_check_is_refused_before_the_person_is_asked() {
     assert_eq!(upstream.request_grant(&orders(), &CancelToken::default()), Err("This database requires no grant.".to_string()));
     assert!(cloud.owner.asked().is_empty());
     assert_eq!(cloud.looked(), 0);
+}
+
+#[test]
+fn cloud_sql_upstream_refuses_another_source() {
+    let cloud = Cloud::new(FakeOwner::typing(&[ANSWER]));
+    let upstream = cloud.upstream();
+    let claude = AiAsker { client: "Claude".into(), unreviewed: None, grant: None };
+    let cancel = CancelToken::default();
+    let through_web = SavedDatabase { network: DatabaseNetwork::Private, via_host: Some(ROUTE_HOST.into()), ..postgres(ID) };
+    let refused = NotReady::Failed("This is not a Cloud SQL database.".into());
+    for source in [postgres(ID), through_web, mysql(ID), sqlite(ID)] {
+        assert_eq!(user(upstream.prepare(&source, &cancel)), Err(refused.clone()), "{source:?}");
+        assert_eq!(user(upstream.prepare_for_ai(&source, &cancel, &claude)), Err(refused.clone()));
+        assert_eq!(upstream.warm(&source, &cancel, Some(&claude), &|step| panic!("no step begins: {step:?}")), Err(refused.clone()));
+        assert_eq!(upstream.refresh_quietly(&source, &cancel), Err(refused.clone()));
+        assert_eq!(upstream.request_grant(&source, &cancel), Err("This is not a Cloud SQL database.".to_string()));
+        assert_eq!(upstream.instance_address(ID), None, "nothing is kept for it");
+    }
+    // Google, the person and the library's hosts were never asked anything.
+    assert_eq!((cloud.admin.settings.load(Ordering::SeqCst), cloud.certificates()), (0, 0), "the Cloud SQL Admin API saw no call");
+    assert_eq!((cloud.looked(), cloud.pam.created.load(Ordering::SeqCst)), (0, 0));
+    assert!(cloud.owner.asked().is_empty());
+    assert!(cloud.link.opened().is_empty());
 }
 
 /// The person at the Request-a-grant window, who answers once `followers` more requests wait behind the question.

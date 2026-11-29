@@ -3,7 +3,7 @@
 //! show and request the Privileged Access Manager grant a database needs, and list the instances of a project for the New database dialog.
 use super::broker::Broker;
 use super::connect::CancelToken;
-use super::database_ports::{effective_environment, ensure_password, password_account, replace_password, DatabasePorts, NO_LOCAL_PORT, STAY_LOCKED, WRITABLE_WINDOW};
+use super::database_ports::{effective_environment, ensure_password, password_account, replace_password, DatabasePorts, NO_LOCAL_PORT, NO_PORT_CHOSEN, STAY_LOCKED, WRITABLE_WINDOW};
 use super::database_upstream::CloudSqlUpstream;
 use super::auth::label;
 use super::auth_window::{NativeOwner, TauriAuthSurface};
@@ -33,6 +33,8 @@ use zeroize::Zeroizing;
 const GONE: &str = "The saved database no longer exists.";
 /// What a start, or an AI client's change, is refused with when the database is no longer saved as the request read it.
 pub(crate) const CHANGED: &str = "The database changed while the request was open; read it again and retry.";
+/// What a save is refused with when it would make a saved database another kind of database.
+pub(crate) const TYPE_IS_FIXED: &str = "A database's type cannot be changed. Create a new database instead.";
 /// What a request for the grant of a database's host is refused with when the database does not connect through one.
 const NO_ROUTE_HOST: &str = "This database does not connect through a host.";
 
@@ -171,6 +173,9 @@ fn edit(env: &SyncEnv, id: &str, expected: Option<&SavedDatabase>, database: Opt
 /// Saves `database`, a new one when its id is empty, provided `expected` is the database as the list shows it, and answers it as the
 /// list shows it now: the editor compares its next save against that.
 fn save(env: &SyncEnv, mut database: SavedDatabase, expected: Option<SavedDatabase>) -> Result<SavedDatabase, String> {
+    if expected.as_ref().is_some_and(|expected| expected.kind() != database.kind()) {
+        return Err(TYPE_IS_FIXED.to_string());
+    }
     if database.id.is_empty() {
         database.id = crate::sync::record_commands::new_host_id().map_err(|_| "Could not create a database identity.".to_string())?;
     }
@@ -222,9 +227,13 @@ fn saved(state: &SyncStateV3, id: &str) -> Result<SavedDatabase, String> {
 }
 
 /// The id of the library host the saved database `id` is reached through, or the sentence of why there is none: the database is not
-/// saved, or it connects to its instance over the public address.
+/// saved, it is not a Cloud SQL instance (`NO_LOCAL_PORT`), or it connects to its instance over the public address.
 fn route_host(state: &SyncStateV3, id: &str) -> Result<String, String> {
-    saved(state, id)?.route_host().map(str::to_owned).ok_or_else(|| NO_ROUTE_HOST.to_string())
+    let database = saved(state, id)?;
+    if !database.is_cloud_sql() {
+        return Err(NO_LOCAL_PORT.to_string());
+    }
+    database.route_host().map(str::to_owned).ok_or_else(|| NO_ROUTE_HOST.to_string())
 }
 
 /// The grant state of the saved database `id` as the page's grant line shows it, read the way a host's route is (`pam_status_for`): for
@@ -259,7 +268,9 @@ fn revealed(mut password: Zeroizing<String>) -> String {
 /// asks the new connections for the new one, as after a rotation, and one that holds it already is given the same one again.
 fn port_password(ports: &DatabasePorts, keychain: &dyn Keychain, id: &str, library: impl FnOnce() -> Result<SyncStateV3, String>) -> Result<String, String> {
     let _editing = ports.editing();
-    saved_or_running(&library()?, ports, id)?;
+    let library = library()?;
+    cloud_sql_only(&library, id)?;
+    saved_or_running(&library, ports, id)?;
     let password = ensure_password(keychain, id)?;
     ports.set_password(id, password.clone());
     Ok(revealed(password))
@@ -270,7 +281,9 @@ fn port_password(ports: &DatabasePorts, keychain: &dyn Keychain, id: &str, libra
 /// port that does not run is given none: its next start reads the keychain.
 fn rotate_port_password(ports: &DatabasePorts, keychain: &dyn Keychain, id: &str, library: impl FnOnce() -> Result<SyncStateV3, String>) -> Result<String, String> {
     let _editing = ports.editing();
-    saved_or_running(&library()?, ports, id)?;
+    let library = library()?;
+    cloud_sql_only(&library, id)?;
+    saved_or_running(&library, ports, id)?;
     let password = replace_password(keychain, id)?;
     ports.set_password(id, password.clone());
     Ok(revealed(password))
@@ -312,12 +325,38 @@ fn unchanged(saved: &SavedDatabase, expected: Option<&SavedDatabase>) -> Result<
     }
 }
 
+/// The saved database `id` as a start reads it, provided it is still saved as `expected` when the request read one, is a Cloud SQL
+/// instance and has a local port.
+fn startable(state: &SyncStateV3, id: &str, expected: Option<&SavedDatabase>) -> Result<SavedDatabase, String> {
+    let database = saved(state, id)?;
+    unchanged(&database, expected)?;
+    if !database.is_cloud_sql() {
+        return Err(NO_LOCAL_PORT.to_string());
+    }
+    if database.local_port.is_none() {
+        return Err(NO_PORT_CHOSEN.to_string());
+    }
+    Ok(database)
+}
+
+/// Refuses the database `id` with `NO_LOCAL_PORT` when it is saved as a server or a file: only a Cloud SQL instance has a local port, a
+/// port password, a write lock or a grant here. A database that is not saved is left to the command's own check; one that runs here
+/// although its record is gone was started, so it is a Cloud SQL one.
+fn cloud_sql_only(state: &SyncStateV3, id: &str) -> Result<(), String> {
+    match databases::view(state).into_iter().find(|row| row.database.id == id) {
+        Some(row) if !row.database.is_cloud_sql() => Err(NO_LOCAL_PORT.to_string()),
+        _ => Ok(()),
+    }
+}
+
 /// Starts the saved database `id` on its local port, with the password this device keeps for it, provided it is still saved as `expected`
 /// when the request read one. The port is registered with the broker, so that quitting the app stops it, and its grant questions go
 /// through the broker's gates, which hosts use as well. The port starts until the whole way to the instance is open (the grant, the
 /// session to its host, the certificate), each step on its row, and the questions on the way name `ai`, the AI client whose request starts
 /// it (`None`: the person's). It answers once the port listens, before the way is open.
 pub(crate) fn start(app: &tauri::AppHandle, id: &str, expected: Option<&SavedDatabase>, ai: Option<AiAsker>) -> Result<(), String> {
+    // A server or a file is refused before the connection service or Google is touched.
+    cloud_sql_only(&snapshot(app)?, id)?;
     let broker = started_broker(app)?;
     let state = app.state::<AppState>();
     let ports = &state.session.databases;
@@ -327,11 +366,7 @@ pub(crate) fn start(app: &tauri::AppHandle, id: &str, expected: Option<&SavedDat
     ports.use_library(|| Arc::new(move |id: &str| snapshot(&library).map(|state| saved(&state, id).ok())));
     // The database is read and started under the edit lock, so that no save comes in between.
     let _editing = ports.editing();
-    let database = saved(&snapshot(app)?, id)?;
-    unchanged(&database, expected)?;
-    if database.local_port.is_none() {
-        return Err(NO_LOCAL_PORT.to_string());
-    }
+    let database = startable(&snapshot(app)?, id, expected)?;
     let password = ensure_password(&OsKeychain, id)?;
     let quit = CancelToken::default();
     let registration = broker.register_tunnel(quit.clone())?;
@@ -415,6 +450,7 @@ pub async fn databases_unlock_writes(app: tauri::AppHandle, window: tauri::Webvi
     // The system's question waits for the person for up to two minutes: on a blocking thread, never on the main thread or the async
     // runtime.
     tauri::async_runtime::spawn_blocking(move || {
+        cloud_sql_only(&snapshot(&app)?, &id)?;
         unlock_writes(&app.state::<AppState>().session.databases, &id, os_auth::unlock_method(), confirmed_in_app, os_auth::confirm)
     })
     .await
@@ -425,6 +461,10 @@ pub async fn databases_unlock_writes(app: tauri::AppHandle, window: tauri::Webvi
 #[tauri::command]
 pub fn databases_lock_writes(app: tauri::AppHandle, window: tauri::WebviewWindow, id: String) -> Result<(), String> {
     main_only(&window, "Database")?;
+    // Locking never waits for the library: one that cannot be read leaves the lock to the port, which only a Cloud SQL database has.
+    if let Ok(library) = snapshot(&app) {
+        cloud_sql_only(&library, &id)?;
+    }
     app.state::<AppState>().session.databases.lock(&id);
     Ok(())
 }
@@ -433,6 +473,9 @@ pub fn databases_lock_writes(app: tauri::AppHandle, window: tauri::WebviewWindow
 #[tauri::command]
 pub fn databases_reconnect_locked(app: tauri::AppHandle, window: tauri::WebviewWindow, id: String) -> Result<u32, String> {
     main_only(&window, "Database")?;
+    if let Ok(library) = snapshot(&app) {
+        cloud_sql_only(&library, &id)?;
+    }
     Ok(app.state::<AppState>().session.databases.reconnect_locked(&id))
 }
 
@@ -456,8 +499,10 @@ pub async fn databases_pam_status(app: tauri::AppHandle, window: tauri::WebviewW
 pub async fn databases_request_grant(app: tauri::AppHandle, window: tauri::WebviewWindow, id: String) -> Result<(), String> {
     main_only(&window, "Database")?;
     tauri::async_runtime::spawn_blocking(move || {
+        let library = snapshot(&app)?;
+        cloud_sql_only(&library, &id)?;
+        let database = saved(&library, &id)?;
         let broker = started_broker(&app)?;
-        let database = saved(&snapshot(&app)?, &id)?;
         CloudSqlUpstream::for_app(&app, &broker).request_grant(&database, &CancelToken::default())
     })
     .await

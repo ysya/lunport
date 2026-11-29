@@ -51,6 +51,8 @@ const NO_LIVE_PATH: &str = "The connection through the host ended. Reconnect to 
 const NO_CERTIFICATE: &str = "no certificate is ready for it. Connect again.";
 /// What a connection through a host fails with when the forward it would dial does not run.
 const PATH_NOT_OPEN: &str = "the connection through the host is not open. Connect again.";
+/// What a database that is a server or a file rather than a Cloud SQL instance is refused with.
+const NOT_CLOUD_SQL: &str = "This is not a Cloud SQL database.";
 
 /// Makes the owner that asks the person on behalf of a connection that `cancel` cancels, in the name of the AI client whose request starts
 /// the database (`None`: the person's start, and an app's connection).
@@ -207,9 +209,19 @@ struct Dial {
     name: ServerName<'static>,
 }
 
+/// Refuses `db` with `NOT_CLOUD_SQL` unless it is a Cloud SQL instance, before Google, a host or the person is asked anything.
+fn cloud_sql(db: &SavedDatabase) -> Result<(), NotReady> {
+    if db.is_cloud_sql() {
+        Ok(())
+    } else {
+        Err(NotReady::Failed(NOT_CLOUD_SQL.to_string()))
+    }
+}
+
 impl CloudSqlUpstream {
     /// Prepare a short-lived AI database session while attributing native grant and host questions to its client.
     pub(crate) fn prepare_for_ai(&self, db: &SavedDatabase, cancel: &CancelToken, ai: &AiAsker) -> Result<Prepared, NotReady> {
+        cloud_sql(db)?;
         self.ready(db, cancel, Asking::Person(Some(ai)), &|_| {})
     }
 
@@ -218,6 +230,7 @@ impl CloudSqlUpstream {
     /// Cancel calls it when the material it would dial with is gone (a certificate past its use, or one a grant's end took along), so that
     /// no window opens for a cancel request. It blocks as `prepare` does, so it runs on a blocking thread.
     pub(crate) fn refresh_quietly(&self, db: &SavedDatabase, cancel: &CancelToken) -> Result<(), NotReady> {
+        cloud_sql(db)?;
         self.ready(db, cancel, Asking::Nobody, &|_| {}).map(drop)
     }
 
@@ -334,6 +347,7 @@ impl CloudSqlUpstream {
     /// sentence of why not. Blocks until then (for as long as the person takes to answer, and then for the request), so it runs on a
     /// blocking thread.
     pub(crate) fn request_grant(&self, db: &SavedDatabase, cancel: &CancelToken) -> Result<(), String> {
+        cloud_sql(db).map_err(|refused| refused.sentence().to_string())?;
         self.ask_for_grant(db, cancel, Asking::Person(None))
     }
 
@@ -595,10 +609,12 @@ fn transport_error(kind: io::ErrorKind) -> bool {
 impl Upstream for CloudSqlUpstream {
     /// An app's connection gets the way ready as Start does, telling nobody its steps.
     fn prepare(&self, db: &SavedDatabase, cancel: &CancelToken) -> Result<Prepared, NotReady> {
+        cloud_sql(db)?;
         self.ready(db, cancel, Asking::Person(None), &|_| {})
     }
 
     fn warm(&self, db: &SavedDatabase, cancel: &CancelToken, ai: Option<&AiAsker>, step: &(dyn Fn(DatabaseStep) + Sync)) -> Result<(), NotReady> {
+        cloud_sql(db)?;
         self.ready(db, cancel, Asking::Person(ai), step).map(drop)
     }
 

@@ -55,8 +55,11 @@ pub const WRITABLE_WINDOW: Duration = Duration::from_secs(15 * 60);
 /// it still has open is rolled back.
 pub const CLOSE_UNLOCKED_WITHIN: Duration = Duration::from_secs(10 * 60);
 
-/// What a database without a local port is refused with when it is started.
-pub(crate) const NO_LOCAL_PORT: &str = "Turn on Let other apps connect and choose a port first.";
+/// What a Cloud SQL database without a local port is refused with when it is started.
+pub(crate) const NO_PORT_CHOSEN: &str = "Turn on Let other apps connect and choose a port first.";
+/// What a database that is not a Cloud SQL instance (a server or a file) is refused with when it is started, when its port password is
+/// asked for, when its writes are unlocked or locked, or when a grant is asked for it: only a Cloud SQL instance has a local port here.
+pub(crate) const NO_LOCAL_PORT: &str = "This database has no local port. Open its console, or create a tunnel for your other apps.";
 /// How long an app has, from when it connects, to send its start-up message and the password: a connection that sends nothing would
 /// otherwise hold one of the port's slots for good.
 const SIGN_IN_WITHIN: Duration = Duration::from_secs(30);
@@ -482,7 +485,7 @@ impl DatabasePorts {
     /// be opened it stops as `stop` stops it and ends failed, with the sentence of why and the step it failed at. A port stopped meanwhile
     /// ends stopped.
     pub fn start(&self, db: &SavedDatabase, password: Zeroizing<String>, quit: CancelToken, hold: Box<dyn Send>, ai: Option<AiAsker>) -> Result<(), String> {
-        let Some(number) = db.local_port else { return Err(NO_LOCAL_PORT.to_string()) };
+        let Some(number) = db.local_port else { return Err(NO_PORT_CHOSEN.to_string()) };
         let upstream = Arc::clone(self.upstream.get().ok_or(UNAVAILABLE)?);
         let runtime = self.runtime()?;
         let port = {

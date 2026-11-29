@@ -8,7 +8,7 @@ use super::tunnels::{enabled_policy, rows, safe, usable_host, Usable, Words};
 use super::*;
 use crate::session::{
     connect::{CancelToken, Connector},
-    database_ports::{DatabasePorts, NO_LOCAL_PORT},
+    database_ports::{DatabasePorts, NO_PORT_CHOSEN},
     databases::{delete_database, views, DatabaseLive, DatabasePhase, DatabaseView, CHANGED as DATABASE_CHANGED},
     protocol::{AiAsker, HostQuery, Unreviewed},
 };
@@ -578,7 +578,7 @@ pub(super) fn start(
         return Err(NEEDS_REVIEW.into());
     }
     if database.local_port.is_none() {
-        return Err(NO_LOCAL_PORT.into());
+        return Err(NO_PORT_CHOSEN.into());
     }
     let route = database
         .route_host()
