@@ -58,6 +58,7 @@ struct Params {
     ca_pem: Option<String>,
     options: Option<String>,
     notes: Vec<String>,
+    echo_unknown: bool,
 }
 
 pub(crate) fn parse(text: &str, files: CaFiles) -> Result<ParsedUrl, String> {
@@ -161,9 +162,16 @@ fn host_and_port(hostport: &str) -> Result<(String, u16), String> {
 }
 
 fn read_params(parts: &Parts<'_>, files: CaFiles) -> Result<Params, String> {
-    let mut params = Params::default();
+    // An unencoded `&` in a password leaves a fragment of it as a pair of its own, so a name is echoed only when no password is in the query.
+    let mut params = Params { echo_unknown: !parts.query.split('&').any(|pair| pair.split('=').next() == Some("password")), ..Params::default() };
     for pair in parts.query.split('&').filter(|pair| !pair.is_empty()) {
-        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let Some((name, value)) = pair.split_once('=') else {
+            if parts.jdbc && pair == "ssl" {
+                apply(&mut params, "ssl", String::new(), true, files)?;
+                continue;
+            }
+            return Err("The URL has a parameter without a value. If the password holds &, write it as %26.".into());
+        };
         let name = decode(name, parts.jdbc)?;
         let value = decode(value, parts.jdbc)?;
         apply(&mut params, &name, value, parts.jdbc, files)?;
@@ -192,6 +200,14 @@ fn apply(params: &mut Params, name: &str, value: String, jdbc: bool, files: CaFi
             return Err(format!("{name} is not supported."));
         }
         "gssencmode" | "channel_binding" | "sslnegotiation" | "target_session_attrs" => refuse_value(name, &value)?,
+        _ if !params.echo_unknown => {
+            let sentence = "The URL has a parameter Lunport does not know. If the password holds &, write it as %26.";
+            if jdbc {
+                params.notes.push(sentence.into());
+            } else {
+                return Err(sentence.into());
+            }
+        }
         _ if jdbc => params.notes.push(format!("{name} is ignored.")),
         _ => return Err(format!("{name} is not a connection parameter Lunport knows.")),
     }

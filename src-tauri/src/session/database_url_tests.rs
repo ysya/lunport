@@ -216,7 +216,8 @@ fn jdbc_form() {
     assert_eq!(parsed.database, "orders");
     assert_eq!(parsed.server.tls, TlsMode::Require);
     assert_eq!(parsed.server.options.as_deref(), Some("-c search_path=app"));
-    assert_eq!(parsed.notes, vec!["loginTimeout is ignored."]);
+    assert_eq!(parsed.notes, vec!["The URL has a parameter Lunport does not know. If the password holds &, write it as %26."]);
+    assert_eq!(ok("jdbc:postgresql://db.example.com/orders?user=app&loginTimeout=5").notes, vec!["loginTimeout is ignored."]);
     assert_eq!(ok("JDBC:postgresql://db.example.com/orders?user=app").server.user, "app");
     assert_eq!(err("jdbc:postgresql://db.example.com/orders"), "The URL names no user.");
     assert!(parse("jdbc:postgresql://app:pw@db.example.com/orders", CaFiles::Refuse).is_err());
@@ -291,4 +292,25 @@ fn no_sentence_holds_the_password() {
     assert!(!err(&jdbc).contains(PASSWORD));
     let jdbc = format!("jdbc:postgresql://db.example.com/orders?user=app&password={PASSWORD}&bogus=1");
     assert!(parse(&jdbc, CaFiles::Refuse).unwrap().notes.iter().all(|note| !note.contains(PASSWORD)));
+}
+
+#[test]
+fn a_password_with_an_ampersand_is_never_echoed() {
+    for base in ["postgresql://db.example.com/orders?user=app", "jdbc:postgresql://db.example.com/orders?user=app"] {
+        for query in ["password=abxx&cdxx", "cdxx&password=abxx", "password=abxx&cdxx=efxx", "cdxx=efxx&password=abxx"] {
+            let url = format!("{base}&{query}");
+            for files in [CaFiles::Read, CaFiles::Refuse] {
+                let said = match parse(&url, files) {
+                    Err(error) => vec![error],
+                    Ok(parsed) => parsed.notes,
+                };
+                assert!(!said.is_empty(), "{url}");
+                for sentence in said {
+                    assert!(!["abxx", "cdxx", "efxx"].iter().any(|part| sentence.contains(part)), "{url}: {sentence}");
+                }
+            }
+        }
+    }
+    assert_eq!(ok("jdbc:postgresql://db.example.com/orders?user=app&ssl").server.tls, TlsMode::VerifyFull);
+    assert!(err("postgresql://app@db.example.com/orders?frobnicate=1").contains("frobnicate"));
 }
