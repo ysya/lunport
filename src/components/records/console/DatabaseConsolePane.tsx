@@ -245,7 +245,7 @@ export function DatabaseConsolePane({ tab, active }: { tab: DatabaseTab; active:
     notice={notice}
     viewRef={viewRef}
     actions={actions}
-    statusBar={<ConsoleFooter environment={tab.environment} database={database} iamUser={state.opened?.iam_user ?? null} readOnly={mode} />}
+    statusBar={<ConsoleFooter environment={tab.environment} database={database} iamUser={state.opened?.user ?? null} readOnly={mode} />}
   />;
 }
 

@@ -18,7 +18,7 @@ const TAB: DatabaseTab = {
 const state = (patch: Partial<ConsoleState> = {}): ConsoleState => ({
   status: "open",
   message: null,
-  opened: { read_only: "locked", iam_user: "frank@example.com", server_version: "16.3" },
+  opened: { read_only: "locked", user: "frank@example.com", server_version: "16.3", tls: null },
   running: false,
   results: [],
   messages: [],
@@ -101,7 +101,7 @@ describe("ConsoleView", () => {
   });
 
   it("a_not_locked_session_says_so_in_the_pill", () => {
-    const html = render(state({ opened: { read_only: "not_locked", iam_user: "frank@example.com", server_version: "16.3" } }));
+    const html = render(state({ opened: { read_only: "not_locked", user: "frank@example.com", server_version: "16.3", tls: null } }));
     expect(text(html)).toContain("Read-only (not locked)");
   });
 

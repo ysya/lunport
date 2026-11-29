@@ -200,13 +200,11 @@ pub(crate) trait Upstream: Send + Sync {
     }
     /// How the last connection to `db_id` turned out (encrypted with a checked certificate, encrypted, or in clear text), for an upstream
     /// that dials servers whose TLS mode decides it.
-    #[cfg_attr(not(test), allow(dead_code))]
     fn tls_state(&self, db_id: &str) -> Option<TlsState> {
         let _ = db_id;
         None
     }
     /// The sign-in was refused as a wrong password: what was remembered for it is dropped.
-    #[cfg_attr(not(test), allow(dead_code))]
     fn wrong_password(&self, db: &SavedDatabase) {
         let _ = db;
     }
@@ -249,7 +247,6 @@ pub(crate) struct Prepared {
     /// Which of the database's material it dials with (`Upstream::connect`).
     pub material: u64,
     /// The password it signs in with; `None` for a sign-in without one (Cloud SQL's IAM sign-in, or a server that takes no password).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub password: Option<Zeroizing<String>>,
 }
 
@@ -1351,7 +1348,7 @@ fn millis(time: SystemTime) -> u64 {
 }
 
 /// `text` as an error sentence carries it: printable, and at most `ERROR_CHARS` characters.
-fn cut(text: &str) -> String {
+pub(super) fn cut(text: &str) -> String {
     printable(text).chars().take(ERROR_CHARS).collect()
 }
 

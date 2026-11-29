@@ -225,7 +225,7 @@ else {
         if (scenario === "terminal-missing-key" && ["terminal_close", "terminal_ack"].includes(command)) return;
         if (scenario === "database-console") {
           if (command === "databases_list") return [consoleDatabase];
-          if (command === "database_console_open") return { kind: "opened", read_only: args.readOnly as ReadOnlyMode, iam_user: "frank@example.com", server_version: "PostgreSQL 16.4" } satisfies ConsoleOpen;
+          if (command === "database_console_open") return { kind: "opened", read_only: args.readOnly as ReadOnlyMode, user: "frank@example.com", server_version: "PostgreSQL 16.4", tls: null } satisfies ConsoleOpen;
           if (command === "database_console_schema") return consoleSchema;
           if (command === "database_console_run") return /^\s*select\b/i.test(String(args.sql))
             ? { kind: "rows", result_id: 1, columns: consoleColumns, row_count: consoleRows.length, truncated: null, elapsed_ms: 12, first_page: consoleRows } satisfies ConsoleRun

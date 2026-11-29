@@ -173,3 +173,33 @@ pub(crate) async fn expect_query(peer: &mut DuplexStream) -> String {
         }
     }
 }
+
+/// Reads frames until a simple Query (`Q`) arrives and returns its SQL, as `expect_query` does, but fails the test when a Parse comes
+/// first: what the client sends must arrive in the order the test names. It answers a Close batch that comes first.
+pub(crate) async fn expect_query_next(peer: &mut DuplexStream) -> String {
+    let mut batch = Vec::new();
+    loop {
+        let (kind, body) = read_frame(peer).await;
+        match kind {
+            b'Q' => {
+                let sql = body.strip_suffix(&[0]).unwrap_or(&body);
+                return String::from_utf8_lossy(sql).into_owned();
+            }
+            b'P' => panic!("a statement was prepared where a query was expected"),
+            b'S' => {
+                if batch.contains(&b'C') {
+                    answer_close(peer).await;
+                }
+                batch.clear();
+            }
+            other => batch.push(other),
+        }
+    }
+}
+
+/// Answers a simple query that returns no rows, such as `BEGIN` or `COMMIT`: CommandComplete with `tag`, then ReadyForQuery (which
+/// `tokio-postgres` reads without looking at the transaction status).
+pub(crate) async fn answer_command(peer: &mut DuplexStream, tag: &str) {
+    peer.write_all(&frame(b'C', format!("{tag}\0").as_bytes())).await.unwrap();
+    peer.write_all(&frame(b'Z', b"I")).await.unwrap();
+}

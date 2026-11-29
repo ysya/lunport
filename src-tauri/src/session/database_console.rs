@@ -1,8 +1,9 @@
-//! A database console's session: one read-only PostgreSQL connection on a Cloud SQL stream, kept while its tab is
-//! open. It runs statements one at a time, keeps their rows for paging and export, and cancels the running one on
-//! request. `ConsoleConnection` knows nothing of how the stream was dialled: it takes the stream and a way to dial a
-//! cancel connection. The app's sessions (`Consoles`) and their commands, at the end, dial it through a Cloud SQL
-//! upstream of each tab's own.
+//! A database console's session: one read-only PostgreSQL connection, kept while its tab is open. It runs statements
+//! one at a time, keeps their rows for paging and export, and cancels the running one on request. A Cloud SQL session is
+//! made read-only by a start-up option the session cannot undo; any other runs each statement in a read-only transaction
+//! of its own (`ReadOnlyMode::Transaction`). `ConsoleConnection` knows nothing of how the stream was dialled: it takes
+//! the stream and a way to dial a cancel connection. The app's sessions (`Consoles`) and their commands, at the end, dial
+//! it through an upstream of each tab's own, the one the database's kind asks for.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;
@@ -22,17 +23,22 @@ use tokio_postgres::error::{ErrorPosition, SqlState};
 use tauri::Manager;
 use tokio_postgres::{CancelToken as QueryCancelToken, Client, Config, NoTls, SimpleQueryMessage};
 
+use zeroize::Zeroizing;
+
+use super::auth::label;
 use super::connect::CancelToken;
 use super::database_console_schema::{csv, json, read_schema, write_replacing, ExportFormat, SchemaTree};
-use super::database_ports::{unreachable, BoxStream, Dialling, NotReady, Prepared, Upstream};
+use super::database_ports::{cut, unreachable, BoxStream, Dialling, NotReady, Prepared, Upstream};
 use super::database_query::valid_sql_within;
-use super::database_upstream::CloudSqlUpstream;
 use super::databases::started_broker;
+use super::postgres_tls::TlsState;
+use super::postgres_upstream::upstream_for;
 use super::tunnels::{main_only, snapshot};
 use crate::state::AppState;
 use crate::sync::databases::SavedDatabase;
 
-/// Whether the session holds Cloud SQL's read-only lock, or only defaults its transactions to read-only.
+/// Whether the session holds Cloud SQL's read-only lock, or only defaults its transactions to read-only, or, on a database that is
+/// not Cloud SQL, runs each statement in a read-only transaction of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(test, ts(export, export_to = "../../src/bindings/"))]
@@ -40,6 +46,7 @@ use crate::sync::databases::SavedDatabase;
 pub enum ReadOnlyMode {
     Locked,
     NotLocked,
+    Transaction,
 }
 
 /// A console session that signed in and confirmed it is read-only.
@@ -48,8 +55,11 @@ pub enum ReadOnlyMode {
 #[cfg_attr(test, ts(export, export_to = "../../src/bindings/"))]
 pub struct ConsoleOpened {
     pub read_only: ReadOnlyMode,
-    pub iam_user: String,
+    /// The database user the session signed in as.
+    pub user: String,
     pub server_version: String,
+    /// How the connection to a server whose TLS mode decides it turned out; `None` for Cloud SQL.
+    pub tls: Option<TlsState>,
 }
 
 /// What opening a console answers.
@@ -125,13 +135,19 @@ const BUSY: &str = "A statement is still running. Cancel it or wait for it.";
 const ENDED: &str = "The connection ended. Reconnect to go on.";
 const ENDED_CLEANLY: &str = "The connection ended.";
 const CONNECTION_LOST: &str = "The connection to Cloud SQL was lost.";
+const CONNECTION_LOST_ELSEWHERE: &str = "The connection to the database was lost.";
 const NOT_CONFIRMED: &str = "Lunport could not confirm that this session is read-only, so it closed it.";
 const LOCK_UNSUPPORTED: &str = "This instance does not support Cloud SQL's read-only lock.";
 const SIGN_IN_TIMED_OUT: &str = "Cloud SQL sign-in timed out.";
+const SIGN_IN_TIMED_OUT_ELSEWHERE: &str = "The database sign-in timed out.";
 const CANCEL_DID_NOT_STOP: &str =
     "The query did not stop after Cancel, so Lunport closed the connection. Reconnect to go on.";
 const CANCEL_UNREACHABLE: &str =
     "Lunport could not reach Cloud SQL to cancel the query. It goes on running; close the tab to end the session.";
+const CANCEL_UNREACHABLE_ELSEWHERE: &str =
+    "Lunport could not reach the database to cancel the query. It goes on running; close the tab to end the session.";
+/// What a Cloud SQL console asked to open without a session setting is refused with.
+const CLOUD_SQL_MODES: &str = "A Cloud SQL console opens with Cloud SQL's read-only lock or without it.";
 const RESULT_GONE: &str = "This result is no longer kept. Run the statement again.";
 const SCHEMA_TOO_LARGE: &str = "The schema is too large to read.";
 const NO_COPY: &str = "The console cannot run COPY with STDIN or STDOUT. Use the local port and psql for that.";
@@ -140,12 +156,21 @@ const CELL_OVERHEAD: usize = std::mem::size_of::<Option<String>>();
 /// The longest CommandComplete tag Lunport keeps; real tags are a word or two and a count.
 const MAX_TAG_BYTES: usize = 64;
 
-/// The sentence a connection error ends a session with: the server's own message when the server ended it.
-fn ended_sentence(error: &tokio_postgres::Error) -> String {
+/// Picks the sentence of a session in `mode`: `cloud_sql`'s for a Cloud SQL session, `elsewhere`, which says "the database", for one
+/// that is not (`ReadOnlyMode::Transaction`).
+fn naming(mode: ReadOnlyMode, cloud_sql: &'static str, elsewhere: &'static str) -> &'static str {
+    match mode {
+        ReadOnlyMode::Locked | ReadOnlyMode::NotLocked => cloud_sql,
+        ReadOnlyMode::Transaction => elsewhere,
+    }
+}
+
+/// The sentence a connection error ends a session in `mode` with: the server's own message when the server ended it.
+fn ended_sentence(error: &tokio_postgres::Error, mode: ReadOnlyMode) -> String {
     match error.as_db_error() {
         Some(db) => format!("The connection ended: {}.", db.message().trim_end_matches('.')),
         None if error.is_closed() => ENDED_CLEANLY.to_string(),
-        None => CONNECTION_LOST.to_string(),
+        None => naming(mode, CONNECTION_LOST, CONNECTION_LOST_ELSEWHERE).to_string(),
     }
 }
 
@@ -159,10 +184,15 @@ fn read_limit_sentence() -> String {
 /// Dials a new connection to the same instance for a cancel request.
 pub(crate) type CancelDial = Arc<dyn Fn() -> BoxFuture<'static, io::Result<BoxStream>> + Send + Sync>;
 
+/// What a console signs in with. It has no `Debug`: it carries the password.
 pub(crate) struct ConsoleLogin {
-    pub iam_user: String,
+    pub user: String,
+    /// The password, only ever put in the sign-in's `Config`; `None` signs in without one.
+    pub password: Option<Zeroizing<String>>,
     pub database: String,
     pub read_only: ReadOnlyMode,
+    /// The record's own start-up options, sent as they are; only a session that is not Cloud SQL's has any.
+    pub options: Option<String>,
 }
 
 #[derive(Debug)]
@@ -170,6 +200,8 @@ pub(crate) enum OpenError {
     /// The instance does not know Cloud SQL's read-only lock.
     LockUnsupported(String),
     Failed(String),
+    /// A server that is not Cloud SQL refused the password (`28P01`); `sign_in` answers it with the sentence that names the user.
+    WrongPassword,
 }
 
 /// The sentence a session ended with. The first one set wins: the driver's own end, the read limit, or a Cancel that did
@@ -356,6 +388,8 @@ struct Results {
 
 struct Inner {
     client: Client,
+    /// How the session is kept read-only, which also picks its sentences.
+    mode: ReadOnlyMode,
     cancel_token: QueryCancelToken,
     cancel_dial: CancelDial,
     /// Serializes everything sent on the connection.
@@ -396,10 +430,7 @@ impl Inner {
     /// to be sent, then marks that statement as running. `person` is the person's cancel mark for their run; None
     /// answers a run the person canceled while it waited, which then sends nothing.
     async fn begin(&self, person: Option<&AtomicBool>) -> Option<Arc<Running>> {
-        let closing = std::mem::take(&mut self.state.lock().unwrap().closing);
-        if !closing.is_empty() {
-            let _ = tokio::time::timeout(CANCEL_WITHIN, join_all(closing)).await;
-        }
+        self.cancels_closed().await;
         let mut state = self.state.lock().unwrap();
         if person.is_some_and(|canceled| canceled.load(Ordering::SeqCst)) {
             return None;
@@ -412,6 +443,15 @@ impl Inner {
         state.running = Some(running.clone());
         self.wire.reset();
         Some(running)
+    }
+
+    /// Waits for the cancel connections still open to close, `CANCEL_WITHIN` at most: once the server closed one, its request was
+    /// handled, and it cannot reach what is sent next.
+    async fn cancels_closed(&self) {
+        let closing = std::mem::take(&mut self.state.lock().unwrap().closing);
+        if !closing.is_empty() {
+            let _ = tokio::time::timeout(CANCEL_WITHIN, join_all(closing)).await;
+        }
     }
 
     /// Registers a cancel for `target` while it is still the running statement.
@@ -448,7 +488,8 @@ impl Inner {
         closed: oneshot::Sender<()>,
         by_person: bool,
     ) -> Result<(), String> {
-        let mut stream = (self.cancel_dial)().await.map_err(|_| CANCEL_UNREACHABLE.to_string())?;
+        let unreachable = || naming(self.mode, CANCEL_UNREACHABLE, CANCEL_UNREACHABLE_ELSEWHERE).to_string();
+        let mut stream = (self.cancel_dial)().await.map_err(|_| unreachable())?;
         if !self.is_running(&target) {
             return Ok(());
         }
@@ -460,7 +501,7 @@ impl Inner {
             if by_person && !was_person {
                 target.by_person.store(false, Ordering::SeqCst);
             }
-            return Err(CANCEL_UNREACHABLE.to_string());
+            return Err(unreachable());
         }
         target.cancel_sent.send_if_modified(|sent| {
             if sent.is_some() {
@@ -549,6 +590,69 @@ impl Inner {
     }
 }
 
+impl Inner {
+    /// Prepares the person's `sql`, which refuses a second statement in the same text and names the result's columns, then runs it.
+    /// The prepared statement is dropped before the statement runs, so its close goes out before anything sent after it. The command
+    /// tag of a statement without columns is read here, before anything else answers one.
+    async fn statement(
+        self: &Arc<Self>,
+        sql: &str,
+        running: &Arc<Running>,
+        bound: &mut (impl std::future::Future<Output = ()> + Unpin),
+        started: Instant,
+    ) -> Result<Answered, String> {
+        let prepared = tokio::select! {
+            prepared = self.client.prepare(sql) => prepared,
+            () = &mut *bound => {
+                self.end(CANCEL_DID_NOT_STOP);
+                return Err(CANCEL_DID_NOT_STOP.to_string());
+            }
+        };
+        let columns: Vec<ConsoleColumn> = match prepared {
+            Ok(statement) => statement
+                .columns()
+                .iter()
+                .map(|column| ConsoleColumn { name: column.name().to_string(), type_name: column.type_().name().to_string() })
+                .collect(),
+            Err(error) if error.as_db_error().is_some() => return Ok(Answered::Finished(self.prepare_refused(&error, running, started))),
+            Err(_) => return Err(self.lost()),
+        };
+
+        let room = MAX_RESULT_BYTES.min(MAX_KEPT_BYTES.saturating_sub(self.results.lock().unwrap().bytes));
+        let streamed = self.stream(sql, running, bound, Caps { rows: MAX_RESULT_ROWS, bytes: room }).await?;
+        if let Some(error) = &streamed.error {
+            if streamed.truncated.is_none() {
+                return Ok(Answered::Finished(server_error(error, running, started)));
+            }
+        }
+        if columns.is_empty() {
+            return Ok(Answered::Finished(ConsoleRun::Done {
+                command_tag: self.wire.last_tag().unwrap_or_default(),
+                elapsed_ms: elapsed_ms(started),
+            }));
+        }
+        Ok(Answered::Rows { columns, streamed })
+    }
+}
+
+/// What a statement of the person's came to on the wire, before its rows are kept.
+enum Answered {
+    /// The answer as it is: a failure, a cancel, or a statement without columns.
+    Finished(ConsoleRun),
+    /// A statement with columns and the rows it streamed; past a limit, `streamed.error` may hold the cancel that stopped it.
+    Rows { columns: Vec<ConsoleColumn>, streamed: Streamed },
+}
+
+impl Answered {
+    /// Whether the server reported no error at all, so that the statement's transaction may be committed.
+    fn clean(&self) -> bool {
+        match self {
+            Answered::Finished(run) => matches!(run, ConsoleRun::Done { .. }),
+            Answered::Rows { streamed, .. } => streamed.error.is_none(),
+        }
+    }
+}
+
 struct Caps {
     rows: usize,
     bytes: usize,
@@ -615,21 +719,33 @@ fn failed(error: &tokio_postgres::Error, started: Instant) -> ConsoleRun {
     }
 }
 
+/// The sign-in of `login`. A Cloud SQL session sends the option that makes it read-only; any other sends nothing about read-only, its
+/// password when it has one, and the record's own options when there are some.
 fn console_config(login: &ConsoleLogin) -> Config {
     let mut config = Config::new();
-    config
-        .user(&login.iam_user)
-        .dbname(&login.database)
-        .application_name(APPLICATION_NAME)
-        .options(match login.read_only {
-            ReadOnlyMode::Locked => "-c cloudsql_session_read_only=locked",
-            ReadOnlyMode::NotLocked => "-c default_transaction_read_only=on",
-        });
+    config.user(&login.user).dbname(&login.database).application_name(APPLICATION_NAME);
+    match login.read_only {
+        ReadOnlyMode::Locked => {
+            config.options("-c cloudsql_session_read_only=locked");
+        }
+        ReadOnlyMode::NotLocked => {
+            config.options("-c default_transaction_read_only=on");
+        }
+        ReadOnlyMode::Transaction => {
+            if let Some(password) = &login.password {
+                config.password(password.as_bytes());
+            }
+            if let Some(options) = &login.options {
+                config.options(options.as_str());
+            }
+        }
+    }
     config
 }
 
 fn sign_in_error(error: &tokio_postgres::Error, mode: ReadOnlyMode) -> OpenError {
     match error.as_db_error() {
+        Some(db) if mode == ReadOnlyMode::Transaction && *db.code() == SqlState::INVALID_PASSWORD => OpenError::WrongPassword,
         Some(db)
             if mode == ReadOnlyMode::Locked
                 && *db.code() == SqlState::UNDEFINED_OBJECT
@@ -638,7 +754,7 @@ fn sign_in_error(error: &tokio_postgres::Error, mode: ReadOnlyMode) -> OpenError
             OpenError::LockUnsupported(LOCK_UNSUPPORTED.to_string())
         }
         Some(db) => OpenError::Failed(db.message().to_string()),
-        None => OpenError::Failed(ended_sentence(error)),
+        None => OpenError::Failed(ended_sentence(error, mode)),
     }
 }
 
@@ -647,6 +763,8 @@ async fn confirm_read_only(client: &Client, mode: ReadOnlyMode) -> Result<(), Op
     let (setting, expected) = match mode {
         ReadOnlyMode::Locked => (LOCK_FLAG, "locked"),
         ReadOnlyMode::NotLocked => ("default_transaction_read_only", "on"),
+        // Nothing is set on the session: each statement's transaction is read-only.
+        ReadOnlyMode::Transaction => return Ok(()),
     };
     let not_confirmed = || OpenError::Failed(NOT_CONFIRMED.to_string());
     let messages = client.simple_query(&format!("SHOW {setting}")).await.map_err(|_| not_confirmed())?;
@@ -858,6 +976,8 @@ impl ConsoleConnection {
         inbound: usize,
     ) -> Result<(ConsoleConnection, ConsoleOpened, BoxFuture<'static, String>), OpenError> {
         let deadline = Instant::now() + SIGN_IN_WITHIN;
+        let mode = login.read_only;
+        let timed_out = || OpenError::Failed(naming(mode, SIGN_IN_TIMED_OUT, SIGN_IN_TIMED_OUT_ELSEWHERE).to_string());
         let ended = Arc::new(Ended::new());
         let wire = Arc::new(Wire {
             limit: inbound,
@@ -868,34 +988,31 @@ impl ConsoleConnection {
         let budgeted = StatementBudget { inner: stream, wire: wire.clone() };
         let (client, connection) = tokio::time::timeout_at(deadline, console_config(&login).connect_raw(budgeted, NoTls))
             .await
-            .map_err(|_| OpenError::Failed(SIGN_IN_TIMED_OUT.to_string()))?
-            .map_err(|error| sign_in_error(&error, login.read_only))?;
+            .map_err(|_| timed_out())?
+            .map_err(|error| sign_in_error(&error, mode))?;
         let server_version = connection.parameter("server_version").unwrap_or_default().to_string();
         let driver_ended = ended.clone();
         let driver = tokio::spawn(async move {
             let sentence = match connection.await {
                 Ok(()) => ENDED_CLEANLY.to_string(),
-                Err(error) => ended_sentence(&error),
+                Err(error) => ended_sentence(&error, mode),
             };
             driver_ended.set(&sentence);
         })
         .abort_handle();
         let confirmed = tokio::time::timeout_at(deadline, confirm_read_only(&client, login.read_only))
             .await
-            .unwrap_or_else(|_| Err(OpenError::Failed(SIGN_IN_TIMED_OUT.to_string())));
+            .unwrap_or_else(|_| Err(timed_out()));
         if let Err(error) = confirmed {
             driver.abort();
             return Err(error);
         }
-        let opened = ConsoleOpened {
-            read_only: login.read_only,
-            iam_user: login.iam_user,
-            server_version,
-        };
+        let opened = ConsoleOpened { read_only: mode, user: login.user, server_version, tls: None };
         let ended_future = ended.wait();
         let inner = Arc::new(Inner {
             cancel_token: client.cancel_token(),
             client,
+            mode,
             cancel_dial,
             serial: tokio::sync::Mutex::new(()),
             state: Mutex::new(RunState::default()),
@@ -929,11 +1046,18 @@ impl ConsoleConnection {
             return Err(ENDED.to_string());
         }
         // Refused before anything is sent; a refusal that starts a run still drops the run before it, as any statement does.
-        if copies_through_the_client(sql) {
+        let refusal = if copies_through_the_client(sql) {
+            Some(NO_COPY)
+        } else if inner.mode == ReadOnlyMode::Transaction && is_transaction_command(sql) {
+            Some(TRANSACTION_COMMANDS)
+        } else {
+            None
+        };
+        if let Some(refusal) = refusal {
             if fresh {
                 inner.drop_results();
             }
-            return Ok(ConsoleRun::Failed { message: NO_COPY.to_string(), sqlstate: None, position: None, elapsed_ms: 0 });
+            return Ok(ConsoleRun::Failed { message: refusal.to_string(), sqlstate: None, position: None, elapsed_ms: 0 });
         }
         let Some(running) = inner.begin(Some(&canceled)).await else {
             return Ok(ConsoleRun::Canceled { elapsed_ms: 0 });
@@ -945,37 +1069,14 @@ impl ConsoleConnection {
         let started = Instant::now();
         let mut bound = Box::pin(cancel_bound(running.cancel_sent.subscribe()));
 
-        // Preparing first refuses a second statement in the same text and names the result's columns.
-        let prepared = tokio::select! {
-            prepared = inner.client.prepare(sql) => prepared,
-            () = &mut bound => {
-                inner.end(CANCEL_DID_NOT_STOP);
-                return Err(CANCEL_DID_NOT_STOP.to_string());
-            }
+        let answered = match inner.mode {
+            ReadOnlyMode::Transaction => inner.statement_in_transaction(sql, &running, &mut bound, started).await?,
+            ReadOnlyMode::Locked | ReadOnlyMode::NotLocked => inner.statement(sql, &running, &mut bound, started).await?,
         };
-        let columns: Vec<ConsoleColumn> = match prepared {
-            Ok(statement) => statement
-                .columns()
-                .iter()
-                .map(|column| ConsoleColumn { name: column.name().to_string(), type_name: column.type_().name().to_string() })
-                .collect(),
-            Err(error) if error.as_db_error().is_some() => return Ok(server_error(&error, &running, started)),
-            Err(_) => return Err(inner.lost()),
+        let (columns, streamed) = match answered {
+            Answered::Finished(run) => return Ok(run),
+            Answered::Rows { columns, streamed } => (columns, streamed),
         };
-
-        let room = MAX_RESULT_BYTES.min(MAX_KEPT_BYTES.saturating_sub(inner.results.lock().unwrap().bytes));
-        let streamed = inner.stream(sql, &running, &mut bound, Caps { rows: MAX_RESULT_ROWS, bytes: room }).await?;
-        if let Some(error) = &streamed.error {
-            if streamed.truncated.is_none() {
-                return Ok(server_error(error, &running, started));
-            }
-        }
-        if columns.is_empty() {
-            return Ok(ConsoleRun::Done {
-                command_tag: inner.wire.last_tag().unwrap_or_default(),
-                elapsed_ms: elapsed_ms(started),
-            });
-        }
         let first_page = streamed.rows.iter().take(PAGE_ROWS).cloned().collect();
         let row_count = u32::try_from(streamed.rows.len()).unwrap_or(u32::MAX);
         let mut results = inner.results.lock().unwrap();
@@ -1029,7 +1130,7 @@ impl ConsoleConnection {
     }
 
     /// Runs `sql` and keeps no result: for internal catalog reads. No row limit; past `MAX_KEPT_BYTES` it answers
-    /// Err("The schema is too large to read.").
+    /// Err("The schema is too large to read."). In `Transaction` mode it runs in a read-only transaction that rolls back.
     pub(crate) async fn read_rows(&self, sql: &str) -> Result<Vec<Vec<Option<String>>>, String> {
         let inner = &self.inner;
         if inner.ended.is_set() {
@@ -1039,10 +1140,23 @@ impl ConsoleConnection {
         if inner.ended.is_set() {
             return Err(ENDED.to_string());
         }
+        let transaction = inner.mode == ReadOnlyMode::Transaction;
+        if transaction && is_transaction_command(sql) {
+            return Err(TRANSACTION_COMMANDS.to_string());
+        }
         let running = inner.begin(None).await.expect("only the person's runs are canceled before they start");
         let _statement = RunningStatement(inner);
         let mut bound = Box::pin(cancel_bound(running.cancel_sent.subscribe()));
+        if transaction {
+            if let Err(error) = inner.open_transaction(&mut bound).await? {
+                return Err(error.as_db_error().map_or_else(|| error.to_string(), |db| db.message().to_string()));
+            }
+        }
         let streamed = inner.stream(sql, &running, &mut bound, Caps { rows: usize::MAX, bytes: MAX_KEPT_BYTES }).await?;
+        if transaction {
+            // A catalog read changes nothing: its transaction always rolls back. A refused rollback ended the session.
+            let _ = inner.close_transaction(false).await?;
+        }
         if streamed.truncated.is_some() {
             return Err(SCHEMA_TOO_LARGE.to_string());
         }
@@ -1310,10 +1424,38 @@ async fn cancelled(cancel: &CancelToken) {
     }
 }
 
-/// Signs in to `db` over `upstream`, with the material `prepared` got, for the tab whose open `cancel` cancels. A dial or sign-in that
-/// fails takes that material back (`Upstream::forget`): a certificate Cloud SQL refused shows only then.
+/// The sentence a console's open fails with when `db`, a database that is not Cloud SQL, could not be reached, for `error`. It names the
+/// database by its saved name.
+fn server_unreachable(db: &SavedDatabase, error: &io::Error) -> String {
+    let reason = match error.kind() {
+        io::ErrorKind::UnexpectedEof => "The database closed the connection.".to_string(),
+        _ => error.to_string(),
+    };
+    let reason = reason.trim();
+    let end = if reason.ends_with('.') { "" } else { "." };
+    cut(&format!("Lunport could not reach {}: {reason}{end}", label(&db.name)))
+}
+
+/// What an open fails with when the server refused `user`'s password for `db`.
+fn wrong_password_sentence(user: &str, db: &SavedDatabase) -> String {
+    format!("Wrong password for {} on {}.", label(user), label(&db.name))
+}
+
+/// The mode a console on `db` opens in when `asked` is asked for: a Cloud SQL console opens as asked, with Cloud SQL's lock or without
+/// it, and any other in `Transaction` mode, whatever was asked.
+fn console_mode(db: &SavedDatabase, asked: ReadOnlyMode) -> Result<ReadOnlyMode, String> {
+    match (db.is_cloud_sql(), asked) {
+        (true, ReadOnlyMode::Transaction) => Err(CLOUD_SQL_MODES.to_string()),
+        (true, asked) => Ok(asked),
+        (false, _) => Ok(ReadOnlyMode::Transaction),
+    }
+}
+
+/// Signs in to `db` over `upstream`, with the material and the password `prepared` got, for the tab whose open `cancel` cancels. A dial
+/// or sign-in that fails takes that material back (`Upstream::forget`): a certificate Cloud SQL refused shows only then. A password the
+/// server refused is dropped from what the upstream remembers (`Upstream::wrong_password`). The cancel dial is never given the password.
 async fn sign_in(
-    upstream: &Arc<CloudSqlUpstream>,
+    upstream: &Arc<dyn Upstream>,
     db: &SavedDatabase,
     prepared: Prepared,
     read_only: ReadOnlyMode,
@@ -1333,14 +1475,22 @@ async fn sign_in(
         Ok(Ok(stream)) => stream,
         Ok(Err(error)) => {
             forget();
-            return Err(OpenError::Failed(unreachable(&db.connection_name(), &error)));
+            return Err(OpenError::Failed(match read_only {
+                ReadOnlyMode::Locked | ReadOnlyMode::NotLocked => unreachable(&db.connection_name(), &error),
+                ReadOnlyMode::Transaction => server_unreachable(db, &error),
+            }));
         }
         Err(_) => {
             forget();
-            return Err(OpenError::Failed(SIGN_IN_TIMED_OUT.to_string()));
+            return Err(OpenError::Failed(naming(read_only, SIGN_IN_TIMED_OUT, SIGN_IN_TIMED_OUT_ELSEWHERE).to_string()));
         }
     };
-    let login = ConsoleLogin { iam_user: prepared.user, database: db.default_database.clone(), read_only };
+    let options = match read_only {
+        ReadOnlyMode::Transaction => db.server.as_ref().and_then(|server| server.options.clone()),
+        ReadOnlyMode::Locked | ReadOnlyMode::NotLocked => None,
+    };
+    let user = prepared.user.clone();
+    let login = ConsoleLogin { user: prepared.user, password: prepared.password, database: db.default_database.clone(), read_only, options };
     let (connecting, refreshing, id, saved) = (upstream.clone(), upstream.clone(), db.id.clone(), db.clone());
     // The cancel dial refreshes with the database as it was opened: one saved anew would take the route, and the host session the
     // console rides on, along.
@@ -1353,10 +1503,22 @@ async fn sign_in(
         opened = ConsoleConnection::open(stream, login, cancel_dial) => opened,
         () = cancelled(cancel) => return Err(OpenError::Failed(OPEN_CANCELLED.to_string())),
     };
-    if let Err(OpenError::Failed(_)) = &opened {
-        forget();
+    match opened {
+        Ok((connection, mut opened, ended)) => {
+            opened.tls = upstream.tls_state(&db.id);
+            Ok((connection, opened, ended))
+        }
+        Err(OpenError::WrongPassword) => {
+            upstream.wrong_password(db);
+            Err(OpenError::Failed(wrong_password_sentence(&user, db)))
+        }
+        Err(error) => {
+            if let OpenError::Failed(_) = &error {
+                forget();
+            }
+            Err(error)
+        }
     }
-    opened
 }
 
 /// The saved database `id` as the library holds it now. It blocks on the library.
@@ -1372,8 +1534,9 @@ fn consoles(app: &tauri::AppHandle) -> Arc<Consoles> {
     Arc::clone(&app.state::<AppState>().session.consoles)
 }
 
-/// Opens the tab `id`'s session to the saved database `database_id`, read-only as `read_only` says, through a Cloud SQL upstream of the
-/// tab's own. `events` is told when the session ends.
+/// Opens the tab `id`'s session to the saved database `database_id` through an upstream of the tab's own, the one its kind asks for. A
+/// Cloud SQL session is read-only as `read_only` says; any other runs each statement in a read-only transaction, whatever was asked.
+/// `events` is told when the session ends.
 #[tauri::command]
 pub async fn database_console_open(
     app: tauri::AppHandle,
@@ -1388,12 +1551,13 @@ pub async fn database_console_open(
     let (ticket, cancel) = consoles.begin(&id)?;
     let _opening = OpeningGuard { consoles: &consoles, id: &id, ticket };
     let preparing = cancel.clone();
-    let (upstream, db, prepared) = tauri::async_runtime::spawn_blocking(move || {
+    let (upstream, db, prepared, mode) = tauri::async_runtime::spawn_blocking(move || {
         let db = saved_database(&app, &database_id)?;
+        let mode = console_mode(&db, read_only)?;
         let broker = started_broker(&app)?;
-        let upstream = Arc::new(CloudSqlUpstream::for_app(&app, &broker));
+        let upstream = upstream_for(&app, &broker, &db)?;
         match upstream.prepare(&db, &preparing) {
-            Ok(prepared) => Ok((upstream, db, prepared)),
+            Ok(prepared) => Ok((upstream, db, prepared, mode)),
             Err(not_ready) => {
                 upstream.release(&db.id);
                 Err(not_ready.sentence().to_string())
@@ -1402,13 +1566,16 @@ pub async fn database_console_open(
     })
     .await
     .map_err(|error| error.to_string())??;
-    let (connection, opened, ended) = match sign_in(&upstream, &db, prepared, read_only, &cancel).await {
+    let user = prepared.user.clone();
+    let (connection, opened, ended) = match sign_in(&upstream, &db, prepared, mode, &cancel).await {
         Ok(signed_in) => signed_in,
         Err(error) => {
             upstream.release(&db.id);
             return match error {
                 OpenError::LockUnsupported(message) => Ok(ConsoleOpen::LockUnsupported { message }),
                 OpenError::Failed(message) => Err(message),
+                // `sign_in` answers a refused password with this sentence already.
+                OpenError::WrongPassword => Err(wrong_password_sentence(&user, &db)),
             };
         }
     };
@@ -1473,6 +1640,11 @@ pub async fn database_console_export(
         .await
         .map_err(|error| error.to_string())?
 }
+
+#[path = "database_console_transaction.rs"]
+mod transaction;
+pub(crate) use transaction::is_transaction_command;
+use transaction::TRANSACTION_COMMANDS;
 
 #[cfg(test)]
 #[path = "database_console_tests.rs"]

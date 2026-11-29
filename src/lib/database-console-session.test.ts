@@ -17,7 +17,7 @@ vi.mock("@tauri-apps/api/core", () => ({
 }));
 import { ConsoleSession, type ConsoleState } from "./database-console-session";
 
-const opened: ConsoleOpen = { kind: "opened", read_only: "locked", iam_user: "frank@example.com", server_version: "16.3" };
+const opened: ConsoleOpen = { kind: "opened", read_only: "locked", user: "frank@example.com", server_version: "16.3", tls: null };
 const tree: SchemaTree = { schemas: [], truncated: false };
 const rows = (resultId: number): ConsoleRun => ({
   kind: "rows",
@@ -49,7 +49,7 @@ describe("ConsoleSession", () => {
     const session = new ConsoleSession("tab-1", "db-1");
     await session.open("locked");
     expect(session.state.status).toBe("open");
-    expect(session.state.opened?.iam_user).toBe("frank@example.com");
+    expect(session.state.opened?.user).toBe("frank@example.com");
     expect(calls("database_console_open")[0][1]).toMatchObject({ id: "tab-1", databaseId: "db-1", readOnly: "locked" });
     expect(calls("database_console_schema")).toEqual([["database_console_schema", { id: "tab-1" }]]);
     expect(session.state.schema).toEqual(tree);
