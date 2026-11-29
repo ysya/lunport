@@ -861,6 +861,12 @@ fn validation_names_the_first_bad_field() {
         (server_changed(postgres, |s| s.ca_pem = Some("-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n".into())), CA),
         (server_changed(postgres, |s| s.ca_pem = Some("-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----\n".into())), CA),
         (server_changed(postgres, |s| s.ca_pem = Some(big_pem.clone())), CA),
+        // Only ASCII whitespace sits around and between the blocks: a no-break space does not.
+        (server_changed(postgres, |s| s.ca_pem = Some(format!("{CA_PEM}\u{a0}{CA_PEM}"))), CA),
+        (server_changed(postgres, |s| s.ca_pem = Some(format!("\u{a0}{CA_PEM}"))), CA),
+        (server_changed(postgres, |s| s.ca_pem = Some(CA_PEM.replace("-----\nMIIB", "-----\u{a0}MIIB"))), CA),
+        (server_changed(postgres, |s| s.options = Some(String::new())), OPTIONS),
+        (server_changed(postgres, |s| s.options = Some("  ".into())), OPTIONS),
         (server_changed(postgres, |s| s.options = Some("o".repeat(1025))), OPTIONS),
         (server_changed(postgres, |s| s.options = Some("-c search_path=app\n".into())), OPTIONS),
         (server_changed(mysql, |s| s.options = Some("-c search_path=app".into())), MYSQL_OPTIONS),

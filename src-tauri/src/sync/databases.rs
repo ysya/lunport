@@ -261,7 +261,7 @@ impl SavedDatabase {
             if mysql {
                 return Err("A MySQL connection takes no connection options.".into());
             }
-            if options.chars().count() > 1024 || options.chars().any(char::is_control) {
+            if options.trim().is_empty() || options.chars().count() > 1024 || options.chars().any(char::is_control) {
                 return Err("Enter the connection options (up to 1024 characters).".into());
             }
         }
@@ -365,25 +365,26 @@ fn is_host_name(text: &str) -> bool {
         && !text.chars().any(|c| c.is_whitespace() || c.is_control() || c == ',')
 }
 
-/// CA certificates as PEM: at most `MAX_CA_PEM_BYTES`, one or more `CERTIFICATE` blocks of base64, and nothing else but whitespace.
+/// CA certificates as PEM: at most `MAX_CA_PEM_BYTES`, one or more `CERTIFICATE` blocks of base64, and nothing else but ASCII
+/// whitespace.
 fn is_ca_pem(text: &str) -> bool {
     const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
     const END: &str = "-----END CERTIFICATE-----";
     if text.len() > MAX_CA_PEM_BYTES {
         return false;
     }
-    let mut rest = text.trim_start();
+    let mut rest = text.trim_ascii_start();
     let mut blocks = 0;
     while !rest.is_empty() {
         let Some((body, after)) = rest.strip_prefix(BEGIN).and_then(|block| block.split_once(END)) else {
             return false;
         };
-        let body = body.trim();
+        let body = body.trim_ascii();
         if body.is_empty() || !body.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=') || c.is_ascii_whitespace()) {
             return false;
         }
         blocks += 1;
-        rest = after.trim_start();
+        rest = after.trim_ascii_start();
     }
     blocks > 0
 }
@@ -549,8 +550,9 @@ fn write(state: &SyncStateV3, wire: &str, payload: Option<serde_json::Value>, no
 /// relies on. A new database is refused past `MAX_DATABASES`. In a library that uses central sync the database is the library's: a
 /// library whose writes are blocked refuses it (`RepositoryError::ReadOnlyAccount`), the account's row is written (a removal is a dirty
 /// tombstone) and a save must leave the Catalog room (`RepositoryError::NoRoom`). Otherwise the database is kept on this device. The
-/// version is raised to `STATE_VERSION`, or to `ROUTE_STATE_VERSION` once a database is reached through a host; removing a database that
-/// is not there changes nothing. A justification the saved database carries is not stored (`without_justification`).
+/// version is raised to `STATE_VERSION`, to `ROUTE_STATE_VERSION` once a database is reached through a host, or to
+/// `SOURCE_STATE_VERSION` once a database is a server or a file; removing a database that is not there changes nothing. A justification
+/// the saved database carries is not stored (`without_justification`).
 pub fn set(state: &SyncStateV3, id: &str, expected: Option<&SavedDatabase>, database: Option<SavedDatabase>, now: u64) -> Result<SyncStateV3, RepositoryError> {
     let wire = wire_id(id);
     if !is_id(&wire) {
