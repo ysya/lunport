@@ -112,8 +112,9 @@ impl DatabaseSecrets {
         Ok(saved.filter(|saved| saved.fresh(&binding)).map(|saved| saved.password))
     }
 
-    /// Keeps `password` for `db`: with `save`, in the keychain first and then in memory, else in memory only, until Lunport quits. A
-    /// database that is not a PostgreSQL or MySQL server is refused.
+    /// Keeps `password` for `db`: with `save`, in the keychain first and then in memory; else in memory only, until Lunport quits, after
+    /// the keychain lets go of a password saved for it before, since the person chose not to keep one on disk. When the keychain cannot be
+    /// written or emptied, nothing is remembered. A database that is not a PostgreSQL or MySQL server is refused.
     pub(crate) fn store(&self, keychain: &dyn Keychain, db: &SavedDatabase, password: Zeroizing<String>, save: bool) -> Result<(), String> {
         let (binding, tls) = binding_of(db).ok_or_else(|| NO_LOGIN.to_string())?;
         if save {
@@ -122,6 +123,8 @@ impl DatabaseSecrets {
             keychain
                 .set(&login_account(&db.id), &text)
                 .map_err(|error| format!("The database's sign-in password could not be saved in the keychain: {error}"))?;
+        } else {
+            remove_saved(keychain, &db.id)?;
         }
         self.remembered.lock().unwrap().insert(db.id.clone(), Remembered { binding, tls, password, saved: save });
         Ok(())
@@ -131,9 +134,7 @@ impl DatabaseSecrets {
     pub(crate) fn forget(&self, keychain: &dyn Keychain, id: &str, saved: bool) -> Result<(), String> {
         self.remembered.lock().unwrap().remove(id);
         if saved {
-            keychain
-                .delete(&login_account(id))
-                .map_err(|error| format!("The database's sign-in password could not be removed from the keychain: {error}"))?;
+            remove_saved(keychain, id)?;
         }
         Ok(())
     }
@@ -157,6 +158,13 @@ impl DatabaseSecrets {
             (None, None) => PasswordState::None,
         }
     }
+}
+
+/// Removes the keychain's entry for the database `id`; one that is not there is removed already.
+fn remove_saved(keychain: &dyn Keychain, id: &str) -> Result<(), String> {
+    keychain
+        .delete(&login_account(id))
+        .map_err(|error| format!("The database's sign-in password could not be removed from the keychain: {error}"))
 }
 
 /// The keychain's entry for the database `id`. One that is not the JSON `store` writes is none.

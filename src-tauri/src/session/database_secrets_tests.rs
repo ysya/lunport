@@ -67,14 +67,11 @@ fn remembered_password_wins_and_is_not_written() {
     assert_eq!(answered(&secrets, &keychain, &db).as_deref(), Some(PASSWORD));
     assert_eq!(secrets.state(&keychain, &db), PasswordState::Remembered);
     assert_eq!(answered(&DatabaseSecrets::new(), &keychain, &db), None, "it is gone once Lunport quits");
-    // Over a saved one, the remembered one is answered.
-    secrets.store(&keychain, &db, secret("saved-one"), true).unwrap();
-    secrets.store(&keychain, &db, secret("for-now"), false).unwrap();
-    assert_eq!(answered(&secrets, &keychain, &db).as_deref(), Some("for-now"));
-    assert_eq!(secrets.state(&keychain, &db), PasswordState::Remembered);
-    // A fresh remembered one wins over a stale saved one.
+    // A fresh remembered one wins over a stale saved one, such as one another Lunport process left for what the record named before.
     let moved = server_changed(|server| server.port = 6432);
     secrets.store(&keychain, &moved, secret("moved"), false).unwrap();
+    let stale = serde_json::json!({"binding": "mysql|db.example.com|5432|app|", "tls": "verify_full", "password": "older"});
+    keychain.set(&login_account(ORDERS), &stale.to_string()).unwrap();
     assert_eq!(answered(&secrets, &keychain, &moved).as_deref(), Some("moved"));
     assert_eq!(secrets.state(&keychain, &moved), PasswordState::Remembered);
 }
@@ -93,6 +90,30 @@ fn goes_stale(changed: SavedDatabase) {
             assert_eq!(restarted.state(&keychain, &changed), PasswordState::Stale);
         }
     }
+}
+
+#[test]
+fn choosing_not_to_save_removes_the_saved_password() {
+    let (secrets, keychain) = (DatabaseSecrets::new(), MemKeychain::default());
+    let db = postgres(ORDERS);
+    secrets.store(&keychain, &db, secret("saved-one"), true).unwrap();
+    secrets.store(&keychain, &db, secret("for-now"), false).unwrap();
+    assert_eq!(keychain.entry(&login_account(ORDERS)), None, "the keychain keeps nothing once the person chose not to save");
+    assert_eq!(answered(&secrets, &keychain, &db).as_deref(), Some("for-now"));
+    assert_eq!(secrets.state(&keychain, &db), PasswordState::Remembered);
+    let restarted = DatabaseSecrets::new();
+    assert_eq!(answered(&restarted, &keychain, &db), None, "no older password comes back after a restart");
+    assert_eq!(restarted.state(&keychain, &db), PasswordState::None);
+    // A keychain that will not let go of the saved one fails the store, and nothing is remembered.
+    let other = postgres(ANALYTICS);
+    secrets.store(&keychain, &other, secret("saved-one"), true).unwrap();
+    secrets.forget(&keychain, ANALYTICS, false).unwrap();
+    keychain.fail_deletes.store(true, Ordering::SeqCst);
+    let error = secrets.store(&keychain, &other, secret("for-now"), false).unwrap_err();
+    assert_eq!(error, "The database's sign-in password could not be removed from the keychain: keychain error: denied");
+    keychain.fail_deletes.store(false, Ordering::SeqCst);
+    assert_eq!(answered(&secrets, &keychain, &other).as_deref(), Some("saved-one"), "the saved one is still the one answered");
+    assert_eq!(secrets.state(&keychain, &other), PasswordState::Saved);
 }
 
 #[test]
@@ -137,11 +158,12 @@ fn forget_removes_both() {
     let (secrets, keychain) = (DatabaseSecrets::new(), MemKeychain::default());
     let db = postgres(ORDERS);
     secrets.store(&keychain, &db, secret("saved-one"), true).unwrap();
-    secrets.store(&keychain, &db, secret("for-now"), false).unwrap();
     // Forgetting what is remembered keeps the saved one.
     secrets.forget(&keychain, ORDERS, false).unwrap();
     assert_eq!(answered(&secrets, &keychain, &db).as_deref(), Some("saved-one"));
-    secrets.store(&keychain, &db, secret("for-now"), false).unwrap();
+    assert_eq!(secrets.state(&keychain, &db), PasswordState::Saved);
+    // Forgetting with the saved one removes both.
+    secrets.store(&keychain, &db, secret("saved-one"), true).unwrap();
     secrets.forget(&keychain, ORDERS, true).unwrap();
     assert_eq!(keychain.entry(&login_account(ORDERS)), None);
     assert_eq!(answered(&secrets, &keychain, &db), None);
@@ -193,11 +215,11 @@ fn delete_forgets_the_login() {
     let db = postgres(ORDERS);
     let other = postgres(ANALYTICS);
     secrets.store(&keychain, &db, secret("saved-one"), true).unwrap();
-    secrets.store(&keychain, &db, secret("for-now"), false).unwrap();
     secrets.store(&keychain, &other, secret(PASSWORD), true).unwrap();
     // A delete that is refused keeps it.
     assert!(delete_database(&ports, &keychain, &secrets, ORDERS, || Err("refused".into())).is_err());
-    assert_eq!(answered(&secrets, &keychain, &db).as_deref(), Some("for-now"));
+    assert!(keychain.entry(&login_account(ORDERS)).is_some());
+    assert_eq!(answered(&secrets, &keychain, &db).as_deref(), Some("saved-one"));
     delete_database(&ports, &keychain, &secrets, ORDERS, || Ok(())).unwrap();
     assert_eq!(keychain.entry(&login_account(ORDERS)), None);
     assert_eq!(answered(&secrets, &keychain, &db), None);
