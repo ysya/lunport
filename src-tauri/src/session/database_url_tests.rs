@@ -314,3 +314,42 @@ fn a_password_with_an_ampersand_is_never_echoed() {
     assert_eq!(ok("jdbc:postgresql://db.example.com/orders?user=app&ssl").server.tls, TlsMode::VerifyFull);
     assert!(err("postgresql://app@db.example.com/orders?frobnicate=1").contains("frobnicate"));
 }
+
+#[test]
+fn no_value_is_echoed_beside_a_password_in_the_query() {
+    let queries = [
+        "password=abxx&sslmode=zzxx",
+        "sslmode=zzxx&password=abxx",
+        "password=abxx&ssl=zzxx",
+        "password=abxx&gssencmode=zzxx",
+        "password=abxx&channel_binding=zzxx",
+        "password=abxx&sslnegotiation=zzxx",
+        "password=abxx&target_session_attrs=zzxx",
+        "password=abxx&sslrootcert=/tmp/zzxx",
+        "pass%77ord=abxx&cdxx=efxx",
+        "pass%77ord=abxx&cdxx",
+    ];
+    for base in ["postgresql://db.example.com/orders?user=app", "jdbc:postgresql://db.example.com/orders?user=app"] {
+        for query in queries {
+            let url = format!("{base}&{query}");
+            for files in [CaFiles::Read, CaFiles::Refuse] {
+                let said = match parse(&url, files) {
+                    Err(error) => vec![error],
+                    Ok(parsed) => parsed.notes,
+                };
+                // `ssl` is a JDBC parameter only; the URI form has already said something about the unknown name.
+                assert!(!said.is_empty(), "{url} {files:?}");
+                for sentence in said {
+                    assert!(!["abxx", "zzxx", "cdxx", "efxx"].iter().any(|part| sentence.contains(part)), "{url}: {sentence}");
+                }
+            }
+        }
+    }
+    assert_eq!(err("postgresql://app@db.example.com/orders?sslmode=zzxx"), "sslmode=zzxx is not supported.");
+    assert_eq!(err("postgresql://app@db.example.com/orders?sslmode=zzxx&password=abxx"), "sslmode has a value Lunport does not support.");
+    assert_eq!(err("jdbc:postgresql://db.example.com/orders?user=app&ssl=zzxx"), "ssl=zzxx is not supported.");
+    let parsed = parse("postgresql://app@db.example.com/orders?sslrootcert=/tmp/zzxx-missing", CaFiles::Read).unwrap();
+    assert_eq!(parsed.notes, vec!["Could not use the CA file /tmp/zzxx-missing. Paste the certificate under Advanced."]);
+    let parsed = parse("postgresql://app@db.example.com/orders?password=abxx&sslrootcert=/tmp/zzxx-missing", CaFiles::Read).unwrap();
+    assert_eq!(parsed.notes, vec!["Could not use the CA file the URL names. Paste the certificate under Advanced."]);
+}

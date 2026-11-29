@@ -58,7 +58,9 @@ struct Params {
     ca_pem: Option<String>,
     options: Option<String>,
     notes: Vec<String>,
-    echo_unknown: bool,
+    /// Whether a sentence may quote text of the URL beyond a known parameter name. Not when the query holds a password: an unencoded
+    /// `&` in it leaves a piece of it as a parameter of its own.
+    quote_url: bool,
 }
 
 pub(crate) fn parse(text: &str, files: CaFiles) -> Result<ParsedUrl, String> {
@@ -162,8 +164,8 @@ fn host_and_port(hostport: &str) -> Result<(String, u16), String> {
 }
 
 fn read_params(parts: &Parts<'_>, files: CaFiles) -> Result<Params, String> {
-    // An unencoded `&` in a password leaves a fragment of it as a pair of its own, so a name is echoed only when no password is in the query.
-    let mut params = Params { echo_unknown: !parts.query.split('&').any(|pair| pair.split('=').next() == Some("password")), ..Params::default() };
+    let has_password = parts.query.split('&').any(|pair| decode(pair.split('=').next().unwrap_or(""), parts.jdbc).is_ok_and(|name| name == "password"));
+    let mut params = Params { quote_url: !has_password, ..Params::default() };
     for pair in parts.query.split('&').filter(|pair| !pair.is_empty()) {
         let Some((name, value)) = pair.split_once('=') else {
             if parts.jdbc && pair == "ssl" {
@@ -185,13 +187,13 @@ fn apply(params: &mut Params, name: &str, value: String, jdbc: bool, files: CaFi
         "password" => params.password = Some(Zeroizing::new(value)),
         "dbname" if !jdbc => params.dbname = Some(value),
         "options" => params.options = Some(value).filter(|options| !options.is_empty()).map(checked_options).transpose()?,
-        "sslmode" => params.tls = Some(tls_mode(&value, &mut params.notes)?),
-        "sslrootcert" => params.ca_pem = root_cert(&value, files, &mut params.notes)?,
+        "sslmode" => params.tls = Some(tls_mode(&value, params.quote_url, &mut params.notes)?),
+        "sslrootcert" => params.ca_pem = root_cert(&value, files, params.quote_url, &mut params.notes)?,
         "ssl" if jdbc => {
             params.ssl = match value.as_str() {
                 "" | "true" => Some(true),
                 "false" => Some(false),
-                _ => return Err(format!("{name}={value} is not supported.")),
+                _ => return Err(unsupported_value(name, &value, params.quote_url)),
             }
         }
         "application_name" | "connect_timeout" => params.notes.push(format!("{name} is not used: Lunport sets its own.")),
@@ -199,8 +201,8 @@ fn apply(params: &mut Params, name: &str, value: String, jdbc: bool, files: CaFi
         "sslcert" | "sslkey" | "sslpassword" | "service" | "passfile" | "requirepeer" | "host" | "hostaddr" | "port" => {
             return Err(format!("{name} is not supported."));
         }
-        "gssencmode" | "channel_binding" | "sslnegotiation" | "target_session_attrs" => refuse_value(name, &value)?,
-        _ if !params.echo_unknown => {
+        "gssencmode" | "channel_binding" | "sslnegotiation" | "target_session_attrs" => refuse_value(name, &value, params.quote_url)?,
+        _ if !params.quote_url => {
             let sentence = "The URL has a parameter Lunport does not know. If the password holds &, write it as %26.";
             if jdbc {
                 params.notes.push(sentence.into());
@@ -215,7 +217,7 @@ fn apply(params: &mut Params, name: &str, value: String, jdbc: bool, files: CaFi
 }
 
 /// The values of a parameter that Lunport cannot honour, and the ones it can without doing anything.
-fn refuse_value(name: &str, value: &str) -> Result<(), String> {
+fn refuse_value(name: &str, value: &str, quote_url: bool) -> Result<(), String> {
     let accepted: &[&str] = match name {
         "gssencmode" => &["disable", "prefer"],
         "channel_binding" => &["disable", "prefer"],
@@ -225,7 +227,16 @@ fn refuse_value(name: &str, value: &str) -> Result<(), String> {
     if value.is_empty() || accepted.contains(&value) {
         Ok(())
     } else {
-        Err(format!("{name}={value} is not supported."))
+        Err(unsupported_value(name, value, quote_url))
+    }
+}
+
+/// The sentence for a value Lunport cannot honour; it quotes the value only when `quote_url` allows.
+fn unsupported_value(name: &str, value: &str, quote_url: bool) -> String {
+    if quote_url {
+        format!("{name}={value} is not supported.")
+    } else {
+        format!("{name} has a value Lunport does not support.")
     }
 }
 
@@ -236,7 +247,7 @@ fn checked_options(options: String) -> Result<String, String> {
     Ok(options)
 }
 
-fn tls_mode(value: &str, notes: &mut Vec<String>) -> Result<TlsMode, String> {
+fn tls_mode(value: &str, quote_url: bool, notes: &mut Vec<String>) -> Result<TlsMode, String> {
     Ok(match value {
         "disable" => TlsMode::Disable,
         "prefer" => TlsMode::Prefer,
@@ -247,12 +258,12 @@ fn tls_mode(value: &str, notes: &mut Vec<String>) -> Result<TlsMode, String> {
         "require" => TlsMode::Require,
         "verify-ca" => TlsMode::VerifyCa,
         "verify-full" => TlsMode::VerifyFull,
-        _ => return Err(format!("sslmode={value} is not supported.")),
+        _ => return Err(unsupported_value("sslmode", value, quote_url)),
     })
 }
 
 /// The CA certificates a `sslrootcert` path holds, or a note why they cannot be used.
-fn root_cert(value: &str, files: CaFiles, notes: &mut Vec<String>) -> Result<Option<String>, String> {
+fn root_cert(value: &str, files: CaFiles, quote_url: bool, notes: &mut Vec<String>) -> Result<Option<String>, String> {
     if value.is_empty() || value == "system" {
         return Ok(None);
     }
@@ -262,7 +273,11 @@ fn root_cert(value: &str, files: CaFiles, notes: &mut Vec<String>) -> Result<Opt
     match read_ca_file(value) {
         Some(pem) => Ok(Some(pem)),
         None => {
-            notes.push(format!("Could not use the CA file {value}. Paste the certificate under Advanced."));
+            notes.push(if quote_url {
+                format!("Could not use the CA file {value}. Paste the certificate under Advanced.")
+            } else {
+                "Could not use the CA file the URL names. Paste the certificate under Advanced.".into()
+            });
             Ok(None)
         }
     }
