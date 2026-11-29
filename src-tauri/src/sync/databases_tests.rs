@@ -46,6 +46,8 @@ pub(crate) fn database(id: &str) -> SavedDatabase {
         default_database: "postgres".into(),
         pam: None,
         local_port: Some(6543),
+        server: None,
+        file: None,
     }
 }
 
@@ -408,7 +410,7 @@ fn a_database_decodes_without_its_optional_fields_and_refuses_unknown_ones() {
         "environment":"prod","network":"public","default_database":"postgres"});
     let decoded: SavedDatabase = serde_json::from_value(minimal.clone()).unwrap();
     assert_eq!((decoded.via_host, decoded.account, decoded.pam, decoded.local_port), (None, None, None, None));
-    for (field, value) in [("password", json!("secret")), ("engine", json!("mysql")), ("environment", json!("production")), ("network", json!("vpn"))] {
+    for (field, value) in [("password", json!("secret")), ("engine", json!("oracle")), ("environment", json!("production")), ("network", json!("vpn"))] {
         let mut other = minimal.clone();
         other[field] = value;
         assert!(serde_json::from_value::<SavedDatabase>(other).is_err(), "{field}");
@@ -675,4 +677,274 @@ fn leaving_keeps_a_database_following_its_host() {
     let followed = SavedDatabase { via_host: Some(MOVED.into()), ..through_host(ID) };
     assert_eq!(leave(Some(&host_ids)), [followed, unmapped.clone(), database(THIRD)]);
     assert_eq!(leave(None), [through_host(ID), unmapped, database(THIRD)]);
+}
+
+// ---- Sources: a Cloud SQL instance, a PostgreSQL or MySQL server, or a SQLite file ----
+
+/// A synthetic certificate block: the rule checks the PEM framing, not the certificate inside it.
+const CA_PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIBszCCAVmgAwIBAgIUQ2FTeW50aGV0aWM=\n-----END CERTIFICATE-----\n";
+
+/// A prod PostgreSQL server at `db.example.com`, signed in to as `app`, opening `orders`.
+pub(crate) fn postgres(id: &str) -> SavedDatabase {
+    SavedDatabase {
+        id: id.into(),
+        name: "Orders".into(),
+        engine: DatabaseEngine::Postgres,
+        project: String::new(),
+        region: String::new(),
+        instance: String::new(),
+        environment: DatabaseEnvironment::Prod,
+        network: DatabaseNetwork::Public,
+        via_host: None,
+        account: None,
+        default_database: "orders".into(),
+        pam: None,
+        local_port: None,
+        server: Some(ServerTarget { host: "db.example.com".into(), port: 5432, user: "app".into(), tls: TlsMode::VerifyFull, ca_pem: None, options: None }),
+        file: None,
+    }
+}
+
+/// `postgres(id)` as a MySQL server.
+pub(crate) fn mysql(id: &str) -> SavedDatabase {
+    let server = ServerTarget { port: 3306, tls: TlsMode::Require, ..postgres(id).server.unwrap() };
+    SavedDatabase { engine: DatabaseEngine::Mysql, server: Some(server), ..postgres(id) }
+}
+
+/// A SQLite file on this device.
+pub(crate) fn sqlite(id: &str) -> SavedDatabase {
+    SavedDatabase {
+        engine: DatabaseEngine::Sqlite,
+        default_database: String::new(),
+        server: None,
+        file: Some(FileTarget { path: "/srv/data/orders.sqlite".into() }),
+        ..postgres(id)
+    }
+}
+
+fn source_changed(source: fn(&str) -> SavedDatabase, change: impl FnOnce(&mut SavedDatabase)) -> SavedDatabase {
+    let mut database = source(ID);
+    change(&mut database);
+    database
+}
+
+fn server_changed(source: fn(&str) -> SavedDatabase, change: impl FnOnce(&mut ServerTarget)) -> SavedDatabase {
+    source_changed(source, |d| change(d.server.as_mut().unwrap()))
+}
+
+#[test]
+fn cloud_sql_record_keeps_its_bytes() {
+    let public = r#"{"id":"00000000000000d1","name":"Orders","engine":"postgres","project":"acme-prod-123456","region":"asia-east1","instance":"orders-pg","environment":"prod","network":"public","account":"frank@example.com","default_database":"postgres","pam":null,"local_port":6543}"#;
+    assert_eq!(serde_json::to_string(&database(ID)).unwrap(), public);
+    let guarded = SavedDatabase { pam: Some(pam(&["prod-operate"])), ..through_host(ID) };
+    let routed = r#"{"id":"00000000000000d1","name":"Orders","engine":"postgres","project":"acme-prod-123456","region":"asia-east1","instance":"orders-pg","environment":"prod","network":"private","via_host":"0123456789abcdef","account":"frank@example.com","default_database":"postgres","pam":{"entitlements":["prod-operate"],"location":"global","duration_secs":1800,"justification":null},"local_port":6543}"#;
+    assert_eq!(serde_json::to_string(&guarded).unwrap(), routed);
+    assert_eq!(serde_json::from_str::<SavedDatabase>(public).unwrap(), database(ID), "what an older release wrote reads back as it was");
+}
+
+#[test]
+fn postgres_source_round_trips() {
+    let full = server_changed(postgres, |s| (s.ca_pem, s.options) = (Some(CA_PEM.into()), Some("-c search_path=app".into())));
+    for source in [postgres(ID), full, through_server(postgres)] {
+        assert_eq!(source.validate(), Ok(()), "{source:?}");
+        let text = serde_json::to_string(&source).unwrap();
+        assert_eq!(serde_json::from_str::<SavedDatabase>(&text).unwrap(), source);
+    }
+    let written = serde_json::to_value(postgres(ID)).unwrap();
+    assert_eq!(written["server"], json!({"host":"db.example.com","port":5432,"user":"app","tls":"verify_full"}), "no ca_pem or options key when unset");
+    assert!(!written.as_object().unwrap().contains_key("file"));
+    let mysql = mysql(ID);
+    assert_eq!(mysql.validate(), Ok(()));
+    assert_eq!(serde_json::from_value::<SavedDatabase>(serde_json::to_value(&mysql).unwrap()).unwrap(), mysql);
+    let saved = set(&state(), ID, None, Some(postgres(ID)), 1).unwrap();
+    assert_eq!(view(&reload(&saved))[0].database, postgres(ID), "its record keeps the server");
+}
+
+/// `source(ID)` reached through the library host `ROUTE_HOST`.
+fn through_server(source: fn(&str) -> SavedDatabase) -> SavedDatabase {
+    SavedDatabase { network: DatabaseNetwork::Private, via_host: Some(ROUTE_HOST.into()), ..source(ID) }
+}
+
+#[test]
+fn sqlite_source_round_trips() {
+    let file = sqlite(ID);
+    assert_eq!(file.validate(), Ok(()));
+    let written = serde_json::to_value(&file).unwrap();
+    assert_eq!(written["file"], json!({"path":"/srv/data/orders.sqlite"}));
+    assert!(!written.as_object().unwrap().contains_key("server"));
+    assert_eq!(serde_json::from_value::<SavedDatabase>(written).unwrap(), file);
+    let saved = set(&state(), ID, None, Some(file.clone()), 1).unwrap();
+    assert_eq!(view(&reload(&saved))[0].database, file, "its record keeps the file");
+}
+
+#[test]
+fn kind_follows_the_fields() {
+    assert_eq!(database(ID).kind(), DatabaseKind::CloudSql);
+    assert!(database(ID).is_cloud_sql() && through_host(ID).is_cloud_sql());
+    assert_eq!(postgres(ID).kind(), DatabaseKind::Postgres);
+    assert_eq!(mysql(ID).kind(), DatabaseKind::Mysql);
+    assert_eq!(sqlite(ID).kind(), DatabaseKind::Sqlite);
+    for source in [postgres(ID), mysql(ID), sqlite(ID)] {
+        assert!(!source.is_cloud_sql(), "{source:?}");
+    }
+    let both = SavedDatabase { file: sqlite(ID).file, ..postgres(ID) };
+    assert_eq!(both.kind(), DatabaseKind::Sqlite, "a file wins");
+    let sqlite_server = SavedDatabase { engine: DatabaseEngine::Sqlite, ..postgres(ID) };
+    assert_eq!(sqlite_server.kind(), DatabaseKind::Postgres, "a server that is not MySQL is PostgreSQL");
+    let kinds = [DatabaseKind::CloudSql, DatabaseKind::Postgres, DatabaseKind::Mysql, DatabaseKind::Sqlite];
+    assert_eq!(serde_json::to_value(kinds).unwrap(), json!(["cloud_sql", "postgres", "mysql", "sqlite"]));
+    let engines = [DatabaseEngine::Postgres, DatabaseEngine::Mysql, DatabaseEngine::Sqlite];
+    assert_eq!(serde_json::to_value(engines).unwrap(), json!(["postgres", "mysql", "sqlite"]));
+    let modes = [TlsMode::Disable, TlsMode::Prefer, TlsMode::Require, TlsMode::VerifyCa, TlsMode::VerifyFull];
+    assert_eq!(serde_json::to_value(modes).unwrap(), json!(["disable", "prefer", "require", "verify_ca", "verify_full"]));
+    assert!(modes.windows(2).all(|pair| pair[0] < pair[1]), "each mode is stricter than the one before");
+}
+
+#[test]
+fn validation_names_the_first_bad_field() {
+    const CLOUD_SQL_ENGINE: &str = "A Cloud SQL instance runs PostgreSQL.";
+    const SERVER_ENGINE: &str = "A SQLite database is a file, not a server.";
+    const FILE_ENGINE: &str = "Choose SQLite for a database file.";
+    const SERVER_OR_FILE: &str = "Choose a server or a file, not both.";
+    const HOST: &str = "Enter the server's host name or address.";
+    const PORT: &str = "Enter the server's port, from 1 to 65535.";
+    const USER: &str = "Enter the database user (up to 128 characters).";
+    const CA: &str = "Paste the CA certificate as PEM (8 KiB at most).";
+    const OPTIONS: &str = "Enter the connection options (up to 1024 characters).";
+    const MYSQL_OPTIONS: &str = "A MySQL connection takes no connection options.";
+    const MYSQL_DATABASE: &str = "Enter the database to open (up to 64 characters), or leave it empty.";
+    const FILE_ROUTE: &str = "A SQLite file is opened on this device, not through a host.";
+    const FILE_DATABASE: &str = "A SQLite file has no database to open by name.";
+    const PATH: &str = "Enter the file's absolute path.";
+    let big_pem = format!("-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n", "A".repeat(MAX_CA_PEM_BYTES));
+    let cases = [
+        // Inconsistent combinations of engine, server and file.
+        (changed(|d| d.engine = DatabaseEngine::Mysql), CLOUD_SQL_ENGINE),
+        (changed(|d| d.engine = DatabaseEngine::Sqlite), CLOUD_SQL_ENGINE),
+        (source_changed(postgres, |d| d.engine = DatabaseEngine::Sqlite), SERVER_ENGINE),
+        (source_changed(sqlite, |d| d.engine = DatabaseEngine::Postgres), FILE_ENGINE),
+        (source_changed(sqlite, |d| d.engine = DatabaseEngine::Mysql), FILE_ENGINE),
+        (source_changed(sqlite, |d| d.server = postgres(ID).server), SERVER_OR_FILE),
+        (source_changed(postgres, |d| d.file = sqlite(ID).file), FILE_ENGINE),
+        // A server or a file carries none of Cloud SQL's fields.
+        (source_changed(postgres, |d| d.project = "acme-prod-123456".into()), "A PostgreSQL connection has no Google Cloud project."),
+        (source_changed(mysql, |d| d.project = "acme-prod-123456".into()), "A MySQL connection has no Google Cloud project."),
+        (source_changed(sqlite, |d| d.project = "acme-prod-123456".into()), "A SQLite file has no Google Cloud project."),
+        (source_changed(postgres, |d| d.region = "asia-east1".into()), "A PostgreSQL connection has no Cloud SQL region."),
+        (source_changed(sqlite, |d| d.instance = "orders-pg".into()), "A SQLite file has no Cloud SQL instance."),
+        (source_changed(postgres, |d| d.account = Some("frank@example.com".into())), "A PostgreSQL connection has no Google account."),
+        (source_changed(mysql, |d| d.pam = Some(pam(&["prod-operate"]))), "A MySQL connection needs no Privileged Access Manager grant."),
+        (source_changed(sqlite, |d| d.local_port = Some(6543)), "A SQLite file has no local port."),
+        // The route.
+        (source_changed(postgres, |d| d.network = DatabaseNetwork::Private), ROUTE),
+        (source_changed(mysql, |d| d.via_host = Some(ROUTE_HOST.into())), ROUTE),
+        (source_changed(postgres, |d| (d.network, d.via_host) = (DatabaseNetwork::Private, Some("web-1".into()))), ROUTE),
+        (source_changed(sqlite, |d| (d.network, d.via_host) = (DatabaseNetwork::Private, Some(ROUTE_HOST.into()))), FILE_ROUTE),
+        (source_changed(sqlite, |d| d.via_host = Some(ROUTE_HOST.into())), FILE_ROUTE),
+        // The server.
+        (server_changed(postgres, |s| s.host = String::new()), HOST),
+        (server_changed(postgres, |s| s.host = "h".repeat(254)), HOST),
+        (server_changed(postgres, |s| s.host = "db .example.com".into()), HOST),
+        (server_changed(postgres, |s| s.host = "db.example.com\n".into()), HOST),
+        (server_changed(postgres, |s| s.host = "db1.example.com,db2.example.com".into()), HOST),
+        (server_changed(mysql, |s| s.host = "/var/run/postgresql".into()), HOST),
+        (server_changed(postgres, |s| s.port = 0), PORT),
+        (server_changed(postgres, |s| s.user = String::new()), USER),
+        (server_changed(postgres, |s| s.user = "u".repeat(129)), USER),
+        (server_changed(mysql, |s| s.user = "app\u{7}".into()), USER),
+        (server_changed(postgres, |s| s.ca_pem = Some(String::new())), CA),
+        (server_changed(postgres, |s| s.ca_pem = Some("   \n".into())), CA),
+        (server_changed(postgres, |s| s.ca_pem = Some("not a certificate".into())), CA),
+        (server_changed(postgres, |s| s.ca_pem = Some(format!("{CA_PEM}trailing text"))), CA),
+        (server_changed(postgres, |s| s.ca_pem = Some(format!("comment\n{CA_PEM}"))), CA),
+        (server_changed(postgres, |s| s.ca_pem = Some("-----BEGIN CERTIFICATE-----\nMIIB\n".into())), CA),
+        (server_changed(postgres, |s| s.ca_pem = Some("-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n".into())), CA),
+        (server_changed(postgres, |s| s.ca_pem = Some("-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----\n".into())), CA),
+        (server_changed(postgres, |s| s.ca_pem = Some(big_pem.clone())), CA),
+        (server_changed(postgres, |s| s.options = Some("o".repeat(1025))), OPTIONS),
+        (server_changed(postgres, |s| s.options = Some("-c search_path=app\n".into())), OPTIONS),
+        (server_changed(mysql, |s| s.options = Some("-c search_path=app".into())), MYSQL_OPTIONS),
+        // The database to open.
+        (source_changed(postgres, |d| d.default_database = String::new()), DEFAULT_DATABASE),
+        (source_changed(postgres, |d| d.default_database = "d".repeat(64)), DEFAULT_DATABASE),
+        (source_changed(mysql, |d| d.default_database = "d".repeat(65)), MYSQL_DATABASE),
+        (source_changed(mysql, |d| d.default_database = "ord\ters".into()), MYSQL_DATABASE),
+        (source_changed(sqlite, |d| d.default_database = "orders".into()), FILE_DATABASE),
+        // The file.
+        (source_changed(sqlite, |d| d.file = Some(FileTarget { path: String::new() })), PATH),
+        (source_changed(sqlite, |d| d.file = Some(FileTarget { path: "orders.sqlite".into() })), PATH),
+        (source_changed(sqlite, |d| d.file = Some(FileTarget { path: "~/orders.sqlite".into() })), PATH),
+        (source_changed(sqlite, |d| d.file = Some(FileTarget { path: format!("/{}", "p".repeat(4096)) })), PATH),
+        (source_changed(sqlite, |d| d.file = Some(FileTarget { path: "/srv/data/orders\n.sqlite".into() })), PATH),
+        // The shared fields come first.
+        (source_changed(postgres, |d| (d.name, d.project) = (String::new(), "acme-prod-123456".into())), NAME),
+        (source_changed(sqlite, |d| d.id = String::new()), IDENTITY),
+    ];
+    for (bad, sentence) in cases {
+        assert!(sentence.ends_with('.'), "{sentence}");
+        assert_eq!(bad.validate(), Err(sentence.to_string()), "{bad:?}");
+    }
+    for good in [
+        server_changed(postgres, |s| s.host = "h".repeat(253)),
+        server_changed(postgres, |s| s.host = "10.0.0.5".into()),
+        server_changed(postgres, |s| s.host = "[2001:db8::1]".into()),
+        server_changed(postgres, |s| s.port = 1),
+        server_changed(postgres, |s| s.user = "u".repeat(128)),
+        server_changed(postgres, |s| s.ca_pem = Some(format!("\n{CA_PEM}\n{CA_PEM}  \n"))),
+        server_changed(postgres, |s| s.ca_pem = Some(CA_PEM.replace('\n', "\r\n"))),
+        server_changed(postgres, |s| s.options = Some("o".repeat(1024))),
+        source_changed(postgres, |d| d.default_database = "d".repeat(63)),
+        source_changed(mysql, |d| d.default_database = String::new()),
+        source_changed(mysql, |d| d.default_database = "d".repeat(64)),
+        source_changed(sqlite, |d| d.file = Some(FileTarget { path: format!("/{}", "p".repeat(4095)) })),
+        source_changed(sqlite, |d| d.file = Some(FileTarget { path: r"C:\data\orders.sqlite".into() })),
+        source_changed(sqlite, |d| d.file = Some(FileTarget { path: "D:/data/orders.sqlite".into() })),
+        source_changed(sqlite, |d| d.file = Some(FileTarget { path: r"\\web-1\share\orders.sqlite".into() })),
+        source_changed(postgres, |d| d.environment = DatabaseEnvironment::Dev),
+    ] {
+        assert_eq!(good.validate(), Ok(()), "{good:?}");
+    }
+    let at_the_limit = format!("-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----", "A".repeat(MAX_CA_PEM_BYTES - 54));
+    assert_eq!(at_the_limit.len(), MAX_CA_PEM_BYTES);
+    assert_eq!(server_changed(postgres, |s| s.ca_pem = Some(at_the_limit)).validate(), Ok(()), "8 KiB exactly fits");
+    assert_eq!(set(&state(), ID, None, Some(server_changed(postgres, |s| s.port = 0)), 1), Err(repo::invalid("database", ID, PORT)), "a save runs the same check");
+}
+
+#[test]
+fn a_non_cloud_database_needs_version_14() {
+    assert_eq!(SOURCE_STATE_VERSION, 14);
+    for source in [postgres(ID), mysql(ID), sqlite(ID), through_server(postgres), through_server(mysql)] {
+        assert_eq!(version_for([&source]), SOURCE_STATE_VERSION, "{source:?}");
+        assert_eq!(version_for([&database(OTHER), &through_host(THIRD), &source]), SOURCE_STATE_VERSION, "{source:?}");
+    }
+    assert_eq!(version_for([&through_host(ID)]), ROUTE_STATE_VERSION, "a Cloud SQL instance through a host still needs 13");
+    assert_eq!(version_for([&database(ID)]), STATE_VERSION);
+
+    let local = set(&state(), ID, None, Some(postgres(ID)), 1).unwrap();
+    assert_eq!(local.version, SOURCE_STATE_VERSION, "the save raises it");
+    validate_state(&local).unwrap();
+    let mut older = local;
+    older.version = ROUTE_STATE_VERSION;
+    assert_eq!(validate_state(&older), Err(RecordValidationError::Invalid { field: "database", id: "local".into(), reason: "invalid database state version".into() }));
+    let library = set(&in_central_mode(state()), ID, None, Some(sqlite(ID)), 1).unwrap();
+    assert_eq!(library.version, SOURCE_STATE_VERSION);
+    validate_state(&library).unwrap();
+    assert_eq!(view(&reload(&library))[0].database, sqlite(ID));
+    let mut older = library;
+    older.version = ROUTE_STATE_VERSION;
+    assert_eq!(validate_state(&older), Err(RecordValidationError::Invalid { field: "database", id: "account".into(), reason: "invalid database state version".into() }));
+}
+
+#[test]
+fn unknown_field_is_refused() {
+    let mut written = serde_json::to_value(postgres(ID)).unwrap();
+    assert!(serde_json::from_value::<SavedDatabase>(written.clone()).is_ok());
+    written["server"]["password"] = json!("not stored");
+    assert!(serde_json::from_value::<SavedDatabase>(written).is_err(), "a server carries no password, nor any field it does not know");
+    let mut written = serde_json::to_value(sqlite(ID)).unwrap();
+    written["file"]["readonly"] = json!(true);
+    assert!(serde_json::from_value::<SavedDatabase>(written).is_err());
+    let mut written = serde_json::to_value(postgres(ID)).unwrap();
+    written["server"]["tls"] = json!("verify-full");
+    assert!(serde_json::from_value::<SavedDatabase>(written).is_err(), "TLS modes are snake_case");
 }

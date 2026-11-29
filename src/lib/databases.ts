@@ -233,7 +233,7 @@ export function routeParts(database: SavedDatabase, live: DatabaseLive, route: R
 
 /** How a phase reads in the Status column. */
 export const databasePhases: Record<DatabasePhase, string> = { stopped: "Stopped", starting: "Starting", running: "Running", stopping: "Stopping", error: "Failed" };
-const engines: Record<DatabaseEngine, string> = { postgres: "PostgreSQL" };
+const engines: Record<DatabaseEngine, string> = { postgres: "PostgreSQL", mysql: "MySQL", sqlite: "SQLite" };
 
 /** Whether the database's port is starting, running or stopping on this computer: it is not changed then. */
 export const databaseBusy = (row: DatabaseView) => ["starting", "running", "stopping"].includes(row.live.phase);

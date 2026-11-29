@@ -468,6 +468,8 @@ pub(super) fn create(
         default_database: p.default_database.map_or_else(|| "postgres".into(), |name| name.trim().to_string()),
         pam: p.pam.map(|pam| pam.merged(None)),
         local_port: p.local_port.or_else(|| first_free_port(&views(&state, ports))),
+        server: None,
+        file: None,
     };
     database.validate()?;
     let mut settings = rows(fields(&state, &database));

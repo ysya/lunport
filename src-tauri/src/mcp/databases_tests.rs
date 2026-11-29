@@ -71,6 +71,8 @@ fn orders(id: &str, name: &str, environment: DatabaseEnvironment, via: Option<&s
         default_database: "postgres".into(),
         pam: None,
         local_port: Some(port),
+        server: None,
+        file: None,
     }
 }
 /// A database saved outside MCP, as the Databases page saves it.

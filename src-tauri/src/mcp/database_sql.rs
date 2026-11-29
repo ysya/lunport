@@ -287,6 +287,8 @@ mod tests {
             default_database: "postgres".into(),
             pam: None,
             local_port: None,
+            server: None,
+            file: None,
         }
     }
 
