@@ -1435,6 +1435,8 @@ fn only_a_copy_through_the_client_is_told_apart() {
         "COPY t TO STDIN",
         "COPY public.\"orders\" TO STDOUT",
         "COPY public.from TO STDOUT",
+        ";COPY t TO STDOUT",
+        "; ; copy t from stdin",
     ] {
         assert!(copies_through_the_client(sql), "{sql}");
     }
@@ -1454,6 +1456,7 @@ fn only_a_copy_through_the_client_is_told_apart() {
         "SELECT \"COPY\" FROM t",
         "PREPARE copy_rows AS SELECT $1",
         "copying",
+        ";SELECT 1",
         "",
     ] {
         assert!(!copies_through_the_client(sql), "{sql}");
@@ -1630,7 +1633,7 @@ async fn a_pooler_that_takes_no_prepared_statements_is_named() {
         ConsoleRun::Failed { message, sqlstate, .. } => {
             assert_eq!(
                 message,
-                "Prepared statements are not supported in transaction mode This server does not take prepared statements, as a pooler in \
+                "Prepared statements are not supported in transaction mode. This server does not take prepared statements, as a pooler in \
                  transaction mode may not. Use its session-mode or direct connection string."
             );
             assert_eq!(sqlstate.as_deref(), Some("0A000"));
@@ -1682,6 +1685,10 @@ async fn transaction_commands_are_refused_unsent() {
         "COMMIT PREPARED 'x'",
         "SET TRANSACTION READ WRITE",
         "set session characteristics as transaction read write",
+        ";commit",
+        "; prepare transaction 'x'",
+        "SET transaction_read_only = off",
+        "RESET transaction_read_only",
     ] {
         match console.run(sql, true).await.unwrap() {
             ConsoleRun::Failed { message, sqlstate, position, elapsed_ms } => {
@@ -1707,7 +1714,25 @@ async fn transaction_commands_are_refused_unsent() {
 
 #[test]
 fn only_transaction_commands_are_told_apart() {
-    for sql in ["BEGIN", "  /* x */ begin", "/* a /* nested */ note */ COMMIT", "Commit;", "end", "START TRANSACTION", "set Transaction snapshot 'x'"] {
+    for sql in [
+        "BEGIN",
+        "  /* x */ begin",
+        "/* a /* nested */ note */ COMMIT",
+        "Commit;",
+        "end",
+        "START TRANSACTION",
+        "set Transaction snapshot 'x'",
+        ";commit",
+        "; prepare transaction 'x'",
+        ";; /* x */ ; begin",
+        "SET LOCAL TRANSACTION READ WRITE",
+        "SET SESSION TRANSACTION READ WRITE",
+        "SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE",
+        "SET transaction_read_only = off",
+        "set local Transaction_Read_Only to off",
+        "SET SESSION transaction_read_only = off",
+        "RESET transaction_read_only",
+    ] {
         assert!(is_transaction_command(sql), "{sql}");
     }
     for sql in [
@@ -1716,6 +1741,12 @@ fn only_transaction_commands_are_told_apart() {
         "endpoint",
         "committed",
         "SET LOCAL statement_timeout = 1000",
+        "SET LOCAL statement_timeout = 30000",
+        "SET default_transaction_read_only = off",
+        "SET LOCAL search_path TO app",
+        "RESET ALL",
+        "RESET search_path",
+        ";select 1",
         "SET search_path TO app",
         "SET SESSION search_path TO app",
         "SHOW transaction_read_only",
@@ -2033,4 +2064,161 @@ async fn a_server_that_cannot_be_reached_is_named_by_its_saved_name() {
         Err(OpenError::Failed(message)) => assert_eq!(message, "Lunport could not reach Orders: dialled once."),
         other => panic!("{:?}", other.map(|(_, opened, _)| opened)),
     }
+}
+
+#[tokio::test]
+async fn a_pooler_message_that_ends_a_sentence_keeps_its_own_end() {
+    let (console, _, mut peer, _) = opened_in_transaction_mode(unreachable_dial(), server_login(None, None)).await;
+    let fake = tokio::spawn(async move {
+        answer_begin(&mut peer).await;
+        loop {
+            if read_frame(&mut peer).await.0 == b'S' {
+                break;
+            }
+        }
+        let refusal = error_response("0A000", "prepared statement not supported.", None);
+        peer.write_all(&frame(b'E', &refusal)).await.unwrap();
+        peer.write_all(&frame(b'Z', b"E")).await.unwrap();
+        answer_end(&mut peer, "ROLLBACK").await;
+        peer
+    });
+    match console.run("SELECT id FROM orders", true).await.unwrap() {
+        ConsoleRun::Failed { message, .. } => assert!(message.starts_with("prepared statement not supported. This server"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+    fake.await.unwrap();
+}
+
+/// The types of the frames the client still sends until it closes the connection.
+async fn kinds_until_closed(peer: &mut DuplexStream) -> Vec<u8> {
+    let mut kinds = Vec::new();
+    loop {
+        let mut header = [0u8; 5];
+        if peer.read_exact(&mut header).await.is_err() {
+            return kinds;
+        }
+        let size = u32::from_be_bytes(header[1..5].try_into().unwrap()) as usize;
+        let mut body = vec![0; size.saturating_sub(4)];
+        if peer.read_exact(&mut body).await.is_err() {
+            return kinds;
+        }
+        kinds.push(header[0]);
+    }
+}
+
+#[tokio::test]
+async fn a_refused_commit_is_rolled_back() {
+    let (console, _, mut peer, _) = opened_in_transaction_mode(unreachable_dial(), server_login(None, None)).await;
+    let fake = tokio::spawn(async move {
+        answer_begin(&mut peer).await;
+        answer_prepare(&mut peer, &[("id", 23)]).await;
+        assert_eq!(expect_query_next(&mut peer).await, "SELECT id FROM orders");
+        peer.write_all(&rows_answer(&[("id", 23)], &one_row(), "SELECT 1")).await.unwrap();
+        assert_eq!(expect_query_next(&mut peer).await, "COMMIT");
+        let refusal = error_response("40001", "could not serialize access", None);
+        peer.write_all(&frame(b'E', &refusal)).await.unwrap();
+        peer.write_all(&frame(b'Z', b"E")).await.unwrap();
+        answer_end(&mut peer, "ROLLBACK").await;
+        peer
+    });
+    match console.run("SELECT id FROM orders", true).await.unwrap() {
+        ConsoleRun::Failed { message, sqlstate, .. } => {
+            assert_eq!(message, "could not serialize access");
+            assert_eq!(sqlstate.as_deref(), Some("40001"));
+        }
+        other => panic!("{other:?}"),
+    }
+    fake.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_refused_rollback_ends_the_session() {
+    let (console, _, mut peer, _) = opened_in_transaction_mode(unreachable_dial(), server_login(None, None)).await;
+    let fake = tokio::spawn(async move {
+        answer_begin(&mut peer).await;
+        answer_prepare(&mut peer, &[("id", 23)]).await;
+        assert_eq!(expect_query_next(&mut peer).await, "SELECT id FROM orders");
+        peer.write_all(&frame(b'E', &error_response("22012", "division by zero", None))).await.unwrap();
+        peer.write_all(&frame(b'Z', b"E")).await.unwrap();
+        assert_eq!(expect_query_next(&mut peer).await, "ROLLBACK");
+        peer.write_all(&frame(b'E', &error_response("XX000", "rollback refused", None))).await.unwrap();
+        peer.write_all(&frame(b'Z', b"E")).await.unwrap();
+        kinds_until_closed(&mut peer).await
+    });
+    assert_eq!(console.run("SELECT id FROM orders", true).await.unwrap_err(), ENDED);
+    assert_eq!(console.run("SELECT 1", true).await.unwrap_err(), ENDED);
+    assert_eq!(console.read_rows("SELECT 1").await.unwrap_err(), ENDED);
+    drop(console);
+    assert!(!fake.await.unwrap().contains(&b'Q'), "nothing more was sent");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cancel_that_does_not_stop_ends_a_transaction_mode_session_without_ending_the_transaction() {
+    let (dial, mut dials) = cancel_line();
+    let (console, _, mut peer, _) = opened_in_transaction_mode(dial, server_login(None, None)).await;
+    let (running_tx, running_rx) = oneshot::channel();
+    let cancel_side = tokio::spawn(async move {
+        let mut cancel = dials.recv().await.unwrap();
+        assert_eq!(read_cancel_request(&mut cancel).await, (7, 11));
+    });
+    let fake = tokio::spawn(async move {
+        answer_begin(&mut peer).await;
+        answer_prepare(&mut peer, &[("?column?", 23)]).await;
+        assert_eq!(expect_query_next(&mut peer).await, "SELECT pg_sleep(600)");
+        running_tx.send(()).unwrap();
+        // The statement never stops; the fake answers nothing more.
+        kinds_until_closed(&mut peer).await
+    });
+    let running = tokio::spawn({
+        let console = console.clone();
+        async move { console.run("SELECT pg_sleep(600)", true).await }
+    });
+    running_rx.await.unwrap();
+    console.cancel().await.unwrap();
+    assert_eq!(running.await.unwrap().unwrap_err(), CANCEL_DID_NOT_STOP);
+    assert_eq!(console.run("SELECT 1", true).await.unwrap_err(), ENDED);
+    drop(console);
+    assert!(!fake.await.unwrap().contains(&b'Q'), "neither COMMIT nor ROLLBACK was sent");
+    cancel_side.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_lost_connection_mid_statement_sends_no_end_of_transaction() {
+    let (console, _, mut peer, _) = opened_in_transaction_mode(unreachable_dial(), server_login(None, None)).await;
+    let fake = tokio::spawn(async move {
+        answer_begin(&mut peer).await;
+        answer_prepare(&mut peer, &[("id", 23)]).await;
+        assert_eq!(expect_query_next(&mut peer).await, "SELECT id FROM orders");
+        // The server goes away while the statement runs.
+    });
+    assert_eq!(console.run("SELECT id FROM orders", true).await.unwrap_err(), ENDED);
+    fake.await.unwrap();
+    assert_eq!(console.run("SELECT 1", true).await.unwrap_err(), ENDED);
+}
+
+#[tokio::test]
+async fn a_dropped_run_ends_the_session() {
+    let (console, _, mut peer, _) = opened_in_transaction_mode(unreachable_dial(), server_login(None, None)).await;
+    let (running_tx, running_rx) = oneshot::channel();
+    let fake = tokio::spawn(async move {
+        answer_begin(&mut peer).await;
+        answer_prepare(&mut peer, &[("id", 23)]).await;
+        assert_eq!(expect_query_next(&mut peer).await, "SELECT id FROM orders");
+        running_tx.send(()).unwrap();
+        // The answer is withheld.
+        kinds_until_closed(&mut peer).await
+    });
+    {
+        let run = console.run("SELECT id FROM orders", true);
+        tokio::pin!(run);
+        tokio::select! {
+            _ = &mut run => panic!("the statement was answered"),
+            _ = running_rx => {}
+        }
+        // The run is dropped here, inside its transaction.
+    }
+    assert_eq!(console.run("SELECT 1", true).await.unwrap_err(), ENDED);
+    assert_eq!(console.read_rows("SELECT 1").await.unwrap_err(), ENDED);
+    drop(console);
+    assert!(!fake.await.unwrap().contains(&b'Q'), "nothing more was sent");
 }

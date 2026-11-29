@@ -1,7 +1,11 @@
 //! How a console session on a database that is not Cloud SQL stays read-only: each statement runs in a read-only transaction of its
-//! own, which leaves nothing behind on the session. Such a server has no session lock the session cannot undo, and a connection pooler in
-//! transaction mode would pass a session setting on to its other clients. The transaction commands are refused, since they would end or
-//! nest that transaction.
+//! own, and no statement runs outside one. Such a server has no session lock the session cannot undo, and a read-only session setting
+//! would pass, through a connection pooler in transaction mode, to the pooler's other clients. The transaction commands, and the settings
+//! that make a transaction writable, are refused, since they would end, nest or loosen that transaction.
+//!
+//! The transaction keeps the statement from writing data; it does not keep the session as it was. What a read-only transaction allows
+//! and a statement that succeeds commits stays on the connection: a plain `SET` of a setting, `SET ROLE`, a session advisory lock. Behind
+//! a pooler in transaction mode it stays on the server connection the pooler gives to its other clients next.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -9,28 +13,61 @@ use std::sync::Arc;
 use tokio::time::Instant;
 use tokio_postgres::error::SqlState;
 
-use super::{server_error, top_level_tokens, Answered, ConsoleRun, Inner, ReadOnlyMode, Running, Token, CANCEL_DID_NOT_STOP};
+use super::{server_error, statement_tokens, Answered, ConsoleRun, Inner, ReadOnlyMode, Running, Token, CANCEL_DID_NOT_STOP, ENDED};
 
 /// What a transaction command is refused with on a session that runs each statement in a transaction of its own.
 pub(crate) const TRANSACTION_COMMANDS: &str = "This console is read-only: each statement runs in its own read-only transaction, so transaction commands are not available here.";
 /// What follows the server's own message when it refuses to prepare a statement, as a connection pooler in transaction mode may.
 const NO_PREPARED_STATEMENTS: &str =
-    " This server does not take prepared statements, as a pooler in transaction mode may not. Use its session-mode or direct connection string.";
+    "This server does not take prepared statements, as a pooler in transaction mode may not. Use its session-mode or direct connection string.";
 
-/// Whether `sql` is a transaction command: its first word outside comments, literals and parentheses, in any letter case, is `BEGIN`,
-/// `START`, `COMMIT`, `END`, `ROLLBACK`, `ABORT`, `SAVEPOINT`, `RELEASE` or `PREPARE`, or it begins `SET TRANSACTION` or
-/// `SET SESSION CHARACTERISTICS`. Only a whole word counts: `endpoint` is not `END`. `SET LOCAL`, any other `SET` and `SHOW` are not
-/// transaction commands.
+/// Whether `sql` is a transaction command. Its first word outside comments, literals and parentheses, past any semicolons before it and
+/// in any letter case, decides: `BEGIN`, `START`, `COMMIT`, `END`, `ROLLBACK`, `ABORT`, `SAVEPOINT`, `RELEASE` and `PREPARE` are; so is
+/// a `SET` whose next word, after an optional `SESSION` or `LOCAL`, is `TRANSACTION` or `transaction_read_only`, a
+/// `SET SESSION CHARACTERISTICS` and a `RESET transaction_read_only`. Only a whole word counts: `endpoint` is not `END`. Any other `SET`
+/// (`SET search_path`, `SET LOCAL statement_timeout`, `SET default_transaction_read_only`), `RESET ALL` and `SHOW` are not.
 pub(crate) fn is_transaction_command(sql: &str) -> bool {
-    let tokens = top_level_tokens(sql);
+    let tokens = statement_tokens(sql);
     let word = |index: usize| match tokens.get(index) {
         Some(Token::Word(word)) => Some(word.as_str()),
         _ => None,
     };
     match word(0) {
         Some("BEGIN" | "START" | "COMMIT" | "END" | "ROLLBACK" | "ABORT" | "SAVEPOINT" | "RELEASE" | "PREPARE") => true,
-        Some("SET") => word(1) == Some("TRANSACTION") || (word(1) == Some("SESSION") && word(2) == Some("CHARACTERISTICS")),
+        Some("SET") => {
+            let setting = if matches!(word(1), Some("SESSION" | "LOCAL")) { 2 } else { 1 };
+            matches!(word(setting), Some("TRANSACTION" | "TRANSACTION_READ_ONLY"))
+                || (word(1) == Some("SESSION") && word(2) == Some("CHARACTERISTICS"))
+        }
+        Some("RESET") => word(1) == Some("TRANSACTION_READ_ONLY"),
         _ => false,
+    }
+}
+
+/// A transaction of the session's from the moment `BEGIN READ ONLY` is sent until the command that ends it was answered. When it is
+/// dropped before then (the future that held it was dropped), it ends the session, so that a later statement never runs inside a
+/// transaction left open.
+pub(super) struct OpenTransaction<'a> {
+    inner: &'a Inner,
+    open: bool,
+}
+
+impl<'a> OpenTransaction<'a> {
+    pub(super) fn new(inner: &'a Inner) -> Self {
+        OpenTransaction { inner, open: true }
+    }
+
+    /// The transaction's closing statement was answered, the transaction never began, or the session ended.
+    pub(super) fn closed(mut self) {
+        self.open = false;
+    }
+}
+
+impl Drop for OpenTransaction<'_> {
+    fn drop(&mut self) {
+        if self.open {
+            self.inner.end(ENDED);
+        }
     }
 }
 
@@ -53,11 +90,17 @@ impl Inner {
         bound: &mut (impl Future<Output = ()> + Unpin),
         started: Instant,
     ) -> Result<Answered, String> {
+        // Armed before `BEGIN READ ONLY` goes out: a run dropped while it waits for the answer may leave a transaction begun.
+        let open = OpenTransaction::new(self);
         if let Err(error) = self.open_transaction(bound).await? {
+            open.closed();
             return Ok(Answered::Finished(server_error(&error, running, started)));
         }
+        // A statement that answers Err ended the session, and the transaction with it.
         let answered = self.statement(sql, running, bound, started).await?;
-        match self.close_transaction(answered.clean()).await? {
+        let closed = self.close_transaction(answered.clean()).await;
+        open.closed();
+        match closed? {
             Ok(()) => Ok(answered),
             Err(error) => Ok(Answered::Finished(super::failed(&error, started))),
         }
@@ -115,6 +158,10 @@ impl Inner {
         let mut run = server_error(error, running, started);
         if self.mode == ReadOnlyMode::Transaction && takes_no_prepared_statements(error) {
             if let ConsoleRun::Failed { message, .. } = &mut run {
+                if !message.ends_with(['.', '!', '?']) {
+                    message.push('.');
+                }
+                message.push(' ');
                 message.push_str(NO_PREPARED_STATEMENTS);
             }
         }

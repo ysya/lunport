@@ -782,12 +782,13 @@ async fn confirm_read_only(client: &Client, mode: ReadOnlyMode) -> Result<(), Op
     }
 }
 
-/// What `copies_through_the_client` sees of a statement outside parentheses.
+/// What `copies_through_the_client` and `is_transaction_command` see of a statement outside parentheses.
 #[derive(Debug, PartialEq, Eq)]
 enum Token {
     /// A bare word, in upper case: a keyword or an unquoted name.
     Word(String),
     Dot,
+    Semicolon,
     /// Anything else: a literal, a quoted name, an operator, an opening parenthesis.
     Other,
 }
@@ -886,6 +887,10 @@ fn top_level_tokens(sql: &str) -> Vec<Token> {
                 push(depth, Token::Dot);
                 at += 1;
             }
+            b';' => {
+                push(depth, Token::Semicolon);
+                at += 1;
+            }
             byte if word_byte(byte) => {
                 let len = rest.iter().take_while(|byte| word_byte(**byte)).count();
                 let word = &rest[..len];
@@ -906,11 +911,20 @@ fn top_level_tokens(sql: &str) -> Vec<Token> {
     tokens
 }
 
+/// The tokens of the statement `sql` holds, as `top_level_tokens` reads them, from its first word on: the semicolons that may come
+/// before it (`;commit`) end empty statements, which the server passes over.
+fn statement_tokens(sql: &str) -> Vec<Token> {
+    let mut tokens = top_level_tokens(sql);
+    let empty = tokens.iter().take_while(|token| **token == Token::Semicolon).count();
+    tokens.drain(..empty);
+    tokens
+}
+
 /// Whether `sql`, one statement, is a COPY whose rows go through the client: its first `TO` or `FROM` outside parentheses names
 /// `STDOUT` or `STDIN` (PostgreSQL takes either word for the client, both ways). The console's simple queries cannot carry such a copy, so
 /// it never sends one. A COPY to or from a file, and a statement that only mentions COPY in a literal or a comment, are not such a copy.
 fn copies_through_the_client(sql: &str) -> bool {
-    let tokens = top_level_tokens(sql);
+    let tokens = statement_tokens(sql);
     if tokens.first() != Some(&Token::Word("COPY".into())) {
         return false;
     }
@@ -1147,15 +1161,21 @@ impl ConsoleConnection {
         let running = inner.begin(None).await.expect("only the person's runs are canceled before they start");
         let _statement = RunningStatement(inner);
         let mut bound = Box::pin(cancel_bound(running.cancel_sent.subscribe()));
+        let mut open = None;
         if transaction {
+            let opening = OpenTransaction::new(inner);
             if let Err(error) = inner.open_transaction(&mut bound).await? {
+                opening.closed();
                 return Err(error.as_db_error().map_or_else(|| error.to_string(), |db| db.message().to_string()));
             }
+            open = Some(opening);
         }
         let streamed = inner.stream(sql, &running, &mut bound, Caps { rows: usize::MAX, bytes: MAX_KEPT_BYTES }).await?;
-        if transaction {
+        if let Some(open) = open {
             // A catalog read changes nothing: its transaction always rolls back. A refused rollback ended the session.
-            let _ = inner.close_transaction(false).await?;
+            let closed = inner.close_transaction(false).await;
+            open.closed();
+            let _ = closed?;
         }
         if streamed.truncated.is_some() {
             return Err(SCHEMA_TOO_LARGE.to_string());
@@ -1386,7 +1406,7 @@ impl Drop for CancelOnDrop {
 /// The cancel dial of an app's console: `connect` dials with the material the database's connections have now. When none is kept (a
 /// certificate past its use, or one a grant's end took along), `refresh` gets new material on a blocking thread, asking nobody, and the
 /// dial is made again. All of it is bounded by `within`: past it the refresh is cancelled and the dial fails, which Cancel says it could
-/// not reach Cloud SQL.
+/// not reach the database.
 pub(crate) fn dial_for_cancel(
     connect: Arc<dyn Fn() -> Dialling + Send + Sync>,
     refresh: Arc<dyn Fn(&CancelToken) -> Result<(), NotReady> + Send + Sync>,
@@ -1411,7 +1431,7 @@ pub(crate) fn dial_for_cancel(
             };
             tokio::time::timeout(within, dial)
                 .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Cloud SQL did not answer the cancel connection in time."))?
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "The database did not answer the cancel connection in time."))?
         }
         .boxed()
     })
@@ -1644,7 +1664,7 @@ pub async fn database_console_export(
 #[path = "database_console_transaction.rs"]
 mod transaction;
 pub(crate) use transaction::is_transaction_command;
-use transaction::TRANSACTION_COMMANDS;
+use transaction::{OpenTransaction, TRANSACTION_COMMANDS};
 
 #[cfg(test)]
 #[path = "database_console_tests.rs"]

@@ -2,7 +2,6 @@
 //! password it is signed in to with (this device's, or the one the person types when there is none), and the connection, with TLS as the
 //! record's mode asks for it (`postgres_tls::dial`). A server reached in clear text over the network is not given a password in clear text
 //! (`ClearTextGuard`). Which upstream a saved database is reached through is `upstream_for`'s choice.
-#![cfg_attr(not(test), allow(dead_code))]
 
 use std::collections::HashMap;
 use std::io;
@@ -60,7 +59,6 @@ type Library = Arc<dyn Fn() -> Result<SyncStateV3, String> + Send + Sync>;
 
 /// Picks the upstream `db` is reached through by its kind: Cloud SQL's for a Cloud SQL instance, a PostgreSQL server's for one. A kind
 /// Lunport cannot open yet is refused with the sentence of why.
-#[cfg_attr(test, allow(dead_code))]
 pub(crate) fn upstream_for(app: &tauri::AppHandle, broker: &Arc<Broker>, db: &SavedDatabase) -> Result<Arc<dyn Upstream>, String> {
     by_kind(db, || Arc::new(CloudSqlUpstream::for_app(app, broker)), || Arc::new(PostgresUpstream::for_app(app)))
 }
@@ -107,7 +105,6 @@ pub(crate) struct PostgresUpstream {
 impl PostgresUpstream {
     /// The upstream of the app: the broker's connector for the hosts servers are reached through, this device's passwords in the session's
     /// memory and the system keychain, and the person's questions in Lunport's windows, naming the AI client whose request asks.
-    #[cfg_attr(test, allow(dead_code))]
     pub(crate) fn for_app(app: &tauri::AppHandle) -> PostgresUpstream {
         let state = app.state::<AppState>();
         let hub = Arc::clone(&state.session.auth_questions);
