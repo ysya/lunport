@@ -217,13 +217,14 @@ impl Upstream for PostgresUpstream {
 
     /// Dials the server the sign-in numbered `material` was got ready for, with TLS as its mode asked for it then, and records how the
     /// connection turned out; a cancel request, which signs in as nobody (`None`), dials the server of the latest sign-in. A connection in
-    /// clear text to a server on the network is guarded: it ends when the server asks for the password in clear text.
+    /// clear text to a server on the network is guarded: it ends when the server asks for the password in clear text. The answer names
+    /// the sign-in whose server it dials, for a cancel request too; `None` when there is none.
     fn connect(&self, db_id: &str, material: Option<u64>) -> Dialling {
         let target = locked(&self.targets).get(db_id).and_then(|kept| match material {
-            Some(material) => kept.iter().find(|(number, _)| *number == material).map(|(_, target)| target.clone()),
-            None => kept.last().map(|(_, target)| target.clone()),
+            Some(material) => kept.iter().find(|(number, _)| *number == material).map(|(number, target)| (*number, target.clone())),
+            None => kept.last().map(|(number, target)| (*number, target.clone())),
         });
-        let Some(target) = target else {
+        let Some((material, target)) = target else {
             return Dialling { material: None, stream: Box::pin(async { Err(io::Error::new(io::ErrorKind::NotFound, NOT_READY)) }) };
         };
         let (states, id) = (Arc::clone(&self.tls), db_id.to_string());
@@ -235,7 +236,7 @@ impl Upstream for PostgresUpstream {
             }
             Ok(stream)
         });
-        Dialling { material, stream }
+        Dialling { material: Some(material), stream }
     }
 
     /// A server has no material that a failed connection could spoil.

@@ -547,6 +547,25 @@ async fn a_prepare_dials_only_its_own_target() {
     assert_eq!(error.to_string(), NOT_READY, "a number no sign-in had dials nothing");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancel_dial_reports_the_target_it_used() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let world = World::new(FakeOwner::default());
+    let db = on_loopback(port);
+    world.save(&db, PASSWORD);
+    let upstream = world.upstream();
+    let before = upstream.connect(ID, None);
+    assert_eq!(before.material, None, "before any sign-in was got ready there is no server to dial");
+    assert!(before.stream.await.is_err());
+
+    let prepared = upstream.prepare(&db, &CancelToken::default()).unwrap();
+    let Dialling { material, stream } = upstream.connect(ID, None);
+    assert_eq!(material, Some(prepared.material), "a cancel dial names the sign-in whose server it dials");
+    let _stream = stream.await.unwrap();
+    assert!(dialled(&listener).await, "and reaches that server");
+}
+
 /// The person, scripted, who waits at `gate` before answering.
 struct Waiting {
     inner: Arc<FakeOwner>,
