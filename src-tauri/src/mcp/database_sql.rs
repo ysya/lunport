@@ -1,4 +1,5 @@
-//! AI SQL sessions use a short-lived Cloud SQL TLS stream. No local database port or port password is exposed.
+//! AI SQL sessions use a short-lived connection: a Cloud SQL TLS stream, or the connection to a PostgreSQL server, directly or through a
+//! host. No local database port or port password is exposed.
 
 use super::*;
 use crate::session::connect::CancelToken;
@@ -108,18 +109,7 @@ pub(super) fn run(
                 "query_database"
             }
             .into(),
-            settings: vec![
-                ("Saved database ID".into(), db.id.clone()),
-                ("Instance".into(), db.connection_name()),
-                ("PostgreSQL database".into(), db.default_database.clone()),
-                ("Environment".into(), format!("{:?}", db.environment)),
-                (
-                    "Route".into(),
-                    db.route_host()
-                        .map(|id| format!("Host {id}"))
-                        .unwrap_or_else(|| "Public IP".into()),
-                ),
-            ],
+            settings: approval_rows(records, &db),
         }),
         ..Default::default()
     };
@@ -193,7 +183,79 @@ pub(super) fn run(
             move || current_database(&check_app, &check_db),
         ))
     })();
-    let mut audit = McpAuditEntry {
+    let mut audit = activity_entry(records, &db, context, input.sql, policy.approval_mode, at_ms, review);
+    record_outcome(&mut audit, mode, &run_result, decision, cancel.is_cancelled());
+    let audit_error = runtime.record_deployment(audit);
+    run_result
+        .map(|result| {
+            let mut value = serde_json::to_value(result).expect("SQL result serializes");
+            if let Some(error) = audit_error {
+                value["audit_error"] = json!(error);
+            }
+            value
+        })
+        .map_err(|error| error.to_string())
+}
+
+/// The rows the approval window shows for a statement on `db`. A Cloud SQL instance is named by its connection name and reached on its
+/// public IP or through a host by id; a server by its address, the database and user it signs in to, its TLS mode, and the host it is
+/// reached through, by alias, when there is one.
+fn approval_rows(records: &SyncStateV3, db: &databases::SavedDatabase) -> Vec<(String, String)> {
+    let server = match (db.kind(), &db.server) {
+        (databases::DatabaseKind::CloudSql, _) | (_, None) => {
+            return vec![
+                ("Saved database ID".into(), db.id.clone()),
+                ("Instance".into(), db.connection_name()),
+                ("PostgreSQL database".into(), db.default_database.clone()),
+                ("Environment".into(), format!("{:?}", db.environment)),
+                (
+                    "Route".into(),
+                    db.route_host()
+                        .map(|id| format!("Host {id}"))
+                        .unwrap_or_else(|| "Public IP".into()),
+                ),
+            ]
+        }
+        (_, Some(server)) => server,
+    };
+    let mut rows = vec![
+        ("Server".into(), format!("{}:{}", server.host, server.port)),
+        ("Database".into(), db.default_database.clone()),
+        ("User".into(), server.user.clone()),
+        ("Encryption".into(), tls_words(server.tls).into()),
+    ];
+    if let Some(id) = db.route_host() {
+        let alias = crate::sync::record_repository::get_host(records, id)
+            .map(|host| host.effective_payload.alias)
+            .unwrap_or_else(|_| "a host no longer in the library".into());
+        rows.push(("Route".into(), format!("via {alias}")));
+    }
+    rows
+}
+
+/// A server's TLS mode as the approval window words it.
+fn tls_words(tls: databases::TlsMode) -> &'static str {
+    match tls {
+        databases::TlsMode::Disable => "Off",
+        databases::TlsMode::Prefer => "Prefer",
+        databases::TlsMode::Require => "Require",
+        databases::TlsMode::VerifyCa => "Verify CA",
+        databases::TlsMode::VerifyFull => "Verify full",
+    }
+}
+
+/// The activity entry of a statement on `db`, before its outcome: the SQL, the review, the database by its saved name and the host it
+/// is reached through. It holds no result row and no password.
+fn activity_entry(
+    records: &SyncStateV3,
+    db: &databases::SavedDatabase,
+    context: RequestContext,
+    sql: String,
+    approval_mode: ApprovalMode,
+    at_ms: u64,
+    review: Option<McpReview>,
+) -> McpAuditEntry {
+    McpAuditEntry {
         id: context.id,
         client: "mcp".into(),
         database: Some(db.name.clone()),
@@ -206,8 +268,8 @@ pub(super) fn run(
                     .map(|host| host.host.payload.alias)
             })
             .unwrap_or_default(),
-        command: input.sql,
-        mode: policy.approval_mode,
+        command: sql,
+        mode: approval_mode,
         requested_by: context.requested_by,
         requester_id: context.requester_id,
         client_info: context.client_info,
@@ -215,8 +277,18 @@ pub(super) fn run(
         completed_at_ms: unix_ms(),
         review,
         ..Default::default()
-    };
-    match &run_result {
+    }
+}
+
+/// Records how the statement turned out on `audit`: the outcome and the row count, or why it stopped.
+fn record_outcome(
+    audit: &mut McpAuditEntry,
+    mode: SqlMode,
+    run_result: &Result<database_query::SqlResult, SqlError>,
+    decision: Option<ApprovalDecision>,
+    cancelled: bool,
+) {
+    match run_result {
         Ok(result) => {
             audit.outcome = if mode == SqlMode::Write {
                 "database_executed"
@@ -236,24 +308,9 @@ pub(super) fn run(
                 _ => "database_not_queried",
             }
             .into();
-            audit.stop = Some(activity::stop_for(
-                &error.to_string(),
-                decision,
-                None,
-                cancel.is_cancelled(),
-            ));
+            audit.stop = Some(activity::stop_for(&error.to_string(), decision, None, cancelled));
         }
     }
-    let audit_error = runtime.record_deployment(audit);
-    run_result
-        .map(|result| {
-            let mut value = serde_json::to_value(result).expect("SQL result serializes");
-            if let Some(error) = audit_error {
-                value["audit_error"] = json!(error);
-            }
-            value
-        })
-        .map_err(|error| error.to_string())
 }
 
 pub(super) fn tool_definitions() -> Vec<Value> {
@@ -290,6 +347,124 @@ mod tests {
             server: None,
             file: None,
         }
+    }
+
+    /// A library with the host `web-1`, saved as an AI client saves one: the library and the host's id.
+    fn library_with_web_1() -> (crate::sync::testkit::TestDevice, SyncStateV3, String) {
+        let d = crate::sync::testkit::TestDevice::new("database-sql", &crate::sync::testkit::TestClock::new());
+        let record_runtime::StartupProbe::Records { mut state, .. } = record_runtime::probe_startup(&d.env().state_path, "database-sql") else {
+            panic!("fresh records")
+        };
+        state.relay_url = crate::sync::testkit::RELAY_URL.into();
+        record_runtime::activate_probe(&mut d.runtime.core.lock().unwrap(), record_runtime::StartupProbe::Records { state, fresh: false })
+            .unwrap();
+        let runtime = McpRuntime::default();
+        *runtime.policy.lock().unwrap() = McpPolicy { enabled: true, ..Default::default() };
+        let input = json!({"alias": "web-1", "hostname": "web-1.example.com", "user": "deploy"});
+        let value = management::create(&d.env(), &runtime, &input, RequestContext::default(), &CancelToken::default(), &|_| ApprovalDecision::Allow)
+            .unwrap();
+        let id = value["host"]["id"].as_str().unwrap().to_string();
+        let records = record_runtime::snapshot(&d.env()).unwrap().0;
+        (d, records, id)
+    }
+
+    /// The PostgreSQL server `orders` on `db.example.com`, signed in to as `app`, reached through the host `via` or directly.
+    fn server_database(via: Option<&str>, tls: databases::TlsMode) -> databases::SavedDatabase {
+        databases::SavedDatabase {
+            project: String::new(),
+            region: String::new(),
+            instance: String::new(),
+            network: if via.is_some() { DatabaseNetwork::Private } else { DatabaseNetwork::Public },
+            via_host: via.map(str::to_owned),
+            account: None,
+            default_database: "orders".into(),
+            server: Some(databases::ServerTarget {
+                host: "db.example.com".into(),
+                port: 5432,
+                user: "app".into(),
+                tls,
+                ca_pem: None,
+                options: None,
+            }),
+            ..database()
+        }
+    }
+
+    fn rows(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs.iter().map(|(label, value)| (label.to_string(), value.to_string())).collect()
+    }
+
+    #[test]
+    fn approval_rows_for_a_postgres_source() {
+        let (_device, records, web_1) = library_with_web_1();
+        assert_eq!(
+            approval_rows(&records, &server_database(Some(&web_1), databases::TlsMode::VerifyFull)),
+            rows(&[
+                ("Server", "db.example.com:5432"),
+                ("Database", "orders"),
+                ("User", "app"),
+                ("Encryption", "Verify full"),
+                ("Route", "via web-1"),
+            ])
+        );
+        // A server reached directly has no route row.
+        for (tls, words) in [
+            (databases::TlsMode::Disable, "Off"),
+            (databases::TlsMode::Prefer, "Prefer"),
+            (databases::TlsMode::Require, "Require"),
+            (databases::TlsMode::VerifyCa, "Verify CA"),
+        ] {
+            assert_eq!(
+                approval_rows(&records, &server_database(None, tls)),
+                rows(&[("Server", "db.example.com:5432"), ("Database", "orders"), ("User", "app"), ("Encryption", words)])
+            );
+        }
+        // Cloud SQL's rows stay as they were.
+        assert_eq!(
+            approval_rows(&records, &database()),
+            rows(&[
+                ("Saved database ID", "00000000000000b1"),
+                ("Instance", "acme-dev-654321:asia-east1:orders-pg"),
+                ("PostgreSQL database", "postgres"),
+                ("Environment", "Dev"),
+                ("Route", "Public IP"),
+            ])
+        );
+    }
+
+    #[test]
+    fn activity_entry_names_a_postgres_source() {
+        let (_device, records, web_1) = library_with_web_1();
+        let db = server_database(Some(&web_1), databases::TlsMode::Require);
+        let context = RequestContext { id: "request-1".into(), requested_by: vec!["Claude".into()], ..Default::default() };
+        let sql = "SELECT secret FROM vault";
+        let mut entry = activity_entry(&records, &db, context, sql.into(), ApprovalMode::AutoLog, 1_000, Some(McpReview::AutoLog));
+        let result = Ok(database_query::SqlResult {
+            columns: vec!["secret".into()],
+            column_types: vec!["text".into()],
+            rows: vec![vec![Some("row-value-hunter2".into())], vec![None]],
+            truncated: false,
+            affected_rows: None,
+        });
+        record_outcome(&mut entry, SqlMode::Read, &result, None, false);
+        assert_eq!(entry.command, sql);
+        assert_eq!(entry.review, Some(McpReview::AutoLog));
+        assert_eq!(entry.outcome, "database_queried");
+        assert_eq!(entry.rows_returned, Some(2));
+        assert_eq!(entry.database.as_deref(), Some("orders"));
+        assert_eq!(entry.host_id.as_deref(), Some(web_1.as_str()));
+        assert_eq!(entry.alias, "web-1");
+        let text = serde_json::to_string(&entry).unwrap();
+        assert!(!text.contains("row-value-hunter2"), "no result row: {text}");
+        assert!(!text.contains("hunter2"), "no password: {text}");
+        assert!(!text.contains("acme-dev-654321"), "a server is named by its saved name, not a Cloud SQL connection name: {text}");
+
+        // A lost commit is recorded as an uncertain write.
+        let mut entry = activity_entry(&records, &db, RequestContext::default(), "UPDATE items SET checked = true".into(), ApprovalMode::Ask, 1_000, Some(McpReview::Approved));
+        let lost = Err(SqlError::Uncertain("The database did not answer the commit before the timeout.".into()));
+        record_outcome(&mut entry, SqlMode::Write, &lost, Some(ApprovalDecision::Allow), false);
+        assert_eq!(entry.outcome, "database_write_uncertain");
+        assert_eq!(entry.rows_affected, None);
     }
 
     #[test]

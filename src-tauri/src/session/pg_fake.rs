@@ -197,6 +197,18 @@ pub(crate) async fn expect_query_next(peer: &mut DuplexStream) -> String {
     }
 }
 
+/// Waits for the batch `Client::execute` sends for a prepared statement (Bind, Execute, Sync) and answers BindComplete,
+/// CommandComplete with `tag`, then ReadyForQuery.
+pub(crate) async fn answer_execute(peer: &mut DuplexStream, tag: &str) {
+    loop {
+        if read_frame(peer).await.0 == b'S' {
+            break;
+        }
+    }
+    peer.write_all(&frame(b'2', &[])).await.unwrap();
+    answer_command(peer, tag).await;
+}
+
 /// Answers a simple query that returns no rows, such as `BEGIN` or `COMMIT`: CommandComplete with `tag`, then ReadyForQuery (which
 /// `tokio-postgres` reads without looking at the transaction status).
 pub(crate) async fn answer_command(peer: &mut DuplexStream, tag: &str) {
