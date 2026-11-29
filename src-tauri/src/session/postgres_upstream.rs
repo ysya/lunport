@@ -16,10 +16,10 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use zeroize::Zeroizing;
 
 use super::auth::{label, Owner, Reply};
-use super::auth_window::{NativeOwner, SignInOwner, SignInTo, TauriAuthSurface};
+use super::auth_window::{AuthDatabase, NativeOwner, SignInOwner, TauriAuthSurface};
 use super::broker::Broker;
 use super::connect::CancelToken;
-use super::database_path::{BrokerLink, HostLink};
+use super::database_path::{host_alias, BrokerLink, HostLink};
 use super::database_ports::{locked, BoxStream, Dialling, NotReady, Prepared, Upstream};
 use super::database_reach::{Endpoint, Reach};
 use super::database_secrets::{checked_password, DatabaseSecrets};
@@ -40,14 +40,21 @@ const NOT_POSTGRES: &str = "This is not a PostgreSQL server.";
 /// encrypted nor kept off the network.
 pub(crate) const CLEAR_TEXT_REFUSED: &str =
     "The server asked for the password in clear text over an unencrypted connection. Use a TLS mode that encrypts, or connect through a host.";
-/// What a connection fails with when its database was not got ready, or was released since.
+/// What a connection fails with when its database was not got ready, was released since, or was got ready anew so many times since
+/// that the server its sign-in was got ready for is no longer kept.
 const NOT_READY: &str = "the connection to the server is not ready. Connect again.";
+/// What a sign-in that was got ready while its database was released is refused with: the way it found is closed.
+const RELEASED: &str = "The connection to the server was closed. Connect again.";
+/// How many of a database's latest sign-ins keep the server they were got ready for: a connection dials the server its own sign-in was
+/// got ready for, never another's.
+const KEPT_TARGETS: usize = 4;
 /// The code of `AuthenticationCleartextPassword`, the authentication request that asks for the password as it is.
 const CLEAR_TEXT_PASSWORD: u32 = 3;
 
 /// Makes the owner that asks the person on behalf of a connection that `cancel` cancels, in the name of the AI client whose request it is
-/// (`None`: the person's). A question that signs in to the database itself, rather than to a host on the way, says so (`SignInTo`).
-type MakeOwner = Arc<dyn Fn(&CancelToken, Option<&AiAsker>, Option<SignInTo>) -> Box<dyn Owner + Send> + Send + Sync>;
+/// (`None`: the person's). A question that signs in to the database itself, rather than to a host on the way, names the database
+/// (`AuthDatabase`).
+type MakeOwner = Arc<dyn Fn(&CancelToken, Option<&AiAsker>, Option<AuthDatabase>) -> Box<dyn Owner + Send> + Send + Sync>;
 /// The library as it is now, whose hosts a server may be reached through.
 type Library = Arc<dyn Fn() -> Result<SyncStateV3, String> + Send + Sync>;
 
@@ -88,8 +95,9 @@ pub(crate) struct PostgresUpstream {
     make_owner: MakeOwner,
     /// The way to each database, by its id.
     reaches: Mutex<HashMap<String, Arc<Reach>>>,
-    /// Where each database's connections dial, by its id.
-    targets: Mutex<HashMap<String, Target>>,
+    /// Where the connections of each database's latest sign-ins dial, by the database's id: the material number of each sign-in, oldest
+    /// first, with the server it was got ready for. At most `KEPT_TARGETS` of them. Taken after `reaches` when both are held.
+    targets: Mutex<HashMap<String, Vec<(u64, Target)>>>,
     /// How the last connection to each database turned out, by its id; the connections record it as they dial.
     tls: Arc<Mutex<HashMap<String, TlsState>>>,
     /// The number of the next connection got ready, counted from 1: a server has no material, and the number only tells them apart.
@@ -110,7 +118,7 @@ impl PostgresUpstream {
             library: Arc::new(move || snapshot(&for_library)),
             secrets: Arc::clone(&state.session.database_secrets),
             keychain: Arc::new(OsKeychain),
-            make_owner: Arc::new(move |cancel: &CancelToken, ai: Option<&AiAsker>, sign_in_to: Option<SignInTo>| -> Box<dyn Owner + Send> {
+            make_owner: Arc::new(move |cancel: &CancelToken, ai: Option<&AiAsker>, database: Option<AuthDatabase>| -> Box<dyn Owner + Send> {
                 let owner = NativeOwner {
                     ai: ai.cloned(),
                     hub: Arc::clone(&hub),
@@ -118,8 +126,8 @@ impl PostgresUpstream {
                     request_id: format!("database-server-{}", requests.fetch_add(1, Ordering::Relaxed)),
                     cancel: cancel.clone(),
                 };
-                match sign_in_to {
-                    Some(to) => Box::new(SignInOwner { owner, to }),
+                match database {
+                    Some(database) => Box::new(SignInOwner { owner, database }),
                     None => Box::new(owner),
                 }
             }),
@@ -138,43 +146,59 @@ impl PostgresUpstream {
     }
 
     /// Gets a connection to `db` ready, as `prepare` answers it: the way to the server opened, and the password to sign in with, asked of
-    /// the person when this device has none. The questions name `ai`, the AI client whose request it is (`None`: the person's), and the
-    /// keychain is read for an AI client's request without interaction.
+    /// the person when this device has none or the keychain cannot be read. The questions name `ai`, the AI client whose request it is
+    /// (`None`: the person's), and the keychain is read for an AI client's request without interaction. The sign-in's material number
+    /// names the server it was got ready for, which its connections dial. A database released meanwhile keeps nothing, and the sign-in is
+    /// refused.
     fn ready(&self, db: &SavedDatabase, cancel: &CancelToken, ai: Option<&AiAsker>) -> Result<Prepared, NotReady> {
         let server = db.server.as_ref().filter(|_| db.kind() == DatabaseKind::Postgres).ok_or_else(|| NotReady::Failed(NOT_POSTGRES.to_string()))?;
+        let reach = self.reach(&db.id);
         let host_owner = (self.make_owner)(cancel, ai, None);
-        let endpoint = self.reach(&db.id).open(db, host_owner.as_ref(), cancel, ai, &|_| {})?;
-        let saved = match ai {
-            None => self.secrets.password(self.keychain.as_ref(), db).map_err(NotReady::Failed)?,
-            // A keychain that would have to ask first holds none for an AI client's request: the person is asked instead.
-            Some(_) => self.secrets.password_noninteractive(self.keychain.as_ref(), db).ok().flatten(),
+        let endpoint = reach.open(db, host_owner.as_ref(), cancel, ai, &|_| {})?;
+        let read = match ai {
+            None => self.secrets.password(self.keychain.as_ref(), db),
+            Some(_) => self.secrets.password_noninteractive(self.keychain.as_ref(), db),
         };
-        let password = match saved {
-            Some(password) => password,
-            None => self.ask_password(db, cancel, ai)?,
+        let password = match read {
+            Ok(Some(password)) => password,
+            // The person's own sign-in may write the keychain; any other, or one whose keychain could not be read, keeps the answer in
+            // memory only, so that a saved password the keychain could not give is not taken away.
+            Ok(None) => self.ask_password(db, cancel, ai, ai.is_none())?,
+            Err(_) => self.ask_password(db, cancel, ai, false)?,
         };
-        locked(&self.targets).insert(db.id.clone(), Target { endpoint, tls: server.tls, ca_pem: server.ca_pem.clone() });
         let material = self.prepared.fetch_add(1, Ordering::Relaxed);
+        {
+            // Under the lock `release` takes the way away with: a way closed while the person was asked keeps no target.
+            let reaches = locked(&self.reaches);
+            if !reaches.get(&db.id).is_some_and(|kept| Arc::ptr_eq(kept, &reach)) {
+                return Err(NotReady::Failed(RELEASED.to_string()));
+            }
+            let mut targets = locked(&self.targets);
+            let kept = targets.entry(db.id.clone()).or_default();
+            kept.push((material, Target { endpoint, tls: server.tls, ca_pem: server.ca_pem.clone() }));
+            if kept.len() > KEPT_TARGETS {
+                kept.remove(0);
+            }
+        }
         // An empty answer signs in without a password.
         Ok(Prepared { user: server.user.clone(), material, password: Some(password).filter(|password| !password.is_empty()) })
     }
 
-    /// Asks the person for the password `db` is signed in to with, in the name of `ai`, and remembers the answer in memory until Lunport
-    /// quits. For an AI client's request the keychain is not touched while it is remembered: a saved password it could not read stays.
-    /// One that cannot be remembered is used all the same, and asked for again next time.
-    fn ask_password(&self, db: &SavedDatabase, cancel: &CancelToken, ai: Option<&AiAsker>) -> Result<Zeroizing<String>, NotReady> {
+    /// Asks the person for the password `db` is signed in to with, in the name of `ai`, and remembers the answer until Lunport quits: with
+    /// `may_write`, as the database's settings keep a password they are not told to save (the keychain lets go of one saved before); else
+    /// in memory only, the keychain untouched. One that cannot be remembered is used all the same, and asked for again next time.
+    fn ask_password(&self, db: &SavedDatabase, cancel: &CancelToken, ai: Option<&AiAsker>, may_write: bool) -> Result<Zeroizing<String>, NotReady> {
         let server = db.server.as_ref().ok_or_else(|| NotReady::Failed(NOT_POSTGRES.to_string()))?;
         let text = format!("Password for {} on {} ({}:{})", label(&server.user), label(&db.name), label(&server.host), server.port);
-        let owner = (self.make_owner)(cancel, ai, Some(SignInTo::Database));
+        // The host it is reached through is named by its alias; one the library no longer holds was refused on the way already.
+        let via = db.route_host().and_then(|host| (self.library)().ok().and_then(|library| host_alias(&library, db, host).ok()));
+        let owner = (self.make_owner)(cancel, ai, Some(AuthDatabase::new(&db.name, &server.host, server.port, via.as_deref())));
         let answer = match owner.ask(QuestionKind::Password, &text, false, None) {
             Reply::Answer(answer) => answer,
             Reply::Cancelled | Reply::TimedOut | Reply::Gone => return Err(NotReady::Refused(format!("No password was given for {}.", label(&db.name)))),
         };
         let password = checked_password(answer).map_err(NotReady::Refused)?;
-        let remembered = match ai {
-            None => self.secrets.store(self.keychain.as_ref(), db, password.clone(), false),
-            Some(_) => self.secrets.remember(db, password.clone()),
-        };
+        let remembered = if may_write { self.secrets.store(self.keychain.as_ref(), db, password.clone(), false) } else { self.secrets.remember(db, password.clone()) };
         if let Err(error) = remembered {
             eprintln!("[databases] the sign-in password of {} could not be remembered: {error}", db.id);
         }
@@ -191,10 +215,15 @@ impl Upstream for PostgresUpstream {
         self.ready(db, cancel, Some(ai))
     }
 
-    /// Dials the server as `prepare` found it, with TLS as its mode asks for it, and records how the connection turned out. A connection in
+    /// Dials the server the sign-in numbered `material` was got ready for, with TLS as its mode asked for it then, and records how the
+    /// connection turned out; a cancel request, which signs in as nobody (`None`), dials the server of the latest sign-in. A connection in
     /// clear text to a server on the network is guarded: it ends when the server asks for the password in clear text.
     fn connect(&self, db_id: &str, material: Option<u64>) -> Dialling {
-        let Some(target) = locked(&self.targets).get(db_id).cloned() else {
+        let target = locked(&self.targets).get(db_id).and_then(|kept| match material {
+            Some(material) => kept.iter().find(|(number, _)| *number == material).map(|(_, target)| target.clone()),
+            None => kept.last().map(|(_, target)| target.clone()),
+        });
+        let Some(target) = target else {
             return Dialling { material: None, stream: Box::pin(async { Err(io::Error::new(io::ErrorKind::NotFound, NOT_READY)) }) };
         };
         let (states, id) = (Arc::clone(&self.tls), db_id.to_string());

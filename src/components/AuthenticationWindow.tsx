@@ -169,7 +169,8 @@ export function AuthenticationCardView({
           />
           {!request.echo && <Button variant="outline" size="icon" aria-label={shown ? "Hide answer" : "Show answer"} aria-pressed={shown} disabled={busy} onClick={() => setShown(value => !value)}>{shown ? <EyeOff className="size-4" /> : <Eye className="size-4" />}</Button>}
           </div>
-          {request.kind === "password" && <p className="text-muted-foreground">Used for this connection only. Save a password for this device in the host’s settings.</p>}
+          {request.database ? <p className="text-muted-foreground">Lunport keeps this password until it quits. To save it, edit the database.</p>
+            : request.kind === "password" && <p className="text-muted-foreground">Used for this connection only. Save a password for this device in the host’s settings.</p>}
           {isSudo && <p className="text-muted-foreground">Used for this sudo command only. Lunport does not save or share it with the AI client.</p>}
           </>
         )}
@@ -191,7 +192,12 @@ export function AuthenticationCardView({
         ) : (
           <>
           <section aria-label="Connection context" className="space-y-1 text-sm">
-            {request.hop ? (
+            {request.database ? (
+              <>
+                <p className="font-medium">{revealHidden(request.database.name)}</p>
+                <p className="break-all font-mono text-xs text-muted-foreground">{revealHidden(request.database.address)}{request.database.via != null && ` via ${revealHidden(request.database.via)}`}</p>
+              </>
+            ) : request.hop ? (
               <>
                 <p className="font-medium">{revealHidden(request.hop.alias)}</p>
                 <p className="break-all font-mono text-xs text-muted-foreground">{revealHidden(request.hop.user)}@{revealHidden(request.hop.hostname)}:{request.hop.port}</p>

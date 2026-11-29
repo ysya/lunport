@@ -5,7 +5,7 @@ use super::*;
 use crate::error::AppError;
 use crate::session::database_upstream::tests::{library, soon, FakeLink};
 use crate::session::pg_fake::frame;
-use crate::session::testing::FakeOwner;
+use crate::session::testing::{FakeOwner, Gate};
 use crate::sync::databases::tests::{mysql, postgres, sqlite, ROUTE_HOST};
 use crate::sync::databases::DatabaseNetwork;
 use crate::sync::testkit::MemKeychain;
@@ -49,24 +49,33 @@ impl Owner for Shared {
 struct Keys {
     inner: MemKeychain,
     locked: bool,
+    /// Every read fails, as a keychain the person refused to unlock.
+    unreadable: bool,
     interactive_reads: Mutex<usize>,
+    /// How many writes and deletes it saw.
+    changes: Mutex<usize>,
 }
 
 impl Keychain for Keys {
     fn get(&self, account: &str) -> Result<Option<String>, AppError> {
         *self.interactive_reads.lock().unwrap() += 1;
+        if self.unreadable {
+            return Err(AppError::Other("the keychain could not be unlocked".into()));
+        }
         self.inner.get(account)
     }
     fn get_noninteractive(&self, account: &str) -> Result<Option<String>, AppError> {
-        if self.locked {
+        if self.locked || self.unreadable {
             return Err(AppError::Other("needs interaction: the keychain is locked".into()));
         }
         self.inner.get_noninteractive(account)
     }
     fn set(&self, account: &str, secret: &str) -> Result<(), AppError> {
+        *self.changes.lock().unwrap() += 1;
         self.inner.set(account, secret)
     }
     fn delete(&self, account: &str) -> Result<(), AppError> {
+        *self.changes.lock().unwrap() += 1;
         self.inner.delete(account)
     }
 }
@@ -78,7 +87,7 @@ struct World {
     secrets: Arc<DatabaseSecrets>,
     link: Arc<FakeLink>,
     /// The AI client and what it signs in to, of each owner made, in order.
-    made: Arc<Mutex<Vec<(Option<AiAsker>, Option<SignInTo>)>>>,
+    made: Arc<Mutex<Vec<(Option<AiAsker>, Option<AuthDatabase>)>>>,
 }
 
 impl World {
@@ -97,8 +106,8 @@ impl World {
             library: Arc::new(|| -> Result<SyncStateV3, String> { Ok(library()) }),
             secrets: Arc::clone(&self.secrets),
             keychain: Arc::clone(&self.keys) as Arc<dyn Keychain>,
-            make_owner: Arc::new(move |_: &CancelToken, ai: Option<&AiAsker>, sign_in_to: Option<SignInTo>| -> Box<dyn Owner + Send> {
-                made.lock().unwrap().push((ai.cloned(), sign_in_to));
+            make_owner: Arc::new(move |_: &CancelToken, ai: Option<&AiAsker>, database: Option<AuthDatabase>| -> Box<dyn Owner + Send> {
+                made.lock().unwrap().push((ai.cloned(), database));
                 Box::new(Shared(Arc::clone(&owner)))
             }),
             reaches: Mutex::default(),
@@ -117,6 +126,11 @@ impl World {
 /// The password a connection got ready with, as plain text.
 fn password_of(prepared: &Prepared) -> Option<String> {
     prepared.password.as_ref().map(|password| password.to_string())
+}
+
+/// The database `on_loopback(5432)` as its sign-in window names it.
+fn orders_on_loopback() -> AuthDatabase {
+    AuthDatabase::new("Orders", "127.0.0.1", 5432, None)
 }
 
 fn claude() -> AiAsker {
@@ -147,7 +161,7 @@ fn asks_once_and_remembers() {
     let asked = &world.owner.asked()[0];
     assert!(asked.kind == QuestionKind::Password && !asked.echo);
     // The question signs in to the database; the way to the server is asked about as connecting to a host is.
-    assert!(world.made.lock().unwrap().contains(&(None, Some(SignInTo::Database))));
+    assert!(world.made.lock().unwrap().contains(&(None, Some(orders_on_loopback()))));
     // Remembered in memory only: nothing is written to the keychain.
     assert_eq!(world.keys.inner.entry(&crate::session::database_secrets::login_account(ID)), None);
     assert_eq!(world.secrets.state(&world.keys.inner, &db), crate::session::database_secrets::PasswordState::Remembered);
@@ -166,6 +180,22 @@ fn the_question_names_the_server_on_one_line_without_its_controls() {
     db.server.as_mut().unwrap().user = "ap\u{202e}p".into();
     world.upstream().prepare(&db, &CancelToken::default()).unwrap();
     assert_eq!(world.owner.questions(), ["Password for ap?p on Or?[2Jders? (127.0.0.1:5432)"]);
+}
+
+#[test]
+fn a_keychain_that_cannot_be_read_asks_the_person() {
+    let world = World::with_keys(FakeOwner::typing(&[PASSWORD]), Keys { unreadable: true, ..Keys::default() });
+    let db = on_loopback(5432);
+    world.save(&db, "the saved one");
+    let upstream = world.upstream();
+    for _ in 0..2 {
+        let prepared = upstream.prepare(&db, &CancelToken::default()).unwrap();
+        assert_eq!(password_of(&prepared).as_deref(), Some(PASSWORD));
+    }
+    assert_eq!(world.owner.questions(), ["Password for app on Orders (127.0.0.1:5432)"], "asked once, then remembered");
+    assert_eq!(*world.keys.changes.lock().unwrap(), 0, "the keychain saw no write and no delete");
+    let saved = world.keys.inner.entry(&crate::session::database_secrets::login_account(ID));
+    assert!(saved.as_deref().is_some_and(|entry| entry.contains("the saved one")), "the entry it could not read stays: {saved:?}");
 }
 
 #[test]
@@ -204,7 +234,7 @@ fn ai_question_names_the_client() {
     assert_eq!(world.owner.questions(), ["Password for app on Orders (127.0.0.1:5432)"]);
     let made = world.made.lock().unwrap().clone();
     assert!(made.iter().all(|(ai, _)| *ai == Some(claude())), "every owner names the client: {made:?}");
-    assert!(made.contains(&(Some(claude()), Some(SignInTo::Database))));
+    assert!(made.contains(&(Some(claude()), Some(orders_on_loopback()))));
     // The saved password it could not read stays saved, and the keychain was not written; the answer is remembered for the next request.
     let saved = world.keys.inner.entry(&crate::session::database_secrets::login_account(ID));
     assert!(saved.as_deref().is_some_and(|entry| entry.contains("the saved one")), "{saved:?}");
@@ -222,13 +252,15 @@ fn ai_question_names_the_client() {
 
 #[test]
 fn through_a_host_the_session_names_the_client_and_release_closes_it() {
-    let world = World::new(FakeOwner::default());
+    let world = World::new(FakeOwner::typing(&[PASSWORD]));
     let mut db = SavedDatabase { network: DatabaseNetwork::Private, via_host: Some(ROUTE_HOST.into()), ..on_loopback(5432) };
     db.server.as_mut().unwrap().host = "db.example.com".into();
-    world.save(&db, PASSWORD);
     let upstream = world.upstream();
     upstream.prepare_for_ai(&db, &CancelToken::default(), &claude()).unwrap();
     assert_eq!(world.link.opened(), vec![ROUTE_HOST.to_string()]);
+    // Asked for its password, the window names the host by its alias.
+    let database = world.made.lock().unwrap().iter().find_map(|(_, database)| database.clone());
+    assert_eq!(database, Some(AuthDatabase::new("Orders", "db.example.com", 5432, Some("web-1"))));
     upstream.release(&db.id);
     assert!(soon(|| world.link.end(0).closed()), "release closes the session to the host");
 }
@@ -332,7 +364,7 @@ async fn clear_text_password_over_plain_tcp_is_refused() {
     let upstream = world.upstream();
     let prepared = upstream.prepare(&db, &CancelToken::default()).unwrap();
     // As if the server were on the network: the connection is neither encrypted nor kept off it.
-    locked(&upstream.targets).get_mut(ID).unwrap().endpoint.private = false;
+    locked(&upstream.targets).get_mut(ID).unwrap().last_mut().unwrap().1.endpoint.private = false;
     let stream = upstream.connect(ID, Some(prepared.material)).stream.await.unwrap();
     let error = tokio::time::timeout(WITHIN, sign_in(stream)).await.expect("the sign-in ends").unwrap_err();
     let mut peer = server.await.unwrap();
@@ -468,4 +500,113 @@ async fn the_guard_looks_at_the_first_request_only() {
     messages.extend(frame(b'Z', b"I"));
     let (read, ended) = through_guard(&messages, 2).await;
     assert!(ended.is_ok() && read == messages);
+}
+
+/// Where each connection a test dials lands: two listeners, the first server's and the second's.
+async fn two_servers() -> ((TcpListener, u16), (TcpListener, u16)) {
+    let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (a, b) = (first.local_addr().unwrap().port(), second.local_addr().unwrap().port());
+    ((first, a), (second, b))
+}
+
+/// Whether `listener` gets a connection within a short while.
+async fn dialled(listener: &TcpListener) -> bool {
+    tokio::time::timeout(Duration::from_millis(300), listener.accept()).await.is_ok()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_prepare_dials_only_its_own_target() {
+    let ((first, first_port), (second, second_port)) = two_servers().await;
+    let world = World::new(FakeOwner::typing(&["first password", "second password"]));
+    let upstream = world.upstream();
+    let before = upstream.prepare(&on_loopback(first_port), &CancelToken::default()).unwrap();
+    // The record is saved anew on another server: its sign-in is got ready for that one, with that one's password.
+    let after = upstream.prepare(&on_loopback(second_port), &CancelToken::default()).unwrap();
+    assert_eq!(password_of(&after).as_deref(), Some("second password"));
+
+    let _old = upstream.connect(ID, Some(before.material)).stream.await.unwrap();
+    assert!(dialled(&first).await, "the first sign-in dials the server it was got ready for");
+    assert!(!dialled(&second).await, "and never the second's");
+    let _new = upstream.connect(ID, Some(after.material)).stream.await.unwrap();
+    assert!(dialled(&second).await, "the second sign-in dials its own server");
+    assert!(!dialled(&first).await, "and never the first's");
+    // A cancel request signs in as nobody and dials the latest.
+    let _cancel = upstream.connect(ID, None).stream.await.unwrap();
+    assert!(dialled(&second).await);
+
+    // Once enough newer sign-ins came, the first one's server is no longer kept: it dials nothing.
+    for _ in 0..KEPT_TARGETS {
+        world.save(&on_loopback(second_port), PASSWORD);
+        upstream.prepare(&on_loopback(second_port), &CancelToken::default()).unwrap();
+    }
+    let error = upstream.connect(ID, Some(before.material)).stream.await.err().unwrap();
+    assert_eq!(error.to_string(), NOT_READY);
+    assert!(!dialled(&first).await && !dialled(&second).await, "nothing was dialled");
+    let error = upstream.connect(ID, Some(after.material + 1_000)).stream.await.err().unwrap();
+    assert_eq!(error.to_string(), NOT_READY, "a number no sign-in had dials nothing");
+}
+
+/// The person, scripted, who waits at `gate` before answering.
+struct Waiting {
+    inner: Arc<FakeOwner>,
+    gate: Arc<Gate>,
+    asked: Arc<Gate>,
+}
+
+impl Owner for Waiting {
+    fn ask(&self, kind: QuestionKind, text: &str, echo: bool, deadline: Option<Instant>) -> Reply {
+        self.asked.release();
+        self.gate.pass();
+        self.inner.ask(kind, text, echo, deadline)
+    }
+
+    fn host_key_notice(&self, _: &str) {}
+
+    fn banner(&self, _: &str) {}
+}
+
+#[test]
+fn a_release_during_a_prepare_leaves_no_target() {
+    let world = World::new(FakeOwner::typing(&[PASSWORD]));
+    let mut upstream = world.upstream();
+    let (gate, asked, owner) = (Gate::closed(), Gate::closed(), Arc::clone(&world.owner));
+    let (for_owner, asked_for_owner) = (Arc::clone(&gate), Arc::clone(&asked));
+    upstream.make_owner = Arc::new(move |_: &CancelToken, _: Option<&AiAsker>, _: Option<AuthDatabase>| -> Box<dyn Owner + Send> {
+        Box::new(Waiting { inner: Arc::clone(&owner), gate: Arc::clone(&for_owner), asked: Arc::clone(&asked_for_owner) })
+    });
+    let db = on_loopback(5432);
+    let prepared = std::thread::scope(|scope| {
+        let preparing = scope.spawn(|| upstream.prepare(&db, &CancelToken::default()));
+        // The password question is open: the database is released meanwhile.
+        asked.pass();
+        upstream.release(ID);
+        gate.release();
+        preparing.join()
+    });
+    gate.release();
+    let prepared = prepared.expect("the prepare ends");
+    assert_eq!(prepared.err(), Some(NotReady::Failed("The connection to the server was closed. Connect again.".into())));
+    assert!(locked(&upstream.targets).get(ID).is_none_or(Vec::is_empty), "no target was kept");
+    assert!(locked(&upstream.reaches).get(ID).is_none(), "nor a way");
+}
+
+#[tokio::test]
+async fn the_guard_ends_looking_at_a_malformed_length() {
+    // An authentication request too short to carry a code ends the looking: the client refuses it itself, and what follows passes.
+    let mut short = frame(b'R', &[]);
+    short.extend(authentication(CLEAR_TEXT_PASSWORD));
+    // A message whose length counts less than itself ends the looking too.
+    let mut tiny = vec![b'N', 0, 0, 0, 2];
+    tiny.extend(authentication(CLEAR_TEXT_PASSWORD));
+    // A message that says it is longer than anything that follows: what follows is its body, in the guard's framing as in the client's.
+    let mut oversized = vec![b'N', 0xff, 0xff, 0xff, 0xff];
+    oversized.extend(authentication(CLEAR_TEXT_PASSWORD));
+    for messages in [short, tiny, oversized] {
+        for chunk in [1, 64] {
+            let (read, ended) = through_guard(&messages, chunk).await;
+            assert!(ended.is_ok(), "{messages:?}, {chunk} at a time: {ended:?}");
+            assert_eq!(read, messages, "passed unchanged");
+        }
+    }
 }
