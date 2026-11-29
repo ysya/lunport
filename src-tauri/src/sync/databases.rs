@@ -359,7 +359,7 @@ pub fn version_for<'a>(databases: impl IntoIterator<Item = &'a SavedDatabase>) -
 
 /// A server's host name or address: 1–253 characters, no whitespace, control character or comma (no list of hosts), and not a socket
 /// directory (a leading `/`).
-fn is_host_name(text: &str) -> bool {
+pub(crate) fn is_host_name(text: &str) -> bool {
     (1..=253).contains(&text.chars().count())
         && !text.starts_with('/')
         && !text.chars().any(|c| c.is_whitespace() || c.is_control() || c == ',')
@@ -367,7 +367,7 @@ fn is_host_name(text: &str) -> bool {
 
 /// CA certificates as PEM: at most `MAX_CA_PEM_BYTES`, one or more `CERTIFICATE` blocks of base64, and nothing else but ASCII
 /// whitespace.
-fn is_ca_pem(text: &str) -> bool {
+pub(crate) fn is_ca_pem(text: &str) -> bool {
     const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
     const END: &str = "-----END CERTIFICATE-----";
     if text.len() > MAX_CA_PEM_BYTES {
