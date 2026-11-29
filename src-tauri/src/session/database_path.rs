@@ -1,10 +1,9 @@
 //! The way to a saved database reached through a host of the library: one SSH session to that host, opened as connecting to the host opens
-//! it (its jump hosts, its Google Cloud IAP route, the questions its login asks, the Privileged Access Manager grant it needs), and local
-//! forwards on it from ports the system picks on 127.0.0.1 to the targets the database is on: a Cloud SQL instance's private address on
+//! it (its jump hosts, its Google Cloud IAP route, the questions its login asks, the Privileged Access Manager grant it needs), and a local
+//! forward on it from a port the system picks on 127.0.0.1 to the target the database is on: a Cloud SQL instance's private address on
 //! Cloud SQL's port, or a server's host name and port, which the host resolves. A Cloud SQL database's connections dial their forward with
 //! TLS, so Cloud SQL still takes only the client certificate it signed for them.
 
-use std::collections::HashMap;
 use std::net::IpAddr;
 use std::time::Instant;
 
@@ -66,30 +65,36 @@ pub(crate) fn open_on(base: &Connector<'_>, host_id: &str, owner: &dyn Owner, ca
 /// Where a forward leads: the host name or address the SSH host connects to, and the port there.
 type Target = (String, u16);
 
-/// One session to the host a database is reached through, and the forwards on it to the targets the database is on, one for each target.
-/// Dropping it stops the forwards and closes the session on a thread of their own, which waits for the disconnect where nothing else waits:
+/// A forward a path keeps, and where it leads.
+struct Forward {
+    target: Target,
+    forwarder: Box<dyn Forwarder>,
+}
+
+/// One session to the host a database is reached through, and the forward on it to the target the database is on: a database has one
+/// target at a time. Dropping it stops the forward and closes the session on a thread of their own, which waits for the disconnect where nothing else waits:
 /// a path may be dropped in async code.
 pub(crate) struct HostPath {
     /// The host's alias as it was when the session opened, for the sentences that say what failed on the way.
     alias: String,
     /// Taken only when the path is dropped, by the thread that closes it.
     session: Option<Box<dyn Session>>,
-    forwards: HashMap<Target, Box<dyn Forwarder>>,
+    forward: Option<Forward>,
 }
 
 impl HostPath {
     /// The path over `session`, a session to the host `alias` names, with no forward yet.
     pub(crate) fn new(session: Box<dyn Session>, alias: String) -> HostPath {
-        HostPath { alias, session: Some(session), forwards: HashMap::new() }
+        HostPath { alias, session: Some(session), forward: None }
     }
 
     pub(crate) fn alias(&self) -> &str {
         &self.alias
     }
 
-    /// Whether it can carry connections: its session is alive, and every forward it keeps runs.
+    /// Whether it can carry connections: its session is alive, and its forward, if it has one, runs.
     pub(crate) fn alive(&self) -> bool {
-        self.session_alive() && self.forwards.values().all(|forwarder| forwarder.status().running)
+        self.session_alive() && self.forward.as_ref().is_none_or(|forward| forward.forwarder.status().running)
     }
 
     /// The loopback port of a forward to Cloud SQL's port at `target` (`forward_to_host`).
@@ -98,26 +103,26 @@ impl HostPath {
     }
 
     /// The loopback port of a forward to `port` on `host`: the one that runs, else one opened now from a port the system picks on
-    /// 127.0.0.1. `host` goes to the SSH host as it is, which resolves a name itself. A forward to the same target that stopped is stopped
-    /// on a thread of its own and replaced; forwards to other targets stay. Opening one blocks briefly (the engine binds its listener), so
+    /// 127.0.0.1. `host` goes to the SSH host as it is, which resolves a name itself. A forward that stopped, or that leads elsewhere, is
+    /// stopped on a thread of its own, so that no listener is left behind. Opening one blocks briefly (the engine binds its listener), so
     /// it runs on a blocking thread.
     pub(crate) fn forward_to_host(&mut self, host: &str, port: u16) -> Result<u16, String> {
         let target: Target = (host.to_string(), port);
         if let Some(port) = self.port_of(&target) {
             return Ok(port);
         }
-        if let Some(before) = self.forwards.remove(&target) {
-            close_later(vec![before], None);
+        if let Some(before) = self.forward.take() {
+            close_later(Some(before.forwarder), None);
         }
         let session = self.session.as_ref().ok_or_else(|| SessionError::Closed.to_string())?;
         let spec = ForwardSpec { kind: ForwardKind::Local, bind_address: "127.0.0.1".into(), port: 0, target_host: target.0.clone(), target_port: target.1 };
         let forwarder = session.forward(&spec).map_err(|error| error.to_string())?;
         let local = forwarder.status().port;
         if local == 0 {
-            close_later(vec![forwarder], None);
+            close_later(Some(forwarder), None);
             return Err(NO_PORT.to_string());
         }
-        self.forwards.insert(target, forwarder);
+        self.forward = Some(Forward { target, forwarder });
         Ok(local)
     }
 
@@ -130,12 +135,13 @@ impl HostPath {
     /// The most recent error of a connection its forward to Cloud SQL's port at `target` carried, as the forward reports it: why the host
     /// could not reach the instance, when it could not.
     pub(crate) fn forward_error(&self, target: IpAddr) -> Option<String> {
-        self.forwards.get(&(target.to_string(), cloudsql_tls::PORT))?.status().error
+        let target: Target = (target.to_string(), cloudsql_tls::PORT);
+        self.forward.as_ref().filter(|forward| forward.target == target)?.forwarder.status().error
     }
 
     /// The loopback port of its forward to `target`, while the forward runs and the session lives.
     fn port_of(&self, target: &Target) -> Option<u16> {
-        let status = self.forwards.get(target)?.status();
+        let status = self.forward.as_ref().filter(|forward| forward.target == *target)?.forwarder.status();
         (status.running && self.session_alive()).then_some(status.port)
     }
 
@@ -146,16 +152,16 @@ impl HostPath {
 
 impl Drop for HostPath {
     fn drop(&mut self) {
-        close_later(self.forwards.drain().map(|(_, forwarder)| forwarder).collect(), self.session.take());
+        close_later(self.forward.take().map(|forward| forward.forwarder), self.session.take());
     }
 }
 
-/// Stops `forwarders` and then closes `session`, on a thread of their own: closing waits for the disconnect to go out, for a few seconds on
-/// a host that stopped answering. When no thread can be started they are dropped here instead, and a dropped forward stops and a dropped
+/// Stops `forwarder` and then closes `session`, on a thread of their own: closing waits for the disconnect to go out, for a few seconds on a
+/// host that stopped answering. When no thread can be started they are dropped here instead, and a dropped forward stops and a dropped
 /// session closes without waiting in async code.
-fn close_later(forwarders: Vec<Box<dyn Forwarder>>, session: Option<Box<dyn Session>>) {
+fn close_later(forwarder: Option<Box<dyn Forwarder>>, session: Option<Box<dyn Session>>) {
     let closing = move || {
-        for forwarder in forwarders {
+        if let Some(forwarder) = forwarder {
             forwarder.stop();
         }
         if let Some(session) = session {
@@ -272,21 +278,117 @@ mod tests {
         }
     }
 
-    /// A path keeps a forward for each target it is asked for: a second target opens a second forward and leaves the first running, and
-    /// a target asked for again gets the forward it has.
+    /// A session to a host whose forwards each listen on a port of their own, counted from 40001, and run until they are stopped.
+    #[derive(Default)]
+    struct Forwarding {
+        opened: std::sync::Mutex<Vec<(ForwardSpec, std::sync::Arc<std::sync::atomic::AtomicBool>)>>,
+    }
+
+    impl Forwarding {
+        /// The targets it was asked to forward to, in order, and whether each forward was stopped.
+        fn forwards(&self) -> Vec<(String, u16, bool)> {
+            let opened = self.opened.lock().unwrap();
+            opened.iter().map(|(spec, stopped)| (spec.target_host.clone(), spec.target_port, stopped.load(std::sync::atomic::Ordering::SeqCst))).collect()
+        }
+    }
+
+    struct Listening {
+        port: u16,
+        stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Forwarder for Listening {
+        fn status(&self) -> crate::ssh::forward::ForwardStatus {
+            let running = !self.stopped.load(std::sync::atomic::Ordering::SeqCst);
+            crate::ssh::forward::ForwardStatus { running, port: self.port, connections: 0, error: None }
+        }
+
+        fn stop(&self) {
+            self.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl Session for std::sync::Arc<Forwarding> {
+        fn forward(&self, spec: &ForwardSpec) -> Result<Box<dyn Forwarder>, SessionError> {
+            let mut opened = self.opened.lock().unwrap();
+            let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            opened.push((spec.clone(), std::sync::Arc::clone(&stopped)));
+            Ok(Box::new(Listening { port: 40000 + opened.len() as u16, stopped }))
+        }
+
+        fn shell(&self, _: crate::ssh::Pty) -> Result<Box<dyn crate::ssh::ShellChannel>, SessionError> {
+            Err(SessionError::Channel("No shell.".into()))
+        }
+
+        fn exec(&self, _: &str, _: std::time::Duration, _: usize) -> Result<crate::ssh::ExecResult, SessionError> {
+            Err(SessionError::Channel("No command.".into()))
+        }
+
+        fn is_alive(&self) -> bool {
+            true
+        }
+
+        fn disconnect_reason(&self) -> Option<crate::ssh::DisconnectReason> {
+            None
+        }
+
+        fn close(&self) {}
+    }
+
+    /// A path over a `Forwarding` session to web-1, and that session.
+    fn forwarding() -> (HostPath, std::sync::Arc<Forwarding>) {
+        let session = std::sync::Arc::new(Forwarding::default());
+        (HostPath::new(Box::new(std::sync::Arc::clone(&session)), "web-1".into()), session)
+    }
+
+    /// Whether `done` holds within two seconds: a forward that is replaced is stopped on a thread of its own.
+    fn soon(done: impl Fn() -> bool) -> bool {
+        let end = Instant::now() + std::time::Duration::from_secs(2);
+        while !done() {
+            if Instant::now() >= end {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        true
+    }
+
+    /// A path serves one database, which has one target at a time: a forward to another target stops the one it had, so that no listener
+    /// is left behind, and the port answered is the new forward's.
     #[test]
-    fn two_targets_get_two_forwards() {
-        use crate::session::database_upstream::tests::{FakeLink, FORWARD_PORT};
-        use crate::sync::databases::tests::ROUTE_HOST;
-        let link = FakeLink::new();
-        let session = link.open(ROUTE_HOST, &FakeOwner::default(), &CancelToken::default(), None).unwrap();
-        let mut path = HostPath::new(session, "web-1".into());
-        assert_eq!(path.forward_to_host("db.example.com", 5432), Ok(FORWARD_PORT));
-        assert_eq!(path.forward_to("198.51.100.10".parse().unwrap()), Ok(FORWARD_PORT));
-        assert_eq!(path.forward_to_host("db.example.com", 5432), Ok(FORWARD_PORT));
-        assert_eq!(path.port_for("198.51.100.10".parse().unwrap()), Some(FORWARD_PORT));
-        let to = |host: &str, port: u16| ForwardSpec { kind: ForwardKind::Local, bind_address: "127.0.0.1".into(), port: 0, target_host: host.into(), target_port: port };
-        assert_eq!(link.end(0).forwards(), vec![to("db.example.com", 5432), to("198.51.100.10", 3307)], "one forward for each target");
-        assert!(path.alive(), "both forwards run");
+    fn a_new_target_replaces_the_forward() {
+        let (mut path, session) = forwarding();
+        assert_eq!(path.forward_to_host("db.example.com", 5432), Ok(40001));
+        assert_eq!(path.forward_to_host("db.example.com", 6432), Ok(40002));
+        assert!(soon(|| session.forwards()[0].2), "the first forward is stopped");
+        assert_eq!(session.forwards(), vec![("db.example.com".into(), 5432, true), ("db.example.com".into(), 6432, false)], "exactly one is live");
+        assert!(path.alive());
+        assert_eq!(path.port_of(&("db.example.com".into(), 5432)), None);
+        assert_eq!(path.port_of(&("db.example.com".into(), 6432)), Some(40002));
+    }
+
+    /// A Cloud SQL instance whose private address changed gets a forward to its new address, and the forward to the old one is stopped.
+    #[test]
+    fn a_changed_instance_address_replaces_the_forward() {
+        let (mut path, session) = forwarding();
+        let (before, after): (IpAddr, IpAddr) = ("198.51.100.10".parse().unwrap(), "198.51.100.11".parse().unwrap());
+        assert_eq!(path.forward_to(before), Ok(40001));
+        assert_eq!(path.forward_to(after), Ok(40002));
+        assert!(soon(|| session.forwards()[0].2), "the forward to the old address is stopped");
+        assert_eq!(session.forwards(), vec![("198.51.100.10".into(), 3307, true), ("198.51.100.11".into(), 3307, false)]);
+        assert_eq!((path.port_for(before), path.port_for(after)), (None, Some(40002)));
+    }
+
+    /// A target asked for again gets the forward it has, and no other opens.
+    #[test]
+    fn the_same_target_reuses_the_forward() {
+        let (mut path, session) = forwarding();
+        assert_eq!(path.forward_to_host("db.example.com", 5432), Ok(40001));
+        assert_eq!(path.forward_to_host("db.example.com", 5432), Ok(40001));
+        assert_eq!(session.forwards(), vec![("db.example.com".into(), 5432, false)]);
+        let ip: IpAddr = "198.51.100.10".parse().unwrap();
+        assert_eq!(path.forward_to(ip), Ok(40002));
+        assert_eq!(path.forward_to(ip), Ok(40002));
+        assert_eq!(session.forwards().len(), 2);
     }
 }

@@ -41,8 +41,8 @@ struct Through {
 }
 
 /// The way to one saved server: directly, or through the library host it is reached through. Through a host it keeps one session to that
-/// host, opened as connecting to the host opens it, while that session lives and until `close`; each target the database is on gets a
-/// forward on it from a port the system picks on 127.0.0.1. While the path is open any program on this computer can connect to that port,
+/// host, opened as connecting to the host opens it, while that session lives and until `close`, and a forward on it from a port the
+/// system picks on 127.0.0.1 to the server. While the path is open any program on this computer can connect to that port,
 /// so the server's own sign-in is what protects it.
 pub(crate) struct Reach {
     link: Arc<dyn HostLink>,
@@ -102,7 +102,8 @@ impl Reach {
         Ok(Endpoint { addr: SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port), server_name: server.host.clone(), private: true })
     }
 
-    /// Closes the session to the host, if one was opened.
+    /// Closes the session to the host, if one was opened. An open under way is not stopped by it: the open's cancel token stops that, and
+    /// closes the session it was opening.
     pub(crate) fn close(&self) {
         drop(locked(&self.path).take());
     }
