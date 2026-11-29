@@ -257,6 +257,65 @@ async fn verify_full_refuses_an_expired_certificate() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verify_ca_refuses_an_expired_certificate() {
+    // Made out to another name, which `VerifyCa` lets pass, and expired, which it must not.
+    let ca = authority("Own CA");
+    let expired = server_cert_with(&ca, &["other.example.com"], |params| {
+        params.not_before = rcgen::date_time_ymd(2020, 1, 1);
+        params.not_after = rcgen::date_time_ymd(2021, 1, 1);
+    });
+    let (address, _report) = serve(Answer::Tls(expired)).await;
+    let error = connect(&endpoint(address, SERVER), TlsMode::VerifyCa, Some(&ca.pem())).await.err().expect("an expired certificate is refused");
+    assert_eq!(error.to_string(), format!("The server's certificate has expired.{OWN_CA_ADVICE}"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prefer_does_not_fall_back_after_a_failed_handshake() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (report, another) = oneshot::channel();
+    tokio::spawn(async move {
+        let mut first = match tokio::time::timeout(LIMIT, listener.accept()).await {
+            Ok(Ok((socket, _))) => socket,
+            _ => return,
+        };
+        let mut request = [0u8; 8];
+        if first.read_exact(&mut request).await.is_ok() {
+            // `S`, and then bytes that are no TLS handshake.
+            let _ = first.write_all(b"Sgarbage").await;
+            let _ = first.flush().await;
+        }
+        // Whether a second connection comes, as a fall back to clear text would open one.
+        let second = tokio::time::timeout(Duration::from_millis(500), listener.accept()).await;
+        let _ = report.send(matches!(second, Ok(Ok(_))));
+        drop(first);
+    });
+    let error = connect(&endpoint(address, SERVER), TlsMode::Prefer, None).await.err().expect("a failed handshake is refused");
+    assert!(error.to_string().starts_with("The TLS handshake with db.example.com failed"), "{error}");
+    let another = tokio::time::timeout(LIMIT, another).await.expect("the server reports in time").expect("the server reports");
+    assert!(!another, "only one connection is made");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_empty_ca_is_refused() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let error = connect(&endpoint(address, SERVER), TlsMode::VerifyCa, Some("")).await.err().expect("an empty CA is refused");
+    assert_eq!(error.to_string(), "The CA certificate under Advanced could not be read.");
+    assert!(tokio::time::timeout(Duration::from_millis(200), listener.accept()).await.is_err(), "no connection is made");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verify_full_refuses_a_name_it_cannot_parse() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let ca = authority("Own CA");
+    let error = connect(&endpoint(address, "db..example.com"), TlsMode::VerifyFull, Some(&ca.pem())).await.err().expect("the name is refused");
+    assert_eq!(error.to_string(), "db..example.com is not a host name or address a certificate can be checked against.");
+    assert!(tokio::time::timeout(Duration::from_millis(200), listener.accept()).await.is_err(), "no connection is made");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn verify_full_accepts_the_name_through_a_forward() {
     let ca = authority("Own CA");
     // The address is the loopback end of a forward; the certificate is checked against the server's own name.
