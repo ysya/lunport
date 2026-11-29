@@ -4,11 +4,12 @@ use super::*;
 use crate::session::database_ports::{password_account, DatabasePorts};
 use crate::session::databases::delete_database;
 use crate::sync::databases::{
-    tests::{database, mysql, postgres, ROUTE_HOST},
+    tests::{database, mysql, postgres, saved_on_this_device, state, ROUTE_HOST},
     DatabaseNetwork, TlsMode,
 };
 use crate::sync::testkit::MemKeychain;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 const ORDERS: &str = "00000000000000a1";
 const ANALYTICS: &str = "00000000000000a2";
@@ -38,7 +39,7 @@ fn saved_password_is_returned() {
     let entry: serde_json::Value = serde_json::from_str(&keychain.entry(&login_account(ORDERS)).unwrap()).unwrap();
     assert_eq!(
         entry,
-        serde_json::json!({"binding": "postgres|db.example.com|5432|app|", "tls": "verify_full", "password": PASSWORD}),
+        serde_json::json!({"binding": r#"["postgres","db.example.com",5432,"app",null,null]"#, "tls": "verify_full", "password": PASSWORD}),
         "the keychain holds what the password was stored for"
     );
     assert_eq!(answered(&secrets, &keychain, &db).as_deref(), Some(PASSWORD));
@@ -70,7 +71,7 @@ fn remembered_password_wins_and_is_not_written() {
     // A fresh remembered one wins over a stale saved one, such as one another Lunport process left for what the record named before.
     let moved = server_changed(|server| server.port = 6432);
     secrets.store(&keychain, &moved, secret("moved"), false).unwrap();
-    let stale = serde_json::json!({"binding": "mysql|db.example.com|5432|app|", "tls": "verify_full", "password": "older"});
+    let stale = serde_json::json!({"binding": r#"["mysql","db.example.com",5432,"app",null,null]"#, "tls": "verify_full", "password": "older"});
     keychain.set(&login_account(ORDERS), &stale.to_string()).unwrap();
     assert_eq!(answered(&secrets, &keychain, &moved).as_deref(), Some("moved"));
     assert_eq!(secrets.state(&keychain, &moved), PasswordState::Remembered);
@@ -79,9 +80,16 @@ fn remembered_password_wins_and_is_not_written() {
 /// Stores a password for `postgres(ORDERS)`, saved and remembered, and checks that once the record reads `changed` neither is handed
 /// out and the state is `Stale`.
 fn goes_stale(changed: SavedDatabase) {
+    goes_stale_from(postgres(ORDERS), changed);
+}
+
+/// Stores a password for `stored`, saved and remembered, and checks that once the record reads `changed` neither is handed out and the
+/// state is `Stale`.
+fn goes_stale_from(stored: SavedDatabase, changed: SavedDatabase) {
     for save in [true, false] {
         let (secrets, keychain) = (DatabaseSecrets::new(), MemKeychain::default());
-        secrets.store(&keychain, &postgres(ORDERS), secret(PASSWORD), save).unwrap();
+        secrets.store(&keychain, &stored, secret(PASSWORD), save).unwrap();
+        assert_eq!(answered(&secrets, &keychain, &stored).as_deref(), Some(PASSWORD), "it is handed out for what it was stored for");
         assert_eq!(answered(&secrets, &keychain, &changed), None, "a password for another server is not handed out (saved: {save})");
         assert_eq!(secrets.state(&keychain, &changed), PasswordState::Stale, "saved: {save}");
         if save {
@@ -199,7 +207,7 @@ fn cloud_sql_has_no_login() {
 fn an_unreadable_entry_is_no_password() {
     let (secrets, keychain) = (DatabaseSecrets::new(), MemKeychain::default());
     let db = postgres(ORDERS);
-    for text in ["not json", r#"{"binding":"postgres|db.example.com|5432|app|","tls":"verify_full"}"#, PASSWORD] {
+    for text in ["not json", r#"{"binding":"[\"postgres\",\"db.example.com\",5432,\"app\",null,null]","tls":"verify_full"}"#, PASSWORD] {
         keychain.set(&login_account(ORDERS), text).unwrap();
         assert_eq!(answered(&secrets, &keychain, &db), None);
         assert_eq!(secrets.state(&keychain, &db), PasswordState::None);
@@ -224,12 +232,108 @@ fn delete_forgets_the_login() {
     assert_eq!(keychain.entry(&login_account(ORDERS)), None);
     assert_eq!(answered(&secrets, &keychain, &db), None);
     assert_eq!(answered(&secrets, &keychain, &other).as_deref(), Some(PASSWORD), "another database keeps its own");
-    // A keychain that will not let go of either password is reported once the record is gone, without the password.
+    // A keychain that will not let go of the sign-in password is reported once the record is gone, without the password; memory forgets
+    // it all the same, and the port password goes.
     secrets.store(&keychain, &db, secret(PASSWORD), true).unwrap();
-    keychain.fail_deletes.store(true, Ordering::SeqCst);
-    let error = delete_database(&ports, &keychain, &secrets, ORDERS, || Ok(())).unwrap_err();
+    keychain.set(&password_account(ORDERS), "port-password").unwrap();
+    let error = delete_database(&ports, &RefusesLoginDeletes(&keychain), &secrets, ORDERS, || Ok(())).unwrap_err();
+    assert_eq!(error, "The database was deleted. The database's sign-in password could not be removed from the keychain: keychain error: denied");
     assert!(!error.contains(PASSWORD), "{error}");
-    assert!(keychain.entry(&password_account(ORDERS)).is_none());
+    assert_eq!(keychain.entry(&password_account(ORDERS)), None, "the port password went");
+    assert!(keychain.entry(&login_account(ORDERS)).is_some(), "the keychain kept the sign-in password it refused to remove");
+    keychain.fail_reads.store(true, Ordering::SeqCst);
+    assert_eq!(secrets.state(&keychain, &db), PasswordState::None, "memory forgot it");
+}
+
+/// `MemKeychain` refusing to delete any sign-in password, and deleting everything else.
+struct RefusesLoginDeletes<'a>(&'a MemKeychain);
+
+impl Keychain for RefusesLoginDeletes<'_> {
+    fn get(&self, account: &str) -> Result<Option<String>, crate::error::AppError> {
+        self.0.get(account)
+    }
+    fn set(&self, account: &str, secret: &str) -> Result<(), crate::error::AppError> {
+        self.0.set(account, secret)
+    }
+    fn delete(&self, account: &str) -> Result<(), crate::error::AppError> {
+        if account.starts_with("database-login:") {
+            return Err(crate::error::AppError::Other("keychain error: denied".to_string()));
+        }
+        self.0.delete(account)
+    }
+}
+
+#[test]
+fn two_servers_never_share_a_binding() {
+    let first = server_changed(|server| {
+        (server.host, server.port, server.user) = ("h".into(), 1, "u|2|x".into());
+    });
+    let second = server_changed(|server| {
+        (server.host, server.port, server.user) = ("h|1|u".into(), 2, "x".into());
+    });
+    assert_ne!(binding_of(&first), binding_of(&second));
+    goes_stale_from(first, second);
+}
+
+/// A synthetic certificate block: only its text is compared.
+const CA_PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIBszCCAVmgAwIBAgIUQ2FTeW50aGV0aWM=\n-----END CERTIFICATE-----\n";
+const OTHER_CA_PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIBszCCAVmgAwIBAgIUT3RoZXJDQQ==\n-----END CERTIFICATE-----\n";
+
+fn with_ca(pem: Option<&str>) -> SavedDatabase {
+    server_changed(|server| server.ca_pem = pem.map(str::to_owned))
+}
+
+#[test]
+fn changed_ca_makes_it_stale() {
+    goes_stale_from(with_ca(Some(CA_PEM)), with_ca(Some(OTHER_CA_PEM)));
+    // The same CA keeps it.
+    let (secrets, keychain) = (DatabaseSecrets::new(), MemKeychain::default());
+    secrets.store(&keychain, &with_ca(Some(CA_PEM)), secret(PASSWORD), true).unwrap();
+    assert_eq!(answered(&DatabaseSecrets::new(), &keychain, &with_ca(Some(CA_PEM))).as_deref(), Some(PASSWORD));
+    let entry: serde_json::Value = serde_json::from_str(&keychain.entry(&login_account(ORDERS)).unwrap()).unwrap();
+    assert!(!entry["binding"].as_str().unwrap().contains("BEGIN CERTIFICATE"), "the binding holds the CA's digest, not its text");
+}
+
+#[test]
+fn added_ca_makes_it_stale() {
+    goes_stale_from(with_ca(None), with_ca(Some(CA_PEM)));
+}
+
+#[test]
+fn removed_ca_makes_it_stale() {
+    goes_stale_from(with_ca(Some(CA_PEM)), with_ca(None));
+}
+
+#[test]
+fn setting_and_forgetting_a_login_wait_for_a_start_or_an_edit() {
+    // A delete holds the edit lock from removing the record to letting go of its passwords: a password kept in between would outlive it.
+    let (ports, secrets, keychain) = (DatabasePorts::default(), DatabaseSecrets::new(), MemKeychain::default());
+    let library = || Ok(saved_on_this_device(&state(), &postgres(ORDERS)));
+    for forget in [false, true] {
+        let before = keychain.entry(&login_account(ORDERS));
+        let editing = ports.editing();
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                done.send(under_edit_lock(&ports, &secrets, ORDERS, library, |secrets, db| {
+                    if forget {
+                        secrets.forget(&keychain, &db.id, true)
+                    } else {
+                        secrets.store(&keychain, db, secret(PASSWORD), true)
+                    }
+                }))
+                .unwrap()
+            });
+            assert!(finished.recv_timeout(Duration::from_millis(200)).is_err(), "it waits while an edit holds the lock (forgetting: {forget})");
+            assert_eq!(keychain.entry(&login_account(ORDERS)), before, "and changes nothing meanwhile");
+            drop(editing);
+            finished.recv_timeout(Duration::from_secs(10)).expect("it goes on once the lock is free").unwrap();
+            assert_eq!(keychain.entry(&login_account(ORDERS)).is_some(), !forget);
+        });
+    }
+    // A database that is gone is refused with the sentence the other commands use.
+    let gone = under_edit_lock(&ports, &secrets, ANALYTICS, library, |secrets, db| secrets.store(&keychain, db, secret(PASSWORD), true));
+    assert_eq!(gone, Err("The saved database no longer exists.".to_string()));
 }
 
 #[test]

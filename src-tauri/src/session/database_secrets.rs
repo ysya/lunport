@@ -9,7 +9,10 @@ use crate::{
         env::{Keychain, OsKeychain},
     },
 };
+use super::database_ports::DatabasePorts;
+use crate::sync::records_v3::SyncStateV3;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{collections::HashMap, sync::Mutex};
 use tauri::Manager;
 use zeroize::Zeroizing;
@@ -44,16 +47,20 @@ pub(crate) fn checked_password(password: Zeroizing<String>) -> Result<Zeroizing<
     Ok(password)
 }
 
-/// What a password was stored for: the server, the user and the route of the database, as `<kind>|<host>|<port>|<user>|<via host>`, and
-/// the TLS mode it was stored with. `None` for a database that is not a PostgreSQL or MySQL server.
+/// What a password was stored for, and the TLS mode it was stored with; `None` for a database that is not a PostgreSQL or MySQL server.
+/// The binding is the JSON text of `[kind, host, port, user, via host or null, CA or null]`, so that no two servers share one whatever
+/// their fields hold. The CA is the SHA-256 digest of the record's `ca_pem`, as lowercase hex: with `verify_ca` or `verify_full` the CA
+/// decides which server may receive the password, so a changed, added or removed CA makes a stored password stale.
 fn binding_of(db: &SavedDatabase) -> Option<(String, TlsMode)> {
     let kind = match db.kind() {
         DatabaseKind::Postgres => "postgres",
         DatabaseKind::Mysql => "mysql",
         DatabaseKind::CloudSql | DatabaseKind::Sqlite => return None,
     };
-    let ServerTarget { host, port, user, tls, .. } = db.server.as_ref()?;
-    Some((format!("{kind}|{host}|{port}|{user}|{}", db.via_host.as_deref().unwrap_or("")), *tls))
+    let ServerTarget { host, port, user, tls, ca_pem, .. } = db.server.as_ref()?;
+    let ca = ca_pem.as_deref().map(|pem| format!("{:x}", Sha256::digest(pem.as_bytes())));
+    let binding = serde_json::to_string(&(kind, host, port, user, db.via_host.as_deref(), ca)).ok()?;
+    Some((binding, *tls))
 }
 
 /// A password with what it was stored for. It has no `Debug`, so that it is never printed.
@@ -181,16 +188,35 @@ fn saved_entry(keychain: &dyn Keychain, id: &str) -> Result<Option<Remembered>, 
     }))
 }
 
-/// The saved database `id` as the library holds it now, with this device's sign-in passwords; blocks on the keychain, so it runs on a
-/// blocking thread.
+/// Runs `run` on the saved database `id` as `library` holds it now, under the edit lock that a delete and a start hold: a password is
+/// not kept for a database that a delete takes away in between.
+fn under_edit_lock<T>(
+    ports: &DatabasePorts,
+    secrets: &DatabaseSecrets,
+    id: &str,
+    library: impl FnOnce() -> Result<SyncStateV3, String>,
+    run: impl FnOnce(&DatabaseSecrets, &SavedDatabase) -> Result<T, String>,
+) -> Result<T, String> {
+    let _editing = ports.editing();
+    let db = saved(&library()?, id)?;
+    run(secrets, &db)
+}
+
+/// The saved database `id` as the library holds it now, with this device's sign-in passwords; with `lock`, under the edit lock
+/// (`under_edit_lock`). Blocks on the keychain, so it runs on a blocking thread.
 fn with_login<T: Send + 'static>(
     app: tauri::AppHandle,
     id: String,
+    lock: bool,
     run: impl FnOnce(&DatabaseSecrets, &SavedDatabase) -> Result<T, String> + Send + 'static,
 ) -> tauri::async_runtime::JoinHandle<Result<T, String>> {
     tauri::async_runtime::spawn_blocking(move || {
-        let db = saved(&snapshot(&app)?, &id)?;
-        run(&app.state::<AppState>().session.database_secrets, &db)
+        let session = &app.state::<AppState>().session;
+        if lock {
+            under_edit_lock(&session.databases, &session.database_secrets, &id, || snapshot(&app), run)
+        } else {
+            run(&session.database_secrets, &saved(&snapshot(&app)?, &id)?)
+        }
     })
 }
 
@@ -198,7 +224,7 @@ fn with_login<T: Send + 'static>(
 #[tauri::command]
 pub async fn databases_login_state(app: tauri::AppHandle, window: tauri::WebviewWindow, id: String) -> Result<PasswordState, String> {
     main_only(&window, "Database")?;
-    with_login(app, id, |secrets, db| Ok(secrets.state(&OsKeychain, db))).await.map_err(|e| e.to_string())?
+    with_login(app, id, false, |secrets, db| Ok(secrets.state(&OsKeychain, db))).await.map_err(|e| e.to_string())?
 }
 
 /// Keeps the password the saved server is signed in to with: in the keychain with `save`, else in memory until Lunport quits.
@@ -207,14 +233,14 @@ pub async fn databases_set_login(app: tauri::AppHandle, window: tauri::WebviewWi
     let password = Zeroizing::new(password);
     main_only(&window, "Database")?;
     let password = checked_password(password)?;
-    with_login(app, id, move |secrets, db| secrets.store(&OsKeychain, db, password, save)).await.map_err(|e| e.to_string())?
+    with_login(app, id, true, move |secrets, db| secrets.store(&OsKeychain, db, password, save)).await.map_err(|e| e.to_string())?
 }
 
 /// Lets go of the password the saved server is signed in to with: the remembered one and the saved one.
 #[tauri::command]
 pub async fn databases_forget_login(app: tauri::AppHandle, window: tauri::WebviewWindow, id: String) -> Result<(), String> {
     main_only(&window, "Database")?;
-    with_login(app, id, |secrets, db| secrets.forget(&OsKeychain, &db.id, true)).await.map_err(|e| e.to_string())?
+    with_login(app, id, true, |secrets, db| secrets.forget(&OsKeychain, &db.id, true)).await.map_err(|e| e.to_string())?
 }
 
 #[cfg(test)]
