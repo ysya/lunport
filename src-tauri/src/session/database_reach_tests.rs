@@ -1,0 +1,112 @@
+//! `Reach` tried against servers on literal addresses and a name that never resolves, and against scripted sessions to the library's hosts.
+
+use super::*;
+use crate::session::database_upstream::tests::{library, soon, FakeLink, FORWARD_PORT};
+use crate::session::testing::FakeOwner;
+use crate::ssh::forward::{ForwardKind, ForwardSpec};
+use crate::sync::databases::tests::{postgres, state, ROUTE_HOST};
+use crate::sync::databases::DatabaseNetwork;
+
+const ID: &str = "00000000000000d1";
+
+/// `postgres(ID)` on the server `host`, reached directly.
+fn on(host: &str) -> SavedDatabase {
+    let mut database = postgres(ID);
+    database.server.as_mut().unwrap().host = host.into();
+    database
+}
+
+/// `postgres(ID)`, on `db.example.com`, reached through `web-1`.
+fn through_web() -> SavedDatabase {
+    SavedDatabase { network: DatabaseNetwork::Private, via_host: Some(ROUTE_HOST.into()), ..postgres(ID) }
+}
+
+/// A way to servers over `link`, with `web-1` in the library.
+fn reach(link: &Arc<FakeLink>) -> Reach {
+    Reach::new(Arc::clone(link) as Arc<dyn HostLink>, Arc::new(|| Ok(library())))
+}
+
+/// Opens `db` with the person's owner, recording the steps it is told.
+fn open(reach: &Reach, db: &SavedDatabase) -> (Result<Endpoint, NotReady>, Vec<DatabaseStep>) {
+    let steps = Mutex::new(Vec::new());
+    let opened = reach.open(db, &FakeOwner::default(), &CancelToken::default(), None, &|step| steps.lock().unwrap().push(step));
+    (opened, steps.into_inner().unwrap())
+}
+
+#[test]
+fn direct_resolves_the_address() {
+    let link = Arc::new(FakeLink::new());
+    let (opened, steps) = open(&reach(&link), &on("203.0.113.10"));
+    assert_eq!(opened, Ok(Endpoint { addr: "203.0.113.10:5432".parse().unwrap(), server_name: "203.0.113.10".into(), private: false }));
+    assert!(link.opened().is_empty() && steps.is_empty(), "no host is asked");
+}
+
+#[test]
+fn loopback_is_private() {
+    let link = Arc::new(FakeLink::new());
+    for host in ["127.0.0.1", "::1", "localhost"] {
+        let endpoint = open(&reach(&link), &on(host)).0.unwrap();
+        assert!(endpoint.addr.ip().is_loopback() && endpoint.addr.port() == 5432, "{host}: {endpoint:?}");
+        assert!(endpoint.private, "{host}");
+        assert_eq!(endpoint.server_name, host);
+    }
+}
+
+#[test]
+fn unknown_name_is_unreachable() {
+    let link = Arc::new(FakeLink::new());
+    assert_eq!(open(&reach(&link), &on("db.invalid")).0, Err(NotReady::Failed("Lunport could not find db.invalid.".into())));
+}
+
+#[test]
+fn through_a_host_forwards_to_the_named_target() {
+    let link = Arc::new(FakeLink::new());
+    let (opened, steps) = open(&reach(&link), &through_web());
+    let loopback = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), FORWARD_PORT);
+    assert_eq!(opened, Ok(Endpoint { addr: loopback, server_name: "db.example.com".into(), private: true }));
+    assert_eq!(link.opened(), vec![ROUTE_HOST.to_string()]);
+    // The name goes to the host as it is saved: the host resolves it.
+    let forward = ForwardSpec { kind: ForwardKind::Local, bind_address: "127.0.0.1".into(), port: 0, target_host: "db.example.com".into(), target_port: 5432 };
+    assert_eq!(link.end(0).forwards(), vec![forward]);
+    assert_eq!(steps, vec![DatabaseStep::Connect]);
+}
+
+#[test]
+fn a_second_open_reuses_the_session() {
+    let link = Arc::new(FakeLink::new());
+    let reach = reach(&link);
+    let first = open(&reach, &through_web()).0.unwrap();
+    let (second, steps) = open(&reach, &through_web());
+    assert_eq!(second, Ok(first));
+    assert_eq!(link.opened().len(), 1, "one session");
+    assert_eq!(link.end(0).forwards().len(), 1, "and one forward on it");
+    assert!(steps.is_empty(), "no session opened the second time");
+    // A session that died is opened anew.
+    link.end(0).lose();
+    open(&reach, &through_web()).0.unwrap();
+    assert_eq!(link.opened().len(), 2);
+    assert!(soon(|| link.end(0).closed()), "the dead one is closed");
+}
+
+#[test]
+fn close_ends_the_session() {
+    let link = Arc::new(FakeLink::new());
+    let reach = reach(&link);
+    open(&reach, &through_web()).0.unwrap();
+    reach.close();
+    assert!(soon(|| link.end(0).closed()), "the session is closed");
+    assert!(link.end(0).stopped(), "after its forward was stopped");
+    open(&reach, &through_web()).0.unwrap();
+    assert_eq!(link.opened().len(), 2, "the next open opens a new one");
+    // Closing a direct way, or one never opened, does nothing.
+    Reach::new(Arc::clone(&link) as Arc<dyn HostLink>, Arc::new(|| Ok(library()))).close();
+}
+
+#[test]
+fn a_host_no_longer_in_the_library_is_named() {
+    let link = Arc::new(FakeLink::new());
+    let reach = Reach::new(Arc::clone(&link) as Arc<dyn HostLink>, Arc::new(|| Ok(state())));
+    let error = open(&reach, &through_web()).0.unwrap_err();
+    assert_eq!(error, NotReady::Failed("Orders connects through a host that is no longer in your library. Choose another host in its settings.".into()));
+    assert!(link.opened().is_empty());
+}

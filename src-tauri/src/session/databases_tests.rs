@@ -983,8 +983,17 @@ fn only_a_cloud_sql_database_is_unlocked_locked_or_granted() {
     assert_eq!(cloud_sql_only(&library_of(guarded()), ORDERS), Ok(()));
     // A database that runs here after its record is gone is a Cloud SQL one, and goes on to the command's own check.
     assert_eq!(cloud_sql_only(&state(), ORDERS), Ok(()));
-    // The grant of the host a server is reached through is not asked for from here either.
-    assert_eq!(route_host(&library_of(postgres_through_web()), ORDERS), Err(NO_PORT_HERE.to_string()));
+}
+
+#[test]
+fn a_postgres_source_through_a_host_can_request_the_hosts_grant() {
+    // The grant is the host's: a server reached through it needs it as a Cloud SQL database does.
+    assert_eq!(route_host(&library_of(postgres_through_web()), ORDERS), Ok(ROUTE_HOST.to_string()));
+    let mysql_through_web = SavedDatabase { network: DatabaseNetwork::Private, via_host: Some(ROUTE_HOST.into()), ..mysql(ORDERS) };
+    assert_eq!(route_host(&library_of(mysql_through_web), ORDERS), Ok(ROUTE_HOST.to_string()));
+    // A server reached directly has no host to ask about, and a SQLite file has none at all.
+    assert_eq!(route_host(&library_of(postgres(ORDERS)), ORDERS), Err("This database does not connect through a host.".to_string()));
+    assert_eq!(route_host(&library_of(sqlite(ORDERS)), ORDERS), Err(NO_PORT_HERE.to_string()));
 }
 
 #[test]

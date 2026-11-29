@@ -19,7 +19,7 @@ use crate::{
     error::AppError,
     state::AppState,
     sync::{
-        databases::{self, DatabaseEnvironment, SavedDatabase},
+        databases::{self, DatabaseEnvironment, DatabaseKind, SavedDatabase},
         env::{Keychain, OsKeychain, SyncEnv},
         records_v3::SyncStateV3,
         transports,
@@ -236,11 +236,11 @@ pub(super) fn saved(state: &SyncStateV3, id: &str) -> Result<SavedDatabase, Stri
     databases::view(state).into_iter().map(|row| row.database).find(|database| database.id == id).ok_or_else(|| GONE.to_string())
 }
 
-/// The id of the library host the saved database `id` is reached through, or the sentence of why there is none: the database is not
-/// saved, it is not a Cloud SQL instance (`NO_LOCAL_PORT`), or it connects to its instance over the public address.
+/// The id of the library host the saved database `id` is reached through, a Cloud SQL instance or a server alike, or the sentence of why
+/// there is none: the database is not saved, it is a SQLite file (`NO_LOCAL_PORT`), or it connects directly.
 fn route_host(state: &SyncStateV3, id: &str) -> Result<String, String> {
     let database = saved(state, id)?;
-    if !database.is_cloud_sql() {
+    if database.kind() == DatabaseKind::Sqlite {
         return Err(NO_LOCAL_PORT.to_string());
     }
     database.route_host().map(str::to_owned).ok_or_else(|| NO_ROUTE_HOST.to_string())
@@ -522,7 +522,8 @@ pub async fn databases_request_grant(app: tauri::AppHandle, window: tauri::Webvi
 
 /// Asks for the grant the host the saved database is reached through needs, ahead of Start: as a connection to that host does when none
 /// is held (the Request-a-grant window, through the gates hosts use), and answers when the grant is active or when none is needed, or with
-/// the sentence of why not. A database that connects through no host is refused. It blocks for as long as the person takes to answer, and
+/// the sentence of why not. The grant is the host's, so a server reached through a host asks for it as a Cloud SQL database does; a
+/// database that connects through no host is refused. It blocks for as long as the person takes to answer, and
 /// then for the request, on a blocking thread.
 #[tauri::command]
 pub async fn databases_request_route_grant(app: tauri::AppHandle, window: tauri::WebviewWindow, id: String) -> Result<(), String> {

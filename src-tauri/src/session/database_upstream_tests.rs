@@ -16,6 +16,7 @@ use crate::ssh::forward::{ForwardKind, ForwardSpec, ForwardStatus, Forwarder};
 use crate::ssh::{DisconnectReason, ExecResult, Pty, Session, SessionError, ShellChannel};
 use crate::sync::databases::tests::{mysql, postgres, sqlite, state, ROUTE_HOST};
 use crate::sync::databases::{DatabaseEnvironment, DatabaseNetwork};
+use crate::sync::record_repository as repo;
 use crate::sync::records_v3::{HostPayload, HostScope};
 use crate::sync::transports::PamCheck;
 use futures_util::FutureExt;
@@ -35,7 +36,7 @@ const OPERATE: &str = "projects/acme-prod-123456/locations/global/entitlements/p
 const PUBLIC_IP: &str = "203.0.113.10";
 const PRIVATE_IP: &str = "198.51.100.10";
 /// The port the forwards of the scripted sessions listen on.
-const FORWARD_PORT: u16 = 40123;
+pub(crate) const FORWARD_PORT: u16 = 40123;
 
 /// Google's PAM as the tests script it: the grants the account holds on prod-operate. A requested grant is active at once, dated by the
 /// test's clock.
@@ -193,7 +194,7 @@ impl Owner for Shared {
 
 /// What a test sees of a scripted session to a host of the library once the upstream owns the session: whether its connection is up,
 /// whether the upstream closed it, the forwards it was asked for, and what the status of its forward says.
-struct HostEnd {
+pub(crate) struct HostEnd {
     alive: AtomicBool,
     closed: AtomicBool,
     forwards: Mutex<Vec<ForwardSpec>>,
@@ -210,20 +211,20 @@ struct HostEnd {
 }
 
 impl HostEnd {
-    fn closed(&self) -> bool {
+    pub(crate) fn closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
     }
 
-    fn stopped(&self) -> bool {
+    pub(crate) fn stopped(&self) -> bool {
         self.stopped.load(Ordering::SeqCst)
     }
 
-    fn forwards(&self) -> Vec<ForwardSpec> {
+    pub(crate) fn forwards(&self) -> Vec<ForwardSpec> {
         self.forwards.lock().unwrap().clone()
     }
 
     /// The connection to the host is lost, as when the host goes away.
-    fn lose(&self) {
+    pub(crate) fn lose(&self) {
         self.alive.store(false, Ordering::SeqCst);
     }
 }
@@ -280,7 +281,7 @@ impl Forwarder for ScriptedForward {
 
 /// The way to the library's hosts as the tests script it: every open is recorded with the host it names, and answered with the next
 /// failure scripted, else with a new scripted session that lives until it is closed or lost.
-struct FakeLink {
+pub(crate) struct FakeLink {
     opened: Mutex<Vec<String>>,
     /// The AI client each open was asked in the name of, in order (`None`: the person's).
     askers: Mutex<Vec<Option<AiAsker>>>,
@@ -298,7 +299,7 @@ struct FakeLink {
 }
 
 impl FakeLink {
-    fn new() -> FakeLink {
+    pub(crate) fn new() -> FakeLink {
         FakeLink {
             opened: Mutex::default(),
             askers: Mutex::default(),
@@ -312,12 +313,12 @@ impl FakeLink {
     }
 
     /// The hosts it opened a session to, by their ids, in order.
-    fn opened(&self) -> Vec<String> {
+    pub(crate) fn opened(&self) -> Vec<String> {
         self.opened.lock().unwrap().clone()
     }
 
     /// The far end of the session it opened `index`th, counted from 0.
-    fn end(&self, index: usize) -> Arc<HostEnd> {
+    pub(crate) fn end(&self, index: usize) -> Arc<HostEnd> {
         Arc::clone(&self.ends.lock().unwrap()[index])
     }
 }
@@ -357,7 +358,7 @@ impl HostLink for FakeLink {
 
 /// Whether `done` holds within two seconds, looked at every 10 ms: a path closes its session, and stops a forward it no longer keeps, on a
 /// thread of its own.
-fn soon(done: impl Fn() -> bool) -> bool {
+pub(crate) fn soon(done: impl Fn() -> bool) -> bool {
     let end = Instant::now() + Duration::from_secs(2);
     loop {
         if done() {
@@ -371,7 +372,7 @@ fn soon(done: impl Fn() -> bool) -> bool {
 }
 
 /// The library of the tests: `web-1`, saved as the host `ROUTE_HOST`, which `routed()` databases are reached through.
-fn library() -> SyncStateV3 {
+pub(crate) fn library() -> SyncStateV3 {
     let web: HostPayload = serde_json::from_value(json!({"schema": 2, "alias": "web-1", "hostname": "fixture.invalid", "auth": "password"})).unwrap();
     repo::create_host(&state(), ROUTE_HOST, HostScope::Local, web, 1).unwrap()
 }
