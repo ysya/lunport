@@ -9,6 +9,7 @@ use super::*;
 use crate::session::{
     connect::{CancelToken, Connector},
     database_ports::{DatabasePorts, NO_PORT_CHOSEN},
+    database_secrets::DatabaseSecrets,
     databases::{delete_database, views, DatabaseLive, DatabasePhase, DatabaseView, CHANGED as DATABASE_CHANGED},
     protocol::{AiAsker, HostQuery, Unreviewed},
 };
@@ -510,13 +511,15 @@ pub(super) fn update(
 }
 
 /// `delete_database`: a saved database of the client's deleted, with the person's consent, as the Databases page deletes it: with the
-/// password of its port, which `keychain` keeps. A running database is not deleted.
+/// password of its port, which `keychain` keeps, and the password it is signed in to with, which `secrets` remembers or `keychain` keeps.
+/// A running database is not deleted.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn delete(
     env: &SyncEnv,
     runtime: &McpRuntime,
     ports: &DatabasePorts,
     keychain: &dyn Keychain,
+    secrets: &DatabaseSecrets,
     input: &Value,
     context: RequestContext,
     cancel: &CancelToken,
@@ -529,7 +532,7 @@ pub(super) fn delete(
     ports.edit(&before.id, || Ok(()))?;
     let proposal = McpHostProposal { kind: proposal_kinds::DELETE_DATABASE.into(), settings: rows(fields(&state, &before)) };
     let id = before.id.clone();
-    save(env, runtime, ports, policy, context, cancel, approve, &state, Some(before), None, proposal, &DELETE_WORDS, &|record| delete_database(ports, keychain, &id, record))
+    save(env, runtime, ports, policy, context, cancel, approve, &state, Some(before), None, proposal, &DELETE_WORDS, &|record| delete_database(ports, keychain, secrets, &id, record))
 }
 
 /// The route host of a database `start_database` starts: the route it resolved to when the request was read, which the start is approved

@@ -1,0 +1,214 @@
+//! The password a PostgreSQL or MySQL server is signed in to with. The saved database syncs between devices; its password never does:
+//! this device keeps it in the system keychain when the person chose to save it, or in memory until Lunport quits.
+use super::databases::saved;
+use super::tunnels::{main_only, snapshot};
+use crate::{
+    state::AppState,
+    sync::{
+        databases::{DatabaseKind, SavedDatabase, ServerTarget, TlsMode},
+        env::{Keychain, OsKeychain},
+    },
+};
+use serde::{Deserialize, Serialize};
+use std::{collections::HashMap, sync::Mutex};
+use tauri::Manager;
+use zeroize::Zeroizing;
+
+/// Whether this device has a password to sign in to a database with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../../src/bindings/"))]
+#[serde(rename_all = "snake_case")]
+pub enum PasswordState {
+    Saved,
+    Remembered,
+    None,
+    Stale,
+}
+
+/// What a password is refused with when it cannot be one: the sentence never repeats it.
+const NOT_A_PASSWORD: &str = "Enter a password of up to 1024 bytes, without control characters.";
+/// What `store` refuses a database with that is not signed in to with a password.
+const NO_LOGIN: &str = "Only a PostgreSQL or MySQL server is signed in to with a password.";
+
+/// The keychain account that holds the password the database `id` is signed in to with, when the person saved it.
+pub(crate) fn login_account(id: &str) -> String {
+    format!("database-login:{id}")
+}
+
+/// `password` as a database password, or the sentence of why it cannot be one: longer than 1024 bytes, or with a control character.
+pub(crate) fn checked_password(password: Zeroizing<String>) -> Result<Zeroizing<String>, String> {
+    if password.len() > 1024 || password.chars().any(char::is_control) {
+        return Err(NOT_A_PASSWORD.to_string());
+    }
+    Ok(password)
+}
+
+/// What a password was stored for: the server, the user and the route of the database, as `<kind>|<host>|<port>|<user>|<via host>`, and
+/// the TLS mode it was stored with. `None` for a database that is not a PostgreSQL or MySQL server.
+fn binding_of(db: &SavedDatabase) -> Option<(String, TlsMode)> {
+    let kind = match db.kind() {
+        DatabaseKind::Postgres => "postgres",
+        DatabaseKind::Mysql => "mysql",
+        DatabaseKind::CloudSql | DatabaseKind::Sqlite => return None,
+    };
+    let ServerTarget { host, port, user, tls, .. } = db.server.as_ref()?;
+    Some((format!("{kind}|{host}|{port}|{user}|{}", db.via_host.as_deref().unwrap_or("")), *tls))
+}
+
+/// A password with what it was stored for. It has no `Debug`, so that it is never printed.
+struct Remembered {
+    binding: String,
+    tls: TlsMode,
+    password: Zeroizing<String>,
+    /// Whether it was saved in the keychain as well when it was stored.
+    saved: bool,
+}
+
+impl Remembered {
+    /// Whether it still belongs to the database the record names now (`binding_of`): the same server, user and route, and a TLS mode no
+    /// stricter than the record's, since a password sent over TLS must not then be sent with less.
+    fn fresh(&self, (binding, tls): &(String, TlsMode)) -> bool {
+        self.binding == *binding && self.tls <= *tls
+    }
+}
+
+/// The keychain entry, as it is written.
+#[derive(Serialize)]
+struct EntryOut<'a> {
+    binding: &'a str,
+    tls: TlsMode,
+    password: &'a str,
+}
+
+/// The keychain entry, as it is read; its password moves into a `Zeroizing` at once.
+#[derive(Deserialize)]
+struct EntryIn {
+    binding: String,
+    tls: TlsMode,
+    password: String,
+}
+
+/// The sign-in passwords this device holds in memory, by database id, until Lunport quits; the saved ones are in the keychain.
+#[derive(Default)]
+pub(crate) struct DatabaseSecrets {
+    remembered: Mutex<HashMap<String, Remembered>>,
+}
+
+impl DatabaseSecrets {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// The password to sign in with now: the remembered one, else the keychain's. `None` when there is none or it is stale.
+    pub(crate) fn password(&self, keychain: &dyn Keychain, db: &SavedDatabase) -> Result<Option<Zeroizing<String>>, String> {
+        let Some(binding) = binding_of(db) else {
+            return Ok(None);
+        };
+        if let Some(remembered) = self.remembered.lock().unwrap().get(&db.id).filter(|remembered| remembered.fresh(&binding)) {
+            return Ok(Some(remembered.password.clone()));
+        }
+        let saved = saved_entry(keychain, &db.id)?;
+        Ok(saved.filter(|saved| saved.fresh(&binding)).map(|saved| saved.password))
+    }
+
+    /// Keeps `password` for `db`: with `save`, in the keychain first and then in memory, else in memory only, until Lunport quits. A
+    /// database that is not a PostgreSQL or MySQL server is refused.
+    pub(crate) fn store(&self, keychain: &dyn Keychain, db: &SavedDatabase, password: Zeroizing<String>, save: bool) -> Result<(), String> {
+        let (binding, tls) = binding_of(db).ok_or_else(|| NO_LOGIN.to_string())?;
+        if save {
+            let entry = EntryOut { binding: &binding, tls, password: &password };
+            let text = Zeroizing::new(serde_json::to_string(&entry).map_err(|_| "The database's sign-in password could not be saved.".to_string())?);
+            keychain
+                .set(&login_account(&db.id), &text)
+                .map_err(|error| format!("The database's sign-in password could not be saved in the keychain: {error}"))?;
+        }
+        self.remembered.lock().unwrap().insert(db.id.clone(), Remembered { binding, tls, password, saved: save });
+        Ok(())
+    }
+
+    /// Drops what is remembered; with `saved`, the keychain entry too.
+    pub(crate) fn forget(&self, keychain: &dyn Keychain, id: &str, saved: bool) -> Result<(), String> {
+        self.remembered.lock().unwrap().remove(id);
+        if saved {
+            keychain
+                .delete(&login_account(id))
+                .map_err(|error| format!("The database's sign-in password could not be removed from the keychain: {error}"))?;
+        }
+        Ok(())
+    }
+
+    /// Whether there is a password to sign in to `db` with, as `password` would answer it: one in the keychain (`Saved`), one in memory
+    /// only (`Remembered`: kept for now, or saved once and gone from the keychain or stale there since), none, or only one stored for
+    /// what the record named before (`Stale`). A keychain that cannot be read holds none here; `password` says why.
+    pub(crate) fn state(&self, keychain: &dyn Keychain, db: &SavedDatabase) -> PasswordState {
+        let Some(binding) = binding_of(db) else {
+            return PasswordState::None;
+        };
+        let remembered = self.remembered.lock().unwrap().get(&db.id).map(|remembered| (remembered.fresh(&binding), remembered.saved));
+        if remembered == Some((true, false)) {
+            return PasswordState::Remembered;
+        }
+        let saved = saved_entry(keychain, &db.id).ok().flatten().map(|saved| saved.fresh(&binding));
+        match (saved, remembered) {
+            (Some(true), _) => PasswordState::Saved,
+            (_, Some((true, _))) => PasswordState::Remembered,
+            (Some(false), _) | (_, Some((false, _))) => PasswordState::Stale,
+            (None, None) => PasswordState::None,
+        }
+    }
+}
+
+/// The keychain's entry for the database `id`. One that is not the JSON `store` writes is none.
+fn saved_entry(keychain: &dyn Keychain, id: &str) -> Result<Option<Remembered>, String> {
+    let text = keychain
+        .get(&login_account(id))
+        .map_err(|error| format!("The database's sign-in password could not be read from the keychain: {error}"))?
+        .map(Zeroizing::new);
+    Ok(text.and_then(|text| serde_json::from_str::<EntryIn>(&text).ok()).map(|entry| Remembered {
+        binding: entry.binding,
+        tls: entry.tls,
+        password: Zeroizing::new(entry.password),
+        saved: true,
+    }))
+}
+
+/// The saved database `id` as the library holds it now, with this device's sign-in passwords; blocks on the keychain, so it runs on a
+/// blocking thread.
+fn with_login<T: Send + 'static>(
+    app: tauri::AppHandle,
+    id: String,
+    run: impl FnOnce(&DatabaseSecrets, &SavedDatabase) -> Result<T, String> + Send + 'static,
+) -> tauri::async_runtime::JoinHandle<Result<T, String>> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let db = saved(&snapshot(&app)?, &id)?;
+        run(&app.state::<AppState>().session.database_secrets, &db)
+    })
+}
+
+/// Whether this device has a password to sign in to the saved server with, and whether it still belongs to the server the record names.
+#[tauri::command]
+pub async fn databases_login_state(app: tauri::AppHandle, window: tauri::WebviewWindow, id: String) -> Result<PasswordState, String> {
+    main_only(&window, "Database")?;
+    with_login(app, id, |secrets, db| Ok(secrets.state(&OsKeychain, db))).await.map_err(|e| e.to_string())?
+}
+
+/// Keeps the password the saved server is signed in to with: in the keychain with `save`, else in memory until Lunport quits.
+#[tauri::command]
+pub async fn databases_set_login(app: tauri::AppHandle, window: tauri::WebviewWindow, id: String, password: String, save: bool) -> Result<(), String> {
+    let password = Zeroizing::new(password);
+    main_only(&window, "Database")?;
+    let password = checked_password(password)?;
+    with_login(app, id, move |secrets, db| secrets.store(&OsKeychain, db, password, save)).await.map_err(|e| e.to_string())?
+}
+
+/// Lets go of the password the saved server is signed in to with: the remembered one and the saved one.
+#[tauri::command]
+pub async fn databases_forget_login(app: tauri::AppHandle, window: tauri::WebviewWindow, id: String) -> Result<(), String> {
+    main_only(&window, "Database")?;
+    with_login(app, id, |secrets, db| secrets.forget(&OsKeychain, &db.id, true)).await.map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+#[path = "database_secrets_tests.rs"]
+mod tests;

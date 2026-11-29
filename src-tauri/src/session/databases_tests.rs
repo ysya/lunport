@@ -522,22 +522,22 @@ fn deleting_a_database_removes_its_password() {
     let account = password_account(&orders.id);
     // A delete that is refused (the list showed another version of it) leaves the password where it is.
     let outdated = SavedDatabase { name: "Outdated".into(), ..orders.clone() };
-    assert_eq!(delete_database(&ports, &keychain, &orders.id, || delete(&d.env(), outdated)), Err(STALE.to_string()));
+    assert_eq!(delete_database(&ports, &keychain, &DatabaseSecrets::new(), &orders.id, || delete(&d.env(), outdated)), Err(STALE.to_string()));
     assert_eq!(keychain.entry(&account).as_deref(), Some(password.as_str()), "a refused delete keeps the password");
     assert_eq!(upstream.released.load(Ordering::SeqCst), 0, "and what was had for the database");
     assert_eq!(listed(&d).len(), 2);
     // The delete that goes through takes the password with it, and the certificate had for the database.
-    delete_database(&ports, &keychain, &orders.id, || delete(&d.env(), orders.clone())).unwrap();
+    delete_database(&ports, &keychain, &DatabaseSecrets::new(), &orders.id, || delete(&d.env(), orders.clone())).unwrap();
     assert_eq!(keychain.entry(&account), None);
     assert_eq!(upstream.released.load(Ordering::SeqCst), 1);
     assert!(keychain.entry(&password_account(&analytics.id)).is_some(), "another database keeps its own");
     assert_eq!(listed(&d).iter().map(|view| view.database.clone()).collect::<Vec<_>>(), vec![analytics.clone()]);
-    delete_database(&ports, &keychain, &analytics.id, || delete(&d.env(), analytics.clone())).unwrap();
+    delete_database(&ports, &keychain, &DatabaseSecrets::new(), &analytics.id, || delete(&d.env(), analytics.clone())).unwrap();
     assert_eq!(keychain.entry(&password_account(&analytics.id)), None);
     // A database that never had a password is deleted just the same.
     let never = save(&d.env(), named(ORDERS_COPY, "Reports"), None).unwrap();
     assert_eq!(keychain.entry(&password_account(&never.id)), None);
-    delete_database(&ports, &keychain, &never.id, || delete(&d.env(), never.clone())).unwrap();
+    delete_database(&ports, &keychain, &DatabaseSecrets::new(), &never.id, || delete(&d.env(), never.clone())).unwrap();
     assert!(listed(&d).is_empty());
 }
 
@@ -548,7 +548,7 @@ fn a_running_database_is_not_deleted_and_keeps_its_password() {
     let saved = save(&d.env(), SavedDatabase { id: String::new(), ..database(ORDERS) }, None).unwrap();
     let running = SavedDatabase { local_port: Some(0), ..saved.clone() };
     ports.start(&running, ensure_password(&keychain, &saved.id).unwrap(), CancelToken::default(), Box::new(()), None).unwrap();
-    let delete_it = || delete_database(&ports, &keychain, &saved.id, || delete(&d.env(), saved.clone()));
+    let delete_it = || delete_database(&ports, &keychain, &DatabaseSecrets::new(), &saved.id, || delete(&d.env(), saved.clone()));
     assert_eq!(delete_it(), Err("Stop Orders before you change it.".to_string()));
     assert!(keychain.entry(&password_account(&saved.id)).is_some(), "the password its port asks for stays");
     assert_eq!(listed(&d).len(), 1);
@@ -566,7 +566,7 @@ fn a_password_the_keychain_will_not_release_is_reported_once_the_database_is_gon
     let saved = save(&d.env(), SavedDatabase { id: String::new(), ..database(ORDERS) }, None).unwrap();
     let password = ensure_password(&keychain, &saved.id).unwrap();
     keychain.fail_deletes.store(true, Ordering::SeqCst);
-    let error = delete_database(&ports, &keychain, &saved.id, || delete(&d.env(), saved.clone())).unwrap_err();
+    let error = delete_database(&ports, &keychain, &DatabaseSecrets::new(), &saved.id, || delete(&d.env(), saved.clone())).unwrap_err();
     assert_eq!(error, "The database was deleted, but its password could not be removed from the keychain: keychain error: denied");
     assert!(!error.contains(password.as_str()));
     assert!(listed(&d).is_empty(), "the record is gone");

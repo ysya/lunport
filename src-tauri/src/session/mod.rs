@@ -30,6 +30,8 @@ pub struct SessionRuntime {
     pub tunnels: tunnels::Tunnels,
     /// The local ports of the saved databases this device runs.
     pub(crate) databases: database_ports::DatabasePorts,
+    /// The sign-in passwords of the saved PostgreSQL and MySQL servers that are kept in memory until Lunport quits.
+    pub(crate) database_secrets: std::sync::Arc<database_secrets::DatabaseSecrets>,
     pub embedded: std::sync::Arc<embedded::Terminals>,
     /// The database consoles' sessions, one for each tab.
     pub(crate) consoles: std::sync::Arc<database_console::Consoles>,
@@ -52,6 +54,7 @@ pub mod databases;
 pub(crate) mod database_access;
 pub(crate) mod database_path;
 pub(crate) mod database_ports;
+pub(crate) mod database_secrets;
 pub(crate) mod database_upstream;
 pub(crate) mod database_query;
 pub(crate) mod database_url;

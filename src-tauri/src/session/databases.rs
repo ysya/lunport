@@ -4,6 +4,7 @@
 use super::broker::Broker;
 use super::connect::CancelToken;
 use super::database_ports::{effective_environment, ensure_password, password_account, replace_password, DatabasePorts, NO_LOCAL_PORT, NO_PORT_CHOSEN, STAY_LOCKED, WRITABLE_WINDOW};
+use super::database_secrets::DatabaseSecrets;
 use super::database_upstream::CloudSqlUpstream;
 use super::auth::label;
 use super::auth_window::{NativeOwner, TauriAuthSurface};
@@ -199,15 +200,24 @@ fn unless_running<T>(app: &tauri::AppHandle, id: &str, change: impl FnOnce(&Sync
     app.state::<AppState>().session.databases.edit(id, || in_library(app, change))
 }
 
-/// Deletes a database through `delete_record`, unless it runs here, and then lets go of what this device had for it: its certificate and
-/// the password of its port (a database that never had one is deleted just the same). A delete that is refused changes nothing. The edit
-/// lock is held to the end, so that no password is made for the database in between.
-pub(crate) fn delete_database(ports: &DatabasePorts, keychain: &dyn Keychain, id: &str, delete_record: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+/// Deletes a database through `delete_record`, unless it runs here, and then lets go of what this device had for it: its certificate, the
+/// password of its port and the password it is signed in to with, remembered or saved (a database that never had one is deleted just the
+/// same). A delete that is refused changes nothing. The edit lock is held to the end, so that no password is made for the database in
+/// between. Both passwords are let go of even when the keychain refuses one of them.
+pub(crate) fn delete_database(
+    ports: &DatabasePorts,
+    keychain: &dyn Keychain,
+    secrets: &DatabaseSecrets,
+    id: &str,
+    delete_record: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
     ports.edit(id, || {
         delete_record()?;
         ports.release(id);
         let removed = keychain.delete(&password_account(id));
-        removed.map_err(|error| format!("The database was deleted, but its password could not be removed from the keychain: {error}"))
+        let forgotten = secrets.forget(keychain, id, true);
+        removed.map_err(|error| format!("The database was deleted, but its password could not be removed from the keychain: {error}"))?;
+        forgotten.map_err(|error| format!("The database was deleted. {error}"))
     })
 }
 
@@ -222,7 +232,7 @@ fn saved_or_running(state: &SyncStateV3, ports: &DatabasePorts, id: &str) -> Res
 }
 
 /// The saved database `id` as the library holds it, or the sentence that it is not there.
-fn saved(state: &SyncStateV3, id: &str) -> Result<SavedDatabase, String> {
+pub(super) fn saved(state: &SyncStateV3, id: &str) -> Result<SavedDatabase, String> {
     databases::view(state).into_iter().map(|row| row.database).find(|database| database.id == id).ok_or_else(|| GONE.to_string())
 }
 
@@ -402,8 +412,9 @@ pub async fn databases_delete(app: tauri::AppHandle, window: tauri::WebviewWindo
     main_only(&window, "Database")?;
     tauri::async_runtime::spawn_blocking(move || {
         let id = expected.id.clone();
-        // Nothing that was had for a deleted database stays: its certificate and its port password go with it.
-        delete_database(&app.state::<AppState>().session.databases, &OsKeychain, &id, || in_library(&app, |env| delete(env, expected)))
+        // Nothing that was had for a deleted database stays: its certificate and its passwords go with it.
+        let session = &app.state::<AppState>().session;
+        delete_database(&session.databases, &OsKeychain, &session.database_secrets, &id, || in_library(&app, |env| delete(env, expected)))
     })
     .await
     .map_err(|e| e.to_string())?

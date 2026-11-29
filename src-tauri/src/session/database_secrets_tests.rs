@@ -1,0 +1,222 @@
+//! Where a server's sign-in password is kept on this device, and when a kept one no longer belongs to the server the record names.
+
+use super::*;
+use crate::session::database_ports::{password_account, DatabasePorts};
+use crate::session::databases::delete_database;
+use crate::sync::databases::{
+    tests::{database, mysql, postgres, ROUTE_HOST},
+    DatabaseNetwork, TlsMode,
+};
+use crate::sync::testkit::MemKeychain;
+use std::sync::atomic::Ordering;
+
+const ORDERS: &str = "00000000000000a1";
+const ANALYTICS: &str = "00000000000000a2";
+const PASSWORD: &str = "s3cr3t-Pw";
+
+fn secret(text: &str) -> Zeroizing<String> {
+    Zeroizing::new(text.to_string())
+}
+
+/// What `password` answers, as plain text.
+fn answered(secrets: &DatabaseSecrets, keychain: &MemKeychain, db: &SavedDatabase) -> Option<String> {
+    secrets.password(keychain, db).unwrap().map(|password| password.to_string())
+}
+
+/// `postgres(ORDERS)` with its server changed by `change`.
+fn server_changed(change: impl FnOnce(&mut ServerTarget)) -> SavedDatabase {
+    let mut db = postgres(ORDERS);
+    change(db.server.as_mut().unwrap());
+    db
+}
+
+#[test]
+fn saved_password_is_returned() {
+    let (secrets, keychain) = (DatabaseSecrets::new(), MemKeychain::default());
+    let db = postgres(ORDERS);
+    secrets.store(&keychain, &db, secret(PASSWORD), true).unwrap();
+    let entry: serde_json::Value = serde_json::from_str(&keychain.entry(&login_account(ORDERS)).unwrap()).unwrap();
+    assert_eq!(
+        entry,
+        serde_json::json!({"binding": "postgres|db.example.com|5432|app|", "tls": "verify_full", "password": PASSWORD}),
+        "the keychain holds what the password was stored for"
+    );
+    assert_eq!(answered(&secrets, &keychain, &db).as_deref(), Some(PASSWORD));
+    assert_eq!(secrets.state(&keychain, &db), PasswordState::Saved);
+    // Once Lunport quits, the keychain still has it.
+    let restarted = DatabaseSecrets::new();
+    assert_eq!(answered(&restarted, &keychain, &db).as_deref(), Some(PASSWORD));
+    assert_eq!(restarted.state(&keychain, &db), PasswordState::Saved);
+    // Another database has none of its own.
+    let other = postgres(ANALYTICS);
+    assert_eq!(answered(&secrets, &keychain, &other), None);
+    assert_eq!(secrets.state(&keychain, &other), PasswordState::None);
+    // Removed from the keychain outside Lunport, it is still remembered until Lunport quits.
+    keychain.delete(&login_account(ORDERS)).unwrap();
+    assert_eq!(answered(&secrets, &keychain, &db).as_deref(), Some(PASSWORD));
+    assert_eq!(secrets.state(&keychain, &db), PasswordState::Remembered);
+    assert_eq!(restarted.state(&keychain, &db), PasswordState::None);
+}
+
+#[test]
+fn remembered_password_wins_and_is_not_written() {
+    let (secrets, keychain) = (DatabaseSecrets::new(), MemKeychain::default());
+    let db = mysql(ORDERS);
+    secrets.store(&keychain, &db, secret(PASSWORD), false).unwrap();
+    assert_eq!(keychain.entry(&login_account(ORDERS)), None, "a password not saved stays out of the keychain");
+    assert_eq!(answered(&secrets, &keychain, &db).as_deref(), Some(PASSWORD));
+    assert_eq!(secrets.state(&keychain, &db), PasswordState::Remembered);
+    assert_eq!(answered(&DatabaseSecrets::new(), &keychain, &db), None, "it is gone once Lunport quits");
+    // Over a saved one, the remembered one is answered.
+    secrets.store(&keychain, &db, secret("saved-one"), true).unwrap();
+    secrets.store(&keychain, &db, secret("for-now"), false).unwrap();
+    assert_eq!(answered(&secrets, &keychain, &db).as_deref(), Some("for-now"));
+    assert_eq!(secrets.state(&keychain, &db), PasswordState::Remembered);
+    // A fresh remembered one wins over a stale saved one.
+    let moved = server_changed(|server| server.port = 6432);
+    secrets.store(&keychain, &moved, secret("moved"), false).unwrap();
+    assert_eq!(answered(&secrets, &keychain, &moved).as_deref(), Some("moved"));
+    assert_eq!(secrets.state(&keychain, &moved), PasswordState::Remembered);
+}
+
+/// Stores a password for `postgres(ORDERS)`, saved and remembered, and checks that once the record reads `changed` neither is handed
+/// out and the state is `Stale`.
+fn goes_stale(changed: SavedDatabase) {
+    for save in [true, false] {
+        let (secrets, keychain) = (DatabaseSecrets::new(), MemKeychain::default());
+        secrets.store(&keychain, &postgres(ORDERS), secret(PASSWORD), save).unwrap();
+        assert_eq!(answered(&secrets, &keychain, &changed), None, "a password for another server is not handed out (saved: {save})");
+        assert_eq!(secrets.state(&keychain, &changed), PasswordState::Stale, "saved: {save}");
+        if save {
+            let restarted = DatabaseSecrets::new();
+            assert_eq!(answered(&restarted, &keychain, &changed), None, "nor after a restart");
+            assert_eq!(restarted.state(&keychain, &changed), PasswordState::Stale);
+        }
+    }
+}
+
+#[test]
+fn changed_host_makes_it_stale() {
+    goes_stale(server_changed(|server| server.host = "web-1".into()));
+    goes_stale(server_changed(|server| server.port = 6432));
+    goes_stale(mysql(ORDERS));
+}
+
+#[test]
+fn changed_user_makes_it_stale() {
+    goes_stale(server_changed(|server| server.user = "readonly".into()));
+}
+
+#[test]
+fn changed_route_makes_it_stale() {
+    goes_stale(SavedDatabase { network: DatabaseNetwork::Private, via_host: Some(ROUTE_HOST.into()), ..postgres(ORDERS) });
+}
+
+#[test]
+fn lower_tls_makes_it_stale() {
+    for tls in [TlsMode::VerifyCa, TlsMode::Require, TlsMode::Prefer, TlsMode::Disable] {
+        goes_stale(server_changed(|server| server.tls = tls));
+    }
+}
+
+#[test]
+fn higher_tls_keeps_it() {
+    let (secrets, keychain) = (DatabaseSecrets::new(), MemKeychain::default());
+    let required = server_changed(|server| server.tls = TlsMode::Require);
+    secrets.store(&keychain, &required, secret(PASSWORD), true).unwrap();
+    for tls in [TlsMode::VerifyCa, TlsMode::VerifyFull] {
+        let stricter = server_changed(|server| server.tls = tls);
+        assert_eq!(answered(&secrets, &keychain, &stricter).as_deref(), Some(PASSWORD));
+        assert_eq!(answered(&DatabaseSecrets::new(), &keychain, &stricter).as_deref(), Some(PASSWORD));
+        assert_eq!(DatabaseSecrets::new().state(&keychain, &stricter), PasswordState::Saved);
+    }
+}
+
+#[test]
+fn forget_removes_both() {
+    let (secrets, keychain) = (DatabaseSecrets::new(), MemKeychain::default());
+    let db = postgres(ORDERS);
+    secrets.store(&keychain, &db, secret("saved-one"), true).unwrap();
+    secrets.store(&keychain, &db, secret("for-now"), false).unwrap();
+    // Forgetting what is remembered keeps the saved one.
+    secrets.forget(&keychain, ORDERS, false).unwrap();
+    assert_eq!(answered(&secrets, &keychain, &db).as_deref(), Some("saved-one"));
+    secrets.store(&keychain, &db, secret("for-now"), false).unwrap();
+    secrets.forget(&keychain, ORDERS, true).unwrap();
+    assert_eq!(keychain.entry(&login_account(ORDERS)), None);
+    assert_eq!(answered(&secrets, &keychain, &db), None);
+    assert_eq!(secrets.state(&keychain, &db), PasswordState::None);
+    secrets.forget(&keychain, ORDERS, true).unwrap();
+    // A keychain that refuses is reported, and memory is forgotten all the same.
+    secrets.store(&keychain, &db, secret(PASSWORD), true).unwrap();
+    keychain.fail_deletes.store(true, Ordering::SeqCst);
+    let error = secrets.forget(&keychain, ORDERS, true).unwrap_err();
+    assert!(!error.contains(PASSWORD));
+    keychain.fail_deletes.store(false, Ordering::SeqCst);
+    keychain.fail_reads.store(true, Ordering::SeqCst);
+    assert_eq!(secrets.state(&keychain, &db), PasswordState::None, "nothing is remembered any more");
+}
+
+#[test]
+fn cloud_sql_has_no_login() {
+    let (secrets, keychain) = (DatabaseSecrets::new(), MemKeychain::default());
+    for db in [database(ORDERS), crate::sync::databases::tests::sqlite(ORDERS)] {
+        assert!(secrets.store(&keychain, &db, secret(PASSWORD), true).is_err());
+        assert!(secrets.store(&keychain, &db, secret(PASSWORD), false).is_err());
+        assert_eq!(keychain.entry(&login_account(ORDERS)), None);
+        assert_eq!(secrets.password(&keychain, &db).unwrap().map(|password| password.to_string()), None);
+        assert_eq!(secrets.state(&keychain, &db), PasswordState::None);
+    }
+    // A server's password is not handed out for a Cloud SQL record saved under the same id.
+    secrets.store(&keychain, &postgres(ORDERS), secret(PASSWORD), true).unwrap();
+    assert_eq!(answered(&secrets, &keychain, &database(ORDERS)), None);
+    assert_eq!(secrets.state(&keychain, &database(ORDERS)), PasswordState::None);
+}
+
+#[test]
+fn an_unreadable_entry_is_no_password() {
+    let (secrets, keychain) = (DatabaseSecrets::new(), MemKeychain::default());
+    let db = postgres(ORDERS);
+    for text in ["not json", r#"{"binding":"postgres|db.example.com|5432|app|","tls":"verify_full"}"#, PASSWORD] {
+        keychain.set(&login_account(ORDERS), text).unwrap();
+        assert_eq!(answered(&secrets, &keychain, &db), None);
+        assert_eq!(secrets.state(&keychain, &db), PasswordState::None);
+    }
+    keychain.fail_reads.store(true, Ordering::SeqCst);
+    let error = secrets.password(&keychain, &db).unwrap_err();
+    assert!(error.starts_with("The database's sign-in password could not be read from the keychain"), "{error}");
+}
+
+#[test]
+fn delete_forgets_the_login() {
+    let (ports, secrets, keychain) = (DatabasePorts::default(), DatabaseSecrets::new(), MemKeychain::default());
+    let db = postgres(ORDERS);
+    let other = postgres(ANALYTICS);
+    secrets.store(&keychain, &db, secret("saved-one"), true).unwrap();
+    secrets.store(&keychain, &db, secret("for-now"), false).unwrap();
+    secrets.store(&keychain, &other, secret(PASSWORD), true).unwrap();
+    // A delete that is refused keeps it.
+    assert!(delete_database(&ports, &keychain, &secrets, ORDERS, || Err("refused".into())).is_err());
+    assert_eq!(answered(&secrets, &keychain, &db).as_deref(), Some("for-now"));
+    delete_database(&ports, &keychain, &secrets, ORDERS, || Ok(())).unwrap();
+    assert_eq!(keychain.entry(&login_account(ORDERS)), None);
+    assert_eq!(answered(&secrets, &keychain, &db), None);
+    assert_eq!(answered(&secrets, &keychain, &other).as_deref(), Some(PASSWORD), "another database keeps its own");
+    // A keychain that will not let go of either password is reported once the record is gone, without the password.
+    secrets.store(&keychain, &db, secret(PASSWORD), true).unwrap();
+    keychain.fail_deletes.store(true, Ordering::SeqCst);
+    let error = delete_database(&ports, &keychain, &secrets, ORDERS, || Ok(())).unwrap_err();
+    assert!(!error.contains(PASSWORD), "{error}");
+    assert!(keychain.entry(&password_account(ORDERS)).is_none());
+}
+
+#[test]
+fn a_login_password_is_checked_before_it_is_kept() {
+    assert_eq!(checked_password(secret(PASSWORD)).map(|password| password.to_string()), Ok(PASSWORD.to_string()));
+    assert!(checked_password(secret(&"a".repeat(1024))).is_ok());
+    assert!(checked_password(secret(&"é".repeat(513))).is_err(), "the limit counts bytes");
+    for refused in ["a".repeat(1025), "line\nbreak".to_string(), "tab\there".to_string(), "nul\0".to_string()] {
+        let error = checked_password(secret(&refused)).unwrap_err();
+        assert!(!error.contains(&refused), "the sentence never echoes the password");
+    }
+}

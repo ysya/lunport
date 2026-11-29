@@ -262,7 +262,7 @@ fn a_database_through_a_hidden_host_answers_as_missing() {
         let named = json!({"database": key});
         for result in [
             update(&d.env(), &r, &ports, &json!({"database": key, "environment": "dev"}), RequestContext::default(), &CancelToken::default(), &never),
-            delete(&d.env(), &r, &ports, &d.keychain, &named, RequestContext::default(), &CancelToken::default(), &never),
+            delete(&d.env(), &r, &ports, &d.keychain, &DatabaseSecrets::new(), &named, RequestContext::default(), &CancelToken::default(), &never),
             start(&d.env(), &r, &ports, &route.connector(), &FakeOwner::default(), &named, RequestContext::default(), &CancelToken::default(), &never, &no_start, WAIT),
             stop(&d.env(), &r, &ports, &named, RequestContext::default(), &CancelToken::default()),
         ] {
@@ -483,7 +483,7 @@ fn a_library_that_cannot_take_the_change_refuses_it_before_the_window() {
     let to_prod = json!({"database": "orders-dev", "environment": "prod"});
     assert_eq!(update(&d.env(), &r, &ports, &to_prod, RequestContext::default(), &CancelToken::default(), &never).unwrap_err(), paused);
     let named = json!({"database": "orders-dev"});
-    assert_eq!(delete(&d.env(), &r, &ports, &d.keychain, &named, RequestContext::default(), &CancelToken::default(), &never).unwrap_err(), paused);
+    assert_eq!(delete(&d.env(), &r, &ports, &d.keychain, &DatabaseSecrets::new(), &named, RequestContext::default(), &CancelToken::default(), &never).unwrap_err(), paused);
     let route = Route::to(&web, true);
     let error = start(&d.env(), &r, &ports, &route.connector(), &FakeOwner::default(), &named, RequestContext::default(), &CancelToken::default(), &never, &no_start, WAIT).unwrap_err();
     assert_eq!(error, "This database needs a sync review in Lunport before it can start.");
@@ -516,7 +516,7 @@ fn update_shows_old_and_new_and_refuses_a_running_database() {
     let stop_first = "Stop orders-dev before you change it.";
     assert_eq!(update(&d.env(), &r, &ports, &to_prod, RequestContext::default(), &CancelToken::default(), &never).unwrap_err(), stop_first);
     let named = json!({"database": "orders-dev"});
-    assert_eq!(delete(&d.env(), &r, &ports, &d.keychain, &named, RequestContext::default(), &CancelToken::default(), &never).unwrap_err(), stop_first);
+    assert_eq!(delete(&d.env(), &r, &ports, &d.keychain, &DatabaseSecrets::new(), &named, RequestContext::default(), &CancelToken::default(), &never).unwrap_err(), stop_first);
     assert_eq!(audited(&r), 1);
     stopped(&ports, DEV);
 }
@@ -616,12 +616,12 @@ fn delete_asks_and_removes_the_record_and_password() {
     let password = ensure_password(&d.keychain, DEV).unwrap();
     let account = password_account(DEV);
     let named = json!({"database": "orders-dev"});
-    let error = delete(&d.env(), &r, &ports, &d.keychain, &named, RequestContext::default(), &CancelToken::default(), &|_| ApprovalDecision::Deny).unwrap_err();
+    let error = delete(&d.env(), &r, &ports, &d.keychain, &DatabaseSecrets::new(), &named, RequestContext::default(), &CancelToken::default(), &|_| ApprovalDecision::Deny).unwrap_err();
     assert_eq!(error, "Database deletion was denied.");
     assert_eq!(saved(&d).len(), 3);
     assert_eq!(d.keychain.entry(&account).as_deref(), Some(password.as_str()), "a refused delete keeps the password");
     assert_eq!(last_entry(&r).outcome, "database_not_deleted");
-    let value = delete(&d.env(), &r, &ports, &d.keychain, &named, RequestContext::default(), &CancelToken::default(), &|q| {
+    let value = delete(&d.env(), &r, &ports, &d.keychain, &DatabaseSecrets::new(), &named, RequestContext::default(), &CancelToken::default(), &|q| {
         assert_eq!(kind_of(q), proposal_kinds::DELETE_DATABASE);
         let rows = rows_of(q);
         for expected in [row("Name", "orders-dev"), row("Route", "Public IP"), row("Local port", "127.0.0.1:6543")] {
@@ -907,7 +907,7 @@ fn no_tool_takes_a_password_or_more_than_its_database() {
     let route = Route::to(&web, true);
     let with_password = json!({"database": "orders-dev", "password": "hunter2"});
     for result in [
-        delete(&d.env(), &r, &ports, &d.keychain, &with_password, RequestContext::default(), &CancelToken::default(), &never),
+        delete(&d.env(), &r, &ports, &d.keychain, &DatabaseSecrets::new(), &with_password, RequestContext::default(), &CancelToken::default(), &never),
         start(&d.env(), &r, &ports, &route.connector(), &FakeOwner::default(), &with_password, RequestContext::default(), &CancelToken::default(), &never, &no_start, WAIT),
         stop(&d.env(), &r, &ports, &with_password, RequestContext::default(), &CancelToken::default()),
         stop(&d.env(), &r, &ports, &json!({"name": "orders-dev"}), RequestContext::default(), &CancelToken::default()),
