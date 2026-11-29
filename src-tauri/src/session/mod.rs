@@ -62,6 +62,7 @@ pub(crate) mod database_url;
 pub(crate) mod database_console;
 pub(crate) mod database_console_schema;
 pub(crate) mod pgwire;
+pub(crate) mod postgres_tls;
 #[cfg(test)]
 pub(crate) mod pg_fake;
 pub mod embedded;
