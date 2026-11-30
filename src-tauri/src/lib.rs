@@ -269,6 +269,12 @@ fn run_app(host: bool, start_hidden: bool) {
             }
             diagnostics::stage(diagnostics::Stage::Sync);
             sync::engine::initialize(app.handle())?;
+            // The PostgreSQL connections an earlier build kept in a file of its own become saved databases, off the main thread: the
+            // import neither holds up nor fails the start, and what it cannot do now it does at a later start.
+            let importing = app.handle().clone();
+            let _ = std::thread::Builder::new()
+                .name("legacy-postgres-import".into())
+                .spawn(move || session::legacy_postgres_profiles::import_in_app(&importing));
             diagnostics::stage(diagnostics::Stage::Mcp);
             mcp::initialize(app.handle(), host)?;
             // The session broker that `lunport connect` talks to: a failure is recorded, it does not stop the app.

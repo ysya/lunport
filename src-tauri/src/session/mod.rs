@@ -65,6 +65,7 @@ pub(crate) mod database_query;
 pub(crate) mod database_url;
 pub(crate) mod database_console;
 pub(crate) mod database_console_schema;
+pub(crate) mod legacy_postgres_profiles;
 pub(crate) mod pgwire;
 pub(crate) mod postgres_tls;
 pub(crate) mod postgres_upstream;
