@@ -25,8 +25,8 @@ const SERVER_UPDATE_FIELDS: [&str; 7] = ["url", "host", "port", "user", "tls", "
 const URL_UPDATE_FIELDS: [&str; 7] = ["host", "port", "user", "default_database", "tls", "ca_pem", "options"];
 
 /// Refuses a request that carries a password, before anything else reads it: any key named `password`, in any case and at any depth, or
-/// a `url` that holds one. Neither the URL nor the password is repeated. A URL the parser refuses for another reason is left to the
-/// field's own reading, whose sentence never quotes a password either.
+/// a `url` that holds one. Neither the URL nor the password is repeated. A URL the parser refuses is judged by its text
+/// (`url_text_has_password`), so that a password never gets a sentence about another parameter.
 pub(super) fn refuse_passwords(input: &Value) -> Result<(), String> {
     fn has_password_key(value: &Value) -> bool {
         match value {
@@ -39,11 +39,49 @@ pub(super) fn refuse_passwords(input: &Value) -> Result<(), String> {
         return Err(NO_PASSWORDS.into());
     }
     if let Some(url) = input.get("url").and_then(Value::as_str) {
-        if database_url::parse(url, CaFiles::Refuse).is_ok_and(|parsed| parsed.password.is_some()) {
+        let holds_password = match database_url::parse(url, CaFiles::Refuse) {
+            Ok(parsed) => parsed.password.is_some(),
+            Err(_) => url_text_has_password(url),
+        };
+        if holds_password {
             return Err(NO_PASSWORDS.into());
         }
     }
     Ok(())
+}
+
+/// Whether the text of a URL the parser refused may carry a password: a `:` in what precedes its last `@` (a userinfo, however a
+/// password in it cut the authority), or a parameter whose decoded name is `password`. It errs towards yes: such a URL is refused
+/// either way, and only the sentence differs.
+fn url_text_has_password(url: &str) -> bool {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let rest = rest.split('#').next().unwrap_or("");
+    if rest.rsplit_once('@').is_some_and(|(userinfo, _)| userinfo.contains(':')) {
+        return true;
+    }
+    let decode = |name: &str| -> String {
+        let bytes = name.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut at = 0;
+        while at < bytes.len() {
+            match (bytes[at], name.get(at + 1..at + 3).and_then(|hex| u8::from_str_radix(hex, 16).ok())) {
+                (b'%', Some(byte)) => {
+                    out.push(byte);
+                    at += 3;
+                }
+                (b'+', _) => {
+                    out.push(b' ');
+                    at += 1;
+                }
+                (byte, _) => {
+                    out.push(byte);
+                    at += 1;
+                }
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    };
+    rest.split(['?', '&', ';']).skip(1).any(|pair| decode(pair.split('=').next().unwrap_or("")).trim().eq_ignore_ascii_case("password"))
 }
 
 /// A kind as the window and the refusals name it.
@@ -108,14 +146,15 @@ pub(super) fn check_update(input: &Value, kind: DatabaseKind) -> Result<(), Stri
     }
 }
 
-/// A server and the database to open on it, as a URL names them. A URL that names a CA file is refused, and one with a password too.
-fn from_url(url: &str) -> Result<(ServerTarget, String), String> {
+/// A server and the database to open on it, as a URL names them. A URL that names a CA file is refused, and one with a password too;
+/// one of another engine is refused with `other_engine`, the tool's own sentence.
+fn from_url(url: &str, other_engine: &str) -> Result<(ServerTarget, String), String> {
     let parsed = database_url::parse(url, CaFiles::Refuse)?;
     if parsed.password.is_some() {
         return Err(NO_PASSWORDS.into());
     }
     if parsed.engine != DatabaseEngine::Postgres {
-        return Err(CANNOT_CREATE.into());
+        return Err(other_engine.into());
     }
     Ok((parsed.server, parsed.database))
 }
@@ -158,7 +197,7 @@ impl ServerCreate {
     /// use.
     pub(super) fn database(self, policy: &McpPolicy, state: &SyncStateV3) -> Result<SavedDatabase, String> {
         let (server, default_database) = match (&self.url, self.host, self.user) {
-            (Some(url), _, _) => from_url(url)?,
+            (Some(url), _, _) => from_url(url, CANNOT_CREATE)?,
             (None, Some(host), Some(user)) => {
                 let target = ServerTarget { host: host.trim().to_string(), port: self.port.unwrap_or(5432), user, tls: self.tls.unwrap_or(TlsMode::Prefer), ca_pem: self.ca_pem, options: self.options };
                 let database = self.database.map_or_else(|| target.user.clone(), |name| name.trim().to_string());
@@ -205,7 +244,7 @@ pub(super) fn apply_server(changes: &UpdateInput, database: &mut SavedDatabase) 
     }
     let server = database.server.as_mut().ok_or(CANNOT_CHANGE)?;
     if let Some(url) = &changes.url {
-        let (from, default_database) = from_url(url)?;
+        let (from, default_database) = from_url(url, CANNOT_CHANGE)?;
         let options = from.options.or(server.options.take());
         *server = ServerTarget { options, ca_pem: server.ca_pem.take(), ..from };
         database.default_database = default_database;
@@ -242,14 +281,12 @@ fn tls_label(tls: TlsMode) -> &'static str {
     }
 }
 
-/// How a server or a file is reached, as the window names it: directly, or through the host by its alias.
+/// How a server or a file is reached, as the window names it: directly, or through the host by its alias and its id, as a Cloud SQL
+/// instance's route names it (`route_row`), so that two hosts of one alias read apart.
 fn route_label(state: &SyncStateV3, database: &SavedDatabase) -> String {
     match database.route_host() {
         None => "Direct".into(),
-        Some(id) => {
-            let alias = repo::get_host(state, id).map(|host| host.effective_payload.alias).unwrap_or_else(|_| "a host no longer in the library".into());
-            format!("via {alias}")
-        }
+        Some(_) => route_row(state, database),
     }
 }
 
@@ -297,7 +334,7 @@ pub(super) fn other_rows(state: &SyncStateV3, database: &SavedDatabase) -> Vec<(
 }
 
 /// The rows of a change to a server: every field whose value differs, as `old → new`. Two different CA certificates read `changed`, so
-/// that neither is shown.
+/// that neither is shown; a change of route host is always shown, even when the rows read alike.
 pub(super) fn server_changes(state: &SyncStateV3, before: &SavedDatabase, after: &SavedDatabase) -> Vec<(String, String)> {
     let ca = |database: &SavedDatabase| database.server.as_ref().and_then(|server| server.ca_pem.clone());
     let (old_ca, new_ca) = (ca(before), ca(after));
@@ -307,6 +344,7 @@ pub(super) fn server_changes(state: &SyncStateV3, before: &SavedDatabase, after:
         .filter_map(|((label, old), (_, new))| match label {
             "CA certificate" if old_ca == new_ca => None,
             "CA certificate" if old_ca.is_some() && new_ca.is_some() => Some((label.to_string(), "changed".to_string())),
+            "Route" if before.route_host() != after.route_host() => Some((label.to_string(), format!("{old} → {new}"))),
             _ if old == new => None,
             _ => Some((label.to_string(), format!("{old} → {new}"))),
         })

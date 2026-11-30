@@ -1082,7 +1082,7 @@ fn creates_from_a_url() {
                 row("Encryption", "Verify full"),
                 row("Options", "-c search_path=app"),
                 row("Environment", "Staging"),
-                row("Route", "via web-1"),
+                row("Route", &format!("Through web-1 ({web})")),
                 row("Password", "asked in Lunport when you connect"),
                 row("Storage", "This device's library"),
             ]
@@ -1152,12 +1152,26 @@ fn a_password_is_refused_before_any_window() {
         json!({"name": "orders-qa", "connection_name": "acme-dev-654321:asia-east1:orders-qa", "environment": "dev", "pam": {"entitlements": ["orders-operate"], "PASSWORD": "hunter2"}}),
         json!({"kind": "postgres", "name": "orders-qa", "environment": "dev", "url": url}),
         json!({"kind": "postgres", "name": "orders-qa", "environment": "dev", "url": "postgresql://db.example.com/orders?user=app&password=hunter2"}),
+        // Inside an array.
+        json!({"name": "orders-qa", "connection_name": "acme-dev-654321:asia-east1:orders-qa", "environment": "dev", "pam": {"entitlements": [{"password": "hunter2"}]}}),
+        // A URL the parser refuses for another reason (here its CA file path) is still refused for its password, in the userinfo or a
+        // parameter, its name encoded or not.
+        json!({"kind": "postgres", "name": "orders-qa", "environment": "dev", "url": "postgresql://app:hunter2@db.example.com/orders?sslrootcert=/etc/acme/ca.pem"}),
+        json!({"kind": "postgres", "name": "orders-qa", "environment": "dev", "url": "postgresql://db.example.com/orders?user=app&password=hunter2&sslrootcert=/etc/acme/ca.pem"}),
+        json!({"kind": "postgres", "name": "orders-qa", "environment": "dev", "url": "postgresql://db.example.com/orders?user=app&pass%77ord=hunter2&sslrootcert=/etc/acme/ca.pem"}),
     ];
     for input in &creates {
         let error = create(&d.env(), &r, &ports, input, RequestContext::default(), &CancelToken::default(), &never).unwrap_err();
         assert_eq!(error, NO_PASSWORDS, "{input}");
+        if let Some(url) = input["url"].as_str().filter(|url| url.contains("sslrootcert")) {
+            assert!(crate::session::database_url::parse(url, crate::session::database_url::CaFiles::Refuse).is_err(), "the parser refuses {url}");
+        }
     }
-    let updates = [json!({"database": "orders-pg", "password": "hunter2"}), json!({"database": "orders-pg", "url": url})];
+    let updates = [
+        json!({"database": "orders-pg", "password": "hunter2"}),
+        json!({"database": "orders-pg", "url": url}),
+        json!({"database": "orders-pg", "url": "postgresql://app:hunter2@db.example.com/orders?sslrootcert=/etc/acme/ca.pem"}),
+    ];
     for input in &updates {
         let error = update(&d.env(), &r, &ports, input, RequestContext::default(), &CancelToken::default(), &never).unwrap_err();
         assert_eq!(error, NO_PASSWORDS, "{input}");
@@ -1289,7 +1303,7 @@ fn a_postgres_update_shows_each_change_and_never_the_certificate() {
                 row("Encryption", "Require → Verify full"),
                 row("CA certificate", "changed"),
                 row("Options", "None → -c search_path=app"),
-                row("Route", "Direct → via web-1"),
+                row("Route", &format!("Direct → Through web-1 ({web})")),
             ]
         );
         ApprovalDecision::Allow
@@ -1311,7 +1325,7 @@ fn a_postgres_update_shows_each_change_and_never_the_certificate() {
                 row("Database", "orders → reports"),
                 row("User", "app → reporter"),
                 row("Encryption", "Verify full → Prefer"),
-                row("Route", "via web-1 → Direct"),
+                row("Route", &format!("Through web-1 ({web}) → Direct")),
             ]
         );
         ApprovalDecision::Allow
@@ -1372,3 +1386,49 @@ fn a_source_through_a_host_needs_the_host() {
     assert_eq!(create(&d.env(), &r, &ports, &new, RequestContext::default(), &CancelToken::default(), &never).unwrap_err(), format!("host '{web2}' is not allowed for AI access"));
     assert_eq!(audited(&r), 0);
 }
+
+#[test]
+fn a_route_between_hosts_of_one_alias_is_shown() {
+    let d = device();
+    let r = runtime(ApprovalMode::Ask);
+    let (ports, _) = ports();
+    // Aliases are unique within a scope only: one web-1 kept on this device, and another in a synced space.
+    let first = host(&d, &r, "web-1", true);
+    let second = "00000000000000d1".to_string();
+    record_runtime::mutate_records(&d.env(), |state| {
+        use crate::sync::record::{record_key, LocalRecord, Record, RecordKind};
+        let mut next = state.clone();
+        let record = Record {
+            kind: RecordKind::Host,
+            id: second.clone(),
+            version: 1,
+            updated_at_ms: 1,
+            device_id: state.device_id.clone(),
+            deleted: false,
+            payload: json!({"schema": 2, "alias": "web-1", "hostname": "web-1b.example.com", "user": "deploy", "auth": "password"}),
+        };
+        let mut space = crate::sync::records_v3::SpaceStateV3 { selected: true, missing: false, ..Default::default() };
+        space.records.insert(record_key(RecordKind::Host, &second), LocalRecord { record, seq: 1, dirty: false });
+        next.account = Some(crate::sync::state_v2::AccountState::new(&"a".repeat(64)));
+        next.spaces.insert("b".repeat(64), space);
+        Ok(next)
+    })
+    .unwrap();
+    r.policy.lock().unwrap().allowed_hosts.insert(second.clone());
+    assert_ne!(first, second);
+    // A create names which of the two hosts it goes through.
+    let new = json!({"kind": "postgres", "name": "orders-qa", "environment": "dev", "host": "db.example.com", "user": "app", "via_host": second});
+    create(&d.env(), &r, &ports, &new, RequestContext::default(), &CancelToken::default(), &|q| {
+        assert!(rows_of(q).contains(&row("Route", &format!("Through web-1 ({second})"))), "{:?}", rows_of(q));
+        ApprovalDecision::Deny
+    })
+    .unwrap_err();
+    save_directly(&d, &server(SERVER, "orders-pg", Some(&first)));
+    update(&d.env(), &r, &ports, &json!({"database": "orders-pg", "via_host": second}), RequestContext::default(), &CancelToken::default(), &|q| {
+        assert_eq!(rows_of(q), vec![row("Route", &format!("Through web-1 ({first}) → Through web-1 ({second})"))]);
+        ApprovalDecision::Allow
+    })
+    .unwrap();
+    assert_eq!(saved_one(&d, SERVER).via_host.as_deref(), Some(second.as_str()));
+}
+
