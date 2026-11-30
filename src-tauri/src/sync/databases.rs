@@ -468,6 +468,26 @@ fn library_rows(state: &SyncStateV3) -> impl Iterator<Item = &LocalRecord> {
     state.account.iter().flat_map(|account| account.records.values()).filter(|row| row.record.kind == RecordKind::Meta && is_id(&row.record.id))
 }
 
+/// The account's row of the database `id`, a tombstone included.
+fn library_row<'a>(state: &'a SyncStateV3, id: &str) -> Option<&'a LocalRecord> {
+    let wire = wire_id(id);
+    library_rows(state).find(|row| row.record.id == wire)
+}
+
+/// The live saved database `id` as the library's account rows hold it; `None` for one that is this device's own, deleted or unknown.
+/// A library that does not use central sync now holds none: its databases are kept on this device.
+pub(crate) fn library_database(state: &SyncStateV3, id: &str) -> Option<SavedDatabase> {
+    if !transports::central_library(state) {
+        return None;
+    }
+    decode(&library_row(state, id)?.record)
+}
+
+/// Whether the library's account rows hold a tombstone for the database `id`.
+pub(crate) fn deleted_in_library(state: &SyncStateV3, id: &str) -> bool {
+    library_row(state, id).is_some_and(|row| row.record.deleted)
+}
+
 /// The rows saved databases live in now: the account's in a library that uses central sync, else this device's own.
 fn rows(state: &SyncStateV3) -> Vec<&LocalRecord> {
     if transports::central_library(state) {

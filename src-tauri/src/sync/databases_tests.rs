@@ -954,3 +954,18 @@ fn unknown_field_is_refused() {
     written["server"]["tls"] = json!("verify-full");
     assert!(serde_json::from_value::<SavedDatabase>(written).is_err(), "TLS modes are snake_case");
 }
+
+#[test]
+fn the_library_names_its_live_and_deleted_databases() {
+    let library = library_of(&postgres(ID));
+    assert!(transports::central_library(&library));
+    assert!(library_database(&library, ID) == Some(postgres(ID)));
+    assert!(!deleted_in_library(&library, ID));
+    let removed = set(&library, ID, Some(&postgres(ID)), None, 2).unwrap();
+    assert!(library_database(&removed, ID).is_none());
+    assert!(deleted_in_library(&removed, ID));
+    let own = saved_on_this_device(&in_central_mode(state()), &postgres(OTHER));
+    assert!(library_database(&own, OTHER).is_none(), "a database kept on this device is not the library's");
+    assert!(!deleted_in_library(&own, OTHER));
+    assert!(library_database(&library, THIRD).is_none() && !deleted_in_library(&library, THIRD), "an id no row names");
+}
