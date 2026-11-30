@@ -113,9 +113,12 @@ export function serverRecord(draft: DatabaseDraft, portText: string): SavedDatab
   };
 }
 
-/** The draft a connection test is given: it needs an environment, so one that has none yet is tested as Dev. */
+/**
+ * The draft a connection test is given. The backend checks it as a saved database, so one with no environment yet is tested as Dev and
+ * one with no name yet under a stand-in name; neither is saved.
+ */
 export const testRecord = (draft: DatabaseDraft, portText: string): SavedDatabase =>
-  serverRecord({ ...draft, environment: draft.environment ?? "dev" }, portText)!;
+  serverRecord({ ...draft, environment: draft.environment ?? "dev", name: draft.name.trim() || "Connection test" }, portText)!;
 
 /** What the result line says of a test that connected, such as `Connected · PostgreSQL 16.4 · TLS · verified · 212 ms`. */
 export const testResultLine = (test: ConnectionTest) =>

@@ -251,6 +251,9 @@ describe("the PostgreSQL connection editor", () => {
     expect(text(passed.markup())).toContain("Connected · PostgreSQL 16.4 · TLS · verified · 212 ms");
     // A test needs an environment: a draft without one is tested as Dev.
     expect(testRecord({ ...SAVED, environment: null }, "5432").environment).toBe("dev");
+    // A URL fills in no name, and a test before one is typed still runs.
+    expect(testRecord({ ...SAVED, name: " " }, "5432").name).toBe("Connection test");
+    expect(testRecord(SAVED, "5432").name).toBe("Orders");
   });
 
   it("save sends no password in the record", () => {

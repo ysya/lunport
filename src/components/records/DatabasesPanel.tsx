@@ -221,6 +221,21 @@ export function DatabaseAccess({ row, route }: { row: DatabaseView; route: Route
   return <DatabaseAccessCard view={row} iamUser={iamUserFor(row.database.account, accounts.data?.active ?? null)} route={route} />;
 }
 
+/**
+ * Saves `next` over `expected` and then keeps the password typed for it (`login`), under the id the save answered: a new database has
+ * none before. A password that could not be kept leaves the record saved, and `lost` says so; a failed save fails as it is.
+ */
+export async function saveWithLogin(next: SavedDatabase, expected: SavedDatabase | null, login: Login | null): Promise<{ saved: SavedDatabase; lost: string | null }> {
+  const saved = await saveDatabase(next, expected);
+  if (!login) return { saved, lost: null };
+  try {
+    await setLogin(saved.id, login.password, login.save);
+    return { saved, lost: null };
+  } catch (failure) {
+    return { saved, lost: `The database was saved, but its password was not: ${revealHidden(errorMessage(failure))}` };
+  }
+}
+
 /** The Databases page. `createIapHost` opens the host editor for a new host that connects through IAP, which the editor's New IAP host asks for. */
 export function DatabasesPanel({ overview, createIapHost }: { overview: RecordOverview; createIapHost: () => void }) {
   const query = useQuery(databasesQuery);
@@ -304,19 +319,16 @@ export function DatabasesPanel({ overview, createIapHost }: { overview: RecordOv
     setDiscarding(false); setDirty(false); setEditing(null);
     then?.();
   };
-  // A PostgreSQL connection's password is kept once its record is saved. The record stays saved when that fails: the dialog closes as for
-  // any save (pressing Save again would add a second database), and the page says that the password was not kept.
+  // The record stays saved when its password could not be kept: the dialog closes as for any save (pressing Save again would add a second
+  // database), and the page says that the password was not kept.
   const save = (next: SavedDatabase, login: Login | null = null) => { if (editing) void (async () => {
     let lost: string | null = null;
     const ran = await action(async () => {
-      const saved = await saveDatabase(next, editing.expected);
+      const result = await saveWithLogin(next, editing.expected, login);
       setSearch("");
-      setSelectedId(saved.id);
-      savedFocus.current = saved.id;
-      if (login) {
-        try { await setLogin(saved.id, login.password, login.save); }
-        catch (failure) { lost = `The database was saved, but its password was not: ${revealHidden(errorMessage(failure))}`; }
-      }
+      setSelectedId(result.saved.id);
+      savedFocus.current = result.saved.id;
+      lost = result.lost;
     }, true);
     if (ran && lost) setError(lost);
   })(); };

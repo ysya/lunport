@@ -2,7 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { DatabaseAccess, DatabaseRow, DatabasesPanel, RouteGrant, StopDatabaseDialog, openDatabaseConsole } from "./DatabasesPanel";
+import { DatabaseAccess, DatabaseRow, DatabasesPanel, RouteGrant, StopDatabaseDialog, openDatabaseConsole, saveWithLogin } from "./DatabasesPanel";
 import { useTerminalStore } from "@/stores/terminals";
 import { toast } from "sonner";
 import { EnvironmentBadge } from "./DatabaseBadges";
@@ -979,6 +979,42 @@ describe("opening the editor from the page", () => {
     expect(textIn(asking[0])).toContain("Keep editing");
     // Escape, a click outside and the X all go to the same place as Cancel: the editor dialog's own close handler.
     expect(typeof (elementsOf(tree, Dialog)[0].props as unknown as { onOpenChange: unknown }).onOpenChange).toBe("function");
+  });
+});
+
+describe("saving a PostgreSQL connection with its password", () => {
+  const SERVER: SavedDatabase = {
+    ...ORDERS, id: "", project: "", region: "", instance: "", account: null, pam: null, local_port: null, environment: "dev",
+    server: { host: "db.example.com", port: 5432, user: "app", tls: "prefer" },
+  };
+  const SAVED_ID = "00000000000000c1";
+  beforeEach(() => invoke.mockReset());
+
+  it("keeps the password under the id the save answered, and only when one was typed", async () => {
+    invoke.mockImplementation(async (command) => (command === "databases_save" ? { ...SERVER, id: SAVED_ID } : undefined));
+    expect(await saveWithLogin(SERVER, null, null)).toEqual({ saved: { ...SERVER, id: SAVED_ID }, lost: null });
+    expect(invoke.mock.calls.map(([command]) => command)).toEqual(["databases_save"]);
+    invoke.mockClear();
+    expect((await saveWithLogin(SERVER, null, { password: "s3cret-Pa55", save: true })).lost).toBeNull();
+    expect(invoke.mock.calls.map(([command]) => command)).toEqual(["databases_save", "databases_set_login"]);
+    expect(lastInvoke("databases_set_login")).toEqual({ id: SAVED_ID, password: "s3cret-Pa55", save: true });
+    expect(JSON.stringify(lastInvoke("databases_save"))).not.toContain("s3cret-Pa55");
+  });
+
+  it("a password that could not be kept leaves the database saved and says so", async () => {
+    invoke.mockImplementation(async (command) => {
+      if (command === "databases_save") return { ...SERVER, id: SAVED_ID };
+      throw "The keychain is locked.";
+    });
+    expect(await saveWithLogin(SERVER, null, { password: "s3cret-Pa55", save: false })).toEqual({
+      saved: { ...SERVER, id: SAVED_ID },
+      lost: "The database was saved, but its password was not: The keychain is locked.",
+    });
+    // A save that fails fails as it is, and keeps no password.
+    invoke.mockReset();
+    invoke.mockRejectedValueOnce("Enter the server's host name or address.");
+    await expect(saveWithLogin(SERVER, null, { password: "s3cret-Pa55", save: true })).rejects.toBe("Enter the server's host name or address.");
+    expect(invoke.mock.calls.map(([command]) => command)).toEqual(["databases_save"]);
   });
 });
 
