@@ -33,6 +33,11 @@ function DetailsButton({ row, details }: { row: DatabaseView; details: RowDetail
   </Button>;
 }
 
+/** The Status column: nothing runs for such a database, so it says only that a sync review holds its changes back, as a Cloud SQL row does. */
+function StatusCell({ row }: { row: DatabaseView }) {
+  return <td className="px-4 py-3">{row.blocked && <span className="block text-xs text-muted-foreground">Sync review needed</span>}</td>;
+}
+
 function LocalAddressCell({ row }: { row: DatabaseView }) {
   return <td className="database-address-column max-w-60 px-4 py-3">
     <span className="block font-mono text-xs text-muted-foreground">{NO_LOCAL_ADDRESS}</span>
@@ -57,7 +62,7 @@ export function ServerDatabaseRow({ row, hostAlias, details, openConsole }: { ro
       {unavailable && <span className="mt-1 flex items-center gap-1 text-xs text-warning"><TriangleAlert className="size-3 shrink-0" aria-hidden="true" />{HOST_UNAVAILABLE}</span>}
     </td>
     <LocalAddressCell row={row} />
-    <td className="px-4 py-3" />
+    <StatusCell row={row} />
     <td className="px-3 py-3"><div className="flex items-center justify-end gap-1">
       <DetailsButton row={row} details={details} />
       <Button size="sm" variant="outline" aria-label={`Open console for ${name}`} onClick={openConsole}><SquareTerminal className="size-3" />Open console</Button>
@@ -76,7 +81,7 @@ export function UnsupportedDatabaseRow({ row, details }: { row: DatabaseView; de
       <span className="mt-1 block text-xs text-muted-foreground">{UNSUPPORTED_KIND}</span>
     </td>
     <LocalAddressCell row={row} />
-    <td className="px-4 py-3" />
+    <StatusCell row={row} />
     <td className="px-3 py-3"><div className="flex items-center justify-end gap-1">
       <DetailsButton row={row} details={details} />
     </div></td>

@@ -33,6 +33,11 @@ function TunnelGrant({ hostId, pam }: { hostId: string; pam: PamCheck }) {
   return <span className={`mt-1 flex min-w-0 items-center gap-1 text-xs ${held ? "text-primary" : "text-muted-foreground"}`} title={line}><LockKeyhole className="size-3 shrink-0" aria-hidden="true" /><span className="truncate">{line}</span></span>;
 }
 
+/** Says that the page took the draft it opened with, so that the page that asked opens it only once; nothing without a draft. */
+export function handOffDraft(openDraft: TunnelRule | null, onDraftOpened?: () => void): void {
+  if (openDraft) onDraftOpened?.();
+}
+
 /**
  * The Tunnels page. `openDraft` is a new tunnel another page asks to open, such as a database's Create tunnel…: the page opens with the
  * new-tunnel editor filled in with it, nothing saved until the person saves, and `onDraftOpened` says it was taken so that it opens once.
@@ -49,8 +54,8 @@ export function TunnelsPanel({ overview, openDraft = null, onDraftOpened }: { ov
   const [discarding, setDiscarding] = useState(false);
   const [deleting, setDeleting] = useState<TunnelView | null>(null);
   const baseline = useRef(openDraft ? JSON.stringify(openDraft) : "");
-  // The draft is taken once, when the page opens with it.
-  useEffect(() => { if (openDraft) onDraftOpened?.(); }, []);
+  // Mount-only: the draft is read into state when the page opens, so a later change of the prop has nothing left to hand off.
+  useEffect(() => handOffDraft(openDraft, onDraftOpened), []);
   const rows = query.data ?? [];
   const visible = rows.filter((r) => `${r.rule.name} ${overview.hosts.find((h) => h.id === r.rule.host_id)?.payload.alias ?? ""} ${tunnelRoute(r.rule)}`.toLowerCase().includes(search.trim().toLowerCase()));
   const edit = (rule: TunnelRule | null) => {

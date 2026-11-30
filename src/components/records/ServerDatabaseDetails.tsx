@@ -166,7 +166,7 @@ export function ServerDatabaseDetailsView({ row, alias, password, passwordError,
         </AlertDialogHeader>
         <AlertDialogFooter>
           <AlertDialogCancel>Cancel</AlertDialogCancel>
-          <AlertDialogAction onClick={actions.forget}>Forget password</AlertDialogAction>
+          <AlertDialogAction disabled={busy} onClick={actions.forget}>Forget password</AlertDialogAction>
         </AlertDialogFooter>
       </AlertDialogContent>
     </AlertDialog>

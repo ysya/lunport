@@ -6,6 +6,7 @@ import { DatabaseAccess, DatabaseRow, DatabasesPanel, RouteGrant, StopDatabaseDi
 import { useTerminalStore } from "@/stores/terminals";
 import { toast } from "sonner";
 import { EnvironmentBadge } from "./DatabaseBadges";
+import { ServerDatabaseDetails } from "./ServerDatabaseDetails";
 import { LibraryNavigation, type WorkspacePanel } from "./LibraryNavigation";
 import { hostPayload, hostTransport, hostView, recordOverview } from "./fixtures";
 import { DISABLED, buttonTag, buttonsIn, elementsOf, text, textIn } from "@/components/keychain/test-markup";
@@ -18,7 +19,7 @@ import { useNow } from "@/lib/use-now";
 import { mcpStatusKey } from "@/lib/mcp";
 import type { McpStatus } from "@/bindings/McpStatus";
 import type { RecordOverview } from "@/lib/records";
-import { databasesKey, type DatabasePhase, type DatabaseStep, type DatabaseView, type SavedDatabase } from "@/lib/databases";
+import { databasesKey, forgetLogin, type DatabasePhase, type DatabaseStep, type DatabaseView, type SavedDatabase } from "@/lib/databases";
 import { gcloudAccountsKey, pamStatusQuery, type GcloudAccountsView, type PamStatusView } from "@/lib/transports";
 
 const ui = vi.hoisted(() => ({ librarySidebarCollapsed: false }));
@@ -1189,5 +1190,31 @@ describe("PostgreSQL servers and other kinds on the page", () => {
     expect(databaseSearchText(row({}, SERVER))).toContain("postgresql");
     expect(databaseSearchText(row({}, SERVER))).toContain("db.example.com");
     expect(databaseSearchText(row({}, { pam: null }))).toMatch(/cloud sql.*acme-prod-123456.*orders-pg/);
+  });
+});
+
+describe("changes to a server database from its details", () => {
+  const SERVER: SavedDatabase = {
+    ...ORDERS, id: "00000000000000c1", name: "Shop", project: "", region: "", instance: "", account: null, pam: null, local_port: null,
+    environment: "dev", default_database: "orders", server: { host: "db.example.com", port: 5432, user: "app", tls: "prefer" },
+  };
+
+  it("a forget that fails is said on the page, which reads the list again", async () => {
+    invoke.mockRejectedValue("The keychain is locked.");
+    const client = new QueryClient();
+    client.setQueryData(databasesKey, [row({}, SERVER)]);
+    const tree = renderHook(client, () => DatabasesPanel({ overview: recordOverview(), createIapHost: vi.fn() }));
+    const details = elementsOf(tree, ServerDatabaseDetails)[0].props as unknown as { run: (work: () => Promise<void>) => void };
+    const invalidated = vi.spyOn(client, "invalidateQueries");
+    details.run(() => forgetLogin(SERVER.id));
+    expect(invoke.mock.calls).toEqual([["databases_forget_login", { id: SERVER.id }]]);
+    // The page's own runner: its failure goes to the page's alert, as every other change's does.
+    await vi.waitFor(() => expect(invalidated).toHaveBeenCalledWith({ queryKey: databasesKey, refetchType: "all" }));
+  });
+
+  it("a server row held by a sync review says so", () => {
+    const html = render([row({ blocked: true }, SERVER)]).split("<aside")[0];
+    expect(text(html)).toContain("Sync review needed");
+    expect(text(render([row({}, SERVER)]).split("<aside")[0])).not.toContain("Sync review needed");
   });
 });

@@ -100,10 +100,19 @@ describe("ConsoleStatusBar", () => {
     expect(TRANSACTION_TITLE).toBe("Each statement runs in its own read-only transaction. A determined statement can get around it; use a read-only database user for real protection.");
   });
 
-  it("a server session names its user, address and database, then its route", () => {
-    const words = text(serverBar({ tls: "verified", iamUser: "app_reader" }));
+  it("a transaction session whose record is not listed yet is drawn as a server's", () => {
+    const html = serverBar({ database: null, route: { alias: null, iap: false }, iamUser: "app", tls: "verified" });
+    const words = text(html);
     expect(words).toContain("DEV");
-    expect(words).toContain("app_reader@db.example.com:5432 · orders");
+    expect(words).toContain("TLS · verified");
+    expect(words).toContain("Read-only (not locked)");
+    expect(words).not.toMatch(/IAM|Public IP|via|Host unavailable|@/);
+  });
+
+  it("a server session names its user, address and database, then its route", () => {
+    const words = text(serverBar({ tls: "verified", iamUser: "app" }));
+    expect(words).toContain("DEV");
+    expect(words).toContain("app@db.example.com:5432 · orders");
     expect(words).not.toMatch(/IAM|Public IP|orders-pg/);
     // Before it has signed in, the record's user.
     expect(text(serverBar())).toContain("app@db.example.com:5432 · orders");

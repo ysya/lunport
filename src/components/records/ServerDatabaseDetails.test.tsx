@@ -8,7 +8,7 @@ import { DISABLED, buttonTag, buttonsIn, elementsOf, text, textIn } from "@/comp
 import { copyText } from "@/lib/clipboard";
 import { tauriInvoke } from "@/lib/ipc";
 import { renderHook } from "@/lib/test-ipc";
-import { serverUrl, type DatabaseView, type PasswordState, type SavedDatabase } from "@/lib/databases";
+import { runDatabaseAction, serverUrl, type DatabaseView, type PasswordState, type SavedDatabase } from "@/lib/databases";
 import { ServerDatabaseDetails, ServerDatabaseDetailsView, UnsupportedDatabaseDetails, loginStateKey, tunnelDraftFor, type ServerDetailsActions } from "./ServerDatabaseDetails";
 
 vi.mock("@/lib/ipc", () => ({ tauriInvoke: vi.fn() }));
@@ -119,6 +119,13 @@ describe("the details of a PostgreSQL server", () => {
     expect((closed.props as unknown as { open: boolean }).open).toBe(false);
   });
 
+  it("holds the forget confirmation back while the page is busy, so no forget is dropped", () => {
+    const action = (busy: boolean) => buttonsIn(elementsOf(ServerDatabaseDetailsView(props({ password: "saved", forgetting: true, busy })), AlertDialog)[0])
+      .find((button) => textIn(button) === "Forget password")!;
+    expect(action(true).props.disabled).toBe(true);
+    expect(action(false).props.disabled).toBe(false);
+  });
+
   it("offers create tunnel only through a host, and holds it back when told", () => {
     expect(draw()).not.toContain("Create tunnel…");
     expect(buttonTag(draw({ row: row(THROUGH), alias: "web-1" }), "Create tunnel…")).not.toContain(DISABLED);
@@ -187,6 +194,20 @@ describe("the details as the page holds them", () => {
     expect(run).toHaveBeenCalledTimes(1);
     await vi.waitFor(() => expect(invalidated).toHaveBeenCalledWith({ queryKey: loginStateKey(SERVER.id) }));
     expect(invoke.mock.calls).toEqual([["databases_forget_login", { id: SERVER.id }]]);
+  });
+
+  it("a forget that fails hands its sentence to the page, and the state is read again", async () => {
+    invoke.mockImplementation(async (command: string) => {
+      if (command === "databases_forget_login") throw "The keychain is locked.";
+      return "saved";
+    });
+    let failure: string | null = null;
+    const client = new QueryClient();
+    const { client: own, view } = holder(SERVER, vi.fn(async (work: () => Promise<void>) => { failure = await runDatabaseAction(client, work); }));
+    const invalidated = vi.spyOn(own, "invalidateQueries");
+    view.actions.forget();
+    await vi.waitFor(() => expect(failure).toBe("The keychain is locked."));
+    expect(invalidated).toHaveBeenCalledWith({ queryKey: loginStateKey(SERVER.id) });
   });
 
   it("create tunnel hands the page the prefilled draft", () => {

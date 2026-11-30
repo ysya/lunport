@@ -47,7 +47,7 @@ function databasePlace(database: SavedDatabase): string {
 
 /**
  * One side's version of the item, or "Removed". A database says, after where it is, the way it is reached: over its public IP (directly,
- * for a database that is not Cloud SQL), or through a host, named by its alias (by its id when the library at hand has not got it).
+ * for a server; a SQLite file names none), or through a host, named by its alias (by its id when the library at hand has not got it).
  */
 export function collisionValue(item: CatalogCollision, side: "local" | "remote", overview?: RecordOverview): string {
   switch (item.kind) {
@@ -87,7 +87,9 @@ export function collisionValue(item: CatalogCollision, side: "local" | "remote",
       const via = routeHost(database);
       return `${name}${[
         databasePlace(database),
-        via === null ? (databaseKind(database) === "cloud_sql" ? "Public IP" : "Direct") : `Through ${revealHidden(hostName(via, overview))}`,
+        // A SQLite file is reached by no route at all.
+        databaseKind(database) === "sqlite" ? null
+          : via === null ? (databaseKind(database) === "cloud_sql" ? "Public IP" : "Direct") : `Through ${revealHidden(hostName(via, overview))}`,
         database.environment,
         database.default_database && `database ${revealHidden(database.default_database)}`,
         database.account && `account ${revealHidden(database.account)}`,

@@ -162,7 +162,7 @@ export function SettingsCategoryPane({
   return <>
     <DiagnosticsPane />
     <Section title="Workspace capabilities" description="This workspace uses Lunport's built-in SSH engine. Use hosts and keys locally without an account, or enable encrypted library sync across your approved devices.">
-      <p className="text-sm leading-relaxed text-muted-foreground">MCP can inspect hosts allowed individually or through explicitly allowed Groups, and execute SSH commands with Ask approval or explicitly acknowledged Auto-log. Cloud SQL databases can be allowed individually from their details; direct SQL writes always require confirmation. Connection defaults alone never grant AI access. Both modes can request credentials through Lunport’s native windows for the current connection.</p>
+      <p className="text-sm leading-relaxed text-muted-foreground">MCP can inspect hosts allowed individually or through explicitly allowed Groups, and execute SSH commands with Ask approval or explicitly acknowledged Auto-log. Databases can be allowed individually from their details; direct SQL writes always require confirmation. Connection defaults alone never grant AI access. Both modes can request credentials through Lunport’s native windows for the current connection.</p>
     </Section>
   </>;
 }
@@ -742,7 +742,7 @@ export function McpPane({ hosts, groups = [], generation, records = false, openA
           <SettingsRow
             id="set-mcp-enabled"
             label="Enable AI access"
-            description={records ? "Only allowed hosts, Group members and Cloud SQL databases are available. Turning this off cancels pending requests." : "Only selected host aliases are available. Turning this off cancels pending requests."}
+            description={records ? "Only allowed hosts, Group members and databases are available. Turning this off cancels pending requests." : "Only selected host aliases are available. Turning this off cancels pending requests."}
           >
             <Switch
               id="set-mcp-enabled"
@@ -751,7 +751,7 @@ export function McpPane({ hosts, groups = [], generation, records = false, openA
               onCheckedChange={(enabled) => setEnabled.mutate(enabled)}
             />
           </SettingsRow>
-          {records && status.data && <p className="px-3 pb-2 text-xs text-muted-foreground">{allowedDatabaseCount} Cloud SQL {allowedDatabaseCount === 1 ? "database" : "databases"} allowed for direct AI SQL on this device. Manage each one in its Cloud SQL details.</p>}
+          {records && status.data && <p className="px-3 pb-2 text-xs text-muted-foreground">{allowedDatabaseCount} {allowedDatabaseCount === 1 ? "database" : "databases"} allowed for direct AI SQL on this device. Manage each one in its details on the Databases page.</p>}
         </SettingsGroup>
       } />
 

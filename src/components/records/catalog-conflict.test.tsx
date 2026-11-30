@@ -122,7 +122,8 @@ describe("a Catalog conflict", () => {
     ] }));
     expect(words).toContain("db.example.com:5432, Through prod-jump, prod, database orders");
     expect(words).toContain("db.example.com:5432, Direct, prod, database orders");
-    expect(words).toContain("SQLite, Direct, prod");
+    expect(words).toContain("SQLite, prod");
+    expect(words).not.toContain("SQLite, Direct");
     expect(words).not.toContain("prod, database ,");
     expect(words).not.toContain(" / ");
   });

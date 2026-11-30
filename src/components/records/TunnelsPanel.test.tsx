@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { TunnelsPanel } from "./TunnelsPanel";
+import { TunnelsPanel, handOffDraft } from "./TunnelsPanel";
 import { hostPayload, hostTransport, hostView, recordOverview } from "./fixtures";
 import { elementsOf, text, textIn } from "@/components/keychain/test-markup";
 import { Dialog } from "@/components/ui/dialog";
@@ -212,6 +212,15 @@ describe("a tunnel draft another page asks to open", () => {
     const values = elementsOf(tree, Input).map((input) => (input.props as unknown as { value: unknown }).value);
     expect(values).toEqual(expect.arrayContaining(["Orders", "127.0.0.1", 0, "db.example.com", 5432]));
     expect(vi.mocked(tauriInvoke).mock.calls.map(([command]) => command)).not.toContain("tunnels_save");
+  });
+
+  it("says once that it took the draft, and nothing without one", () => {
+    // This project's tests render on the server, where effects do not run: the mount-only effect's body is checked on its own.
+    const taken = vi.fn();
+    handOffDraft(DRAFT, taken);
+    expect(taken).toHaveBeenCalledTimes(1);
+    handOffDraft(null, taken);
+    expect(taken).toHaveBeenCalledTimes(1);
   });
 
   it("opens nothing without one", () => {
