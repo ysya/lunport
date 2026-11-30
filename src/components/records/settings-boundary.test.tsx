@@ -66,7 +66,8 @@ describe("records settings compatibility", () => {
         expect(html).toMatch(/role="tab"[^>]*>Resources<\/button>/);
         expect(html).toMatch(/role="tab"[^>]*>Approvals<\/button>/);
         expect(html).toMatch(/role="tab"[^>]*>Clients<\/button>/);
-        expect(text(html)).toContain("Cloud SQL");
+        expect(html).toMatch(/role="tab"[^>]*>(?:(?!<\/button>).)*Databases<\/button>/);
+        expect(html).not.toMatch(/role="tab"[^>]*>(?:(?!<\/button>).)*Cloud SQL<\/button>/);
         expect(html).toContain("Allow host web");
       }
     }

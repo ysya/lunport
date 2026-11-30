@@ -201,7 +201,7 @@ else {
   };
   // Two PostgreSQL servers beside it: one reached directly (Dev), one through the host web-1 (Prod). Neither runs a local port.
   const webHost = hostView({ id: "0000000000000005", payload: hostPayload({ alias: "web-1", hostname: "web-1.example.com", user: "deploy" }) });
-  if (scenario === "database-console") overview = { ...overview, hosts: [...overview.hosts, webHost] };
+  if (scenario === "database-console" || scenario === "ai-access") overview = { ...overview, hosts: [...overview.hosts, webHost] };
   const serverDatabase = (id: string, name: string, environment: "dev" | "prod", via: string | null): DatabaseView => ({
     database: {
       id, name, engine: "postgres", project: "", region: "", instance: "", environment, account: null, default_database: "orders", pam: null, local_port: null,
@@ -225,7 +225,8 @@ else {
       via_host: overview.hosts[0].id,
     },
   };
-  if (scenario === "ai-access") mcp = { ...mcp, enabled: true, allowed_databases: [privateDatabase.database.id] };
+  // AI access: the PostgreSQL connection through web-1 is granted, so its row says what read-only means there and that web-1 needs allowing.
+  if (scenario === "ai-access") mcp = { ...mcp, enabled: true, allowed_databases: [privateDatabase.database.id, "00000000000000c2"] };
   const consoleColumns: ConsoleColumn[] = [
     { name: "id", type_name: "int8" },
     { name: "customer", type_name: "text" },
@@ -263,7 +264,8 @@ else {
           return;
         }
         if (scenario === "terminal-missing-key" && ["terminal_close", "terminal_ack"].includes(command)) return;
-        if (scenario === "ai-access" && command === "databases_list") return [consoleDatabase, privateDatabase];
+        if (scenario === "ai-access" && command === "databases_list") return [consoleDatabase, privateDatabase, ...serverDatabases];
+        if (scenario === "ai-access" && command === "databases_login_state") return logins.get(String(args.id)) ?? "none";
         if (scenario === "database-console") {
           if (command === "databases_list") return [consoleDatabase, ...serverDatabases];
           if (command === "database_console_open") {

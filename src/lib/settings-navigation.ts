@@ -42,7 +42,7 @@ const SEARCH_ENTRIES: SearchEntry[] = [
   { category: "connection", title: "File transfers", detail: "Adjust the single-file SCP transfer limit", section: "File transfers" },
   { category: "ai", title: "Connect an AI tool", detail: "Set up Codex, Claude, Cursor, VS Code or other MCP clients", section: "Connect an AI tool" },
   { category: "ai", title: "Resource access", detail: "Allowed hosts, Groups and subgroups; grant or revoke AI permissions", section: "Resource access" },
-  { category: "ai", title: "Cloud SQL access", detail: "Direct AI SQL grants for saved databases and local port permissions", section: "Cloud SQL access" },
+  { category: "ai", title: "Database access", detail: "Direct AI SQL grants for Cloud SQL and PostgreSQL databases, and local port permissions", section: "Database access" },
   { category: "ai", title: "Activity", detail: "Latest AI activity and the AI activity page with every result", section: "Activity" },
   { category: "updates", title: "Software update", detail: "Installed version, check, download, install and restart", section: "" },
   { category: "updates", title: "Update preferences", detail: "Stable or Beta release channel and automatic checks", section: "Update preferences" },

@@ -796,8 +796,8 @@ export function McpPane({
           records={records}
           status={policy}
           unavailable={status.isError}
-          showDatabases={databaseId !== null || initialSection === settingsSectionId("Cloud SQL access")}
-          cloudSql={recordOverview && <McpDatabaseAccess overview={recordOverview} status={policy} databaseId={databaseId} />}
+          showDatabases={databaseId !== null || initialSection === settingsSectionId("Database access")}
+          databases={recordOverview && <McpDatabaseAccess overview={recordOverview} status={policy} databaseId={databaseId} />}
         />
       </TabsContent>
       {records && <TabsContent value="approvals">

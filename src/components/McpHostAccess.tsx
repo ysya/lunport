@@ -23,14 +23,14 @@ export type McpAccessGroup = {
 type Filter = "all" | "allowed" | "blocked";
 
 /** Display the effective permission and its source separately from the grant being edited. */
-export function McpHostAccess({ hosts, groups, generation, records, status, unavailable, cloudSql, showDatabases }: {
+export function McpHostAccess({ hosts, groups, generation, records, status, unavailable, databases, showDatabases }: {
   hosts: McpAccessHost[]; groups: McpAccessGroup[]; generation?: string;
   records: boolean; status?: McpStatus; unavailable: boolean;
-  cloudSql?: ReactNode; showDatabases?: boolean;
+  databases?: ReactNode; showDatabases?: boolean;
 }) {
   const hostMutation = useSetMcpHostAllowed();
   const groupMutation = useSetMcpGroupAllowed();
-  const [view, setView] = useState(showDatabases && cloudSql ? "databases" : records && groups.length ? "groups" : "hosts");
+  const [view, setView] = useState(showDatabases && databases ? "databases" : records && groups.length ? "groups" : "hosts");
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState<Filter>("all");
   const [within, setWithin] = useState<string | null>(null);
@@ -131,7 +131,7 @@ export function McpHostAccess({ hosts, groups, generation, records, status, unav
   </Badge>;
   const empty = (text: string) => <p className="px-4 py-8 text-center text-sm text-muted-foreground">{text}</p>;
 
-  return <Section title={cloudSql ? "Resource access" : "Allowed hosts"} description={records ? "Group access includes subgroups and future members." : "Choose the host aliases your AI tools may use."}>
+  return <Section title={databases ? "Resource access" : "Allowed hosts"} description={records ? "Group access includes subgroups and future members." : "Choose the host aliases your AI tools may use."}>
     <div className="overflow-hidden rounded-xl border bg-card/30">
       {view !== "databases" && <div className="flex flex-wrap items-center justify-between gap-3 border-b bg-muted/20 px-4 py-3">
         <div className="flex min-w-0 items-center gap-2.5">
@@ -145,7 +145,7 @@ export function McpHostAccess({ hosts, groups, generation, records, status, unav
           <TabsList aria-label="Resource types" className="h-8">
             {records && <TabsTrigger ref={groupsTab} value="groups" className="h-7 flex-none gap-2 px-3 data-[state=active]:bg-background data-[state=active]:text-foreground data-[state=active]:shadow-sm"><Folder className="size-3.5" />Groups <span className="text-xs opacity-60">{groups.length}</span></TabsTrigger>}
             <TabsTrigger ref={hostsTab} value="hosts" className="h-7 flex-none gap-2 px-3 data-[state=active]:bg-background data-[state=active]:text-foreground data-[state=active]:shadow-sm"><Server className="size-3.5" />Hosts <span className="text-xs opacity-60">{hosts.length}</span></TabsTrigger>
-            {cloudSql && <TabsTrigger value="databases" className="h-7 flex-none gap-2 px-3"><Database className="size-3.5" aria-hidden="true" />Cloud SQL</TabsTrigger>}
+            {databases && <TabsTrigger value="databases" className="h-7 flex-none gap-2 px-3"><Database className="size-3.5" aria-hidden="true" />Databases</TabsTrigger>}
           </TabsList>
           {view !== "databases" && <Select value={filter} onValueChange={(value) => setFilter(value as Filter)}>
             <SelectTrigger aria-label="Filter access" className="h-8 w-36"><SelectValue /></SelectTrigger>
@@ -215,7 +215,7 @@ export function McpHostAccess({ hosts, groups, generation, records, status, unav
             })}
           </ul>}
         </TabsContent>
-        {cloudSql && <TabsContent value="databases" className="m-0">{cloudSql}</TabsContent>}
+        {databases && <TabsContent value="databases" className="m-0">{databases}</TabsContent>}
       </Tabs>
       {view !== "databases" && <div className="border-t bg-muted/10 px-4 py-2.5 text-xs text-muted-foreground">
         {view === "groups" ? "Group grants apply to current and future members, including synced hosts." : records ? "Removing a direct grant keeps any access provided by a Group." : "Only allowed aliases are available to local AI tools."}

@@ -1165,6 +1165,22 @@ describe("PostgreSQL servers and other kinds on the page", () => {
     expect(details).not.toMatch(/Start this database|No local port is shared|Copy password|Rotate password|Write lock/);
   });
 
+  it("the AI access of a selected server leads to Settings, with no local port and what read-only means once granted", () => {
+    const sentence = "Read queries run in read-only transactions. That stops a statement's own writes, but not everything a statement can do, so use a database user that can only read.";
+    const detailsOf = (html: string) => html.slice(html.indexOf('aria-label="Database details"'));
+    const granted = text(detailsOf(render([row({}, SERVER)], library, ai([SERVER.id]))));
+    expect(granted).toContain("Manage AI access");
+    expect(granted).toContain("Direct SQL Allowed");
+    expect(granted).not.toContain("Local port");
+    expect(granted).toContain(sentence);
+    expect(detailsOf(render([row({}, SERVER)], library, ai([SERVER.id])))).not.toContain('role="switch"');
+    expect(text(detailsOf(render([row({}, SERVER)], library, ai([]))))).not.toContain(sentence);
+    // A Cloud SQL database keeps its local port line and has no such sentence.
+    const cloud = text(detailsOf(render([row({}, { pam: null })], library, ai([ORDERS.id]))));
+    expect(cloud).toContain("Local port Allowed");
+    expect(cloud).not.toContain(sentence);
+  });
+
   it("a selected server asks for nothing that only Cloud SQL has", async () => {
     invoke.mockImplementation(async (command: string) => {
       if (command === "databases_login_state") return "none";
