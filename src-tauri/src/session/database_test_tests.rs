@@ -464,14 +464,21 @@ async fn through_a_host_the_session_closes_and_its_questions_do_not_count_agains
     world.link.asking(QuestionKind::Password);
     let asked = Arc::new(Mutex::new(0));
     let made = Arc::clone(&asked);
+    // The forward leads to a server that answers at once, so that only the wait for the person could run past the limit: a port
+    // nothing listens on is refused within the limit on some systems and well past it on others.
+    let (port, server) = serve(Tls::Off, Then::WrongPassword).await;
+    world.link.forwarding_from(port);
     // The person takes longer to answer the host than the whole test may take.
     let tester = world.tester_with(
-        Duration::from_millis(300),
-        Arc::new(move |_: &CancelToken| -> Box<dyn Owner + Send> { Box::new(Slow { wait: Duration::from_millis(600), asked: Arc::clone(&made) }) }),
+        Duration::from_millis(1000),
+        Arc::new(move |_: &CancelToken| -> Box<dyn Owner + Send> { Box::new(Slow { wait: Duration::from_millis(1500), asked: Arc::clone(&made) }) }),
     );
-    let through = SavedDatabase { network: DatabaseNetwork::Private, via_host: Some(ROUTE_HOST.into()), ..postgres(ID) };
+    let mut through = SavedDatabase { network: DatabaseNetwork::Private, via_host: Some(ROUTE_HOST.into()), ..postgres(ID) };
+    through.server.as_mut().unwrap().tls = TlsMode::Disable;
     let error = run(&tester, through, Some(PASSWORD)).await.unwrap_err();
     assert_ne!(error, "The test took too long.");
+    assert!(error.starts_with("Sign-in failed: "), "{error}");
+    seen(server).await;
     assert_eq!(*asked.lock().unwrap(), 1);
     assert_eq!(world.link.opened(), vec![ROUTE_HOST.to_string()]);
     assert!(soon(|| world.link.end(0).closed()), "the session to the host closes");
