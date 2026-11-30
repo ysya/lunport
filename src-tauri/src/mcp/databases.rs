@@ -356,7 +356,7 @@ const CREATE_WORDS: Words = Words {
     not_saved: "database_not_created",
 };
 /// `CREATE_WORDS` for a server, which has no local port to start: AI SQL is how a client uses it.
-const SERVER_CREATE_WORDS: Words = Words { done: "Database saved. Run SQL on it with query_database once AI SQL access is on for it.", ..CREATE_WORDS };
+const SERVER_CREATE_WORDS: Words = Words { done: "Database saved. Run SQL on it with query_database once its Direct SQL grant is on in Settings → AI access.", ..CREATE_WORDS };
 const UPDATE_WORDS: Words = Words {
     timed_out: "Database change approval timed out.",
     canceled: "Database change was canceled.",

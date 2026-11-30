@@ -39,7 +39,7 @@ fn permitted(
             .allowed_databases
             .contains(&permissions::database_key(state, &db.id))
     {
-        return Err("This database is not allowed for AI SQL access.".into());
+        return Err("This database is not allowed for direct SQL: turn on its Direct SQL grant in Settings → AI access.".into());
     }
     if let Some(host) = db.route_host() {
         permissions::ensure_record(policy, state, host)?;
@@ -535,7 +535,10 @@ mod tests {
             enabled: true,
             ..Default::default()
         };
-        assert!(permitted(&policy, &state, &db).is_err());
+        assert_eq!(
+            permitted(&policy, &state, &db).unwrap_err(),
+            "This database is not allowed for direct SQL: turn on its Direct SQL grant in Settings → AI access."
+        );
         policy
             .allowed_databases
             .insert(permissions::database_key(&state, &db.id));

@@ -1440,7 +1440,7 @@ fn a_new_postgres_connection_is_used_with_query_database() {
     let (ports, _) = ports();
     let input = json!({"kind": "postgres", "name": "orders-pg", "environment": "dev", "host": "db.example.com", "user": "app"});
     let value = create(&d.env(), &r, &ports, &input, RequestContext::default(), &CancelToken::default(), &allow).unwrap();
-    assert_eq!(value["message"], "Database saved. Run SQL on it with query_database once AI SQL access is on for it.");
+    assert_eq!(value["message"], "Database saved. Run SQL on it with query_database once its Direct SQL grant is on in Settings → AI access.");
     // Cloud SQL's sentence stays.
     let input = json!({"name": "orders-qa", "connection_name": "acme-dev-654321:asia-east1:orders-qa", "environment": "dev"});
     let value = create(&d.env(), &r, &ports, &input, RequestContext::default(), &CancelToken::default(), &allow).unwrap();
