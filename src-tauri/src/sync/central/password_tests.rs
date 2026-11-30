@@ -581,11 +581,11 @@ fn a_host_and_a_database_with_one_id_keep_their_own_passwords() {
 
 // ---- Adopting a database's keychain password ----
 
-use crate::session::database_secrets::DatabaseSecrets;
+use crate::session::database_secrets::{DatabaseSecrets, KeychainLogins};
 use crate::sync::databases::{SavedDatabase, ServerTarget, TlsMode};
 /// Saves `password` in the device's keychain for `db`, the way the Database page saves it.
 fn save_in_keychain(d: &TestDevice, db: &SavedDatabase, password: &str) {
-    DatabaseSecrets::new().store(&d.keychain, db, Zeroizing::new(password.into()), true).unwrap();
+    DatabaseSecrets::new().store(&KeychainLogins(&d.keychain), db, Zeroizing::new(password.into()), true).unwrap();
 }
 fn with_tls(db: SavedDatabase, tls: TlsMode) -> SavedDatabase {
     SavedDatabase { server: Some(ServerTarget { tls, ..db.server.clone().unwrap() }), ..db }

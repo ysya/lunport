@@ -147,6 +147,8 @@ export const passwordLines: Record<PasswordState, string> = {
   none: "No password is saved.",
   stale: "The saved password belongs to earlier settings of this database. Enter it again.",
   refused: "The saved password was refused. Enter the current one.",
+  conflict: "This password was changed on two devices. Choose which to keep in Sync.",
+  locked: "Unlock your library to use the saved password.",
 };
 
 /** Whether this device holds a password for the saved database that Forget password can let go of. */

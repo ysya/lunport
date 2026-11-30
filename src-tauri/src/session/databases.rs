@@ -4,7 +4,7 @@
 use super::broker::Broker;
 use super::connect::CancelToken;
 use super::database_ports::{effective_environment, ensure_password, password_account, replace_password, DatabasePorts, NO_LOCAL_PORT, NO_PORT_CHOSEN, STAY_LOCKED, WRITABLE_WINDOW};
-use super::database_secrets::DatabaseSecrets;
+use super::database_secrets::{DatabaseSecrets, KeychainLogins};
 use super::database_url::{self, CaFiles, ParsedUrl};
 use super::database_upstream::CloudSqlUpstream;
 use super::auth::label;
@@ -216,7 +216,7 @@ pub(crate) fn delete_database(
         delete_record()?;
         ports.release(id);
         let removed = keychain.delete(&password_account(id));
-        let forgotten = secrets.forget(keychain, id, true);
+        let forgotten = secrets.forget(&KeychainLogins(keychain), id, true);
         removed.map_err(|error| format!("The database was deleted, but its password could not be removed from the keychain: {error}"))?;
         forgotten.map_err(|error| format!("The database was deleted. {error}"))
     })

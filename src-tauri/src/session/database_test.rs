@@ -20,7 +20,7 @@ use super::connect::CancelToken;
 use super::database_path::{BrokerLink, HostLink};
 use super::database_ports::{locked, BoxStream};
 use super::database_reach::{Endpoint, Reach};
-use super::database_secrets::{checked_password, DatabaseSecrets};
+use super::database_secrets::{checked_password, DatabaseSecrets, KeychainLogins};
 use super::databases::saved;
 use super::postgres_tls::{self, TlsState};
 use super::postgres_upstream::ClearTextGuard;
@@ -261,7 +261,7 @@ impl Tester {
         let (library, secrets, keychain, db) = (Arc::clone(&self.library), Arc::clone(&self.secrets), Arc::clone(&self.keychain), db.clone());
         tauri::async_runtime::spawn_blocking(move || {
             saved(&library().ok()?, &db.id).ok()?;
-            secrets.password(keychain.as_ref(), &db).ok().flatten()
+            secrets.password(&KeychainLogins(keychain.as_ref()), &db).ok().flatten()
         })
         .await
         .ok()

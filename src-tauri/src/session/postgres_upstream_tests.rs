@@ -120,7 +120,7 @@ impl World {
 
     /// Saves `password` for `db` in the keychain, as the database's settings do.
     fn save(&self, db: &SavedDatabase, password: &str) {
-        DatabaseSecrets::new().store(&self.keys.inner, db, Zeroizing::new(password.into()), true).unwrap();
+        DatabaseSecrets::new().store(&KeychainLogins(&self.keys.inner), db, Zeroizing::new(password.into()), true).unwrap();
     }
 }
 
@@ -165,7 +165,7 @@ fn asks_once_and_remembers() {
     assert!(world.made.lock().unwrap().contains(&(None, Some(orders_on_loopback()))));
     // Remembered in memory only: nothing is written to the keychain.
     assert_eq!(world.keys.inner.entry(&crate::session::database_secrets::login_account(ID)), None);
-    assert_eq!(world.secrets.state(&world.keys.inner, &db), crate::session::database_secrets::PasswordState::Remembered);
+    assert_eq!(world.secrets.state(&KeychainLogins(&world.keys.inner), &db), crate::session::database_secrets::PasswordState::Remembered);
 
     // Refused as a wrong password, it is dropped: the person is asked again.
     let material = locked(&upstream.targets).get(ID).unwrap().last().unwrap().0;
@@ -219,7 +219,7 @@ fn a_cancelled_question_refuses() {
         let db = on_loopback(5432);
         let refused = world.upstream().prepare(&db, &CancelToken::default()).err();
         assert_eq!(refused, Some(NotReady::Refused("No password was given for Orders.".into())));
-        assert_eq!(world.secrets.password(&world.keys.inner, &db).unwrap(), None, "nothing is remembered");
+        assert_eq!(world.secrets.password(&KeychainLogins(&world.keys.inner), &db).unwrap(), None, "nothing is remembered");
     }
 }
 
@@ -671,7 +671,7 @@ async fn a_refused_saved_password_is_not_sent_again() {
             assert_eq!(error.code(), Some(&tokio_postgres::error::SqlState::INVALID_PASSWORD), "{error}");
             assert_eq!(upstream.wrong_password(&db, prepared.material), saved, "the refused password was the saved one: {saved}");
             if saved {
-                assert_eq!(world.secrets.state(&world.keys.inner, &db), crate::session::database_secrets::PasswordState::Refused);
+                assert_eq!(world.secrets.state(&KeychainLogins(&world.keys.inner), &db), crate::session::database_secrets::PasswordState::Refused);
             }
         }
         // The saved password went to the server once; the next sign-in asked the person instead of sending it again.

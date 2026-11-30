@@ -45,6 +45,8 @@ export const passwordStateLines: Record<PasswordState, string> = {
   none: "No password is saved. Lunport asks when you connect.",
   stale: "The saved password belongs to earlier settings of this database. Lunport asks when you connect.",
   refused: "The saved password was refused. Lunport asks when you connect.",
+  conflict: "This password was changed on two devices. Choose which to keep in Sync.",
+  locked: "Unlock your library to use the saved password.",
 };
 const CHECKING_PASSWORD = "Checking for a saved password…";
 const COPY_FAILED = "Could not copy to the clipboard.";

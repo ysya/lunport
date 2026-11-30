@@ -97,6 +97,8 @@ describe("the details of a PostgreSQL server", () => {
       ["none", "No password is saved. Lunport asks when you connect.", false],
       ["stale", "The saved password belongs to earlier settings of this database. Lunport asks when you connect.", true],
       ["refused", "The saved password was refused. Lunport asks when you connect.", true],
+      ["conflict", "This password was changed on two devices. Choose which to keep in Sync.", false],
+      ["locked", "Unlock your library to use the saved password.", false],
     ];
     for (const [state, line, forget] of lines) {
       const html = draw({ password: state });

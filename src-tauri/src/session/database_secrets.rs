@@ -1,19 +1,19 @@
-//! The password a PostgreSQL or MySQL server is signed in to with. The saved database syncs between devices; its password never does:
-//! this device keeps it in the system keychain when the person chose to save it, or in memory until Lunport quits.
+//! The password a PostgreSQL or MySQL server is signed in to with: kept in memory until Lunport quits and, when the person chose to save
+//! it, in a store of saved passwords (`SavedLogins`), such as the system keychain (`KeychainLogins`).
 use super::databases::saved;
 use super::tunnels::{main_only, snapshot};
 use crate::{
     state::AppState,
     sync::{
-        databases::{DatabaseKind, SavedDatabase, ServerTarget, TlsMode},
+        central::passwords::DatabaseBinding,
+        databases::{SavedDatabase, TlsMode},
         env::{Keychain, NonInteractiveKeychain, OsKeychain},
     },
 };
 use super::database_ports::DatabasePorts;
 use crate::sync::records_v3::SyncStateV3;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use std::{collections::HashMap, sync::Mutex};
+use std::{collections::HashMap, fmt, sync::Mutex};
 use tauri::Manager;
 use zeroize::Zeroizing;
 
@@ -29,12 +29,100 @@ pub enum PasswordState {
     Stale,
     /// The server refused the saved password since Lunport started: it is not sent again, and the person is asked instead.
     Refused,
+    /// The saved password was changed on two devices, and neither is sent until the person chooses one.
+    Conflict,
+    /// The saved password is in a library that is locked.
+    Locked,
 }
 
 /// What a password is refused with when it cannot be one: the sentence never repeats it.
 const NOT_A_PASSWORD: &str = "Enter a password of up to 1024 bytes, without control characters.";
 /// What `store` refuses a database with that is not signed in to with a password.
 const NO_LOGIN: &str = "Only a PostgreSQL or MySQL server is signed in to with a password.";
+/// What a saved password in a locked library cannot be read with.
+const LOCKED: &str = "Unlock your library to use its saved password.";
+
+/// What a store holds as the saved password of a database. It has no `Debug`, so that it is never printed.
+pub(crate) enum SavedLogin {
+    None,
+    /// The saved password was removed, and the store keeps that it was.
+    #[cfg_attr(not(test), allow(dead_code))] // Only a store that syncs answers it; the keychain does not.
+    Removed,
+    /// The saved password was changed on two devices, and the store holds both until the person chooses one.
+    #[cfg_attr(not(test), allow(dead_code))] // Only a store that syncs answers it; the keychain does not.
+    Conflict,
+    /// A password with what it was stored for (`binding_of`), the TLS mode it was stored with, the token that tells this saved password
+    /// from one saved before or after it, and whether the store has it as the other devices have it.
+    Password {
+        binding: String,
+        tls: TlsMode,
+        password: Zeroizing<String>,
+        token: String,
+        #[allow(dead_code)] // Answered for a store that syncs; nothing here tells a settled password from another.
+        settled: bool,
+    },
+}
+
+/// Why a saved password could not be read.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LoginError {
+    /// The store is a library that is locked.
+    Locked,
+    /// The store could not be read, for the reason the sentence gives.
+    Unreadable(String),
+}
+
+impl fmt::Display for LoginError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LoginError::Locked => f.write_str(LOCKED),
+            LoginError::Unreadable(reason) => f.write_str(reason),
+        }
+    }
+}
+
+/// Where the saved password of a database is kept.
+pub(crate) trait SavedLogins: Send + Sync {
+    fn get(&self, db: &SavedDatabase) -> Result<SavedLogin, LoginError>;
+    /// As `get`, without anything that could unlock or ask.
+    fn get_noninteractive(&self, db: &SavedDatabase) -> Result<SavedLogin, LoginError>;
+    fn set(&self, db: &SavedDatabase, password: &str) -> Result<(), String>;
+    fn remove(&self, id: &str) -> Result<(), String>;
+    /// Whether what it saves reaches the person's other devices.
+    #[allow(dead_code)] // Nothing here differs for a store that syncs.
+    fn syncs(&self) -> bool;
+}
+
+/// The system keychain as a store: an entry per database (`login_account`) holding the JSON `EntryOut`. Its token is the empty string, its
+/// passwords are settled, and it does not sync.
+pub(crate) struct KeychainLogins<'a>(pub &'a dyn Keychain);
+
+impl SavedLogins for KeychainLogins<'_> {
+    fn get(&self, db: &SavedDatabase) -> Result<SavedLogin, LoginError> {
+        keychain_login(self.0, &db.id)
+    }
+
+    fn get_noninteractive(&self, db: &SavedDatabase) -> Result<SavedLogin, LoginError> {
+        keychain_login(&NonInteractiveKeychain(self.0), &db.id)
+    }
+
+    fn set(&self, db: &SavedDatabase, password: &str) -> Result<(), String> {
+        let (binding, tls) = binding_of(db).ok_or_else(|| NO_LOGIN.to_string())?;
+        let entry = EntryOut { binding: &binding, tls, password };
+        let text = Zeroizing::new(serde_json::to_string(&entry).map_err(|_| "The database's sign-in password could not be saved.".to_string())?);
+        self.0
+            .set(&login_account(&db.id), &text)
+            .map_err(|error| format!("The database's sign-in password could not be saved in the keychain: {error}"))
+    }
+
+    fn remove(&self, id: &str) -> Result<(), String> {
+        remove_saved(self.0, id)
+    }
+
+    fn syncs(&self) -> bool {
+        false
+    }
+}
 
 /// The keychain account that holds the password the database `id` is signed in to with, when the person saved it.
 pub(crate) fn login_account(id: &str) -> String {
@@ -50,19 +138,11 @@ pub(crate) fn checked_password(password: Zeroizing<String>) -> Result<Zeroizing<
 }
 
 /// What a password was stored for, and the TLS mode it was stored with; `None` for a database that is not a PostgreSQL or MySQL server.
-/// The binding is the JSON text of `[kind, host, port, user, via host or null, CA or null]`, so that no two servers share one whatever
-/// their fields hold. The CA is the SHA-256 digest of the record's `ca_pem`, as lowercase hex: with `verify_ca` or `verify_full` the CA
-/// decides which server may receive the password, so a changed, added or removed CA makes a stored password stale.
+/// The binding is the JSON text of `[kind, host, port, user, via host or null, CA or null]` (`DatabaseBinding::key`), so that no two
+/// servers share one whatever their fields hold. The CA is the SHA-256 digest of the record's `ca_pem`, as lowercase hex: with `verify_ca`
+/// or `verify_full` the CA decides which server may receive the password, so a changed, added or removed CA makes a stored password stale.
 fn binding_of(db: &SavedDatabase) -> Option<(String, TlsMode)> {
-    let kind = match db.kind() {
-        DatabaseKind::Postgres => "postgres",
-        DatabaseKind::Mysql => "mysql",
-        DatabaseKind::CloudSql | DatabaseKind::Sqlite => return None,
-    };
-    let ServerTarget { host, port, user, tls, ca_pem, .. } = db.server.as_ref()?;
-    let ca = ca_pem.as_deref().map(|pem| format!("{:x}", Sha256::digest(pem.as_bytes())));
-    let binding = serde_json::to_string(&(kind, host, port, user, db.via_host.as_deref(), ca)).ok()?;
-    Some((binding, *tls))
+    DatabaseBinding::of(db).map(|binding| (binding.key(), binding.tls))
 }
 
 /// A password with what it was stored for. It has no `Debug`, so that it is never printed.
@@ -98,21 +178,57 @@ struct EntryIn {
     password: String,
 }
 
-/// A password to sign in with, and whether it is the saved one: read from the keychain, or kept in memory when it was stored with `save`.
+/// A password to sign in with, and whether it is the saved one: read from the store, or kept in memory when it was stored with `save`.
 /// It has no `Debug`, so that it is never printed.
 pub(crate) struct Login {
     pub password: Zeroizing<String>,
     pub saved: bool,
+    /// The store's token of the saved password read from it (`SavedLogin::Password`); empty for a password kept in memory.
+    pub token: String,
 }
 
-/// The sign-in passwords this device holds in memory, by database id, until Lunport quits; the saved ones are in the keychain.
+/// What a store answered for a database, against what the record names now.
+enum Found {
+    /// A password for what the record names, with its token.
+    Fresh(Login),
+    /// A password stored for what the record named before, with its token.
+    Stale(String),
+    /// None, or one that cannot be read.
+    Nothing,
+    Removed,
+    Conflict,
+    Locked,
+}
+
+impl Found {
+    fn of(answer: Result<SavedLogin, LoginError>, binding: &(String, TlsMode)) -> Result<Found, String> {
+        Ok(match answer {
+            Ok(SavedLogin::Password { binding: stored, tls, password, token, .. }) => {
+                let remembered = Remembered { binding: stored, tls, password, saved: true };
+                if remembered.fresh(binding) {
+                    Found::Fresh(Login { password: remembered.password, saved: true, token })
+                } else {
+                    Found::Stale(token)
+                }
+            }
+            Ok(SavedLogin::None) => Found::Nothing,
+            Ok(SavedLogin::Removed) => Found::Removed,
+            Ok(SavedLogin::Conflict) => Found::Conflict,
+            Err(LoginError::Locked) => Found::Locked,
+            Err(LoginError::Unreadable(reason)) => return Err(reason),
+        })
+    }
+}
+
+/// The sign-in passwords this device holds in memory, by database id, until Lunport quits; the saved ones are in a store (`SavedLogins`).
 #[derive(Default)]
 pub(crate) struct DatabaseSecrets {
     remembered: Mutex<HashMap<String, Remembered>>,
-    /// The databases whose saved password the server refused, by id, with the binding (`binding_of`) it was refused for. While a mark
-    /// stands for the binding the record names, the saved password is not handed out. The marks live in memory only and the keychain
-    /// entry is left as it was, so after a restart a saved password still in the keychain is tried once more.
-    refused: Mutex<HashMap<String, String>>,
+    /// The databases whose saved password the server refused, by id, with the binding (`binding_of`) and the store's token of the password
+    /// that was refused. While a mark stands for the binding the record names, the saved password is not handed out, unless the store's
+    /// password has another token: one saved since. The marks live in memory only and the store is left as it was, so after a restart a
+    /// saved password still in the store is tried once more.
+    refused: Mutex<HashMap<String, (String, String)>>,
 }
 
 impl DatabaseSecrets {
@@ -120,47 +236,63 @@ impl DatabaseSecrets {
         Self::default()
     }
 
-    /// The password to sign in with now: the remembered one, else the keychain's. `None` when there is none, it is stale, or it is the
-    /// saved one and the server refused it (`refuse`).
-    pub(crate) fn password(&self, keychain: &dyn Keychain, db: &SavedDatabase) -> Result<Option<Zeroizing<String>>, String> {
-        Ok(self.login(keychain, db)?.map(|login| login.password))
+    /// The password to sign in with now: the remembered one, else the store's. `None` when there is none, it is stale, it is in conflict,
+    /// or it is the saved one and the server refused it (`refuse`). A locked library is `LoginError::Locked`, unless a password is
+    /// remembered.
+    pub(crate) fn password(&self, logins: &dyn SavedLogins, db: &SavedDatabase) -> Result<Option<Zeroizing<String>>, LoginError> {
+        Ok(self.login(logins, db)?.map(|login| login.password))
     }
 
-    /// `password`, read from the keychain without interaction: a keychain that would have to unlock or ask first is not read, and the
-    /// sentence of why is answered. For a request that the person did not make themselves, such as an AI client's; the upstreams read
-    /// it with `login_noninteractive`.
+    /// `password`, read from the store without interaction: a store that would have to unlock or ask first is not read, and why is
+    /// answered. For a request that the person did not make themselves, such as an AI client's; the upstreams read it with
+    /// `login_noninteractive`.
     #[cfg(test)]
-    pub(crate) fn password_noninteractive(&self, keychain: &dyn Keychain, db: &SavedDatabase) -> Result<Option<Zeroizing<String>>, String> {
-        self.password(&NonInteractiveKeychain(keychain), db)
+    pub(crate) fn password_noninteractive(&self, logins: &dyn SavedLogins, db: &SavedDatabase) -> Result<Option<Zeroizing<String>>, LoginError> {
+        Ok(self.login_noninteractive(logins, db)?.map(|login| login.password))
     }
 
     /// `password`, with whether it is the saved one.
-    pub(crate) fn login(&self, keychain: &dyn Keychain, db: &SavedDatabase) -> Result<Option<Login>, String> {
+    pub(crate) fn login(&self, logins: &dyn SavedLogins, db: &SavedDatabase) -> Result<Option<Login>, LoginError> {
+        self.login_from(db, || logins.get(db))
+    }
+
+    /// `login`, read from the store without interaction, as `password_noninteractive` reads it.
+    pub(crate) fn login_noninteractive(&self, logins: &dyn SavedLogins, db: &SavedDatabase) -> Result<Option<Login>, LoginError> {
+        self.login_from(db, || logins.get_noninteractive(db))
+    }
+
+    /// `login`, with the store's answer read by `read` when it is needed.
+    fn login_from(&self, db: &SavedDatabase, read: impl FnOnce() -> Result<SavedLogin, LoginError>) -> Result<Option<Login>, LoginError> {
         let Some(binding) = binding_of(db) else {
             return Ok(None);
         };
-        let refused = self.is_refused(&db.id, &binding.0);
-        if let Some(remembered) =
-            self.remembered.lock().unwrap().get(&db.id).filter(|remembered| remembered.fresh(&binding) && !(refused && remembered.saved))
+        let refused = self.refused_token(&db.id, &binding.0);
+        if let Some(remembered) = self
+            .remembered
+            .lock()
+            .unwrap()
+            .get(&db.id)
+            .filter(|remembered| remembered.fresh(&binding) && !(refused.is_some() && remembered.saved))
         {
-            return Ok(Some(Login { password: remembered.password.clone(), saved: remembered.saved }));
+            return Ok(Some(Login { password: remembered.password.clone(), saved: remembered.saved, token: String::new() }));
         }
-        if refused {
-            return Ok(None);
+        let found = match Found::of(read(), &binding) {
+            // A store that cannot be read while a mark stands holds nothing to hand out.
+            Err(_) if refused.is_some() => return Ok(None),
+            Err(reason) => return Err(LoginError::Unreadable(reason)),
+            Ok(found) => found,
+        };
+        match found {
+            Found::Fresh(login) if refused.as_deref() != Some(login.token.as_str()) => Ok(Some(login)),
+            Found::Locked => Err(LoginError::Locked),
+            _ => Ok(None),
         }
-        let saved = saved_entry(keychain, &db.id)?;
-        Ok(saved.filter(|saved| saved.fresh(&binding)).map(|saved| Login { password: saved.password, saved: true }))
     }
 
-    /// `login`, read from the keychain without interaction, as `password_noninteractive` reads it.
-    pub(crate) fn login_noninteractive(&self, keychain: &dyn Keychain, db: &SavedDatabase) -> Result<Option<Login>, String> {
-        self.login(&NonInteractiveKeychain(keychain), db)
-    }
-
-    /// The server refused the saved password of `db`: it is not handed out again for the settings the record names now, and the person
-    /// is asked instead, until a password is saved for it anew or the saved one is forgotten. The copy kept in memory with it goes; the
-    /// keychain entry stays.
-    pub(crate) fn refuse(&self, db: &SavedDatabase) {
+    /// The server refused the saved password of `db`, whose store's token is `token` (`Login::token`): it is not handed out again for the
+    /// settings the record names now, and the person is asked instead, until a password is saved for it anew or the saved one is
+    /// forgotten. The copy kept in memory with it goes; the store's stays.
+    pub(crate) fn refuse(&self, db: &SavedDatabase, token: &str) {
         let Some((binding, _)) = binding_of(db) else {
             return;
         };
@@ -168,36 +300,32 @@ impl DatabaseSecrets {
         if remembered.get(&db.id).is_some_and(|remembered| remembered.saved) {
             remembered.remove(&db.id);
         }
-        self.refused.lock().unwrap().insert(db.id.clone(), binding);
+        self.refused.lock().unwrap().insert(db.id.clone(), (binding, token.to_string()));
     }
 
-    /// Whether the saved password of the database `id` was refused for `binding`.
-    fn is_refused(&self, id: &str, binding: &str) -> bool {
-        self.refused.lock().unwrap().get(id).is_some_and(|refused| refused == binding)
+    /// The token of the saved password of the database `id` that the server refused for `binding`, if it did.
+    fn refused_token(&self, id: &str, binding: &str) -> Option<String> {
+        self.refused.lock().unwrap().get(id).filter(|(refused, _)| refused == binding).map(|(_, token)| token.clone())
     }
 
-    /// Keeps `password` for `db`: with `save`, in the keychain first and then in memory; else in memory only, until Lunport quits, after
-    /// the keychain lets go of a password saved for it before, since the person chose not to keep one on disk. Either way the keychain no
-    /// longer holds a password the server refused, and the mark of it goes. When the keychain cannot be written or emptied, nothing is
-    /// remembered. A database that is not a PostgreSQL or MySQL server is refused.
-    pub(crate) fn store(&self, keychain: &dyn Keychain, db: &SavedDatabase, password: Zeroizing<String>, save: bool) -> Result<(), String> {
+    /// Keeps `password` for `db`: with `save`, in the store first and then in memory; else in memory only, until Lunport quits, after
+    /// the store lets go of a password saved for it before, since the person chose not to keep one. Either way the store no longer holds
+    /// a password the server refused, and the mark of it goes. When the store cannot be written or emptied, nothing is remembered. A
+    /// database that is not a PostgreSQL or MySQL server is refused.
+    pub(crate) fn store(&self, logins: &dyn SavedLogins, db: &SavedDatabase, password: Zeroizing<String>, save: bool) -> Result<(), String> {
         let (binding, tls) = binding_of(db).ok_or_else(|| NO_LOGIN.to_string())?;
         if save {
-            let entry = EntryOut { binding: &binding, tls, password: &password };
-            let text = Zeroizing::new(serde_json::to_string(&entry).map_err(|_| "The database's sign-in password could not be saved.".to_string())?);
-            keychain
-                .set(&login_account(&db.id), &text)
-                .map_err(|error| format!("The database's sign-in password could not be saved in the keychain: {error}"))?;
+            logins.set(db, &password)?;
         } else {
-            remove_saved(keychain, &db.id)?;
+            logins.remove(&db.id)?;
         }
         self.refused.lock().unwrap().remove(&db.id);
         self.remembered.lock().unwrap().insert(db.id.clone(), Remembered { binding, tls, password, saved: save });
         Ok(())
     }
 
-    /// Keeps `password` for `db` in memory only, until Lunport quits, and leaves the keychain as it is: for a request the person did not
-    /// make themselves, which must not touch the keychain with interaction, nor take away a saved password it could not read. A database
+    /// Keeps `password` for `db` in memory only, until Lunport quits, and leaves the store as it is: for a request the person did not
+    /// make themselves, which must not touch the store with interaction, nor take away a saved password it could not read. A database
     /// that is not a PostgreSQL or MySQL server is refused.
     pub(crate) fn remember(&self, db: &SavedDatabase, password: Zeroizing<String>) -> Result<(), String> {
         let (binding, tls) = binding_of(db).ok_or_else(|| NO_LOGIN.to_string())?;
@@ -205,21 +333,21 @@ impl DatabaseSecrets {
         Ok(())
     }
 
-    /// Drops what is remembered; with `saved`, the keychain entry too, and the mark of a saved password the server refused.
-    pub(crate) fn forget(&self, keychain: &dyn Keychain, id: &str, saved: bool) -> Result<(), String> {
+    /// Drops what is remembered; with `saved`, the store's password too, and the mark of a saved password the server refused.
+    pub(crate) fn forget(&self, logins: &dyn SavedLogins, id: &str, saved: bool) -> Result<(), String> {
         self.remembered.lock().unwrap().remove(id);
         if saved {
             self.refused.lock().unwrap().remove(id);
-            remove_saved(keychain, id)?;
+            logins.remove(id)?;
         }
         Ok(())
     }
 
-    /// Whether there is a password to sign in to `db` with, as `password` would answer it: one in the keychain (`Saved`), one in memory
-    /// only (`Remembered`: kept for now, or saved once and gone from the keychain or stale there since), none, or only one stored for
-    /// what the record named before (`Stale`), or a saved one the server refused (`Refused`), unless an answer is kept in memory since. A
-    /// keychain that cannot be read holds none here; `password` says why.
-    pub(crate) fn state(&self, keychain: &dyn Keychain, db: &SavedDatabase) -> PasswordState {
+    /// Whether there is a password to sign in to `db` with, as `password` would answer it: one in the store (`Saved`), one in memory
+    /// only (`Remembered`: kept for now, or saved once and gone from the store or stale there since), none, or only one stored for what
+    /// the record named before (`Stale`), a saved one the server refused (`Refused`), unless an answer is kept in memory since, one in
+    /// conflict (`Conflict`), or one in a locked library (`Locked`). A store that cannot be read holds none here; `password` says why.
+    pub(crate) fn state(&self, logins: &dyn SavedLogins, db: &SavedDatabase) -> PasswordState {
         let Some(binding) = binding_of(db) else {
             return PasswordState::None;
         };
@@ -227,15 +355,24 @@ impl DatabaseSecrets {
         if remembered == Some((true, false)) {
             return PasswordState::Remembered;
         }
-        if self.is_refused(&db.id, &binding.0) {
-            return PasswordState::Refused;
+        let found = Found::of(logins.get(db), &binding).unwrap_or(Found::Nothing);
+        if let Some(refused) = self.refused_token(&db.id, &binding.0) {
+            let held = match &found {
+                Found::Fresh(Login { token, .. }) | Found::Stale(token) => *token == refused,
+                Found::Nothing => true,
+                Found::Removed | Found::Conflict | Found::Locked => false,
+            };
+            if held {
+                return PasswordState::Refused;
+            }
         }
-        let saved = saved_entry(keychain, &db.id).ok().flatten().map(|saved| saved.fresh(&binding));
-        match (saved, remembered) {
-            (Some(true), _) => PasswordState::Saved,
+        match (found, remembered) {
+            (Found::Fresh(_), _) => PasswordState::Saved,
             (_, Some((true, _))) => PasswordState::Remembered,
-            (Some(false), _) | (_, Some((false, _))) => PasswordState::Stale,
-            (None, None) => PasswordState::None,
+            (Found::Conflict, _) => PasswordState::Conflict,
+            (Found::Locked, _) => PasswordState::Locked,
+            (Found::Stale(_), _) | (_, Some((false, _))) => PasswordState::Stale,
+            (Found::Nothing | Found::Removed, None) => PasswordState::None,
         }
     }
 }
@@ -247,7 +384,15 @@ fn remove_saved(keychain: &dyn Keychain, id: &str) -> Result<(), String> {
         .map_err(|error| format!("The database's sign-in password could not be removed from the keychain: {error}"))
 }
 
-/// The keychain's entry for the database `id`. One that is not the JSON `store` writes is none.
+/// The keychain's entry for the database `id` as a store's answer (`KeychainLogins`).
+fn keychain_login(keychain: &dyn Keychain, id: &str) -> Result<SavedLogin, LoginError> {
+    Ok(match saved_entry(keychain, id).map_err(LoginError::Unreadable)? {
+        Some(entry) => SavedLogin::Password { binding: entry.binding, tls: entry.tls, password: entry.password, token: String::new(), settled: true },
+        None => SavedLogin::None,
+    })
+}
+
+/// The keychain's entry for the database `id`. One that is not the JSON `KeychainLogins::set` writes is none.
 fn saved_entry(keychain: &dyn Keychain, id: &str) -> Result<Option<Remembered>, String> {
     let text = keychain
         .get(&login_account(id))
@@ -302,7 +447,7 @@ fn with_login<T: Send + 'static>(
 #[tauri::command]
 pub async fn databases_login_state(app: tauri::AppHandle, window: tauri::WebviewWindow, id: String) -> Result<PasswordState, String> {
     main_only(&window, "Database")?;
-    with_login(app, id, false, |secrets, db| Ok(secrets.state(&OsKeychain, db))).await.map_err(|e| e.to_string())?
+    with_login(app, id, false, |secrets, db| Ok(secrets.state(&KeychainLogins(&OsKeychain), db))).await.map_err(|e| e.to_string())?
 }
 
 /// Keeps the password the saved server is signed in to with: in the keychain with `save`, else in memory until Lunport quits.
@@ -311,14 +456,14 @@ pub async fn databases_set_login(app: tauri::AppHandle, window: tauri::WebviewWi
     let password = Zeroizing::new(password);
     main_only(&window, "Database")?;
     let password = checked_password(password)?;
-    with_login(app, id, true, move |secrets, db| secrets.store(&OsKeychain, db, password, save)).await.map_err(|e| e.to_string())?
+    with_login(app, id, true, move |secrets, db| secrets.store(&KeychainLogins(&OsKeychain), db, password, save)).await.map_err(|e| e.to_string())?
 }
 
 /// Lets go of the password the saved server is signed in to with: the remembered one and the saved one.
 #[tauri::command]
 pub async fn databases_forget_login(app: tauri::AppHandle, window: tauri::WebviewWindow, id: String) -> Result<(), String> {
     main_only(&window, "Database")?;
-    with_login(app, id, true, |secrets, db| secrets.forget(&OsKeychain, &db.id, true)).await.map_err(|e| e.to_string())?
+    with_login(app, id, true, |secrets, db| secrets.forget(&KeychainLogins(&OsKeychain), &db.id, true)).await.map_err(|e| e.to_string())?
 }
 
 #[cfg(test)]

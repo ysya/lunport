@@ -304,7 +304,7 @@ fn a_saved_database_password_reaches_another_device() {
         passwords::change_database(&first.env(), DB, Some((&DatabaseBinding::of(&postgres(DB)).unwrap(), DB_PASSWORD))).unwrap();
         // A password the Database page saved in the keychain before the library held its database follows it there in a sync round.
         crate::session::database_secrets::DatabaseSecrets::new()
-            .store(&first.keychain, &postgres(KEYCHAIN_DB), Zeroizing::new(KEYCHAIN_PASSWORD.into()), true)
+            .store(&crate::session::database_secrets::KeychainLogins(&first.keychain), &postgres(KEYCHAIN_DB), Zeroizing::new(KEYCHAIN_PASSWORD.into()), true)
             .unwrap();
         put_database(&first, KEYCHAIN_DB, Some(postgres(KEYCHAIN_DB)));
         settle(&first);

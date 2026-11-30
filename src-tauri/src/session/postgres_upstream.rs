@@ -21,7 +21,7 @@ use super::connect::CancelToken;
 use super::database_path::{host_alias, BrokerLink, HostLink};
 use super::database_ports::{locked, BoxStream, Dialling, NotReady, Prepared, Upstream};
 use super::database_reach::{Endpoint, Reach};
-use super::database_secrets::{checked_password, DatabaseSecrets, Login};
+use super::database_secrets::{checked_password, DatabaseSecrets, KeychainLogins, Login, LoginError};
 use super::database_upstream::CloudSqlUpstream;
 use super::postgres_tls::{self, TlsState};
 use super::protocol::{AiAsker, QuestionKind};
@@ -80,6 +80,8 @@ struct Target {
     ca_pem: Option<String>,
     /// Whether the sign-in's password is the one saved on this device (`Login::saved`).
     saved_password: bool,
+    /// The store's token of that saved password (`Login::token`).
+    saved_token: String,
 }
 
 /// How the console and the AI requests reach saved PostgreSQL servers. Each database has a way of its own (`Reach`), kept from `prepare`
@@ -159,7 +161,7 @@ impl PostgresUpstream {
         let reach = self.reach(&db.id);
         let host_owner = (self.make_owner)(cancel, ai, None);
         let mut endpoint = reach.open(db, host_owner.as_ref(), cancel, ai, &|_| {})?;
-        let Login { password, saved } = self.login(db, cancel, ai)?;
+        let Login { password, saved, token } = self.login(db, cancel, ai)?;
         if db.route_host().is_some() {
             // A way released while the person was asked is not opened again.
             if !self.keeps(&db.id, &reach) {
@@ -176,7 +178,7 @@ impl PostgresUpstream {
             }
             let mut targets = locked(&self.targets);
             let kept = targets.entry(db.id.clone()).or_default();
-            kept.push((material, Target { endpoint, tls: server.tls, ca_pem: server.ca_pem.clone(), saved_password: saved }));
+            kept.push((material, Target { endpoint, tls: server.tls, ca_pem: server.ca_pem.clone(), saved_password: saved, saved_token: token }));
             if kept.len() > KEPT_TARGETS {
                 kept.remove(0);
             }
@@ -194,8 +196,8 @@ impl PostgresUpstream {
     /// next waits for it, then looks again, and asks in its turn when the question went unanswered.
     fn login(&self, db: &SavedDatabase, cancel: &CancelToken, ai: Option<&AiAsker>) -> Result<Login, NotReady> {
         let read = || match ai {
-            None => self.secrets.login(self.keychain.as_ref(), db),
-            Some(_) => self.secrets.login_noninteractive(self.keychain.as_ref(), db),
+            None => self.secrets.login(&KeychainLogins(self.keychain.as_ref()), db),
+            Some(_) => self.secrets.login_noninteractive(&KeychainLogins(self.keychain.as_ref()), db),
         };
         if let Ok(Some(login)) = read() {
             return Ok(login);
@@ -207,9 +209,11 @@ impl PostgresUpstream {
             // The person's own sign-in may write the keychain; any other, or one whose keychain could not be read, keeps the answer in
             // memory only, so that a saved password the keychain could not give is not taken away.
             Ok(None) => self.ask_password(db, cancel, ai, ai.is_none())?,
-            Err(_) => self.ask_password(db, cancel, ai, false)?,
+            Err(LoginError::Unreadable(_)) => self.ask_password(db, cancel, ai, false)?,
+            // A saved password in a locked library is not asked for in its place.
+            Err(error @ LoginError::Locked) => return Err(NotReady::Failed(error.to_string())),
         };
-        Ok(Login { password, saved: false })
+        Ok(Login { password, saved: false, token: String::new() })
     }
 
     /// Asks the person for the password `db` is signed in to with, in the name of `ai`, and remembers the answer until Lunport quits: with
@@ -226,7 +230,7 @@ impl PostgresUpstream {
             Reply::Cancelled | Reply::TimedOut | Reply::Gone => return Err(NotReady::Refused(format!("No password was given for {}.", label(&db.name)))),
         };
         let password = checked_password(answer).map_err(NotReady::Refused)?;
-        let remembered = if may_write { self.secrets.store(self.keychain.as_ref(), db, password.clone(), false) } else { self.secrets.remember(db, password.clone()) };
+        let remembered = if may_write { self.secrets.store(&KeychainLogins(self.keychain.as_ref()), db, password.clone(), false) } else { self.secrets.remember(db, password.clone()) };
         if let Err(error) = remembered {
             eprintln!("[databases] the sign-in password of {} could not be remembered: {error}", db.id);
         }
@@ -289,14 +293,13 @@ impl Upstream for PostgresUpstream {
     fn wrong_password(&self, db: &SavedDatabase, material: u64) -> bool {
         let saved = locked(&self.targets)
             .get(&db.id)
-            .and_then(|kept| kept.iter().find(|(number, _)| *number == material).map(|(_, target)| target.saved_password))
-            .unwrap_or(false);
-        if saved {
-            self.secrets.refuse(db);
-        } else if let Err(error) = self.secrets.forget(self.keychain.as_ref(), &db.id, false) {
+            .and_then(|kept| kept.iter().find(|(number, target)| *number == material && target.saved_password).map(|(_, target)| target.saved_token.clone()));
+        if let Some(token) = &saved {
+            self.secrets.refuse(db, token);
+        } else if let Err(error) = self.secrets.forget(&KeychainLogins(self.keychain.as_ref()), &db.id, false) {
             eprintln!("[databases] the sign-in password of {} could not be forgotten: {error}", db.id);
         }
-        saved
+        saved.is_some()
     }
 }
 

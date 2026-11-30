@@ -277,7 +277,7 @@ impl World {
     fn save(&self, db: &SavedDatabase, password: &str) {
         let next = crate::sync::databases::set(&self.library.lock().unwrap(), &db.id, None, Some(db.clone()), 1).unwrap();
         *self.library.lock().unwrap() = next;
-        DatabaseSecrets::new().store(&self.keys.inner, db, Zeroizing::new(password.into()), true).unwrap();
+        DatabaseSecrets::new().store(&KeychainLogins(&self.keys.inner), db, Zeroizing::new(password.into()), true).unwrap();
     }
 }
 
@@ -403,7 +403,7 @@ async fn test_saves_nothing() {
     assert_eq!(seen(server).await.password, None);
     assert_eq!(*world.reads.lock().unwrap(), 0, "a new draft looks for no saved password");
     assert_eq!(*world.keys.changes.lock().unwrap(), 0);
-    assert_eq!(world.secrets.state(world.keys.as_ref(), &on_loopback(port, TlsMode::Disable)), crate::session::database_secrets::PasswordState::None);
+    assert_eq!(world.secrets.state(&KeychainLogins(world.keys.as_ref()), &on_loopback(port, TlsMode::Disable)), crate::session::database_secrets::PasswordState::None);
     assert_eq!(*world.library.lock().unwrap(), library_before, "the library is not written");
 
     // A saved database without a password typed signs in with the saved one, and keeps it as it was.
@@ -424,7 +424,7 @@ async fn test_saves_nothing() {
     run(&tester, moved, Some("another-Pw")).await.unwrap_err();
     seen(server).await;
     assert_eq!(*world.keys.changes.lock().unwrap(), 0, "the keychain is not written");
-    assert_eq!(world.secrets.state(world.keys.as_ref(), &db), crate::session::database_secrets::PasswordState::Saved);
+    assert_eq!(world.secrets.state(&KeychainLogins(world.keys.as_ref()), &db), crate::session::database_secrets::PasswordState::Saved);
     assert_eq!(*world.library.lock().unwrap(), library_saved, "the library is not written");
 }
 

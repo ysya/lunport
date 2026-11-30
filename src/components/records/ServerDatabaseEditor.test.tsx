@@ -262,6 +262,8 @@ describe("the PostgreSQL connection editor", () => {
       ["none", "No password is saved.", false],
       ["stale", "The saved password belongs to earlier settings of this database. Enter it again.", true],
       ["refused", "The saved password was refused. Enter the current one.", true],
+      ["conflict", "This password was changed on two devices. Choose which to keep in Sync.", false],
+      ["locked", "Unlock your library to use the saved password.", false],
     ];
     for (const [state, line, forget] of lines) {
       const dialog = editor(SAVED, { passwordState: state });
