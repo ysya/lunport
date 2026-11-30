@@ -6,9 +6,15 @@
 //!
 //! A profile is imported in this order: its password is read; its record is saved, or a saved database with the same name, server, user,
 //! database and route is taken as its record (`find_or_set`), so that a run that stopped after saving it does not save it twice; the
-//! password is stored for that record; the profile is removed from the file, and its keychain entry is listed in `pending_cleanup` in the
-//! same write; the entry is deleted. A step that fails stops that profile there, before anything of it is deleted, and leaves it for the
-//! next start. Once the file holds no profile and every listed entry is deleted, the file, its lock and the folder go.
+//! password is stored for that record, unless the record has a password of its own, which is kept; the profile is removed from the file,
+//! and its keychain entry is listed in `pending_cleanup` in the same write; the entry is deleted. A step that fails stops that profile
+//! there, before anything of it is deleted, and leaves it for the next start. Once the file holds no profile and every listed entry is
+//! deleted, the file, its lock and the folder go.
+//!
+//! So a connection the person saved by hand keeps the password they saved for it, and two profiles of the same connection become one
+//! record with the first profile's password; the second is removed without storing its own. A password this app would refuse (over 1024
+//! bytes, or with a control character) is left out: the record is saved without it. A hidden start, at login, reads and stores no
+//! password, since either could ask the person first: a profile that has one waits for a normal start, and one without is imported.
 //!
 //! Nothing here prints or answers a name, a host or a password: the structs of the file have no `Debug`, and the one line a run prints
 //! holds counts only (`summary`).
@@ -26,6 +32,7 @@ use zeroize::Zeroizing;
 use crate::error::AppError;
 use crate::fsutil;
 use crate::state::AppState;
+use super::database_secrets::PasswordState;
 use crate::sync::databases::{
     self, DatabaseEngine, DatabaseEnvironment, DatabaseKind, DatabaseNetwork, SavedDatabase, ServerTarget, TlsMode,
 };
@@ -238,6 +245,24 @@ impl Locked {
 /// Why a profile stays in the file.
 struct Stays;
 
+/// How the app was started, which decides whether the import may store a password now.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Start {
+    /// The person started it: a password may be stored, which may ask them first.
+    Normal,
+    /// It started hidden, at login: nothing may ask, so a profile that has a password waits for a normal start.
+    Hidden,
+}
+
+/// What became of the password of a profile's record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Password {
+    /// The record had none, and now has the profile's.
+    Stored,
+    /// The record has a password of its own, which is kept; the profile's is not stored.
+    KeptOwn,
+}
+
 /// Imports one profile, up to removing it from the file; `file` is what the file holds on disk. Its keychain entry is listed for
 /// deletion in the same write, and deleted by the caller.
 fn import_one(
@@ -245,19 +270,25 @@ fn import_one(
     file: &mut ProfileFile,
     key: &str,
     keychain: &dyn Keychain,
+    start: Start,
     save: &dyn Fn(SavedDatabase) -> Result<SavedDatabase, String>,
-    store_password: &dyn Fn(&SavedDatabase, Zeroizing<String>) -> Result<(), String>,
+    store_password: &dyn Fn(&SavedDatabase, Zeroizing<String>) -> Result<Password, String>,
 ) -> Result<(), Stays> {
     let profile = file.profiles.get(key).ok_or(Stays)?.clone();
     let database = database_of(&profile.draft);
     // A profile the record refuses is not saved at all.
     SavedDatabase { id: PLACEHOLDER_ID.into(), ..database.clone() }.validate().map_err(|_| Stays)?;
     let password = match &profile.credential_id {
+        // Reading or storing it could ask the person, which a hidden start must not.
+        Some(_) if start == Start::Hidden => return Err(Stays),
         Some(account) => keychain.get(account).map_err(|_| Stays)?.map(Zeroizing::new).filter(|password| !password.is_empty()),
         None => None,
     };
+    // A password this app would refuse is of no use to it: the record is saved without one, and the person is asked when connecting.
+    let password = password.and_then(|password| super::database_secrets::checked_password(password).ok());
     let saved = save(database).map_err(|_| Stays)?;
     if let Some(password) = password {
+        // `Password::KeptOwn`: the record has a password of its own, which stays; the profile is done all the same.
         store_password(&saved, password).map_err(|_| Stays)?;
     }
     let mut next = file.clone();
@@ -274,8 +305,9 @@ fn import_one(
 pub(crate) fn import(
     dir: &Path,
     keychain: &dyn Keychain,
+    start: Start,
     save: &dyn Fn(SavedDatabase) -> Result<SavedDatabase, String>,
-    store_password: &dyn Fn(&SavedDatabase, Zeroizing<String>) -> Result<(), String>,
+    store_password: &dyn Fn(&SavedDatabase, Zeroizing<String>) -> Result<Password, String>,
 ) -> Imported {
     let imported = match open(dir) {
         Opened::Nothing => return Imported::default(),
@@ -284,7 +316,7 @@ pub(crate) fn import(
             let mut saved = 0;
             let keys: Vec<String> = file.profiles.keys().cloned().collect();
             for key in keys {
-                if import_one(&locked, &mut file, &key, keychain, save, store_password).is_ok() {
+                if import_one(&locked, &mut file, &key, keychain, start, save, store_password).is_ok() {
                     saved += 1;
                 }
             }
@@ -324,27 +356,37 @@ fn save_in_app(app: &tauri::AppHandle, mut database: SavedDatabase) -> Result<Sa
     stored.into_inner().ok_or_else(|| "The saved database could not be read back.".to_string())
 }
 
-/// Stores the password of the saved database `database` in its store, as the person saving it would, under the edit lock.
-fn store_in_app(app: &tauri::AppHandle, database: &SavedDatabase, password: Zeroizing<String>) -> Result<(), String> {
+/// Stores the password of the saved database `database` in its store, as the person saving it would, under the edit lock, unless the
+/// record has a password of its own: one the person saved is never replaced. A store that cannot be read, such as a locked library, is
+/// not taken as one without a password: the profile waits for the next start.
+fn store_in_app(app: &tauri::AppHandle, database: &SavedDatabase, password: Zeroizing<String>) -> Result<Password, String> {
     let session = &app.state::<AppState>().session;
-    let password = super::database_secrets::checked_password(password)?;
     let _editing = session.databases.editing();
     let state = super::tunnels::snapshot(app)?;
     let db = super::databases::saved(&state, &database.id)?;
     let logins = super::database_secrets::logins_for(app, &state, &db);
-    session.database_secrets.store(logins.as_ref(), &db, password, true)
+    // `state` answers a keychain it could not read as holding nothing, so the store is read first.
+    logins.get(&db).map_err(|error| error.to_string())?;
+    match session.database_secrets.state(logins.as_ref(), &db) {
+        PasswordState::None => session.database_secrets.store(logins.as_ref(), &db, password, true).map(|()| Password::Stored),
+        PasswordState::Locked => Err("The library is locked.".to_string()),
+        PasswordState::Saved | PasswordState::Remembered | PasswordState::Stale | PasswordState::Refused | PasswordState::Conflict => {
+            Ok(Password::KeptOwn)
+        }
+    }
 }
 
-/// The import for the running app: off the main thread, after the sync engine is initialised. A start that runs hidden reads and
-/// deletes nothing in the keychain that would ask the person first; what it could not do is done at a later start.
+/// The import for the running app: off the main thread, after the sync engine is initialised. A start that runs hidden reads nothing
+/// from the keychain and stores no password, since either could ask the person first: a profile that has a password waits for a normal
+/// start, and a keychain entry it could not delete without asking is deleted then.
 pub(crate) fn import_in_app(app: &tauri::AppHandle) {
     let Ok(root) = fsutil::app_data_root() else {
         return;
     };
     let hidden = app.state::<AppState>().background_credentials_only.load(std::sync::atomic::Ordering::SeqCst);
     let noninteractive = NonInteractiveKeychain(&OsKeychain);
-    let keychain: &dyn Keychain = if hidden { &noninteractive } else { &OsKeychain };
-    import(&root.join(DIR_NAME), keychain, &|database| save_in_app(app, database), &|database, password| store_in_app(app, database, password));
+    let (keychain, start): (&dyn Keychain, Start) = if hidden { (&noninteractive, Start::Hidden) } else { (&OsKeychain, Start::Normal) };
+    import(&root.join(DIR_NAME), keychain, start, &|database| save_in_app(app, database), &|database, password| store_in_app(app, database, password));
 }
 
 #[cfg(test)]

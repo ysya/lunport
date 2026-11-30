@@ -115,20 +115,26 @@ impl Library {
     }
 }
 
-/// The password store, recording what it stored by database id; with `fail`, it refuses.
+/// The password store, recording what it stored by database id. With `fail` it refuses, as a locked library does; a database whose id
+/// is in `own` has a password of its own, which it keeps.
 #[derive(Default)]
 struct Passwords {
     stored: RefCell<Vec<(String, String)>>,
     fail: Cell<bool>,
+    own: RefCell<BTreeSet<String>>,
 }
 
 impl Passwords {
-    fn store(&self, database: &SavedDatabase, password: Zeroizing<String>) -> Result<(), String> {
+    fn store(&self, database: &SavedDatabase, password: Zeroizing<String>) -> Result<Password, String> {
         if self.fail.get() {
-            return Err("The store refused it.".into());
+            return Err("The library is locked.".into());
+        }
+        if self.own.borrow().contains(&database.id) {
+            return Ok(Password::KeptOwn);
         }
         self.stored.borrow_mut().push((database.id.clone(), password.to_string()));
-        Ok(())
+        self.own.borrow_mut().insert(database.id.clone());
+        Ok(Password::Stored)
     }
 
     fn of(&self, id: &str) -> Vec<String> {
@@ -137,7 +143,11 @@ impl Passwords {
 }
 
 fn run(folder: &Folder, keychain: &MemKeychain, library: &Library, passwords: &Passwords) -> Imported {
-    import(&folder.dir, keychain, &|database| library.save(database), &|database, password| passwords.store(database, password))
+    run_as(Start::Normal, folder, keychain, library, passwords)
+}
+
+fn run_as(start: Start, folder: &Folder, keychain: &MemKeychain, library: &Library, passwords: &Passwords) -> Imported {
+    import(&folder.dir, keychain, start, &|database| library.save(database), &|database, password| passwords.store(database, password))
 }
 
 fn keychain_with(entries: &[(&str, &str)]) -> MemKeychain {
@@ -402,4 +412,123 @@ fn the_printed_line_holds_counts_only() {
         assert!(!format!("{imported:?}").contains(secret));
     }
     assert_eq!(summary(&Imported { saved: 1, left: 0 }), "[databases] imported 1 PostgreSQL connection saved by an earlier build");
+}
+
+#[test]
+fn a_password_the_person_saved_is_kept_and_the_profile_removed() {
+    let folder = Folder::new();
+    folder.write_profiles(&[(ORDERS, orders())], &[]);
+    let keychain = keychain_with(&[(ORDERS_LOGIN, ORDERS_PASSWORD)]);
+    let (library, passwords) = (Library::new(), Passwords::default());
+    // The person saved the same connection by hand, with a password of their own.
+    let theirs = library.save(database_of(&serde_json::from_value::<Profile>(orders()).unwrap().draft)).unwrap();
+    passwords.own.borrow_mut().insert(theirs.id.clone());
+
+    assert_eq!(run(&folder, &keychain, &library, &passwords), Imported { saved: 1, left: 0 });
+
+    assert!(passwords.stored.borrow().is_empty(), "their password is not replaced");
+    assert_eq!(library.databases(), vec![theirs]);
+    assert!(!folder.dir.exists());
+    assert_eq!(keychain.entry(ORDERS_LOGIN), None);
+}
+
+#[test]
+fn a_record_left_without_a_password_by_an_unfinished_run_gets_the_old_one() {
+    let folder = Folder::new();
+    folder.write_profiles(&[(ORDERS, orders())], &[]);
+    let keychain = keychain_with(&[(ORDERS_LOGIN, ORDERS_PASSWORD)]);
+    let (library, passwords) = (Library::new(), Passwords::default());
+    let unfinished = library.save(database_of(&serde_json::from_value::<Profile>(orders()).unwrap().draft)).unwrap();
+
+    assert_eq!(run(&folder, &keychain, &library, &passwords), Imported { saved: 1, left: 0 });
+
+    assert_eq!(library.databases().len(), 1);
+    assert_eq!(passwords.of(&unfinished.id), vec![ORDERS_PASSWORD.to_string()]);
+}
+
+#[test]
+fn a_locked_library_leaves_the_profile() {
+    let folder = Folder::new();
+    folder.write_profiles(&[(ORDERS, orders())], &[]);
+    let keychain = keychain_with(&[(ORDERS_LOGIN, ORDERS_PASSWORD)]);
+    let (library, passwords) = (Library::new(), Passwords::default());
+    passwords.fail.set(true);
+
+    assert_eq!(run(&folder, &keychain, &library, &passwords), Imported { saved: 0, left: 1 });
+
+    assert_eq!(folder.profiles(), vec![ORDERS.to_string()]);
+    assert_eq!(keychain.entry(ORDERS_LOGIN).as_deref(), Some(ORDERS_PASSWORD));
+}
+
+#[test]
+fn two_identical_profiles_become_one_record_with_the_first_password() {
+    let folder = Folder::new();
+    let twin = "postgres-00000000000000000000000000000009";
+    let twin_login = "standard-postgres:000000000000000000000000000000a9";
+    folder.write_profiles(&[(ORDERS, orders()), (twin, profile("Orders", "db.example.com", "orders", "app", None, Some(twin_login)))], &[]);
+    let keychain = keychain_with(&[(ORDERS_LOGIN, ORDERS_PASSWORD), (twin_login, "made-up-password-9")]);
+    let (library, passwords) = (Library::new(), Passwords::default());
+
+    assert_eq!(run(&folder, &keychain, &library, &passwords), Imported { saved: 2, left: 0 });
+
+    let databases = library.databases();
+    assert_eq!(databases.len(), 1);
+    assert_eq!(passwords.of(&databases[0].id), vec![ORDERS_PASSWORD.to_string()]);
+    assert_eq!(keychain.entry(twin_login), None);
+}
+
+#[test]
+fn a_password_the_app_refuses_is_left_out_and_the_profile_imported() {
+    let folder = Folder::new();
+    folder.write_profiles(&[(ORDERS, orders()), (REPLICA, replica())], &[]);
+    let keychain = keychain_with(&[(ORDERS_LOGIN, "made-up\u{7}password"), (REPLICA_LOGIN, &"p".repeat(1025))]);
+    let (library, passwords) = (Library::new(), Passwords::default());
+
+    assert_eq!(run(&folder, &keychain, &library, &passwords), Imported { saved: 2, left: 0 });
+
+    assert_eq!(library.databases().len(), 2, "each becomes a record");
+    assert!(passwords.stored.borrow().is_empty(), "with no password");
+    assert!(!folder.dir.exists());
+    assert_eq!(keychain.entry(ORDERS_LOGIN), None);
+    assert_eq!(keychain.entry(REPLICA_LOGIN), None);
+
+    let saves = library.saves.get();
+    assert_eq!(run(&folder, &keychain, &library, &passwords), Imported::default());
+    assert_eq!(library.saves.get(), saves, "a second run saves nothing");
+}
+
+#[test]
+fn a_hidden_start_imports_only_the_profiles_without_a_password() {
+    let folder = Folder::new();
+    let no_password = profile("Orders reports", "db.example.com", "orders", "app", None, None);
+    folder.write_profiles(&[(ORDERS, orders()), (REPLICA, no_password)], &[]);
+    let keychain = keychain_with(&[(ORDERS_LOGIN, ORDERS_PASSWORD)]);
+    let (library, passwords) = (Library::new(), Passwords::default());
+
+    assert_eq!(run_as(Start::Hidden, &folder, &keychain, &library, &passwords), Imported { saved: 1, left: 1 });
+    assert_eq!(library.databases().iter().map(|db| db.name.clone()).collect::<Vec<_>>(), vec!["Orders reports".to_string()]);
+    assert_eq!(folder.profiles(), vec![ORDERS.to_string()], "the profile with a password waits for a normal start");
+    assert_eq!(keychain.entry(ORDERS_LOGIN).as_deref(), Some(ORDERS_PASSWORD));
+
+    assert_eq!(run(&folder, &keychain, &library, &passwords), Imported { saved: 1, left: 0 });
+    assert_eq!(passwords.of(&library.named("Orders").id), vec![ORDERS_PASSWORD.to_string()]);
+}
+
+#[test]
+fn a_rewritten_file_keeps_the_fields_of_the_profiles_it_still_holds() {
+    let folder = Folder::new();
+    let mut waiting = profile("Orders archive", "db.example.com", &"o".repeat(64), "app", Some(ROUTE_HOST), Some(REFUSED_LOGIN));
+    waiting["revision"] = json!("dddddddddddddddddddddddddddddddd");
+    folder.write_profiles(&[(ORDERS, orders()), (REFUSED, waiting.clone())], &[]);
+    let keychain = keychain_with(&[(ORDERS_LOGIN, ORDERS_PASSWORD), (REFUSED_LOGIN, "made-up-password-3")]);
+    let (library, passwords) = (Library::new(), Passwords::default());
+
+    assert_eq!(run(&folder, &keychain, &library, &passwords), Imported { saved: 1, left: 1 });
+
+    let file: Value = serde_json::from_slice(&fs::read(folder.file()).unwrap()).unwrap();
+    assert_eq!(file, json!({"version": 1, "profiles": {REFUSED: waiting}, "pending_cleanup": []}));
+    let kept = &file["profiles"][REFUSED];
+    assert_eq!(kept["revision"], "dddddddddddddddddddddddddddddddd");
+    assert_eq!(kept["route_pin"], ROUTE_PIN);
+    assert_eq!(kept["credential_id"], REFUSED_LOGIN);
 }
