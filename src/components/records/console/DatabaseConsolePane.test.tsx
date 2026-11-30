@@ -138,6 +138,20 @@ describe("ConsoleView", () => {
     expect(text(html)).toContain("Read-only (not locked)");
     expect(html).toContain('title="Each statement runs in its own read-only transaction.');
   });
+
+  it("a_server_session_browsing_a_table_keeps_its_read_only_title_and_never_offers_the_lock", () => {
+    const server: DatabaseTab = { ...TAB, address: "db.example.com:5432", readOnly: "transaction" };
+    const preview = { schema: "public", relation: "orders" };
+    const browsing = render(state({ preview, opened: { read_only: "transaction", user: "app", server_version: "16.3", tls: "verified" } }), { tab: server });
+    expect(text(browsing)).toContain("public.orders");
+    expect(browsing).not.toContain('class="console-banner"');
+    expect(browsing).toMatch(/class="console-read-only" data-mode="transaction" title="Each statement runs in its own read-only transaction\./);
+
+    const refused = render(state({ preview, status: "lock_unsupported", opened: null, message: "The server refused the session." }), { tab: server });
+    expect(text(refused)).not.toContain("default_transaction_read_only");
+    expect(refused).not.toContain("Open read-only (not locked)");
+    expect(refused).toMatch(/class="console-read-only" data-mode="transaction" title="Each statement runs in its own read-only transaction\./);
+  });
 });
 
 describe("the record a console's status bar describes", () => {
