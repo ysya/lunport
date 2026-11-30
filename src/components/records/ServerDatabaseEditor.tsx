@@ -44,6 +44,7 @@ import {
   readUrl,
   serverOf,
   serverRecord,
+  showsCa,
   testFailureLine,
   testRecord,
   testResultLine,
@@ -319,11 +320,21 @@ export function ServerDatabaseEditorView(props: ServerDatabaseEditorViewProps) {
                   </select>
                   <p id={`${ID}-tls-note`} className="text-xs text-muted-foreground">{tlsDescriptions[server.tls]}</p>
                 </RecordField>
-                {verifies(server.tls) && (
+                {showsCa(draft) && (
                   <RecordField label="CA certificate">
                     <Textarea className="max-h-40 font-mono text-xs" value={server.ca_pem ?? ""} rows={4} placeholder="-----BEGIN CERTIFICATE-----" {...checked("ca")}
                       onChange={(event) => { const value = event.target.value; patchServer((current) => withOptional(current, "ca_pem", value)); }} />
-                    {note("ca") ?? <p className="text-xs text-muted-foreground">Leave it empty to check the certificate against the system's.</p>}
+                    {note("ca")}
+                    {verifies(server.tls) ? (
+                      !problem("ca") && <p className="text-xs text-muted-foreground">Leave it empty to check the certificate against the system's.</p>
+                    ) : (
+                      <>
+                        <p className="text-xs text-muted-foreground">This mode does not check the server's certificate, so the CA is not used.</p>
+                        <Button type="button" variant="outline" size="sm" className="w-fit" onClick={() => patchServer((current) => withOptional(current, "ca_pem", ""))}>
+                          Remove certificate
+                        </Button>
+                      </>
+                    )}
                   </RecordField>
                 )}
                 <RecordField label="Options">

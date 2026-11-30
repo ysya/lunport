@@ -205,11 +205,48 @@ describe("the PostgreSQL connection editor", () => {
     typeInto(dialog.tree(), "CA certificate", "not a certificate");
     control(dialog.tree(), "CA certificate").onBlur();
     expect(text(dialog.markup())).toContain("Paste the CA certificate as PEM (8 KiB at most).");
-    // A CA kept from a verify mode is not saved for a mode that does not check it.
-    typeInto(dialog.tree(), "CA certificate", "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----");
-    expect(serverRecord(dialog.kept.state.draft, "5432")?.server?.ca_pem).toContain("BEGIN CERTIFICATE");
+    // Cleared, the field goes with the mode again.
+    typeInto(dialog.tree(), "CA certificate", "");
     typeInto(dialog.tree(), "Encryption", "require");
-    expect(serverRecord(dialog.kept.state.draft, "5432")?.server).not.toHaveProperty("ca_pem");
+    expect(hasField(dialog.tree(), "CA certificate")).toBe(false);
+  });
+
+  const CA = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
+  const NOT_USED = "This mode does not check the server's certificate, so the CA is not used.";
+
+  it("a_saved_ca_is_kept_under_any_mode", () => {
+    const withCa: SavedDatabase = { ...SAVED, server: { ...SAVED.server!, tls: "require", ca_pem: CA } };
+    const dialog = editor(withCa);
+    typeInto(dialog.tree(), "Name", "Orders (replica)");
+    submit(dialog.tree());
+    expect(dialog.onSave).toHaveBeenCalledWith({ ...withCa, name: "Orders (replica)" }, null);
+    // The mode never decides it: a CA typed under a verify mode stays when the mode changes.
+    const typed = editor({ ...SAVED, server: { ...SAVED.server!, tls: "verify_ca" } });
+    typeInto(typed.tree(), "CA certificate", CA);
+    typeInto(typed.tree(), "Encryption", "disable");
+    expect(serverRecord(typed.kept.state.draft, "5432")?.server?.ca_pem).toBe(CA);
+    expect(serverRecord(SAVED, "5432")?.server).not.toHaveProperty("ca_pem");
+  });
+
+  it("the_ca_field_shows_when_a_ca_is_set", () => {
+    const dialog = editor({ ...SAVED, server: { ...SAVED.server!, tls: "require", ca_pem: CA } });
+    expect(propsOf<{ open: boolean }>(elementsOf(dialog.tree(), "details")[0]).open).toBe(true);
+    expect(valueOf(dialog.tree(), "CA certificate")).toBe(CA);
+    expect(text(dialog.markup())).toContain(NOT_USED);
+    // Under a verify mode the CA is used, and the line is not shown.
+    typeInto(dialog.tree(), "Encryption", "verify_full");
+    expect(hasField(dialog.tree(), "CA certificate")).toBe(true);
+    expect(text(dialog.markup())).not.toContain(NOT_USED);
+    expect(buttonsIn(dialog.tree()).some((button) => textIn(button) === "Remove certificate")).toBe(false);
+  });
+
+  it("removing_the_certificate_clears_it", () => {
+    const dialog = editor({ ...SAVED, server: { ...SAVED.server!, tls: "prefer", ca_pem: CA } });
+    press(dialog.tree(), "Remove certificate");
+    expect(dialog.kept.state.draft.server).not.toHaveProperty("ca_pem");
+    expect(hasField(dialog.tree(), "CA certificate")).toBe(false);
+    submit(dialog.tree());
+    expect((dialog.onSave.mock.calls[0][0] as SavedDatabase).server).toEqual(SAVED.server);
   });
 
   it("the saved-password line follows the state", () => {

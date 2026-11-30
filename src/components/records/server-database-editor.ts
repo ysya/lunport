@@ -25,8 +25,14 @@ export const FIELDS: Field[] = ["name", "host", "port", "user", "database", "ca"
 /** The server a draft is on, or an empty one on PostgreSQL's usual port for a draft that has none yet. */
 export const serverOf = (draft: DatabaseDraft): ServerTarget => draft.server ?? { host: "", port: 5432, user: "", tls: "prefer" };
 
-/** Whether the TLS mode checks the server's certificate, and so takes a CA certificate. */
+/** Whether the TLS mode checks the server's certificate, and so uses a CA certificate. */
 export const verifies = (tls: TlsMode) => tls === "verify_ca" || tls === "verify_full";
+
+/** Whether the draft holds a CA certificate. */
+export const holdsCa = (draft: DatabaseDraft) => !!serverOf(draft).ca_pem?.trim();
+
+/** Whether the CA certificate field is shown: for a mode that checks the certificate, or while the draft holds one under any mode. */
+export const showsCa = (draft: DatabaseDraft) => verifies(serverOf(draft).tls) || holdsCa(draft);
 
 /** What each TLS mode does, in one line under the Encryption field. */
 export const tlsDescriptions: Record<TlsMode, string> = {
@@ -65,7 +71,7 @@ export function fieldProblem(draft: DatabaseDraft, portText: string, field: Fiel
       return draft.default_database.trim() === "" || [...draft.default_database].length > 63 ? "Enter the database to open, such as postgres." : null;
     case "ca": {
       const pem = server.ca_pem?.trim() ?? "";
-      return verifies(server.tls) && pem !== "" && !PEM_BLOCK.test(pem) ? "Paste the CA certificate as PEM (8 KiB at most)." : null;
+      return pem !== "" && !PEM_BLOCK.test(pem) ? "Paste the CA certificate as PEM (8 KiB at most)." : null;
     }
   }
 }
@@ -78,20 +84,21 @@ export function advancedOpen(draft: DatabaseDraft): boolean {
 
 /**
  * The PostgreSQL connection as it is saved: its typed values without the spaces around them, none of Cloud SQL's fields, the host it goes
- * through only when it goes through one, a CA certificate only for a mode that checks it, and options only when there are some. It
+ * through only when it goes through one, the CA certificate exactly as the draft holds it (whatever the mode, so that an edit never drops
+ * one the person did not remove), and options only when there are some. It
  * holds no password, which is not one of its arguments. None while no environment is chosen, which a record needs.
  */
 export function serverRecord(draft: DatabaseDraft, portText: string): SavedDatabase | null {
   if (draft.environment === null) return null;
   const typed = serverOf(draft);
-  const ca = typed.ca_pem?.trim() ?? "";
+  const ca = typed.ca_pem ?? "";
   const options = typed.options?.trim() ?? "";
   const server: ServerTarget = {
     host: typed.host.trim(),
     port: portOf(portText) ?? 0,
     user: typed.user.trim(),
     tls: typed.tls,
-    ...(verifies(typed.tls) && ca !== "" ? { ca_pem: ca } : {}),
+    ...(ca.trim() !== "" ? { ca_pem: ca } : {}),
     ...(options !== "" ? { options } : {}),
   };
   const host = routeHost(draft);
