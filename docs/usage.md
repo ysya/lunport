@@ -103,22 +103,26 @@ Choose **New database**, then **PostgreSQL** ("Any PostgreSQL server, by connect
 A URL may hold:
 
 - the user and password, the host, the port (5432 when it names none) and the database (the user's name when it names none). A JDBC URL names the user and password in its parameters instead.
-- `user`, `password`, `dbname` and `options`.
+- `user`, `password` and `options`, and `dbname` outside a JDBC URL.
 - `sslmode`: `disable`, `prefer`, `require`, `verify-ca` or `verify-full`, and `allow`, which is treated as `prefer`. Without it the encryption is **Prefer**. In a JDBC URL, `ssl=true` means **Verify full**.
 - `sslrootcert`: a CA certificate file on this computer, which Lunport reads into **CA certificate**. A file it cannot use leaves a note to paste the certificate under **Advanced** instead.
 
-Some parameters are accepted without effect. `application_name` and `connect_timeout` leave a note such as "application_name is not used: Lunport sets its own."; the keepalive parameters, `tcp_user_timeout` and `load_balance_hosts` are passed over. Lunport refuses the URL, with a sentence that names the parameter, for:
+Some parameters are accepted without effect. `application_name` and `connect_timeout` leave a note such as "application_name is not used: Lunport sets its own."; the keepalive parameters, `tcp_user_timeout` and `load_balance_hosts` are passed over. Lunport refuses the URL for the following, with a sentence that names the parameter. When the URL also holds a password, the sentence is a general one that quotes nothing from the URL.
 
 - `sslcert`, `sslkey`, `sslpassword`, `service`, `passfile`, `requirepeer`, `host`, `hostaddr` and `port` as parameters, for example "sslcert is not supported.";
 - `gssencmode` or `channel_binding` other than `disable` or `prefer`, `sslnegotiation` other than `postgres`, and `target_session_attrs` other than `any`;
 - more than one host ("More than one host is not supported."), or a socket directory as the host;
 - a parameter Lunport does not know, such as "ssl is not a connection parameter Lunport knows." In a JDBC URL an unknown parameter is ignored with a note instead.
 
-The fields are **Name**, **Host**, **Port**, **Database**, **User**, **Password**, **Environment** (Dev, Staging or Prod, required before **Save database**), **Route**, and under **Advanced**, **Encryption**, **CA certificate** and **Options**, which are "Sent to the server when Lunport signs in.", such as `-c search_path=app`.
+The fields are **Name**, **Host**, **Port**, **Database**, **User**, **Password**, **Environment** (Dev, Staging or Prod), **Route**, and under **Advanced**, **Encryption**, **CA certificate** and **Options**. Options are "Sent to the server when Lunport signs in.", such as `-c search_path=app`.
+
+**Save database** is the last step: it saves the connection once an environment is chosen.
 
 ### Route
 
-**Direct** connects from this computer to the host and port. **Through a host** connects to a host saved in your library exactly as a connection to it does, with its Google Cloud IAP route or jump hosts, its grant, its saved server identity and your keys, and forwards a port that the system picks on 127.0.0.1 through that SSH session to the server's host and port, as the host resolves them. The host's SSH server must allow TCP forwarding.
+**Direct** connects from this computer to the host and port. When the host name resolves to several addresses, each is tried in turn.
+
+**Through a host** connects to a host saved in your library exactly as a connection to it does: with its Google Cloud IAP route or jump hosts, its grant, its saved server identity and your keys. Lunport then forwards a port on 127.0.0.1, which the system picks, through that SSH session to the server's host and port, as the host resolves them. The host's SSH server must allow TCP forwarding.
 
 As the editor says: "Lunport forwards a local port through this host while you use the database. Other programs on this computer can reach that port, so the database's own sign-in is what protects it."
 
@@ -143,7 +147,9 @@ The password never syncs, never appears in the URL that **Copy URL** copies (suc
 | **Verify CA** | Yes | Yes | No |
 | **Verify full** | Yes | Yes | Yes |
 
-The certificate is checked against **CA certificate**, which appears for **Verify CA** and **Verify full**: one or more PEM certificates, 8 KiB at most. Left empty, the system's trusted certificates are used. The name checked is the **Host** as saved, also through a host, where Lunport connects to a loopback port. Under **Verify full**, a Host saved as an IP address needs a certificate made out to that address. A certificate that fails its check ends the connection with, for example, "The server's certificate is not signed by a trusted certificate authority. If this server uses its own CA, add its certificate under Advanced." or "The server's certificate is not made out to db.example.com. If this server uses its own CA, add its certificate under Advanced."
+The certificate is checked against **CA certificate**: one or more PEM certificates, 8 KiB at most. Left empty, the system's trusted certificates are used. The field appears for **Verify CA** and **Verify full**. It also appears under another mode while a certificate is kept, with the note "This mode does not check the server's certificate, so the CA is not used." and **Remove certificate**.
+
+The name checked is the **Host** as saved. That holds through a host too, although Lunport then connects to a port on 127.0.0.1. Under **Verify full**, a Host saved as an IP address needs a certificate made out to that address. A certificate that fails its check ends the connection with, for example, "The server's certificate is not signed by a trusted certificate authority. If this server uses its own CA, add its certificate under Advanced." or "The server's certificate is not made out to db.example.com. If this server uses its own CA, add its certificate under Advanced."
 
 A console tab's status bar says how the connection turned out:
 
@@ -165,22 +171,29 @@ A PostgreSQL connection has no local port, and its row shows "—" under **Local
 
 ### Read-only console
 
-A console tab on a PostgreSQL connection runs each statement in a read-only transaction of its own, which ends with the statement. The server refuses a statement that would change data in it, such as "cannot execute INSERT in a read-only transaction". The status bar says "Read-only (not locked)", and pointing at it explains: "Each statement runs in its own read-only transaction. A determined statement can get around it; use a read-only database user for real protection."
+A console tab on a PostgreSQL connection runs each statement in a read-only transaction of its own, which ends with the statement. The server refuses a statement's own writes in it, such as "cannot execute INSERT in a read-only transaction". The status bar says "Read-only (not locked)", and pointing at it explains: "Each statement runs in its own read-only transaction. A determined statement can get around it; use a read-only database user for real protection."
 
 Lunport refuses some statements before sending them:
 
-- transaction commands, also after a semicolon: `BEGIN`, `START`, `COMMIT`, `END`, `ROLLBACK`, `ABORT`, `SAVEPOINT`, `RELEASE`, `PREPARE`, `SET TRANSACTION`, `SET transaction_read_only`, `SET SESSION CHARACTERISTICS` and `RESET transaction_read_only`. The tab says "This console is read-only: each statement runs in its own read-only transaction, so transaction commands are not available here."
+- transaction commands, also after leading semicolons: `BEGIN`, `START`, `COMMIT`, `END`, `ROLLBACK`, `ABORT`, `SAVEPOINT`, `RELEASE`, `PREPARE`, `SET TRANSACTION`, `SET transaction_read_only`, `SET SESSION CHARACTERISTICS` and `RESET transaction_read_only`. The tab says "This console is read-only: each statement runs in its own read-only transaction, so transaction commands are not available here."
 - `COPY` to or from `STDIN` or `STDOUT`, as in every console.
 
-The server takes one statement at a time: a text with two is refused with "cannot insert multiple commands into a prepared statement". It also refuses the ways around the transaction that were tried against it: a `DO` block or `set_config` that switches the transaction to read-write ("transaction read-write mode must be set before any query"), and a write inside `EXPLAIN ANALYZE`, a `WITH` clause, a procedure or a function.
+The server takes one statement at a time: a text with two, such as two `INSERT`s, is refused with "cannot insert multiple commands into a prepared statement".
 
-This keeps a statement from changing data in tables. It is not a permission, and it does not stop what a database user with wide privileges can do in other ways, such as:
+The read-only transaction stops a statement's own writes. The server refused, and nothing was written, when tried with:
 
-- writing files on the server with `COPY … TO`;
-- ending other sessions with `pg_terminate_backend`;
-- calling a function that opens its own connection, such as `dblink`, which writes outside the transaction.
+- `INSERT`, `UPDATE`, `DELETE` and `CREATE TABLE` ("cannot execute INSERT in a read-only transaction");
+- an `INSERT` inside a function or a procedure the statement calls, an `EXPLAIN ANALYZE` or a `WITH` clause;
+- a `DO` block or `set_config` that switches the transaction to read-write ("transaction read-write mode must be set before any query"), and a procedure that commits ("invalid transaction termination").
 
-It does not keep the session as it was either: a plain `SET`, such as `SET search_path`, and a session advisory lock stay on the connection for the statements after it. When this matters, sign in as a database user that can only read.
+It does not stop everything a statement can do. Each of these was shown against a real server:
+
+- A function that opens its own connection to a database, such as `dblink_exec`, writes through that connection, which has a transaction of its own. Shown as a superuser, and as a user with no privileges beyond inserting into the table, which signed in again with its own password.
+- A session can end other sessions it is allowed to end with `pg_terminate_backend`, its own user's other sessions included. Shown as a superuser and as an ordinary user; the ordinary user was refused a session of another user.
+- A session-level setting, such as `SET search_path`, and a session advisory lock stay on the connection for the statements after it.
+- A user allowed to write the server's files can `COPY … TO` a file on the server. Shown as a superuser; an ordinary user was refused for its privileges.
+
+When that matters, connect as a database user that can only read: the database then refuses writes whatever the statement does.
 
 ### Connection poolers
 
@@ -339,10 +352,10 @@ The Records adapter uses an OS-authenticated local session broker. It can start 
 | `stop_tunnel` | Stop a running tunnel through a permitted host, including one you started, without asking. |
 | `list_databases` | List the saved databases the client may use, with their kind and route: a Cloud SQL database with its state on this computer and where a running one listens, or a PostgreSQL connection with its host, port, user, database and encryption. A database reached through a host is listed only while the client may use that host. No password or CA certificate is returned. |
 | `create_database` | Propose a saved database, directly or through a permitted host (`via_host`): a Cloud SQL database (`kind` `cloud_sql`, the default) or a PostgreSQL connection (`kind` `postgres`, with a `url` or a `host` and `user`). Lunport shows every setting, the route included, and asks before saving. A password is never accepted. |
-| `update_database` | Propose changes to a database (a field given replaces that field only; `via_host` set to null connects directly, `pam`, `ca_pem` or `options` set to null removes it, and a `url` replaces the server fields it names); Lunport shows each change as old → new and asks before saving. The kind cannot change. A running database must be stopped first. |
+| `update_database` | Propose changes to a database (a field given replaces that field only; `via_host` set to null connects directly, `pam`, `ca_pem` or `options` set to null removes it). A `url` replaces the server's host, port, user, database and encryption with what it says, a part it leaves out taking its default (port 5432, the database named after the user, encryption Prefer); it keeps the CA certificate, and the options unless it gives some. Lunport shows each change as old → new and asks before saving. The kind cannot change. A running database must be stopped first. |
 | `delete_database` | Propose deleting a database, with its port password or its saved sign-in password on this computer; Lunport asks first. A running database must be stopped first. |
 | `start_database` | Start a saved Cloud SQL database under Ask or Auto-log, as `start_tunnel` starts a tunnel, and answer where it listens. It keeps running until stopped, also after AI access to its host ends. A PostgreSQL connection has no local port, so the call is refused. |
-| `query_database` | Query an explicitly AI-approved saved database over a short-lived connection. On Cloud SQL the server locks the session read-only; on a PostgreSQL connection the statement runs in a read-only transaction that is rolled back, which a database user with wide privileges can get around. Ask reviews the SQL; Auto-log records it without per-query approval. Returns at most 100 rows and 256 KiB. |
+| `query_database` | Query an explicitly AI-approved saved database over a short-lived connection. On Cloud SQL the server locks the session read-only; on a PostgreSQL connection the statement runs in a read-only transaction that is rolled back, which stops the statement's own writes but not, for example, a function that opens its own connection (see [Read-only console](#read-only-console)). Ask reviews the SQL; Auto-log records it without per-query approval. Returns at most 100 rows and 256 KiB. |
 | `execute_database` | Execute one SQL statement on an explicitly AI-approved saved database. Lunport always asks for approval before writes, even in Auto-log. A production write also requests system authorization where available. |
 | `stop_database` | Stop a running Cloud SQL database the client may use, including one you started, without asking. A PostgreSQL connection has nothing to stop. |
 
