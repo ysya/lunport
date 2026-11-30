@@ -578,3 +578,109 @@ fn a_host_and_a_database_with_one_id_keep_their_own_passwords() {
     assert_eq!(pending_deleted(&captured, keys, &identity(&host)), Some(true), "the host's password goes with the host");
     assert_eq!(pending_deleted(&captured, keys, &identity_of(HOST)), Some(false), "the database's password stays");
 }
+
+// ---- Adopting a database's keychain password ----
+
+use crate::session::database_secrets::DatabaseSecrets;
+use crate::sync::databases::{SavedDatabase, ServerTarget, TlsMode};
+/// Saves `password` in the device's keychain for `db`, the way the Database page saves it.
+fn save_in_keychain(d: &TestDevice, db: &SavedDatabase, password: &str) {
+    DatabaseSecrets::new().store(&d.keychain, db, Zeroizing::new(password.into()), true).unwrap();
+}
+fn with_tls(db: SavedDatabase, tls: TlsMode) -> SavedDatabase {
+    SavedDatabase { server: Some(ServerTarget { tls, ..db.server.clone().unwrap() }), ..db }
+}
+/// Runs the adoption on the device's state, as a sync round does, and installs what it writes.
+fn adopt(d: &TestDevice) -> bool {
+    let (state, _) = device_state(d);
+    let library = device_library(d);
+    let signer = DeviceKeys::decode_secret(&B64.encode([1u8; 64])).unwrap();
+    let adopted = adopt_saved_databases(&d.env(), &state, library.keys(), &signer).unwrap();
+    let changed = adopted != state;
+    install(d, |_| adopted);
+    changed
+}
+#[test]
+fn a_keychain_password_follows_its_database_into_the_library() {
+    let d = device_with_database();
+    save_in_keychain(&d, &databases::tests::postgres(DB), "keychain database password");
+    assert!(adopt(&d));
+    let DatabaseLogin::Saved { binding, value, settled, .. } = read_database(&d.env(), DB).unwrap() else { panic!("expected a saved password") };
+    assert!(binding == postgres_binding(DB));
+    assert_eq!(&*value, "keychain database password");
+    assert!(!settled, "the adopted password waits to be published");
+    assert!(!serde_json::to_string(&device_state(&d).0).unwrap().contains("keychain database password"));
+    assert!(!adopt(&d), "a database with a password record is not adopted again");
+}
+#[test]
+fn a_keychain_password_saved_under_a_weaker_tls_mode_is_adopted_with_the_records_mode() {
+    let d = device_with_database();
+    save_in_keychain(&d, &with_tls(databases::tests::postgres(DB), TlsMode::Require), "keychain database password");
+    assert!(adopt(&d));
+    let DatabaseLogin::Saved { binding, value, .. } = read_database(&d.env(), DB).unwrap() else { panic!("expected a saved password") };
+    assert!(binding == postgres_binding(DB));
+    assert_eq!(binding.tls, TlsMode::VerifyFull);
+    assert_eq!(&*value, "keychain database password");
+}
+#[test]
+fn a_keychain_password_for_other_settings_is_not_adopted() {
+    let other_port = || {
+        let db = databases::tests::postgres(DB);
+        SavedDatabase { server: Some(ServerTarget { port: 6432, ..db.server.clone().unwrap() }), ..db }
+    };
+    let d = device_with_database();
+    save_in_keychain(&d, &other_port(), "other settings password");
+    assert!(!adopt(&d), "another port");
+    assert!(matches!(read_database(&d.env(), DB).unwrap(), DatabaseLogin::Absent));
+    // A password saved to be sent over verified TLS is not uploaded for a record that would send it over less.
+    let d = crate::sync::record_import::central_local::tests::fixture();
+    let weaker = with_tls(databases::tests::postgres(DB), TlsMode::Require);
+    crate::sync::record_commands::edit_records(&d.env(), |s, now| {
+        databases::set(s, DB, None, Some(weaker.clone()), now).map_err(|_| invalid())
+    })
+    .unwrap();
+    save_in_keychain(&d, &databases::tests::postgres(DB), "stricter TLS password");
+    assert!(!adopt(&d), "a stricter TLS mode");
+    assert!(matches!(read_database(&d.env(), DB).unwrap(), DatabaseLogin::Absent));
+    // An entry that is not the JSON the Database page writes is none.
+    let d = device_with_database();
+    d.keychain.set(&crate::session::database_secrets::login_account(DB), "not an entry").unwrap();
+    assert!(!adopt(&d), "a malformed entry");
+}
+#[test]
+fn a_removed_password_is_not_adopted_from_the_keychain_again() {
+    let d = device_with_database();
+    change_database(&d.env(), DB, None).unwrap();
+    assert!(matches!(read_database(&d.env(), DB).unwrap(), DatabaseLogin::Removed), "removing a password never saved writes a removal");
+    save_in_keychain(&d, &databases::tests::postgres(DB), "removed database password");
+    assert!(!adopt(&d));
+    assert!(matches!(read_database(&d.env(), DB).unwrap(), DatabaseLogin::Removed));
+}
+#[test]
+fn a_database_this_device_keeps_for_itself_is_not_adopted() {
+    let d = crate::sync::record_import::central_local::tests::fixture();
+    let own = databases::tests::postgres(DB);
+    install(&d, |s| databases::tests::saved_on_this_device(s, &own));
+    assert!(databases::library_database(&device_state(&d).0, DB).is_none());
+    save_in_keychain(&d, &own, "this device's database password");
+    assert!(!adopt(&d));
+    // Nor one the library does not hold at all.
+    const ELSEWHERE: &str = "00000000000000d7";
+    save_in_keychain(&d, &databases::tests::postgres(ELSEWHERE), "unknown database password");
+    assert!(!adopt(&d));
+}
+#[test]
+fn removing_a_password_in_conflict_leaves_the_conflict() {
+    let d = device_with_database();
+    change_database(&d.env(), DB, Some((&postgres_binding(DB), "this device's password"))).unwrap();
+    let library = device_library(&d);
+    let keys = library.keys();
+    let signer = DeviceKeys::decode_secret(&B64.encode([1u8; 64])).unwrap();
+    install(&d, |s| {
+        let mut s = s.clone();
+        append_library_for_test(&mut s, keys, identity_of(DB), password_of(DB, "another device's password"));
+        projection_capture::public_candidate(&s, keys, &signer).unwrap()
+    });
+    change_database(&d.env(), DB, None).unwrap();
+    assert!(matches!(read_database(&d.env(), DB).unwrap(), DatabaseLogin::Conflict));
+}

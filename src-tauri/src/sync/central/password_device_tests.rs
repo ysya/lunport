@@ -226,3 +226,166 @@ fn ssh_password_sync_adopts_local_values_updates_deletes_and_never_restores_stal
         assert!(passwords::read(&peer.env(), HOST).is_err());
     });
 }
+
+// ---- A database's sign-in password on two devices ----
+
+use crate::sync::databases::{self, tests::postgres, SavedDatabase, ServerTarget};
+use passwords::{DatabaseBinding, DatabaseLogin};
+const DB: &str = "00000000000000d1";
+/// A database whose password only this device's keychain holds when the library first holds it.
+const KEYCHAIN_DB: &str = "00000000000000d2";
+const DB_PASSWORD: &str = " synthetic database password ∎ ";
+const KEYCHAIN_PASSWORD: &str = "synthetic keychain database password";
+/// Signs `d` in to the library and lets it settle.
+fn join(service: &Service, d: &TestDevice) {
+    service.login(d);
+    automatic::start(&d.env()).unwrap();
+    automatic::password(&d.env(), "synthetic library unlock password").unwrap();
+    settle(d);
+}
+/// Saves `database` as the library's database `id` (`None`: deletes it), over whatever the library holds for it now.
+fn put_database(d: &TestDevice, id: &str, database: Option<SavedDatabase>) {
+    crate::sync::record_commands::edit_records(&d.env(), |s, now| {
+        let current = databases::library_database(s, id);
+        databases::set(s, id, current.as_ref(), database.clone(), now).map_err(|_| super::super::wire::invalid())
+    })
+    .unwrap();
+}
+fn with_host(host: &str) -> SavedDatabase {
+    let db = postgres(DB);
+    SavedDatabase { server: Some(ServerTarget { host: host.into(), ..db.server.clone().unwrap() }), ..db }
+}
+fn saved_value(d: &TestDevice, id: &str) -> String {
+    let DatabaseLogin::Saved { value, .. } = passwords::read_database(&d.env(), id).unwrap() else { panic!("expected a saved password") };
+    value.to_string()
+}
+/// Two devices whose library holds the database `DB` with `DB_PASSWORD`, saved on the first.
+fn with_saved_password(service: &Service, run: impl FnOnce(&TestDevice, &TestDevice)) {
+    let first = device("db-password-source");
+    let peer = device("db-password-receiver");
+    join(service, &first);
+    put_database(&first, DB, Some(postgres(DB)));
+    passwords::change_database(&first.env(), DB, Some((&DatabaseBinding::of(&postgres(DB)).unwrap(), DB_PASSWORD))).unwrap();
+    settle(&first);
+    join(service, &peer);
+    settle(&first);
+    settle(&peer);
+    assert_eq!(saved_value(&peer, DB), DB_PASSWORD);
+    run(&first, &peer);
+}
+/// Whether the library's latest password row for the database `id` on `d` is a removal; `None` when there is none.
+fn password_removed(d: &TestDevice, id: &str) -> Option<bool> {
+    let state = record_runtime::snapshot(&d.env()).unwrap().0;
+    let context = central_local::Context::load(&d.env(), &state).unwrap();
+    let opaque = super::super::payload::Identity { kind: "password".into(), id: id.into(), scope: None }.opaque(context.keys()).unwrap();
+    let replica = state.local.central.as_ref()?.replica.as_ref()?;
+    match replica.pending.get(&opaque) {
+        Some(pending) => Some(pending.latest.envelope.header.deleted),
+        None => replica.current.get(&opaque).map(|base| base.version.envelope.header.deleted),
+    }
+}
+#[test]
+fn a_saved_database_password_reaches_another_device() {
+    let service = Service::automatic();
+    super::super::api::with_test_transport(&service.origin, &service.server.url(), || {
+        let first = device("db-password-source");
+        let peer = device("db-password-receiver");
+        // A saved host, for the host export to hold something.
+        let payload: HostPayload = serde_json::from_value(json!({"schema":2,"alias":"web-1","hostname":"web-1.example.com","user":"app","port":22,"auth":"password"})).unwrap();
+        service.login(&first);
+        crate::sync::record_commands::edit_records(&first.env(), |s, now| {
+            repo::create_host(s, HOST, HostScope::Local, payload.clone(), now).map_err(|_| super::super::wire::invalid())
+        })
+        .unwrap();
+        automatic::start(&first.env()).unwrap();
+        automatic::password(&first.env(), "synthetic library unlock password").unwrap();
+        settle(&first);
+        put_database(&first, DB, Some(postgres(DB)));
+        passwords::change_database(&first.env(), DB, Some((&DatabaseBinding::of(&postgres(DB)).unwrap(), DB_PASSWORD))).unwrap();
+        // A password the Database page saved in the keychain before the library held its database follows it there in a sync round.
+        crate::session::database_secrets::DatabaseSecrets::new()
+            .store(&first.keychain, &postgres(KEYCHAIN_DB), Zeroizing::new(KEYCHAIN_PASSWORD.into()), true)
+            .unwrap();
+        put_database(&first, KEYCHAIN_DB, Some(postgres(KEYCHAIN_DB)));
+        settle(&first);
+        join(&service, &peer);
+        settle(&first);
+        settle(&peer);
+        let DatabaseLogin::Saved { binding, value, settled, .. } = passwords::read_database(&peer.env(), DB).unwrap() else { panic!("expected a saved password") };
+        assert!(binding == DatabaseBinding::of(&postgres(DB)).unwrap());
+        assert_eq!(&*value, DB_PASSWORD);
+        assert!(settled);
+        assert_eq!(saved_value(&peer, KEYCHAIN_DB), KEYCHAIN_PASSWORD);
+        assert_eq!(saved_value(&first, KEYCHAIN_DB), KEYCHAIN_PASSWORD);
+        let s = record_runtime::snapshot(&peer.env()).unwrap().0;
+        let state_json = serde_json::to_string(&s).unwrap();
+        let state_file = String::from_utf8_lossy(&std::fs::read(&peer.env().state_path).unwrap()).into_owned();
+        let public = serde_json::to_string(&crate::sync::record_commands::overview(&peer.env()).unwrap()).unwrap();
+        let (export, _, _) = crate::sync::records_v3::importer::saved_hosts::export_state(&s).unwrap();
+        let cloud = serde_json::to_string(&service.state.lock().unwrap().history).unwrap();
+        for text in [state_json.as_str(), state_file.as_str(), public.as_str(), export.as_str(), cloud.as_str()] {
+            assert!(!text.contains(DB_PASSWORD));
+            assert!(!text.contains(KEYCHAIN_PASSWORD));
+        }
+        for id in [DB, KEYCHAIN_DB] {
+            assert!(peer.keychain.entry(&crate::session::database_secrets::login_account(id)).is_none(), "the receiver's keychain holds no copy");
+        }
+        controller::sign_out(&peer.env()).unwrap();
+        assert!(passwords::read_database(&peer.env(), DB).is_err());
+    });
+}
+#[test]
+fn removing_a_database_password_reaches_another_device() {
+    let service = Service::automatic();
+    super::super::api::with_test_transport(&service.origin, &service.server.url(), || {
+        with_saved_password(&service, |first, peer| {
+            passwords::change_database(&first.env(), DB, None).unwrap();
+            settle(first);
+            settle(peer);
+            assert!(matches!(passwords::read_database(&peer.env(), DB).unwrap(), DatabaseLogin::Removed));
+            assert!(matches!(passwords::read_database(&first.env(), DB).unwrap(), DatabaseLogin::Removed));
+        });
+    });
+}
+#[test]
+fn settings_changed_on_another_device_leave_the_password_unused() {
+    let service = Service::automatic();
+    super::super::api::with_test_transport(&service.origin, &service.server.url(), || {
+        with_saved_password(&service, |first, peer| {
+            let binding_on = |d: &TestDevice| {
+                let state = record_runtime::snapshot(&d.env()).unwrap().0;
+                DatabaseBinding::of(&databases::library_database(&state, DB).unwrap()).unwrap()
+            };
+            put_database(first, DB, Some(with_host("db-2.example.com")));
+            settle(first);
+            settle(peer);
+            assert_eq!(binding_on(peer).host, "db-2.example.com");
+            let DatabaseLogin::Saved { binding, value, .. } = passwords::read_database(&peer.env(), DB).unwrap() else { panic!("expected a saved password") };
+            assert!(binding != binding_on(peer), "the password was saved for the server the record named before");
+            assert_eq!(&*value, DB_PASSWORD);
+            put_database(first, DB, Some(postgres(DB)));
+            settle(first);
+            settle(peer);
+            let DatabaseLogin::Saved { binding, .. } = passwords::read_database(&peer.env(), DB).unwrap() else { panic!("expected a saved password") };
+            assert!(binding == binding_on(peer));
+        });
+    });
+}
+#[test]
+fn deleting_a_database_removes_its_password_everywhere() {
+    let service = Service::automatic();
+    super::super::api::with_test_transport(&service.origin, &service.server.url(), || {
+        with_saved_password(&service, |first, peer| {
+            assert_eq!(password_removed(peer, DB), Some(false));
+            put_database(first, DB, None);
+            settle(first);
+            settle(peer);
+            for d in [first, peer] {
+                let state = record_runtime::snapshot(&d.env()).unwrap().0;
+                assert!(databases::library_database(&state, DB).is_none());
+                assert_eq!(password_removed(d, DB), Some(true));
+                assert!(passwords::read_database(&d.env(), DB).is_err(), "the library no longer holds the database");
+            }
+        });
+    });
+}

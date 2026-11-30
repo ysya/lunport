@@ -261,6 +261,11 @@ fn saved_entry(keychain: &dyn Keychain, id: &str) -> Result<Option<Remembered>, 
     }))
 }
 
+/// The keychain's entry for the database `id`, read without interaction: (binding key, TLS mode, password).
+pub(crate) fn keychain_login_noninteractive(keychain: &dyn Keychain, id: &str) -> Result<Option<(String, TlsMode, Zeroizing<String>)>, String> {
+    Ok(saved_entry(&NonInteractiveKeychain(keychain), id)?.map(|entry| (entry.binding, entry.tls, entry.password)))
+}
+
 /// Runs `run` on the saved database `id` as `library` holds it now, under the edit lock that a delete and a start hold: a password is
 /// not kept for a database that a delete takes away in between.
 fn under_edit_lock<T>(

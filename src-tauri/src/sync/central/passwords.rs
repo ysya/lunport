@@ -239,6 +239,17 @@ pub(super) fn enqueue(
     replica.enqueue(&chain, keys, signer, revision, header, &bytes)?;
     Ok(next)
 }
+/// Whether the library holds a password row under `id`, published or waiting to be, a removal included.
+fn has_row(state: &SyncStateV3, keys: &VaultKeys, id: &Identity) -> Result<bool, AppError> {
+    let opaque = id.opaque(keys)?;
+    let replica = state
+        .local
+        .central
+        .as_ref()
+        .and_then(|o| o.replica.as_ref())
+        .ok_or_else(invalid)?;
+    Ok(replica.current.contains_key(&opaque) || replica.pending.contains_key(&opaque))
+}
 /// Adopt only bound local slots or legacy credentials for a locally approved exact identity.
 /// Existing wire identities, including tombstones, permanently take precedence over legacy slots.
 pub(super) fn adopt_saved(
@@ -257,14 +268,7 @@ pub(super) fn adopt_saved(
             continue;
         }
         let id = identity(&host);
-        let opaque = id.opaque(keys)?;
-        let replica = next
-            .local
-            .central
-            .as_ref()
-            .and_then(|o| o.replica.as_ref())
-            .ok_or_else(invalid)?;
-        if replica.current.contains_key(&opaque) || replica.pending.contains_key(&opaque) {
+        if has_row(&next, keys, &id)? {
             continue;
         }
         let bound = binding(&host)?;
@@ -304,6 +308,53 @@ pub(super) fn adopt_saved(
             next = enqueue(&next, keys, signer, id, Data::Password(material))?;
             captured += 1;
         }
+    }
+    Ok(next)
+}
+/// Uploads the keychain password of each library database that has no password record yet, a removal included, when the entry's
+/// binding key equals the record's and its TLS mode is no stricter than the record's. At most 32 a round.
+pub(super) fn adopt_saved_databases(
+    env: &SyncEnv,
+    state: &SyncStateV3,
+    keys: &VaultKeys,
+    signer: &DeviceKeys,
+) -> Result<SyncStateV3, AppError> {
+    let mut next = state.clone();
+    let mut captured = 0;
+    // A database this device keeps for itself is not the library's: `view` answers the library's databases only while it syncs.
+    for stored in databases::view(state) {
+        if captured == 32 {
+            break;
+        }
+        if !stored.synced || stored.blocked {
+            continue;
+        }
+        let Some(binding) = DatabaseBinding::of(&stored.database) else {
+            continue;
+        };
+        let id = database_identity(&stored.database.id);
+        if has_row(&next, keys, &id)? {
+            continue;
+        }
+        let saved = crate::session::database_secrets::keychain_login_noninteractive(env.keychain, &stored.database.id)
+            .map_err(AppError::Other)?;
+        let Some((key, tls, value)) = saved else {
+            continue;
+        };
+        // A password saved to be sent over a stricter TLS mode than the record's is not uploaded for the record to send it with less.
+        if key != binding.key() || tls > binding.tls {
+            continue;
+        }
+        let material = Material {
+            binding: Binding::Database(binding),
+            nonce: crypto::random_id(16)?,
+            value,
+        };
+        if material.validate().is_err() {
+            continue;
+        }
+        next = enqueue(&next, keys, signer, id, Data::Password(material))?;
+        captured += 1;
     }
     Ok(next)
 }

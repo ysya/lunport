@@ -346,6 +346,7 @@ pub(super) fn prepare(env: &SyncEnv, after: Option<&str>) -> Result<Batch, AppEr
         (before, generation)
     };
     let adopted = super::passwords::adopt_saved(env, &before, context.keys(), context.signer())?;
+    let adopted = super::passwords::adopt_saved_databases(env, &adopted, context.keys(), context.signer())?;
     let captured = super::capture_public(&adopted, context.keys(), context.signer())?;
     let prepared = outbox::prepare(&captured, context.keys(), context.signer(), after)?;
     let mut candidate = captured;
