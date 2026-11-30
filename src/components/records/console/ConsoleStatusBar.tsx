@@ -18,6 +18,20 @@ export function readOnlyTitle(mode: ReadOnlyMode): string | undefined {
   return mode === "transaction" ? TRANSACTION_TITLE : undefined;
 }
 
+/** What a server's status bar says once the record's connection settings differ from those the session opened with. */
+export const SETTINGS_CHANGED = "The database's settings changed. Reconnect to use them.";
+
+/** What a server session depends on: where the server is, who signs in, the database, the host it goes through, the encryption, the CA and the options. */
+const sessionSettings = (database: SavedDatabase) => {
+  const server = database.server;
+  return JSON.stringify([server?.host, server?.port, server?.user, database.default_database, routeHost(database), server?.tls, server?.ca_pem ?? "", server?.options ?? ""]);
+};
+
+/** Whether the record `now` names other connection settings than `openedWith`, the record the session opened with; a record missing on either side is not a change. */
+export function settingsChanged(openedWith: SavedDatabase | null, now: SavedDatabase | null): boolean {
+  return openedWith !== null && now !== null && sessionSettings(openedWith) !== sessionSettings(now);
+}
+
 /** How the console reaches the instance: its public IP, or the library host it goes through. */
 function routeLabel(database: SavedDatabase, route: RouteSummary): string {
   if (database.network === "public") return "Public IP";
@@ -33,15 +47,17 @@ const TLS_LOOKS: Record<TlsState, { icon: typeof Lock; title: string }> = {
 
 /**
  * The line under the console of a database on a server: its environment, `user@host:port · database` (the user the session signed in as
- * once it is open, else the record's), the host it goes through, how the connection is encrypted once it is open, and the read-only mode.
+ * once it is open, else the record's), the host it goes through, how the connection is encrypted once it is open, and the read-only mode;
+ * `database` and `route` are those the session opened with. When the record's connection settings changed since, it says so.
  */
-function ServerStatusBar({ environment, database, route, user, readOnly, tls }: {
+function ServerStatusBar({ environment, database, route, user, readOnly, tls, changed }: {
   environment: DatabaseEnvironment;
   database: SavedDatabase | null;
   route: RouteSummary;
   user: string | null;
   readOnly: ReadOnlyMode;
   tls: TlsState | null;
+  changed: boolean;
 }) {
   const server = database?.server;
   const through = database !== null && routeHost(database) !== null;
@@ -54,6 +70,7 @@ function ServerStatusBar({ environment, database, route, user, readOnly, tls }: 
       <look.icon className="size-3" aria-hidden="true" />{tlsStateLabels[tls]}
     </span>}
     <span title={readOnlyTitle(readOnly)}>{readOnlyLabel(readOnly)}</span>
+    {changed && <span className="console-status-changed"><TriangleAlert className="size-3" aria-hidden="true" />{SETTINGS_CHANGED}</span>}
   </footer>;
 }
 
@@ -62,7 +79,7 @@ function ServerStatusBar({ environment, database, route, user, readOnly, tls }: 
  * needs one, and the route. Its colors follow the environment. A database on a server has a line of its own (`ServerStatusBar`); a console
  * whose database is not listed yet is taken for a server's when it runs in per-statement transactions, which only a server's does.
  */
-export function ConsoleStatusBar({ environment, database, route, iamUser, readOnly, grant, tls = null }: {
+export function ConsoleStatusBar({ environment, database, route, iamUser, readOnly, grant, tls = null, changed = false }: {
   environment: DatabaseEnvironment;
   database: SavedDatabase | null;
   route: RouteSummary;
@@ -73,9 +90,11 @@ export function ConsoleStatusBar({ environment, database, route, iamUser, readOn
   grant: DatabaseGrantLine | null;
   /** How a server's connection turned out once the session is open; none for Cloud SQL. */
   tls?: TlsState | null;
+  /** Whether a server's record names other connection settings than those its session opened with; Cloud SQL's line does not say. */
+  changed?: boolean;
 }) {
   if (database?.server || (database === null && readOnly === "transaction")) {
-    return <ServerStatusBar environment={environment} database={database} route={route} user={iamUser} readOnly={readOnly} tls={tls} />;
+    return <ServerStatusBar environment={environment} database={database} route={route} user={iamUser} readOnly={readOnly} tls={tls} changed={changed} />;
   }
   return <footer className="console-status" data-environment={environment} aria-label="Console status">
     <span className="console-status-environment">{ENVIRONMENT_LABELS[environment]}</span>

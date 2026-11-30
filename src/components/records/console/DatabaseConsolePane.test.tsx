@@ -3,7 +3,8 @@ import { describe, expect, it, vi } from "vitest";
 import type { ConsoleState } from "@/lib/database-console-session";
 import type { DatabaseTab } from "@/stores/terminals";
 import { DISABLED, buttonTag, text } from "@/components/keychain/test-markup";
-import { ConsoleView, type ConsoleActions } from "./DatabaseConsolePane";
+import type { SavedDatabase } from "@/lib/databases";
+import { ConsoleView, statusRecord, type ConsoleActions } from "./DatabaseConsolePane";
 
 const TAB: DatabaseTab = {
   kind: "database",
@@ -125,3 +126,27 @@ describe("ConsoleView", () => {
   });
 });
 
+describe("the record a console's status bar describes", () => {
+  const CLOUD: SavedDatabase = {
+    id: "00000000000000a1", name: "Orders", engine: "postgres", project: "acme-prod-123456", region: "asia-east1", instance: "orders-pg",
+    environment: "prod", network: "public", account: "frank@example.com", default_database: "postgres", pam: null, local_port: null,
+  };
+  const SERVER: SavedDatabase = {
+    ...CLOUD, id: "00000000000000c1", project: "", region: "", instance: "", account: null, environment: "dev",
+    default_database: "orders", server: { host: "db.example.com", port: 5432, user: "app", tls: "verify_full" },
+  };
+
+  it("is the one a server session opened with, and says when the record's settings changed since", () => {
+    const moved: SavedDatabase = { ...SERVER, server: { ...SERVER.server!, host: "db2.example.com" } };
+    expect(statusRecord(SERVER, moved)).toEqual({ database: SERVER, changed: true });
+    expect(statusRecord(SERVER, { ...SERVER, name: "Orders (replica)" })).toEqual({ database: SERVER, changed: false });
+    // Until the session has a record of its own, the one listed.
+    expect(statusRecord(null, SERVER)).toEqual({ database: SERVER, changed: false });
+  });
+
+  it("is the record as listed for Cloud SQL", () => {
+    const renamed: SavedDatabase = { ...CLOUD, instance: "orders-pg-2" };
+    expect(statusRecord(CLOUD, renamed)).toEqual({ database: renamed, changed: false });
+    expect(statusRecord(null, null)).toEqual({ database: null, changed: false });
+  });
+});

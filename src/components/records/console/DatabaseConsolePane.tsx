@@ -17,7 +17,7 @@ import { statementsToRun } from "@/lib/sql-statements";
 import { useNow } from "@/lib/use-now";
 import { errorMessage } from "@/lib/utils";
 import { useTerminalStore, type DatabaseTab, type TerminalState } from "@/stores/terminals";
-import { ConsoleStatusBar, readOnlyLabel, readOnlyTitle } from "./ConsoleStatusBar";
+import { ConsoleStatusBar, readOnlyLabel, readOnlyTitle, settingsChanged } from "./ConsoleStatusBar";
 import { ResultTabs } from "./ResultTabs";
 import { SchemaTree } from "./SchemaTree";
 import { SqlEditor } from "./SqlEditor";
@@ -125,21 +125,33 @@ export function ConsoleView({ tab, state, mac, notice, viewRef, statusBar, actio
   </div>;
 }
 
+/**
+ * The record a console's status bar describes, and whether to say the record's settings changed. A server's bar describes the record its
+ * session was asked to open with (`openedWith`), the one listed now (`current`) until it has one; Cloud SQL's describes the record as listed.
+ */
+export function statusRecord(openedWith: SavedDatabase | null, current: SavedDatabase | null): { database: SavedDatabase | null; changed: boolean } {
+  if (!(openedWith?.server ?? current?.server)) return { database: current, changed: false };
+  return { database: openedWith ?? current, changed: settingsChanged(openedWith, current) };
+}
+
 /** The status bar with what the library knows of the database: its route, and its grant when it has a grant check. */
-function ConsoleFooter({ environment, database, iamUser, readOnly, tls }: {
+function ConsoleFooter({ environment, openedWith, current, iamUser, readOnly, tls }: {
   environment: DatabaseEnvironment;
-  database: SavedDatabase | null;
+  /** The record the session was asked to open with; none until the record was listed. */
+  openedWith: SavedDatabase | null;
+  current: SavedDatabase | null;
   iamUser: string | null;
   readOnly: ReadOnlyMode;
   tls: TlsState | null;
 }) {
   const overview = useRecordsStatus().data?.overview ?? null;
+  const { database, changed } = statusRecord(openedWith, current);
   const pam = database?.pam ?? null;
   const read = useQuery({ ...databasePamStatusQuery(database?.id ?? ""), enabled: pam !== null });
   const now = useNow(1000);
   const route = database && overview ? routeSummary(overview, database) : { alias: null, iap: false };
   const grant = pam && read.data && !read.isError ? databaseGrantLine(read.data, pam, now) : null;
-  return <ConsoleStatusBar environment={environment} database={database} route={route} iamUser={iamUser} readOnly={readOnly} grant={grant} tls={tls} />;
+  return <ConsoleStatusBar environment={environment} database={database} route={route} iamUser={iamUser} readOnly={readOnly} grant={grant} tls={tls} changed={changed} />;
 }
 
 /**
@@ -154,6 +166,18 @@ export function DatabaseConsolePane({ tab, active }: { tab: DatabaseTab; active:
   const [notice, setNotice] = useState<string | null>(null);
   const mac = typeof navigator !== "undefined" && /Mac/.test(navigator.platform);
   const database = useQuery({ ...databasesQuery, select: (rows) => rows.find((row) => row.database.id === tab.databaseId)?.database ?? null }).data ?? null;
+  // The record each open of the session goes by, taken when the open is asked for, or once the record is listed if it was not yet.
+  const [openedWith, setOpenedWith] = useState<SavedDatabase | null>(null);
+  const taking = useRef(true);
+  const takeRecord = () => {
+    taking.current = database === null;
+    if (database !== null) setOpenedWith(database);
+  };
+  useEffect(() => {
+    if (!taking.current || database === null) return;
+    taking.current = false;
+    setOpenedWith(database);
+  }, [database]);
 
   // The close waits a turn: StrictMode unmounts and mounts a pane again at once, and that mount keeps the session it already opened
   // rather than closing it and opening the same tab id a second time.
@@ -229,10 +253,12 @@ export function DatabaseConsolePane({ tab, active }: { tab: DatabaseTab; active:
     cancel: () => void session.cancel(),
     reconnect: () => {
       setNotice(null);
+      takeRecord();
       void session.reconnect();
     },
     openNotLocked: () => {
       useTerminalStore.getState().setReadOnly(tab.id, "not_locked");
+      takeRecord();
       void session.open("not_locked");
     },
     close: () => useTerminalStore.getState().close(tab.id),
@@ -250,7 +276,7 @@ export function DatabaseConsolePane({ tab, active }: { tab: DatabaseTab; active:
     notice={notice}
     viewRef={viewRef}
     actions={actions}
-    statusBar={<ConsoleFooter environment={tab.environment} database={database} iamUser={state.opened?.user ?? null} readOnly={mode} tls={state.opened?.tls ?? null} />}
+    statusBar={<ConsoleFooter environment={tab.environment} openedWith={openedWith} current={database} iamUser={state.opened?.user ?? null} readOnly={mode} tls={state.opened?.tls ?? null} />}
   />;
 }
 

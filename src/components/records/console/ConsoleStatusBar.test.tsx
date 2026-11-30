@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { text } from "@/components/keychain/test-markup";
 import { routeSummary, type SavedDatabase } from "@/lib/databases";
 import { hostPayload, hostView, recordOverview } from "../fixtures";
-import { ConsoleStatusBar, TRANSACTION_TITLE } from "./ConsoleStatusBar";
+import { ConsoleStatusBar, SETTINGS_CHANGED, TRANSACTION_TITLE, settingsChanged } from "./ConsoleStatusBar";
 
 const ORDERS: SavedDatabase = {
   id: "00000000000000a1",
@@ -122,6 +122,39 @@ describe("ConsoleStatusBar", () => {
     const order = ["app@db.example.com:5432 · orders", "via web-1", "Not encrypted", "Read-only (not locked)"].map((part) => text(html).indexOf(part));
     expect(order.every((at) => at >= 0)).toBe(true);
     expect(order).toEqual([...order].sort((a, b) => a - b));
+  });
+
+  it("a server session describes what it opened with, and says when the database's settings changed since", () => {
+    const html = serverBar({ tls: "verified", iamUser: "app", changed: false });
+    expect(text(html)).toContain("app@db.example.com:5432 · orders");
+    expect(text(html)).not.toContain(SETTINGS_CHANGED);
+    const changed = serverBar({ tls: "verified", iamUser: "app", changed: true });
+    expect(SETTINGS_CHANGED).toBe("The database's settings changed. Reconnect to use them.");
+    const note = changed.match(/<span class="console-status-changed"[^>]*>[\s\S]*?<\/span>/)?.[0] ?? "";
+    expect(text(note)).toContain(SETTINGS_CHANGED);
+    expect(note).toContain("lucide-triangle-alert");
+    // Cloud SQL's line says nothing of it.
+    expect(text(render({ changed: true }))).not.toContain(SETTINGS_CHANGED);
+  });
+
+  it("the settings a server session depends on are the connection's, not the name or the environment", () => {
+    const through: SavedDatabase = { ...SERVER, network: "private", via_host: WEB };
+    const changes: [string, SavedDatabase, boolean][] = [
+      ["host", { ...SERVER, server: { ...SERVER.server!, host: "db2.example.com" } }, true],
+      ["port", { ...SERVER, server: { ...SERVER.server!, port: 6432 } }, true],
+      ["user", { ...SERVER, server: { ...SERVER.server!, user: "report" } }, true],
+      ["database", { ...SERVER, default_database: "billing" }, true],
+      ["route host", through, true],
+      ["encryption", { ...SERVER, server: { ...SERVER.server!, tls: "require" } }, true],
+      ["CA certificate", { ...SERVER, server: { ...SERVER.server!, ca_pem: "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n" } }, true],
+      ["name", { ...SERVER, name: "Orders (replica)" }, false],
+      ["environment", { ...SERVER, environment: "prod" }, false],
+      ["nothing", { ...SERVER }, false],
+    ];
+    for (const [what, now, changed] of changes) expect(settingsChanged(SERVER, now), what).toBe(changed);
+    // A record not listed (any more) is not a change of settings.
+    expect(settingsChanged(SERVER, null)).toBe(false);
+    expect(settingsChanged(null, SERVER)).toBe(false);
   });
 });
 

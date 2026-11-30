@@ -103,3 +103,4 @@
 .console-status-route { margin-left: auto; }
 .console-status-tls { display: inline-flex; align-items: center; gap: 4px; }
 .console-status-tls[data-tls="plain"] { font-weight: 600; }
+.console-status-changed { display: inline-flex; align-items: center; gap: 4px; font-weight: 600; }
