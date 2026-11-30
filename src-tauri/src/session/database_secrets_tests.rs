@@ -546,3 +546,40 @@ fn a_removed_password_is_none() {
     assert_eq!(secrets.state(&logins, &db), PasswordState::None);
     assert_eq!(logged_in(&secrets, &logins, &db), Ok(None));
 }
+
+/// `MemKeychain`, counting the reads of its entries.
+#[derive(Default)]
+struct CountsReads {
+    inner: MemKeychain,
+    reads: std::sync::atomic::AtomicUsize,
+}
+
+impl Keychain for CountsReads {
+    fn get(&self, account: &str) -> Result<Option<String>, crate::error::AppError> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.get(account)
+    }
+    fn get_noninteractive(&self, account: &str) -> Result<Option<String>, crate::error::AppError> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.get_noninteractive(account)
+    }
+    fn set(&self, account: &str, secret: &str) -> Result<(), crate::error::AppError> {
+        self.inner.set(account, secret)
+    }
+    fn delete(&self, account: &str) -> Result<(), crate::error::AppError> {
+        self.inner.delete(account)
+    }
+}
+
+#[test]
+fn a_refused_keychain_password_is_not_read_again() {
+    let (secrets, keychain) = (DatabaseSecrets::new(), CountsReads::default());
+    let db = postgres(ORDERS);
+    secrets.store(&KeychainLogins(&keychain), &db, secret(PASSWORD), true).unwrap();
+    secrets.refuse(&db, "");
+    keychain.reads.store(0, Ordering::SeqCst);
+    assert!(secrets.login(&KeychainLogins(&keychain), &db).unwrap().is_none());
+    assert!(secrets.login_noninteractive(&KeychainLogins(&keychain), &db).unwrap().is_none());
+    assert_eq!(secrets.state(&KeychainLogins(&keychain), &db), PasswordState::Refused);
+    assert_eq!(keychain.reads.load(Ordering::SeqCst), 0, "the keychain is not read while its password is marked refused");
+}

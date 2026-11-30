@@ -88,8 +88,8 @@ pub(crate) trait SavedLogins: Send + Sync {
     fn get_noninteractive(&self, db: &SavedDatabase) -> Result<SavedLogin, LoginError>;
     fn set(&self, db: &SavedDatabase, password: &str) -> Result<(), String>;
     fn remove(&self, id: &str) -> Result<(), String>;
-    /// Whether what it saves reaches the person's other devices.
-    #[allow(dead_code)] // Nothing here differs for a store that syncs.
+    /// Whether what it saves reaches the person's other devices. A store that does not sync has one saved password per database, so one
+    /// the server refused is not read again to compare its token.
     fn syncs(&self) -> bool;
 }
 
@@ -253,16 +253,17 @@ impl DatabaseSecrets {
 
     /// `password`, with whether it is the saved one.
     pub(crate) fn login(&self, logins: &dyn SavedLogins, db: &SavedDatabase) -> Result<Option<Login>, LoginError> {
-        self.login_from(db, || logins.get(db))
+        self.login_from(db, logins.syncs(), || logins.get(db))
     }
 
     /// `login`, read from the store without interaction, as `password_noninteractive` reads it.
     pub(crate) fn login_noninteractive(&self, logins: &dyn SavedLogins, db: &SavedDatabase) -> Result<Option<Login>, LoginError> {
-        self.login_from(db, || logins.get_noninteractive(db))
+        self.login_from(db, logins.syncs(), || logins.get_noninteractive(db))
     }
 
-    /// `login`, with the store's answer read by `read` when it is needed.
-    fn login_from(&self, db: &SavedDatabase, read: impl FnOnce() -> Result<SavedLogin, LoginError>) -> Result<Option<Login>, LoginError> {
+    /// `login`, with the store's answer read by `read` when it is needed: not while a mark stands for a store that does not sync
+    /// (`syncs`), whose refused password is the one it holds.
+    fn login_from(&self, db: &SavedDatabase, syncs: bool, read: impl FnOnce() -> Result<SavedLogin, LoginError>) -> Result<Option<Login>, LoginError> {
         let Some(binding) = binding_of(db) else {
             return Ok(None);
         };
@@ -275,6 +276,9 @@ impl DatabaseSecrets {
             .filter(|remembered| remembered.fresh(&binding) && !(refused.is_some() && remembered.saved))
         {
             return Ok(Some(Login { password: remembered.password.clone(), saved: remembered.saved, token: String::new() }));
+        }
+        if refused.is_some() && !syncs {
+            return Ok(None);
         }
         let found = match Found::of(read(), &binding) {
             // A store that cannot be read while a mark stands holds nothing to hand out.
@@ -355,8 +359,13 @@ impl DatabaseSecrets {
         if remembered == Some((true, false)) {
             return PasswordState::Remembered;
         }
+        let refused = self.refused_token(&db.id, &binding.0);
+        // A store that does not sync is not read again for a password the server refused: it holds no other.
+        if refused.is_some() && !logins.syncs() {
+            return PasswordState::Refused;
+        }
         let found = Found::of(logins.get(db), &binding).unwrap_or(Found::Nothing);
-        if let Some(refused) = self.refused_token(&db.id, &binding.0) {
+        if let Some(refused) = refused {
             let held = match &found {
                 Found::Fresh(Login { token, .. }) | Found::Stale(token) => *token == refused,
                 Found::Nothing => true,
