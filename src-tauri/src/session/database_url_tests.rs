@@ -133,6 +133,26 @@ fn ca_file_is_read() {
 }
 
 #[test]
+fn a_mode_that_does_not_check_the_certificate_beside_a_ca_is_a_note() {
+    let dir = TempDir::new("unchecked");
+    let path = dir.file("root.pem", CERT);
+    // The CA may come before the mode or after it; the note names the mode the URL gave, which is kept.
+    for (query, mode, tls) in [
+        (format!("sslmode=require&sslrootcert={path}"), "require", TlsMode::Require),
+        (format!("sslrootcert={path}&sslmode=prefer"), "prefer", TlsMode::Prefer),
+    ] {
+        let parsed = parse(&format!("postgresql://app@db.example.com/orders?{query}"), CaFiles::Read).unwrap();
+        assert_eq!(parsed.server.tls, tls);
+        assert_eq!(parsed.server.ca_pem.as_deref(), Some(CERT));
+        assert_eq!(parsed.notes, vec![format!("sslmode={mode} does not check the certificate. Choose Verify CA to check it against this CA.")]);
+    }
+    // A mode that checks it, or no CA, has no such note.
+    for query in [format!("sslmode=verify-ca&sslrootcert={path}"), "sslmode=require".to_string(), "sslmode=require&sslrootcert=system".to_string()] {
+        assert!(parse(&format!("postgresql://app@db.example.com/orders?{query}"), CaFiles::Read).unwrap().notes.is_empty(), "{query}");
+    }
+}
+
+#[test]
 fn ca_file_refused_for_ai() {
     let dir = TempDir::new("refuse");
     let path = dir.file("root.pem", CERT);

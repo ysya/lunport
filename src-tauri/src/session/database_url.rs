@@ -54,6 +54,8 @@ struct Params {
     password: Option<Zeroizing<String>>,
     dbname: Option<String>,
     tls: Option<TlsMode>,
+    /// The `sslmode` value as the URL gave it, which a note names.
+    sslmode: Option<String>,
     ssl: Option<bool>,
     ca_pem: Option<String>,
     options: Option<String>,
@@ -95,6 +97,10 @@ pub(crate) fn parse(text: &str, files: CaFiles) -> Result<ParsedUrl, String> {
         return Err("The database name is not one Lunport can save.".into());
     }
     let mut notes = params.notes;
+    // libpq checks the certificate against a CA the URL names even in these modes; Lunport keeps the mode the URL says, and says so.
+    if let Some(mode) = params.sslmode.as_deref().filter(|mode| matches!(*mode, "require" | "prefer")).filter(|_| params.ca_pem.is_some()) {
+        notes.push(format!("sslmode={mode} does not check the certificate. Choose Verify CA to check it against this CA."));
+    }
     let tls = params.tls.or(params.ssl.filter(|on| *on).map(|_| TlsMode::VerifyFull)).unwrap_or(TlsMode::Prefer);
     notes.dedup();
     Ok(ParsedUrl {
@@ -189,7 +195,10 @@ fn apply(params: &mut Params, name: &str, value: String, jdbc: bool, files: CaFi
         "password" => params.password = Some(Zeroizing::new(value)),
         "dbname" if !jdbc => params.dbname = Some(value),
         "options" => params.options = Some(value).filter(|options| !options.is_empty()).map(checked_options).transpose()?,
-        "sslmode" => params.tls = Some(tls_mode(&value, params.quote_url, &mut params.notes)?),
+        "sslmode" => {
+            params.tls = Some(tls_mode(&value, params.quote_url, &mut params.notes)?);
+            params.sslmode = Some(value);
+        }
         "sslrootcert" => params.ca_pem = root_cert(&value, files, params.quote_url, &mut params.notes)?,
         "ssl" if jdbc => {
             params.ssl = match value.as_str() {
