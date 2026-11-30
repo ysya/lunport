@@ -47,15 +47,38 @@ pub enum TlsState {
 /// or the TLS one, with nothing the server sent read from it but its answer to the SSLRequest. An error is a sentence to show the person.
 pub(crate) async fn dial(endpoint: &Endpoint, tls: TlsMode, ca_pem: Option<&str>) -> io::Result<(BoxStream, TlsState)> {
     // The configuration is built first, so that a CA that cannot be read refuses the connection before anything is sent.
-    let encrypted = match tls {
-        TlsMode::Disable => None,
-        _ => Some(client_config(tls, ca_pem)?),
-    };
+    let encrypted = encryption(tls, ca_pem)?;
     let name = server_name(endpoint, tls)?;
-    let mut socket = TcpStream::connect(endpoint.addr).await.map_err(|error| io::Error::new(error.kind(), format!("Could not connect to {}: {error}.", endpoint.server_name)))?;
+    let socket = connect(endpoint).await?;
+    negotiated(socket, endpoint, tls, encrypted, name).await
+}
+
+/// Opens TCP to `endpoint.addr`, the first step of `dial`. An error is a sentence to show the person.
+pub(crate) async fn connect(endpoint: &Endpoint) -> io::Result<TcpStream> {
+    let socket = TcpStream::connect(endpoint.addr).await.map_err(|error| io::Error::new(error.kind(), format!("Could not connect to {}: {error}.", endpoint.server_name)))?;
     // Nagle is off: the PostgreSQL messages this carries are small, and each one waits for its answer. A socket that refuses the option
     // still carries them.
     let _ = socket.set_nodelay(true);
+    Ok(socket)
+}
+
+/// Negotiates TLS on `socket`, opened by `connect`, as `tls` asks: the rest of `dial`, with the configuration built here.
+pub(crate) async fn negotiate(socket: TcpStream, endpoint: &Endpoint, tls: TlsMode, ca_pem: Option<&str>) -> io::Result<(BoxStream, TlsState)> {
+    let encrypted = encryption(tls, ca_pem)?;
+    let name = server_name(endpoint, tls)?;
+    negotiated(socket, endpoint, tls, encrypted, name).await
+}
+
+/// The TLS configuration `tls` needs; none for `Disable`.
+fn encryption(tls: TlsMode, ca_pem: Option<&str>) -> io::Result<Option<Arc<ClientConfig>>> {
+    match tls {
+        TlsMode::Disable => Ok(None),
+        _ => Ok(Some(client_config(tls, ca_pem)?)),
+    }
+}
+
+/// The SSLRequest and the handshake on `socket`, with the configuration and the name built already.
+async fn negotiated(mut socket: TcpStream, endpoint: &Endpoint, tls: TlsMode, encrypted: Option<Arc<ClientConfig>>, name: ServerName<'static>) -> io::Result<(BoxStream, TlsState)> {
     let Some(config) = encrypted else {
         return Ok((Box::new(socket), TlsState::Plain));
     };

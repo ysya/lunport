@@ -5,6 +5,7 @@ use super::broker::Broker;
 use super::connect::CancelToken;
 use super::database_ports::{effective_environment, ensure_password, password_account, replace_password, DatabasePorts, NO_LOCAL_PORT, NO_PORT_CHOSEN, STAY_LOCKED, WRITABLE_WINDOW};
 use super::database_secrets::DatabaseSecrets;
+use super::database_url::{self, CaFiles, ParsedUrl};
 use super::database_upstream::CloudSqlUpstream;
 use super::auth::label;
 use super::auth_window::{NativeOwner, TauriAuthSurface};
@@ -19,7 +20,7 @@ use crate::{
     error::AppError,
     state::AppState,
     sync::{
-        databases::{self, DatabaseEnvironment, DatabaseKind, SavedDatabase},
+        databases::{self, DatabaseEngine, DatabaseEnvironment, DatabaseKind, SavedDatabase, ServerTarget},
         env::{Keychain, OsKeychain, SyncEnv},
         records_v3::SyncStateV3,
         transports,
@@ -234,6 +235,26 @@ fn saved_or_running(state: &SyncStateV3, ports: &DatabasePorts, id: &str) -> Res
 /// The saved database `id` as the library holds it, or the sentence that it is not there.
 pub(super) fn saved(state: &SyncStateV3, id: &str) -> Result<SavedDatabase, String> {
     databases::view(state).into_iter().map(|row| row.database).find(|database| database.id == id).ok_or_else(|| GONE.to_string())
+}
+
+/// What a pasted connection URL says, in the fields of a saved database, as the editor fills them in. It holds the password the URL
+/// carried, which the page pasted and fills the password field with; it has no `Debug`, so that it is never printed.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../../src/bindings/"))]
+pub struct ParsedDatabaseUrl {
+    pub engine: DatabaseEngine,
+    pub server: ServerTarget,
+    pub database: String,
+    pub password: Option<String>,
+    /// Sentences about parameters that were accepted without effect, or a CA file that could not be read.
+    pub notes: Vec<String>,
+}
+
+/// `parsed` as the page receives it: the password leaves its `Zeroizing` wrapper here.
+fn for_page(parsed: ParsedUrl) -> ParsedDatabaseUrl {
+    let ParsedUrl { engine, server, database, password, notes } = parsed;
+    ParsedDatabaseUrl { engine, server, database, password: password.map(revealed), notes }
 }
 
 /// The id of the library host the saved database `id` is reached through, a Cloud SQL instance or a server alike, or the sentence of why
@@ -556,6 +577,17 @@ pub async fn databases_list_instances(app: tauri::AppHandle, window: tauri::Webv
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// Reads a pasted PostgreSQL connection URL into the editor's fields. A CA certificate file the URL names is read from this computer, as
+/// the person's own editor may; nothing is saved and nothing connects.
+#[tauri::command]
+pub async fn databases_parse_url(window: tauri::WebviewWindow, text: String) -> Result<ParsedDatabaseUrl, String> {
+    let text = Zeroizing::new(text);
+    main_only(&window, "Database")?;
+    tauri::async_runtime::spawn_blocking(move || database_url::parse(&text, CaFiles::Read).map(for_page))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[cfg(test)]

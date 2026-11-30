@@ -1020,3 +1020,17 @@ fn a_saved_database_keeps_its_type() {
     let renamed = SavedDatabase { name: "Orders (replica)".into(), ..server.clone() };
     assert_eq!(save(&d.env(), renamed.clone(), Some(server)), Ok(renamed));
 }
+
+#[test]
+fn a_parsed_url_gives_the_page_its_fields_and_the_password_it_pasted() {
+    let parsed = database_url::parse("postgresql://app:s3cr3t@db.example.com:6432/orders?sslmode=require", CaFiles::Refuse).unwrap();
+    let page = for_page(parsed);
+    assert_eq!(page.engine, DatabaseEngine::Postgres);
+    assert_eq!((page.server.host.as_str(), page.server.port, page.server.user.as_str()), ("db.example.com", 6432, "app"));
+    assert_eq!(page.server.tls, crate::sync::databases::TlsMode::Require);
+    assert_eq!(page.database, "orders");
+    assert_eq!(page.password.as_deref(), Some("s3cr3t"));
+    let json = serde_json::to_value(&page).unwrap();
+    assert_eq!(json["password"], "s3cr3t");
+    assert_eq!(json["notes"], json!([]));
+}

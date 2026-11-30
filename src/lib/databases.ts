@@ -13,7 +13,14 @@ import type { DatabaseEngine } from "@/bindings/DatabaseEngine";
 import type { DatabaseStep } from "@/bindings/DatabaseStep";
 import type { InstanceSummary } from "@/bindings/InstanceSummary";
 import type { UnlockMethod } from "@/bindings/UnlockMethod";
+import type { DatabaseKind } from "@/bindings/DatabaseKind";
+import type { TlsMode } from "@/bindings/TlsMode";
+import type { TlsState } from "@/bindings/TlsState";
+import type { PasswordState } from "@/bindings/PasswordState";
+import type { ParsedDatabaseUrl } from "@/bindings/ParsedDatabaseUrl";
+import type { ConnectionTest } from "@/bindings/ConnectionTest";
 export type { SavedDatabase, DatabaseView, DatabaseLive, DatabasePhase, DatabaseStep, DatabaseEnvironment, InstanceSummary, UnlockMethod };
+export type { DatabaseKind, TlsMode, TlsState, PasswordState, ParsedDatabaseUrl, ConnectionTest };
 
 export const databasesKey = ["databases"] as const;
 export const listDatabases = () => tauriInvoke<DatabaseView[]>("databases_list");
@@ -239,11 +246,11 @@ const engines: Record<DatabaseEngine, string> = { postgres: "PostgreSQL", mysql:
 export const databaseBusy = (row: DatabaseView) => ["starting", "running", "stopping"].includes(row.live.phase);
 
 /**
- * Where the database comes from, as the row names it: `PostgreSQL · project · region · instance`, and ` · via {alias}` after it for a
- * database reached through a host whose alias is known.
+ * Where the database comes from, as the row names it: `PostgreSQL · project · region · instance` for a Cloud SQL instance,
+ * `user@host:port · database` for a server, and ` · via {alias}` after it for a database reached through a host whose alias is known.
  */
 export function databaseRoute(d: SavedDatabase, alias?: string | null): string {
-  const place = `${engines[d.engine]} · ${d.project} · ${d.region} · ${d.instance}`;
+  const place = d.server ? `${d.server.user}@${serverAddress(d)} · ${d.default_database}` : `${engines[d.engine]} · ${d.project} · ${d.region} · ${d.instance}`;
   return routeHost(d) !== null && alias != null ? `${place} · via ${alias}` : place;
 }
 
@@ -359,3 +366,75 @@ export async function runDatabaseAction(client: QueryClient, run: () => Promise<
     await client.invalidateQueries({ queryKey: databasesKey, refetchType: "all" });
   }
 }
+
+// ---- Databases on a server ----
+
+/** What a saved database is, as its fields say: a SQLite file when it has a file, a MySQL or PostgreSQL server when it has a server, else a Cloud SQL instance. */
+export const databaseKind = (d: SavedDatabase): DatabaseKind =>
+  d.file ? "sqlite" : d.server ? (d.engine === "mysql" ? "mysql" : "postgres") : "cloud_sql";
+
+/** How each kind of database is named. */
+export const kindLabels: Record<DatabaseKind, string> = { cloud_sql: "Cloud SQL", postgres: "PostgreSQL", mysql: "MySQL / MariaDB", sqlite: "SQLite" };
+/** How each TLS mode of a server is named. */
+export const tlsLabels: Record<TlsMode, string> = { disable: "Off", prefer: "Prefer", require: "Require", verify_ca: "Verify CA", verify_full: "Verify full" };
+/** How a connection to a server turned out, as the page says it. */
+export const tlsStateLabels: Record<TlsState, string> = { verified: "TLS · verified", unverified: "TLS · not verified", plain: "Not encrypted" };
+/** The words libpq's `sslmode` has for each TLS mode. */
+const sslModes: Record<TlsMode, string> = { disable: "disable", prefer: "prefer", require: "require", verify_ca: "verify-ca", verify_full: "verify-full" };
+
+/**
+ * A server database to fill in: reached directly, with no environment chosen yet, on the engine's usual port, TLS when the server offers
+ * it, and none of Cloud SQL's fields. Its id is empty until it is saved, as a new Cloud SQL database's is.
+ */
+export function newServerDatabase(engine: "postgres"): DatabaseDraft {
+  return {
+    id: "",
+    name: "",
+    engine,
+    project: "",
+    region: "",
+    instance: "",
+    environment: null,
+    network: "public",
+    account: null,
+    default_database: "",
+    pam: null,
+    local_port: null,
+    server: { host: "", port: 5432, user: "", tls: "prefer" },
+  };
+}
+
+/** The host as a URL names it: an IPv6 address in brackets. */
+const urlHost = (host: string) => (host.includes(":") && !host.startsWith("[") ? `[${host}]` : host);
+
+/** Where the server is: `host:port`, such as `db.example.com:5432`; empty for a database that is not on a server. */
+export const serverAddress = (d: SavedDatabase): string => (d.server ? `${urlHost(d.server.host)}:${d.server.port}` : "");
+
+/**
+ * The address apps connect to the server with: `postgresql://user@host:port/database`, the user and the database percent-encoded, and
+ * `?sslmode=` after it when the TLS mode is not libpq's default, `prefer`. It never holds a password, which is not one of its arguments.
+ * Empty for a database that is not on a server.
+ */
+export function serverUrl(d: SavedDatabase): string {
+  if (!d.server) return "";
+  const url = `postgresql://${encodeURIComponent(d.server.user)}@${serverAddress(d)}/${encodeURIComponent(d.default_database)}`;
+  return d.server.tls === "prefer" ? url : `${url}?sslmode=${sslModes[d.server.tls]}`;
+}
+
+/** Reads a pasted PostgreSQL connection URL into the editor's fields, the password it carried among them. Nothing is saved and nothing connects. */
+export const parseDatabaseUrl = (text: string) => tauriInvoke<ParsedDatabaseUrl>("databases_parse_url", { text });
+/**
+ * Tests the draft `database` as it is filled in: reaches the server, negotiates TLS, signs in and closes, saving and remembering nothing.
+ * The draft must carry an environment, since the backend takes it as a saved database. Without `password` it signs in with the one this
+ * device holds for the saved database, or with none. `testId` names the test for `cancelDatabaseTest`.
+ */
+export const testDatabase = (testId: string, database: SavedDatabase, password: string | null) =>
+  tauriInvoke<ConnectionTest>("databases_test", { testId, database, password });
+/** Cancels the connection test `testId`; it then fails with "The test was cancelled." */
+export const cancelDatabaseTest = (testId: string) => tauriInvoke<void>("databases_cancel_test", { testId });
+/** Whether this device has a password to sign in to the saved server with, and whether it still belongs to the server the record names. */
+export const loginState = (id: string) => tauriInvoke<PasswordState>("databases_login_state", { id });
+/** Keeps the password the saved server is signed in to with: in the keychain with `save`, else in memory until Lunport quits. */
+export const setLogin = (id: string, password: string, save: boolean) => tauriInvoke<void>("databases_set_login", { id, password, save });
+/** Lets go of the password the saved server is signed in to with, remembered or saved. */
+export const forgetLogin = (id: string) => tauriInvoke<void>("databases_forget_login", { id });

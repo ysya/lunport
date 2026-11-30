@@ -5,6 +5,19 @@ import { pamStatusOptions, pamStatusQuery, type PamStatusView } from "./transpor
 import { hostPayload, hostTransport, hostView, recordOverview } from "@/components/records/fixtures";
 import {
   GRANT_ENDING_SOON_MS,
+  cancelDatabaseTest,
+  databaseKind,
+  forgetLogin,
+  kindLabels,
+  loginState,
+  newServerDatabase,
+  parseDatabaseUrl,
+  serverAddress,
+  serverUrl,
+  setLogin,
+  testDatabase,
+  tlsLabels,
+  tlsStateLabels,
   HOST_UNAVAILABLE,
   connectionName,
   connectionsLine,
@@ -531,5 +544,108 @@ describe("running an action of the Databases page", () => {
   it("shows hidden characters of a failure as codes", async () => {
     const { client } = await listed();
     expect(await runDatabaseAction(client, () => Promise.reject("Stop Orders\u202e before you change it."))).toBe("Stop Orders⟨U+202E⟩ before you change it.");
+  });
+});
+
+describe("databases on a server", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  const SERVER: SavedDatabase = {
+    ...ORDERS,
+    id: "00000000000000d1",
+    project: "",
+    region: "",
+    instance: "",
+    account: null,
+    local_port: null,
+    default_database: "orders",
+    server: { host: "db.example.com", port: 5432, user: "app", tls: "prefer" },
+  };
+
+  it("kind follows the fields", () => {
+    expect(databaseKind(ORDERS)).toBe("cloud_sql");
+    expect(databaseKind(SERVER)).toBe("postgres");
+    expect(databaseKind({ ...SERVER, engine: "mysql" })).toBe("mysql");
+    expect(databaseKind({ ...SERVER, engine: "sqlite", server: undefined, file: { path: "/data/orders.db" } })).toBe("sqlite");
+    // A file wins over a server, as the record's own kind says.
+    expect(databaseKind({ ...SERVER, file: { path: "/data/orders.db" } })).toBe("sqlite");
+    expect(kindLabels).toEqual({ cloud_sql: "Cloud SQL", postgres: "PostgreSQL", mysql: "MySQL / MariaDB", sqlite: "SQLite" });
+    expect(tlsLabels).toEqual({ disable: "Off", prefer: "Prefer", require: "Require", verify_ca: "Verify CA", verify_full: "Verify full" });
+    expect(tlsStateLabels).toEqual({ verified: "TLS · verified", unverified: "TLS · not verified", plain: "Not encrypted" });
+  });
+
+  it("starts a new server database with its defaults and nothing else filled in", () => {
+    expect(newServerDatabase("postgres")).toEqual({
+      id: "",
+      name: "",
+      engine: "postgres",
+      project: "",
+      region: "",
+      instance: "",
+      environment: null,
+      network: "public",
+      account: null,
+      default_database: "",
+      pam: null,
+      local_port: null,
+      server: { host: "", port: 5432, user: "", tls: "prefer" },
+    });
+    expect(newServerDatabase("postgres").server).not.toBe(newServerDatabase("postgres").server);
+  });
+
+  it("serverUrl never holds a password", async () => {
+    const replies: Record<string, unknown> = {
+      databases_parse_url: { engine: "postgres", server: SERVER.server, database: "orders", password: "s3cr3t-Pw", notes: [] },
+    };
+    stubBackend(async (cmd) => replies[cmd]);
+    const parsed = await parseDatabaseUrl("postgresql://app:s3cr3t-Pw@db.example.com/orders");
+    const url = serverUrl({ ...SERVER, server: parsed.server, default_database: parsed.database });
+    expect(url).toBe("postgresql://app@db.example.com:5432/orders");
+    expect(url).not.toContain("s3cr3t");
+    expect(serverUrl.length).toBe(1);
+  });
+
+  it("serverUrl encodes user and database", () => {
+    const odd = { ...SERVER, default_database: "orders db/2", server: { host: "db.example.com", port: 6432, user: "app@acme:ro", tls: "verify_full" as const } };
+    expect(serverUrl(odd)).toBe("postgresql://app%40acme%3Aro@db.example.com:6432/orders%20db%2F2?sslmode=verify-full");
+    expect(serverUrl({ ...SERVER, server: { ...SERVER.server!, tls: "disable" } })).toBe("postgresql://app@db.example.com:5432/orders?sslmode=disable");
+    expect(serverUrl({ ...SERVER, server: { ...SERVER.server!, tls: "require" } })).toBe("postgresql://app@db.example.com:5432/orders?sslmode=require");
+    expect(serverUrl({ ...SERVER, server: { ...SERVER.server!, tls: "verify_ca" } })).toBe("postgresql://app@db.example.com:5432/orders?sslmode=verify-ca");
+    const v6 = { ...SERVER, server: { ...SERVER.server!, host: "2001:db8::7" } };
+    expect(serverUrl(v6)).toBe("postgresql://app@[2001:db8::7]:5432/orders");
+    expect(serverAddress(SERVER)).toBe("db.example.com:5432");
+    expect(serverAddress(v6)).toBe("[2001:db8::7]:5432");
+  });
+
+  it("words a server's route by its address and database, and Cloud SQL's as before", () => {
+    expect(databaseRoute(SERVER)).toBe("app@db.example.com:5432 · orders");
+    const through = { ...SERVER, network: "private" as const, via_host: "00000000000000b1" };
+    expect(databaseRoute(through, "web-1")).toBe("app@db.example.com:5432 · orders · via web-1");
+    expect(databaseRoute(through, null)).toBe("app@db.example.com:5432 · orders");
+    expect(databaseRoute(ORDERS, "web-1")).toBe("PostgreSQL · acme-prod-123456 · asia-east1 · orders-pg");
+    expect(routeHost(through)).toBe("00000000000000b1");
+    expect(routeHost(SERVER)).toBeNull();
+  });
+
+  it("calls the editor's commands with the names the backend registers", async () => {
+    const tested = { tls: "verified", server_version: "16.4", elapsed_ms: 42 };
+    const replies: Record<string, unknown> = { databases_test: tested, databases_login_state: "saved" };
+    const calls = stubBackend(async (cmd) => replies[cmd] ?? null);
+    expect(await testDatabase("t-1", SERVER, "s3cr3t-Pw")).toEqual(tested);
+    await testDatabase("t-2", SERVER, null);
+    await cancelDatabaseTest("t-1");
+    expect(await loginState(SERVER.id)).toBe("saved");
+    await setLogin(SERVER.id, "s3cr3t-Pw", true);
+    await forgetLogin(SERVER.id);
+    await parseDatabaseUrl("postgresql://app@db.example.com/orders");
+    expect(calls).toEqual([
+      ["databases_test", { testId: "t-1", database: SERVER, password: "s3cr3t-Pw" }],
+      ["databases_test", { testId: "t-2", database: SERVER, password: null }],
+      ["databases_cancel_test", { testId: "t-1" }],
+      ["databases_login_state", { id: SERVER.id }],
+      ["databases_set_login", { id: SERVER.id, password: "s3cr3t-Pw", save: true }],
+      ["databases_forget_login", { id: SERVER.id }],
+      ["databases_parse_url", { text: "postgresql://app@db.example.com/orders" }],
+    ]);
   });
 });
