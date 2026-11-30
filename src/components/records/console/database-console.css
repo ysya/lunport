@@ -163,7 +163,11 @@
 .database-workspace-tree { flex: 1 1 auto; min-height: 0; padding: 5px 8px 8px; overflow: auto; overscroll-behavior: contain; }
 .database-workspace-sources > li + li { margin-top: 2px; }
 .database-workspace-source { min-height: 29px; }
-.database-workspace-source:disabled { opacity: 0.55; cursor: default; }
+.database-workspace-source[aria-disabled="true"] { cursor: default; }
+.database-workspace-source[aria-disabled="true"]:hover { background: transparent; }
+.database-workspace-source[aria-disabled="true"] .console-tree-name { opacity: 0.55; }
+.database-workspace-source-label { display: flex; flex-direction: column; min-width: 0; flex: 1 1 auto; }
+.database-workspace-source-note { font-size: 11px; color: var(--muted-foreground); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .database-workspace-source[data-active="true"] { color: var(--sidebar-primary); }
 .database-workspace-source[data-environment="prod"] .console-status-environment { background: var(--console-env-prod-bg); color: var(--console-env-prod-fg); }
 .database-workspace-source[data-environment="staging"] .console-status-environment { background: var(--console-env-staging-bg); color: var(--console-env-staging-fg); }

@@ -144,9 +144,30 @@ describe("expanding a database", () => {
     const html = render([view(THROUGH)], WITHOUT_WEB);
     const at = html.indexOf('class="console-tree-toggle database-workspace-source"');
     const button = html.slice(at, html.indexOf(">", at));
-    expect(button).toContain('disabled=""');
-    expect(button).toContain('aria-description="Host unavailable"');
+    // Reachable with the keyboard, and said to be unavailable.
+    expect(button).not.toContain('disabled=""');
+    expect(button).toContain('aria-disabled="true"');
     expect(button).toContain('title="Ledger replica · PostgreSQL · Host unavailable"');
+    // In words under its name, not only in a title.
+    const whole = html.slice(at, html.indexOf("</button>", at));
+    expect(whole).toMatch(/<span class="console-tree-name">Ledger replica<\/span><span class="database-workspace-source-note">Host unavailable<\/span>/);
+    expect(text(whole)).toContain("Host unavailable");
+  });
+
+  it("a source whose host is gone says nothing of it once its host is back", () => {
+    const html = render([view(THROUGH)], WITH_WEB);
+    const at = html.indexOf('class="console-tree-toggle database-workspace-source"');
+    const whole = html.slice(at, html.indexOf("</button>", at));
+    expect(whole).not.toContain("aria-disabled");
+    expect(text(whole)).not.toContain("Host unavailable");
+  });
+
+  it("pressing a source whose host is gone does nothing: nothing connects and nothing opens", () => {
+    const [source] = explorerSources([view(THROUGH)], [], WITHOUT_WEB);
+    const connect = vi.fn(() => "tab-1");
+    expect(toggleSource(collapsed, source, undefined, false, false, connect)).toBe(collapsed);
+    expect(toggleSource(collapsed, source, undefined, false, true, connect)).toBe(collapsed);
+    expect(connect).not.toHaveBeenCalled();
   });
 });
 

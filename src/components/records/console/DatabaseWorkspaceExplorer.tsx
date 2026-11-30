@@ -107,14 +107,20 @@ export function connectSource(source: ExplorerSource): string | undefined {
   return openDatabaseConsole(source.row);
 }
 
+/** Whether a database's row is unavailable: no console of it is open and the host it is reached through is gone. */
+export const sourceUnavailable = (source: Pick<ExplorerSource, "routeUnavailable">, tab: DatabaseTab | undefined): boolean =>
+  !tab && source.routeUnavailable;
+
 /**
- * What pressing a database's row does. With a filter, a database whose console is open folds or unfolds its matches. Otherwise it opens or
- * closes; opening one without a console opens its console first (`connect`), and stays closed when no console opened.
+ * What pressing a database's row does. An unavailable one does nothing. With a filter, a database whose console is open folds or unfolds
+ * its matches. Otherwise it opens or closes; opening one without a console opens its console first (`connect`), and stays closed when no
+ * console opened.
  */
 export function toggleSource(
   current: ExplorerExpansion, source: ExplorerSource, tab: DatabaseTab | undefined, open: boolean, filtering: boolean,
   connect: (source: ExplorerSource) => string | undefined = connectSource,
 ): ExplorerExpansion {
+  if (sourceUnavailable(source, tab)) return current;
   if (tab && filtering) {
     const collapsedMatches = new Set(current.collapsedMatches);
     if (open) collapsedMatches.add(source.key);
@@ -183,7 +189,7 @@ function SourceBranch({ source, tab, session, active, hidden, open, collapsedMat
   const expanded = !!tab && (matching ? !collapsedMatch : open);
   const showContents = visible && expanded;
   const name = revealHidden(source.name);
-  const unavailable = !tab && source.routeUnavailable;
+  const unavailable = sourceUnavailable(source, tab);
   const Chevron = expanded ? ChevronDown : ChevronRight;
   const KindIcon = sourceIcon(source.kind);
   const connecting = !!tab && (!state || state.status === "opening");
@@ -192,13 +198,16 @@ function SourceBranch({ source, tab, session, active, hidden, open, collapsedMat
 
   return <li hidden={!visible}>
     <button type="button" className="console-tree-toggle database-workspace-source" aria-expanded={expanded}
-      data-active={active} data-environment={source.environment} disabled={unavailable}
-      aria-description={unavailable ? HOST_UNAVAILABLE : undefined} title={`${name} · ${type}${unavailable ? ` · ${HOST_UNAVAILABLE}` : ""}`}
+      data-active={active} data-environment={source.environment} aria-disabled={unavailable ? true : undefined}
+      title={`${name} · ${type}${unavailable ? ` · ${HOST_UNAVAILABLE}` : ""}`}
       onClick={() => onToggle(expanded)}>
       <Chevron className="size-3 shrink-0" aria-hidden="true" />
       {connecting ? <LoaderCircle className="size-3.5 shrink-0 motion-safe:animate-spin" aria-hidden="true" />
         : <KindIcon className="size-3.5 shrink-0" aria-hidden="true" />}
-      <span className="console-tree-name">{name}</span>
+      <span className="database-workspace-source-label">
+        <span className="console-tree-name">{name}</span>
+        {unavailable && <span className="database-workspace-source-note">{HOST_UNAVAILABLE}</span>}
+      </span>
       <span className="console-status-environment">{source.environment.toUpperCase()}</span>
     </button>
     <div className="database-workspace-source-content" hidden={!showContents}>
