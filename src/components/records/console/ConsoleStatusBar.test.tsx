@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { text } from "@/components/keychain/test-markup";
+import { DISABLED, buttonTag, text } from "@/components/keychain/test-markup";
 import { routeSummary, type SavedDatabase } from "@/lib/databases";
 import { hostPayload, hostView, recordOverview } from "../fixtures";
 import { ConnectionDetails, ConsoleStatusBar, SETTINGS_CHANGED, TRANSACTION_TITLE, settingsChanged, type ConsoleStatusBarProps } from "./ConsoleStatusBar";
@@ -140,6 +140,18 @@ describe("ConsoleStatusBar", () => {
     expect(note).toContain("lucide-triangle-alert");
     // Cloud SQL's details say nothing of it.
     expect(text(details({ changed: true }))).not.toContain(SETTINGS_CHANGED);
+  });
+
+  it("offers to reconnect beside the changed-settings notice, and only with it", () => {
+    const onReconnect = () => {};
+    const changed = serverDetails({ tls: "verified", iamUser: "app", changed: true, onReconnect });
+    const row = changed.match(/<div class="console-status-changed-row"[^>]*>[\s\S]*?<\/div>/)?.[0] ?? "";
+    expect(text(row)).toContain(SETTINGS_CHANGED);
+    expect(buttonTag(row, "Reconnect")).not.toContain(DISABLED);
+    const unchanged = serverDetails({ tls: "verified", iamUser: "app", changed: false, onReconnect });
+    expect(text(unchanged)).not.toContain("Reconnect");
+    // Cloud SQL's details offer nothing of it.
+    expect(text(details({ changed: true, onReconnect }))).not.toContain("Reconnect");
   });
 
   /** The connection button alone, as it shows with its popover closed. */

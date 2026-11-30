@@ -111,7 +111,8 @@
 .console-connection-details dd { margin: 0; overflow-wrap: anywhere; }
 .console-status-tls { display: inline-flex; align-items: center; gap: 4px; }
 .console-status-tls[data-tls="plain"] { font-weight: 600; }
-.console-connection-details .console-status-changed { display: flex; align-items: center; gap: 4px; margin: 10px 0 0; color: var(--popover-foreground); font-weight: 600; }
+.console-connection-details .console-status-changed-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin: 10px 0 0; }
+.console-connection-details .console-status-changed { display: flex; align-items: center; gap: 4px; margin: 0; color: var(--popover-foreground); font-weight: 600; }
 
 /* Table preview */
 .console-tree-relation { display: flex; align-items: center; gap: 2px; min-height: 26px; border-radius: 5px; }

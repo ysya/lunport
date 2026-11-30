@@ -4,7 +4,7 @@ import type { ConsoleState } from "@/lib/database-console-session";
 import { DISABLED, buttonTag, text } from "@/components/keychain/test-markup";
 import type { ReadOnlyMode } from "@/bindings/ReadOnlyMode";
 import type { SavedDatabase } from "@/lib/databases";
-import { ConsoleView, escapeCancelsRun, firstRowsToRead, placeFailedStatements, statusRecord, type ConsoleActions } from "./DatabaseConsolePane";
+import { ConsoleView, escapeCancelsRun, firstRowsToRead, placeFailedStatements, reconnectSession, statusRecord, type ConsoleActions } from "./DatabaseConsolePane";
 import { ConnectionDetails, ConsoleStatusBar } from "./ConsoleStatusBar";
 
 const state = (patch: Partial<ConsoleState> = {}): ConsoleState => ({
@@ -290,5 +290,31 @@ describe("the record a console's connection details describe", () => {
     const renamed: SavedDatabase = { ...CLOUD, instance: "orders-pg-2" };
     expect(statusRecord(CLOUD, renamed)).toEqual({ database: renamed, changed: false });
     expect(statusRecord(null, null)).toEqual({ database: null, changed: false });
+  });
+});
+
+describe("Reconnect from the changed-settings notice", () => {
+  it("is the banner's reconnect: the tab takes the record as listed now, then the session opens again", () => {
+    const calls: string[] = [];
+    const session = { reconnect: vi.fn(async () => { calls.push("reconnect"); }) };
+    reconnectSession(session, () => calls.push("take the record"), () => calls.push("clear the notice"));
+    expect(calls).toEqual(["clear the notice", "take the record", "reconnect"]);
+    expect(session.reconnect).toHaveBeenCalledOnce();
+  });
+
+  it("once the tab has taken the record, its settings no longer differ, so the notice and its button go", () => {
+    const SERVER: SavedDatabase = {
+      id: "00000000000000c1", name: "Orders", engine: "postgres", project: "", region: "", instance: "", environment: "dev", network: "public",
+      account: null, default_database: "orders", pam: null, local_port: null,
+      server: { host: "db.example.com", port: 5432, user: "app", tls: "verify_full" },
+    };
+    const moved: SavedDatabase = { ...SERVER, server: { ...SERVER.server!, host: "db2.example.com" } };
+    const details = (openedWith: SavedDatabase) => {
+      const { database, changed } = statusRecord(openedWith, moved);
+      return text(renderToStaticMarkup(<ConnectionDetails environment="dev" database={database} route={{ alias: null, iap: false }} iamUser="app"
+        readOnly="transaction" grant={null} tls="verified" changed={changed} onReconnect={() => {}} />));
+    };
+    expect(details(SERVER)).toContain("Reconnect to use them.");
+    expect(details(moved)).not.toContain("Reconnect");
   });
 });

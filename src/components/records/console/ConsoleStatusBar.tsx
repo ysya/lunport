@@ -1,5 +1,6 @@
 import { ChevronDown, Lock, LockKeyhole, LockOpen, TriangleAlert } from "lucide-react";
 import { Popover } from "radix-ui";
+import { Button } from "@/components/ui/button";
 import type { DatabaseEnvironment } from "@/bindings/DatabaseEnvironment";
 import type { ReadOnlyMode } from "@/bindings/ReadOnlyMode";
 import { HOST_UNAVAILABLE, routeHost, serverAddress, tlsStateLabels, type DatabaseGrantLine, type RouteSummary, type SavedDatabase, type TlsState } from "@/lib/databases";
@@ -61,6 +62,8 @@ export type ConsoleStatusBarProps = {
   tls?: TlsState | null;
   /** Whether a server's record names other connection settings than those its session opened with; Cloud SQL's details do not say. */
   changed?: boolean;
+  /** Reconnects the session with the record's settings, as the console's Reconnect does; offered beside the changed-settings notice. */
+  onReconnect?: () => void;
 };
 
 /**
@@ -73,15 +76,16 @@ const isServer = ({ database, readOnly, requested = null }: Pick<ConsoleStatusBa
 /**
  * What a server's connection details hold: `user@host:port · database` (the user the session signed in as once it is open, else the
  * record's), the host it goes through, how the connection is encrypted once it is open, and the read-only mode; `database` and `route`
- * are those the session opened with. When the record's connection settings changed since, it says so.
+ * are those the session opened with. When the record's connection settings changed since, it says so and offers to reconnect.
  */
-function ServerDetails({ database, route, user, readOnly, tls, changed }: {
+function ServerDetails({ database, route, user, readOnly, tls, changed, onReconnect }: {
   database: SavedDatabase | null;
   route: RouteSummary;
   user: string | null;
   readOnly: ReadOnlyMode | null;
   tls: TlsState | null;
   changed: boolean;
+  onReconnect?: () => void;
 }) {
   const server = database?.server;
   const through = database !== null && routeHost(database) !== null;
@@ -95,14 +99,17 @@ function ServerDetails({ database, route, user, readOnly, tls, changed }: {
       </dd></>}
       {readOnly !== null && <><dt>Mode</dt><dd><span title={readOnlyTitle(readOnly)}>{readOnlyLabel(readOnly)}</span></dd></>}
     </dl>
-    {changed && <p className="console-status-changed"><TriangleAlert className="size-3" aria-hidden="true" />{SETTINGS_CHANGED}</p>}
+    {changed && <div className="console-status-changed-row">
+      <p className="console-status-changed"><TriangleAlert className="size-3" aria-hidden="true" />{SETTINGS_CHANGED}</p>
+      {onReconnect && <Button size="sm" variant="outline" onClick={onReconnect}>Reconnect</Button>}
+    </div>}
   </>;
 }
 
 /** What the Connection details popover holds for a session: exported so that a test can render it without opening the popover. */
 export function ConnectionDetails(props: ConsoleStatusBarProps) {
-  const { database, route, iamUser, readOnly, grant, tls = null, changed = false } = props;
-  if (isServer(props)) return <ServerDetails database={database} route={route} user={iamUser} readOnly={readOnly} tls={tls} changed={changed} />;
+  const { database, route, iamUser, readOnly, grant, tls = null, changed = false, onReconnect } = props;
+  if (isServer(props)) return <ServerDetails database={database} route={route} user={iamUser} readOnly={readOnly} tls={tls} changed={changed} onReconnect={onReconnect} />;
   return <dl>
     {database && <>
       <dt>Instance</dt><dd>{revealHidden(database.instance)}</dd>

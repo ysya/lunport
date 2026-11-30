@@ -273,8 +273,19 @@ export function statusRecord(openedWith: SavedDatabase | null, current: SavedDat
   return { database: openedWith ?? current, changed: settingsChanged(openedWith, current) };
 }
 
+/**
+ * Reconnects a console, from its banner or from the changed-settings notice of its connection details: the notice of the last Run goes,
+ * the tab takes the record as listed now, so the session opens with its settings and the notice that they changed goes too, and the
+ * session opens again.
+ */
+export function reconnectSession(session: Pick<ConsoleSession, "reconnect">, takeRecord: () => void, clearNotice: () => void): void {
+  clearNotice();
+  takeRecord();
+  void session.reconnect();
+}
+
 /** Connection details from the saved database: its route, its current IAM grant when it has a grant check, and a server's encryption. */
-function ConsoleConnection({ environment, openedWith, current, iamUser, readOnly, requested, tls }: {
+function ConsoleConnection({ environment, openedWith, current, iamUser, readOnly, requested, tls, onReconnect }: {
   environment: DatabaseEnvironment;
   /** The record the session was asked to open with; none until the record was listed. */
   openedWith: SavedDatabase | null;
@@ -284,6 +295,8 @@ function ConsoleConnection({ environment, openedWith, current, iamUser, readOnly
   /** The read-only mode the tab asked for. */
   requested: ReadOnlyMode;
   tls: TlsState | null;
+  /** Reconnects the session, as the banner's Reconnect does. */
+  onReconnect: () => void;
 }) {
   const overview = useRecordsStatus().data?.overview ?? null;
   const { database, changed } = statusRecord(openedWith, current);
@@ -292,7 +305,7 @@ function ConsoleConnection({ environment, openedWith, current, iamUser, readOnly
   const now = useNow(1000);
   const route = database && overview ? routeSummary(overview, database) : { alias: null, iap: false };
   const grant = pam && read.data && !read.isError ? databaseGrantLine(read.data, pam, now) : null;
-  return <ConsoleStatusBar environment={environment} database={database} route={route} iamUser={iamUser} readOnly={readOnly} requested={requested} grant={grant} tls={tls} changed={changed} />;
+  return <ConsoleStatusBar environment={environment} database={database} route={route} iamUser={iamUser} readOnly={readOnly} requested={requested} grant={grant} tls={tls} changed={changed} onReconnect={onReconnect} />;
 }
 
 /**
@@ -421,11 +434,7 @@ export function DatabaseConsolePane({ tab, active, workspace }: { tab: DatabaseT
     },
     // Cancel stops only a run of the shown document; another tab's run is canceled from that tab.
     cancel: () => { if (session.runningHere) void session.cancel(); },
-    reconnect: () => {
-      setNotice(null);
-      takeRecord();
-      void session.reconnect();
-    },
+    reconnect: () => reconnectSession(session, takeRecord, () => setNotice(null)),
     openNotLocked: () => {
       useTerminalStore.getState().setReadOnly(tab.id, "not_locked");
       takeRecord();
@@ -447,7 +456,7 @@ export function DatabaseConsolePane({ tab, active, workspace }: { tab: DatabaseT
     viewRef={viewRef}
     actions={actions}
     workspace={workspace && { ...workspace, runningHere: session.runningHere }}
-    connectionStatus={<ConsoleConnection environment={tab.environment} openedWith={openedWith} current={database} iamUser={state.opened?.user ?? null} readOnly={mode} requested={tab.readOnly} tls={state.opened?.tls ?? null} />}
+    connectionStatus={<ConsoleConnection environment={tab.environment} openedWith={openedWith} current={database} iamUser={state.opened?.user ?? null} readOnly={mode} requested={tab.readOnly} tls={state.opened?.tls ?? null} onReconnect={actions.reconnect} />}
   />;
 }
 
