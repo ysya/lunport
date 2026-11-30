@@ -9,10 +9,10 @@ import {
   HOST_UNAVAILABLE,
   databaseKind,
   databaseRoute,
-  databasesKey,
   forgetLogin,
   kindLabels,
   loginState,
+  loginStateKey,
   routeHost,
   serverAddress,
   serverUrl,
@@ -35,8 +35,6 @@ import { UNSUPPORTED_KIND } from "./ServerDatabaseRow";
  * `ServerDatabaseDetails` reads the password state and does the work; `ServerDatabaseDetailsView` is the pane without hooks, for the tests.
  */
 
-/** The query key of the password state of a saved server, under the databases' key so that every change the page makes reads it again. */
-export const loginStateKey = (id: string) => [...databasesKey, "login", id] as const;
 /** Whether this device holds a password for the saved server, read while its details are shown. */
 export const loginStateQuery = (id: string) => queryOptions({ queryKey: loginStateKey(id), queryFn: () => loginState(id) });
 
@@ -45,7 +43,8 @@ export const passwordStateLines: Record<PasswordState, string> = {
   saved: "A password is saved in the keychain.",
   remembered: "Remembered until Lunport quits.",
   none: "No password is saved. Lunport asks when you connect.",
-  stale: "The saved password belongs to the earlier address or user. Lunport asks when you connect.",
+  stale: "The saved password belongs to earlier settings of this database. Lunport asks when you connect.",
+  refused: "The saved password was refused. Lunport asks when you connect.",
 };
 const CHECKING_PASSWORD = "Checking for a saved password…";
 const COPY_FAILED = "Could not copy to the clipboard.";

@@ -145,11 +145,12 @@ export const passwordLines: Record<PasswordState, string> = {
   saved: "A password is saved in the keychain.",
   remembered: "Remembered until Lunport quits.",
   none: "No password is saved.",
-  stale: "The saved password belongs to the earlier address or user. Enter it again.",
+  stale: "The saved password belongs to earlier settings of this database. Enter it again.",
+  refused: "The saved password was refused. Enter the current one.",
 };
 
 /** Whether this device holds a password for the saved database that Forget password can let go of. */
-export const hasPassword = (state: PasswordState | null) => state === "saved" || state === "remembered" || state === "stale";
+export const hasPassword = (state: PasswordState | null) => state === "saved" || state === "remembered" || state === "stale" || state === "refused";
 
 /** Where a typed password is kept: in the keychain, or in memory until Lunport quits (Ask when connecting). */
 export type Keep = "save" | "ask";
@@ -269,14 +270,13 @@ export async function readUrl(text: string): Promise<{ parsed: ParsedDatabaseUrl
 export function withUrlRead(state: ServerEditorState, text: string, outcome: { parsed: ParsedDatabaseUrl } | { message: string }): ServerEditorState {
   if ("message" in outcome) return { ...state, urlRead: { state: "failed", message: outcome.message, text } };
   const { parsed } = outcome;
-  const filled = withDraft(state, withParsed(state.draft, parsed));
-  return {
-    ...filled,
+  const filled: ServerEditorState = {
+    ...withDraft(state, withParsed(state.draft, parsed)),
     portText: String(parsed.server.port),
     url: "",
     urlRead: { state: "filled", notes: parsed.notes },
-    ...(parsed.password !== null ? { password: parsed.password, keep: "save" as const } : {}),
   };
+  return parsed.password !== null ? { ...withPassword(filled, parsed.password), keep: "save" } : filled;
 }
 
 /** Whether the URL field's text is to be read when it loses focus: there is some, and it is not what was just read or refused. */

@@ -168,7 +168,7 @@ describe("the Databases page", () => {
     expect(html).toContain('id="new-database-button"');
     expect(buttonTag(html, "New database")).not.toContain(DISABLED);
     expect(html).toContain('id="databases-search"');
-    expect(html).toContain('placeholder="Search databases or projects…"');
+    expect(html).toContain('placeholder="Search databases…"');
     expect(text(html)).toMatch(/Database\s+Local address\s+Status\s+Actions/);
   });
 
@@ -1090,6 +1090,16 @@ describe("PostgreSQL servers and other kinds on the page", () => {
   beforeEach(() => useTerminalStore.getState().reset());
   afterEach(() => useTerminalStore.getState().reset());
 
+  it("the line beside the search says passwords stay on each device once the list holds a PostgreSQL connection", () => {
+    const synced = recordOverview({ hosts: library.hosts, account: { chain_id: "c".repeat(32), device_name: "laptop" } });
+    expect(text(render([row({}, SERVER), row({}, { pam: null })], synced))).toContain("Databases sync · Passwords stay on each device");
+    expect(text(render([row({}, SERVER)], synced))).not.toContain("Start separately on each device");
+    // Every database Cloud SQL: the line reads as before.
+    expect(text(render([row({}, { pam: null })], synced))).toContain("Databases sync · Start separately on each device");
+    // Without an account nothing syncs, whatever the list holds.
+    expect(text(render([row({}, SERVER)], library))).toContain("Databases sync when you connect an account");
+  });
+
   it("sidebar says Databases", () => {
     const html = renderToStaticMarkup(<LibraryNavigation overview={recordOverview()} panel="databases" navigate={vi.fn()} changeFilter={vi.fn()} />);
     expect(html).toContain('aria-label="Databases"');
@@ -1150,7 +1160,7 @@ describe("PostgreSQL servers and other kinds on the page", () => {
   });
 
   it("says what read-only means for a server once AI SQL access is on", () => {
-    const sentence = "Read queries run in read-only transactions. A database user with wide privileges can get around that, so use one that can only read.";
+    const sentence = "Read queries run in read-only transactions. That stops a statement's own writes, but not everything a statement can do, so use a database user that can only read.";
     expect(text(render([row({}, SERVER)], library, ai([SERVER.id])))).toContain(sentence);
     expect(text(render([row({}, SERVER)], library, ai([])))).not.toContain(sentence);
     // The section of a Cloud SQL database reads as before.

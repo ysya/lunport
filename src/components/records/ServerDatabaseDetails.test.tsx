@@ -8,8 +8,8 @@ import { DISABLED, buttonTag, buttonsIn, elementsOf, text, textIn } from "@/comp
 import { copyText } from "@/lib/clipboard";
 import { tauriInvoke } from "@/lib/ipc";
 import { renderHook } from "@/lib/test-ipc";
-import { runDatabaseAction, serverUrl, type DatabaseView, type PasswordState, type SavedDatabase } from "@/lib/databases";
-import { ServerDatabaseDetails, ServerDatabaseDetailsView, UnsupportedDatabaseDetails, loginStateKey, tunnelDraftFor, type ServerDetailsActions } from "./ServerDatabaseDetails";
+import { loginStateKey, runDatabaseAction, serverUrl, type DatabaseView, type PasswordState, type SavedDatabase } from "@/lib/databases";
+import { ServerDatabaseDetails, ServerDatabaseDetailsView, UnsupportedDatabaseDetails, tunnelDraftFor, type ServerDetailsActions } from "./ServerDatabaseDetails";
 
 vi.mock("@/lib/ipc", () => ({ tauriInvoke: vi.fn() }));
 vi.mock("@/lib/clipboard", () => ({ copyText: vi.fn() }));
@@ -95,7 +95,8 @@ describe("the details of a PostgreSQL server", () => {
       ["saved", "A password is saved in the keychain.", true],
       ["remembered", "Remembered until Lunport quits.", true],
       ["none", "No password is saved. Lunport asks when you connect.", false],
-      ["stale", "The saved password belongs to the earlier address or user. Lunport asks when you connect.", true],
+      ["stale", "The saved password belongs to earlier settings of this database. Lunport asks when you connect.", true],
+      ["refused", "The saved password was refused. Lunport asks when you connect.", true],
     ];
     for (const [state, line, forget] of lines) {
       const html = draw({ password: state });

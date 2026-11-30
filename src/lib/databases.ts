@@ -432,6 +432,8 @@ export const testDatabase = (testId: string, database: SavedDatabase, password: 
   tauriInvoke<ConnectionTest>("databases_test", { testId, database, password });
 /** Cancels the connection test `testId`; it then fails with "The test was cancelled." */
 export const cancelDatabaseTest = (testId: string) => tauriInvoke<void>("databases_cancel_test", { testId });
+/** The query key of the password state of a saved server, under the databases' key so that every change the page makes reads it again. */
+export const loginStateKey = (id: string) => [...databasesKey, "login", id] as const;
 /** Whether this device has a password to sign in to the saved server with, and whether it still belongs to the server the record names. */
 export const loginState = (id: string) => tauriInvoke<PasswordState>("databases_login_state", { id });
 /** Keeps the password the saved server is signed in to with: in the keychain with `save`, else in memory until Lunport quits. */

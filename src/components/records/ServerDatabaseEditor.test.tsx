@@ -1,3 +1,4 @@
+import { QueryClient } from "@tanstack/react-query";
 import { renderToStaticMarkup } from "react-dom/server";
 import { RadioGroup } from "radix-ui";
 import type { ReactElement, ReactNode } from "react";
@@ -7,10 +8,11 @@ import { Textarea } from "@/components/ui/textarea";
 import { CommandItem } from "@/components/ui/command";
 import { buttonsIn, buttonTag, DISABLED, elementsOf, text, textIn } from "@/components/keychain/test-markup";
 import { tauriInvoke } from "@/lib/ipc";
-import { newServerDatabase, type DatabaseDraft, type ParsedDatabaseUrl, type PasswordState, type SavedDatabase } from "@/lib/databases";
+import { renderHook } from "@/lib/test-ipc";
+import { loginStateKey, newServerDatabase, type DatabaseDraft, type ParsedDatabaseUrl, type PasswordState, type SavedDatabase } from "@/lib/databases";
 import { hostPayload, hostView, recordOverview } from "./fixtures";
 import { RecordField } from "./form";
-import { ServerDatabaseEditorView, type ServerDatabaseEditorViewProps } from "./ServerDatabaseEditor";
+import { ServerDatabaseEditor, ServerDatabaseEditorView, type ServerDatabaseEditorViewProps } from "./ServerDatabaseEditor";
 import {
   affectsConnection,
   fieldProblem,
@@ -258,7 +260,8 @@ describe("the PostgreSQL connection editor", () => {
       ["saved", "A password is saved in the keychain.", true],
       ["remembered", "Remembered until Lunport quits.", true],
       ["none", "No password is saved.", false],
-      ["stale", "The saved password belongs to the earlier address or user. Enter it again.", true],
+      ["stale", "The saved password belongs to earlier settings of this database. Enter it again.", true],
+      ["refused", "The saved password was refused. Enter the current one.", true],
     ];
     for (const [state, line, forget] of lines) {
       const dialog = editor(SAVED, { passwordState: state });
@@ -273,6 +276,18 @@ describe("the PostgreSQL connection editor", () => {
     expect(dialog.onForget).toHaveBeenCalledTimes(1);
     // A new database says nothing of a saved password.
     expect(text(editor(newServerDatabase("postgres")).markup())).not.toContain("No password is saved.");
+  });
+
+  it("forgetting the password reads the sign-in state again where the details read it too", async () => {
+    invoke.mockImplementation(async (command: string) => (command === "databases_login_state" ? "saved" : undefined));
+    const client = new QueryClient();
+    const invalidated = vi.spyOn(client, "invalidateQueries");
+    const view = renderHook(client, () => ServerDatabaseEditor({
+      initial: SAVED, existing: [SAVED], overview: LIBRARY, busy: false, error: null, onSave: vi.fn(), onCancel: vi.fn(), createIapHost: vi.fn(),
+    })) as ReactElement<ServerDatabaseEditorViewProps>;
+    view.props.onForget();
+    await vi.waitFor(() => expect(invalidated).toHaveBeenCalledWith({ queryKey: loginStateKey(SAVED.id) }));
+    expect(invoke).toHaveBeenCalledWith("databases_forget_login", { id: SAVED.id });
   });
 
   it("test result line", () => {
@@ -401,6 +416,13 @@ describe("the PostgreSQL connection editor", () => {
     // A typed password affects the connection too.
     expect(withPassword(passed, PASSWORD).test.state).toBe("idle");
     expect(withPassword(running, PASSWORD).test.state).toBe("idle");
+    // So does a pasted URL whose only difference is its password.
+    const read = withUrlRead(openingState(base), "postgresql://db.example.com", { parsed: PARSED });
+    const shown: ServerEditorState = { ...read, test: { state: "passed", line: "Connected · PostgreSQL 16.4 · TLS · verified · 212 ms" } };
+    expect(withUrlRead(shown, "postgresql://db.example.com", { parsed: PARSED }).test.state, "the same URL again").toBe("passed");
+    const other = withUrlRead(shown, "postgresql://db.example.com", { parsed: { ...PARSED, password: "another one" } });
+    expect(other.password).toBe("another one");
+    expect(other.test.state).toBe("idle");
   });
 
   it("a result arriving for a superseded run shows nothing", () => {

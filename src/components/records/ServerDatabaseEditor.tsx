@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { LoaderCircle } from "lucide-react";
 import { RadioGroup } from "radix-ui";
 import { Button } from "@/components/ui/button";
@@ -13,10 +13,10 @@ import { revealHidden } from "@/lib/reveal-hidden";
 import { cn, errorMessage } from "@/lib/utils";
 import {
   cancelDatabaseTest,
-  databasesKey,
   forgetLogin,
   libraryHosts,
   loginState,
+  loginStateKey,
   routeHost,
   testDatabase,
   tlsLabels,
@@ -401,9 +401,6 @@ export type ServerDatabaseEditorProps = {
   onDirty?: (dirty: boolean) => void;
 };
 
-/** The query key of what this device holds for a saved database's password, under the databases' key so that a change to them reads it again. */
-const loginStateKey = (id: string) => [...databasesKey, "login-state", id] as const;
-
 /**
  * The body and buttons of the New database / Edit database dialog for a PostgreSQL server, over `initial`. A saved database's password
  * state is read when the dialog opens. A connection test runs under an id of its own; one still running when the dialog closes is
@@ -414,6 +411,7 @@ export function ServerDatabaseEditor({ initial, overview, busy, error, onSave, o
   const [state, setState] = useState(() => openingState(initial));
   const [forget, setForget] = useState<{ busy: boolean; error: string | null }>({ busy: false, error: null });
   const saved = initial.id !== "";
+  const client = useQueryClient();
   const login = useQuery({ queryKey: loginStateKey(initial.id), queryFn: () => loginState(initial.id), enabled: saved, retry: false });
   const alive = useRef(true);
   // The test that runs, whose result is shown; any other that comes back was cancelled or replaced.
@@ -468,7 +466,7 @@ export function ServerDatabaseEditor({ initial, overview, busy, error, onSave, o
       () => {
         if (!alive.current) return;
         setForget({ busy: false, error: null });
-        void login.refetch();
+        void client.invalidateQueries({ queryKey: loginStateKey(initial.id) });
       },
       (failure) => { if (alive.current) setForget({ busy: false, error: revealHidden(errorMessage(failure)) }); },
     );

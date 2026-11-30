@@ -133,7 +133,7 @@ function DatabaseAiAccess({ database }: { database: SavedDatabase }) {
     </div>
     {status.isError && <p role="alert" className="text-xs text-destructive">AI access status is unavailable.</p>}
     {allowed && <p className="text-xs text-muted-foreground">Queries follow Ask or Auto-log. Every write asks for confirmation; production writes also request system authorization where available. SQL text and outcome are saved in AI activity, without result rows.</p>}
-    {allowed && server && <p className="text-xs text-muted-foreground">Read queries run in read-only transactions. A database user with wide privileges can get around that, so use one that can only read.</p>}
+    {allowed && server && <p className="text-xs text-muted-foreground">Read queries run in read-only transactions. That stops a statement's own writes, but not everything a statement can do, so use a database user that can only read.</p>}
     {allowed && routeHost(database) && <p className="text-xs text-muted-foreground">This private route also requires AI access to its Host or Group.</p>}
     {allowed && status.data && !status.data.enabled && <p className="text-xs text-muted-foreground">Global AI access is off. This rule is saved for when you turn it on.</p>}
   </section>;
@@ -396,8 +396,8 @@ export function DatabasesPanel({ overview, createIapHost, createTunnel }: { over
     <PageHeader title="Databases" count={rows.length} description="Databases you open in Lunport's console, and Cloud SQL connections Lunport signs in to for your other apps."
       actions={<Button id="new-database-button" onClick={() => edit(null)} disabled={busy || !!overview.account && overview.shared_writes_blocked}><Plus className="size-4" />New database</Button>} />
     <div className="flex flex-wrap items-center gap-3">
-      <div className="relative min-w-48 flex-1"><Search className="pointer-events-none absolute left-3 top-2.5 size-4 text-muted-foreground" /><Input id="databases-search" aria-label="Search databases" placeholder="Search databases or projects…" className="pl-9" value={search} onChange={(e) => setSearch(e.target.value)} /></div>
-      <span className="text-xs text-muted-foreground">{overview.account ? "Databases sync · Start separately on each device" : "Databases sync when you connect an account"}</span>
+      <div className="relative min-w-48 flex-1"><Search className="pointer-events-none absolute left-3 top-2.5 size-4 text-muted-foreground" /><Input id="databases-search" aria-label="Search databases" placeholder="Search databases…" className="pl-9" value={search} onChange={(e) => setSearch(e.target.value)} /></div>
+      <span className="text-xs text-muted-foreground">{!overview.account ? "Databases sync when you connect an account" : rows.some((row) => databaseKind(row.database) === "postgres") ? "Databases sync · Passwords stay on each device" : "Databases sync · Start separately on each device"}</span>
     </div>
     {(error || query.error) && <p role="alert" className="rounded-lg border border-destructive/30 p-3 text-sm text-destructive">{error ?? revealHidden(String(query.error))}<Button variant="ghost" size="sm" onClick={() => void query.refetch()}>Refresh</Button></p>}
     {query.isPending ? <p role="status" className="py-12 text-center text-sm text-muted-foreground">Loading databases…</p> : rows.length === 0 ?
