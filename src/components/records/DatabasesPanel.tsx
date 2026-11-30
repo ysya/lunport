@@ -20,6 +20,7 @@ import {
   HOST_UNAVAILABLE,
   connectionsLine,
   databaseBusy,
+  databaseKind,
   databaseDetailsId,
   databaseGrantLine,
   databasePamStatusKey,
@@ -30,8 +31,10 @@ import {
   deleteDatabase,
   hasConnectionDetails,
   iamUserFor,
+  kindLabels,
   localAddress,
   newDatabase,
+  newServerDatabase,
   otherDatabases,
   requestDatabaseGrant,
   requestRouteGrant,
@@ -40,6 +43,7 @@ import {
   routeSummary,
   runDatabaseAction,
   saveDatabase,
+  setLogin,
   startDatabase,
   stepSentence,
   stopDatabase,
@@ -54,6 +58,9 @@ import { useMcpStatus, useSetMcpDatabaseAllowed } from "@/lib/mcp";
 import { Switch } from "@/components/ui/switch";
 import { EnvironmentBadge } from "./DatabaseBadges";
 import { DatabaseEditor } from "./DatabaseEditor";
+import { DatabaseTypePicker, type NewDatabaseKind } from "./DatabaseTypePicker";
+import { ServerDatabaseEditor } from "./ServerDatabaseEditor";
+import type { Login } from "./server-database-editor";
 
 /**
  * A grant line in a database's details, from the grant `read` found: the line itself, in the warning color when the grant is missing or
@@ -231,9 +238,10 @@ export function DatabasesPanel({ overview, createIapHost }: { overview: RecordOv
   // The selected database has its connection details beside the list. Undefined selects the first row; null closes the details.
   const [selectedId, setSelectedId] = useState<string | null | undefined>(undefined);
   const [focusAfterSelection, setFocusAfterSelection] = useState<string | null>(null);
-  // The database in the editor, the one it is compared against when saved (none for a new one) and which opening of the dialog this is,
-  // while the dialog is open. The opening keys the editor, so that one that is still mounted never shows the draft of an earlier opening.
-  const [editing, setEditing] = useState<{ key: number; initial: DatabaseDraft; expected: SavedDatabase | null } | null>(null);
+  // The database in the editor, the one it is compared against when saved (none for a new one), its kind (none while New database asks
+  // for it) and which opening of the dialog this is, while the dialog is open. The opening keys the editor, so that one that is still
+  // mounted never shows the draft of an earlier opening.
+  const [editing, setEditing] = useState<{ key: number; kind: NewDatabaseKind | null; initial: DatabaseDraft; expected: SavedDatabase | null } | null>(null);
   const openings = useRef(0);
   const [editorError, setEditorError] = useState<string | null>(null);
   // Whether what is in the editor differs from what it opened with, and whether closing it is being asked about.
@@ -261,21 +269,27 @@ export function DatabasesPanel({ overview, createIapHost }: { overview: RecordOv
   // One change at a time. Whatever came of it the list is read again, and the sentence it failed with is shown: in the dialog for a
   // save, which stays open with what was typed, and on the page for the rest. A save that worked closes the dialog.
   const action = async (run: () => Promise<void>, inEditor = false) => {
-    if (flight.current) return;
+    if (flight.current) return false;
     flight.current = true; setBusy(true); setError(null); setEditorError(null);
     const failure = await runDatabaseAction(client, run);
     if (!inEditor) setError(failure);
     else if (failure === null) { setEditing(null); setDirty(false); }
     else setEditorError(failure);
     flight.current = false; setBusy(false);
+    return true;
   };
-  // A new database, or a saved one, which is also what its save is compared against: nothing is saved over a version the list does not show.
+  // A new database, which first asks for its kind, or a saved one of its own kind, which is also what its save is compared against:
+  // nothing is saved over a version the list does not show.
   const edit = (row: DatabaseView | null) => {
     setEditorError(null);
     setDirty(false);
     openings.current += 1;
-    setEditing({ key: openings.current, ...(row ? { initial: row.database, expected: row.database } : { initial: newDatabase(), expected: null }) });
+    setEditing({ key: openings.current, ...(row
+      ? { kind: databaseKind(row.database) === "postgres" ? "postgres" : "cloud_sql", initial: row.database, expected: row.database }
+      : { kind: null, initial: newDatabase(), expected: null }) });
   };
+  // The kind chosen for a new database opens its editor in the same dialog.
+  const choose = (kind: NewDatabaseKind) => setEditing((current) => current && { ...current, kind, initial: kind === "postgres" ? newServerDatabase("postgres") : newDatabase() });
   // Cancel, the X, Escape and a click outside all close the dialog from here: not while a save is under way, and only once the person
   // has said that changes may be lost. New IAP host closes it the same way, and `then` opens the host editor once it is closed: never over
   // it, and not at all when the person keeps editing.
@@ -290,12 +304,22 @@ export function DatabasesPanel({ overview, createIapHost }: { overview: RecordOv
     setDiscarding(false); setDirty(false); setEditing(null);
     then?.();
   };
-  const save = (next: SavedDatabase) => { if (editing) void action(async () => {
-    const saved = await saveDatabase(next, editing.expected);
-    setSearch("");
-    setSelectedId(saved.id);
-    savedFocus.current = saved.id;
-  }, true); };
+  // A PostgreSQL connection's password is kept once its record is saved. The record stays saved when that fails: the dialog closes as for
+  // any save (pressing Save again would add a second database), and the page says that the password was not kept.
+  const save = (next: SavedDatabase, login: Login | null = null) => { if (editing) void (async () => {
+    let lost: string | null = null;
+    const ran = await action(async () => {
+      const saved = await saveDatabase(next, editing.expected);
+      setSearch("");
+      setSelectedId(saved.id);
+      savedFocus.current = saved.id;
+      if (login) {
+        try { await setLogin(saved.id, login.password, login.save); }
+        catch (failure) { lost = `The database was saved, but its password was not: ${revealHidden(errorMessage(failure))}`; }
+      }
+    }, true);
+    if (ran && lost) setError(lost);
+  })(); };
   // The grant is read again so that the selected details show what was requested.
   const requestGrant = (id: string) => void action(async () => {
     try { await requestDatabaseGrant(id); }
@@ -399,8 +423,17 @@ export function DatabasesPanel({ overview, createIapHost }: { overview: RecordOv
         detailRef.current.scrollIntoView({ block: "start" });
       } else setFocusAfterSelection(id);
     }}>
-      <DialogHeader><DialogTitle>{shown?.expected ? "Edit database" : "New database"}</DialogTitle><DialogDescription>Lunport signs in with your Google account, asks for a PAM grant when the database needs one, and can open a local port for your other apps.</DialogDescription></DialogHeader>
-      {shown && <DatabaseEditor key={shown.key} initial={shown.initial} existing={otherDatabases(rows, shown.initial.id)} overview={overview} busy={busy} error={editorError} onSave={save} onCancel={() => closeEditor()} createIapHost={() => closeEditor(createIapHost)} onDirty={setDirty} />}
+      <DialogHeader><DialogTitle>{shown?.expected ? "Edit database" : "New database"}</DialogTitle><DialogDescription>{
+        shown?.kind === null ? "Choose the kind of database to add."
+        : shown?.kind === "postgres" ? "Lunport connects to the server directly or through a host of your library, and keeps its password in the keychain when you choose."
+        : "Lunport signs in with your Google account, asks for a PAM grant when the database needs one, and can open a local port for your other apps."
+      }</DialogDescription>
+        {shown?.kind && <p className="text-xs text-muted-foreground">Type: {kindLabels[shown.kind]}</p>}</DialogHeader>
+      {shown && (shown.kind === null
+        ? <DatabaseTypePicker key={shown.key} onChoose={choose} onCancel={() => closeEditor()} />
+        : shown.kind === "postgres"
+          ? <ServerDatabaseEditor key={shown.key} initial={shown.initial} existing={otherDatabases(rows, shown.initial.id)} overview={overview} busy={busy} error={editorError} onSave={save} onCancel={() => closeEditor()} createIapHost={() => closeEditor(createIapHost)} onDirty={setDirty} />
+          : <DatabaseEditor key={shown.key} initial={shown.initial} existing={otherDatabases(rows, shown.initial.id)} overview={overview} busy={busy} error={editorError} onSave={(next) => save(next)} onCancel={() => closeEditor()} createIapHost={() => closeEditor(createIapHost)} onDirty={setDirty} />)}
     </TaskDialogContent></Dialog>
     <AlertDialog open={discarding} onOpenChange={setDiscarding}><AlertDialogContent><AlertDialogHeader><AlertDialogTitle>Discard database changes?</AlertDialogTitle><AlertDialogDescription>Your unsaved changes will be lost.</AlertDialogDescription></AlertDialogHeader><AlertDialogFooter><AlertDialogCancel>Keep editing</AlertDialogCancel><AlertDialogAction onClick={discard}>Discard</AlertDialogAction></AlertDialogFooter></AlertDialogContent></AlertDialog>
     <StopDatabaseDialog row={askedToStop} busy={busy} onCancel={() => setStopping(null)} onStop={stop} />
