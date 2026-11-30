@@ -4,7 +4,6 @@
 //! handshake on the same socket or `N` to go on without it. The certificate is then checked as the mode says, against the CA certificates
 //! the record holds or, without them, the system's root certificates, and against the host name the record holds, never the address TCP
 //! went to, which can be the loopback end of a forward. The caller bounds how long all of this may take.
-#![cfg_attr(not(test), allow(dead_code))]
 
 use std::future::Future;
 use std::io;

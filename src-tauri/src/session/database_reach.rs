@@ -1,6 +1,5 @@
 //! Where a connection to a saved PostgreSQL or MySQL server opens TCP: the server itself, whose name this computer resolves, or the
 //! loopback end of a forward through the library host the server is reached through, whose name that host resolves.
-#![cfg_attr(not(test), allow(dead_code))]
 
 use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
