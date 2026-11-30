@@ -155,14 +155,14 @@ export class ConsoleSession {
     return id === undefined ? this.current : this.documents.get(id);
   }
 
-  /** Changes document `id`'s results, and the state too when it is the shown one; `sessionChange` always reaches the state. */
+  /**
+   * Changes document `id`'s results, and the state too when it is the shown one; `sessionChange` always reaches the state, even when the
+   * document is gone.
+   */
   private updateResults(id: string | undefined, change: Partial<DocumentResults>, sessionChange?: Partial<ConsoleState>) {
-    if (id !== undefined) {
-      const previous = this.documents.get(id);
-      if (!previous) return;
-      this.documents.set(id, { ...previous, ...change });
-    }
-    if (id === this.document) this.update({ ...change, ...sessionChange });
+    const previous = id === undefined ? undefined : this.documents.get(id);
+    if (id !== undefined && previous) this.documents.set(id, { ...previous, ...change });
+    if (id === this.document && (id === undefined || previous)) this.update({ ...change, ...sessionChange });
     else if (sessionChange) this.update(sessionChange);
   }
 

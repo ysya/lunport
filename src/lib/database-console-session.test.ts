@@ -161,6 +161,25 @@ describe("ConsoleSession", () => {
     expect(calls("database_console_cancel")).toHaveLength(0);
   });
 
+  it("a run whose document is gone still marks the session running until it settles", async () => {
+    let finish!: (result: ConsoleRun) => void;
+    route({
+      database_console_open: () => opened, database_console_schema: () => tree,
+      database_console_run: () => new Promise<ConsoleRun>((resolve) => { finish = resolve; }),
+    });
+    const session = new ConsoleSession("tab-1", "db-1");
+    await session.open("locked");
+    session.showDocument("order-table", { schema: "public", relation: "orders" });
+    session.closeDocument("order-table");
+    const browsing = session.browse("public", "orders");
+    expect(session.state.running).toBe(true);
+    await vi.waitFor(() => expect(finish).toBeTypeOf("function"));
+    expect(session.state.running).toBe(true);
+    finish(rows(1));
+    await browsing;
+    expect(session.state.running).toBe(false);
+  });
+
   it("releases a closed document that is not running at once", async () => {
     route({ database_console_open: () => opened, database_console_schema: () => tree, database_console_run: () => rows(1) });
     const session = new ConsoleSession("tab-1", "db-1");
