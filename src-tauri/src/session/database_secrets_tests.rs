@@ -177,14 +177,36 @@ fn forget_removes_both() {
     assert_eq!(answered(&secrets, &keychain, &db), None);
     assert_eq!(secrets.state(&KeychainLogins(&keychain), &db), PasswordState::None);
     secrets.forget(&KeychainLogins(&keychain), ORDERS, true).unwrap();
-    // A keychain that refuses is reported, and memory is forgotten all the same.
+    // A keychain that refuses is reported, and the password stays remembered, so that the only working one is not lost.
     secrets.store(&KeychainLogins(&keychain), &db, secret(PASSWORD), true).unwrap();
     keychain.fail_deletes.store(true, Ordering::SeqCst);
     let error = secrets.forget(&KeychainLogins(&keychain), ORDERS, true).unwrap_err();
     assert!(!error.contains(PASSWORD));
     keychain.fail_deletes.store(false, Ordering::SeqCst);
     keychain.fail_reads.store(true, Ordering::SeqCst);
+    assert_eq!(secrets.state(&KeychainLogins(&keychain), &db), PasswordState::Remembered, "the remembered password is kept");
+    // Once the keychain lets go, both go.
+    keychain.fail_reads.store(false, Ordering::SeqCst);
+    secrets.forget(&KeychainLogins(&keychain), ORDERS, true).unwrap();
+    keychain.fail_reads.store(true, Ordering::SeqCst);
     assert_eq!(secrets.state(&KeychainLogins(&keychain), &db), PasswordState::None, "nothing is remembered any more");
+}
+
+#[test]
+fn a_store_that_refuses_to_forget_keeps_the_refused_mark() {
+    let (secrets, keychain) = (DatabaseSecrets::new(), MemKeychain::default());
+    let db = postgres(ORDERS);
+    secrets.store(&KeychainLogins(&keychain), &db, secret(PASSWORD), true).unwrap();
+    secrets.forget(&KeychainLogins(&keychain), ORDERS, false).unwrap();
+    secrets.refuse(&db, "");
+    assert_eq!(secrets.state(&KeychainLogins(&keychain), &db), PasswordState::Refused);
+    keychain.fail_deletes.store(true, Ordering::SeqCst);
+    assert!(secrets.forget(&KeychainLogins(&keychain), ORDERS, true).is_err());
+    assert_eq!(secrets.state(&KeychainLogins(&keychain), &db), PasswordState::Refused, "the refused password is not handed out again");
+    // Forgetting only what is remembered leaves the mark too.
+    keychain.fail_deletes.store(false, Ordering::SeqCst);
+    secrets.forget(&KeychainLogins(&keychain), ORDERS, false).unwrap();
+    assert_eq!(secrets.state(&KeychainLogins(&keychain), &db), PasswordState::Refused);
 }
 
 #[test]

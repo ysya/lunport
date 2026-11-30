@@ -19,6 +19,8 @@ enum Holds {
     Saved { settled: bool },
     /// The library cannot be opened.
     Fails,
+    /// The first read is superseded by a sync round; every later one answers `Saved { settled: true }`.
+    SupersededOnce,
 }
 
 /// What the stand-in saw: the reads, each `true` when read in the background, and the changes, with the binding key and password of a
@@ -34,8 +36,17 @@ fn library(holds: Holds, keychain: Arc<MemKeychain>) -> (LibraryLogins, Arc<Mute
     let reading = |background: bool| -> Read {
         let (holds, seen) = (holds.clone(), Arc::clone(&seen));
         Box::new(move |_: &str| {
-            seen.lock().unwrap().reads.push(background);
-            Ok(match holds.clone() {
+            let first = {
+                let mut seen = seen.lock().unwrap();
+                seen.reads.push(background);
+                seen.reads.len() == 1
+            };
+            let holds = match holds.clone() {
+                Holds::SupersededOnce if first => return Err(crate::sync::runtime::superseded()),
+                Holds::SupersededOnce => Holds::Saved { settled: true },
+                holds => holds,
+            };
+            Ok(match holds {
                 Holds::Absent => DatabaseLogin::Absent,
                 Holds::Removed => DatabaseLogin::Removed,
                 Holds::Conflict => DatabaseLogin::Conflict,
@@ -46,6 +57,7 @@ fn library(holds: Holds, keychain: Arc<MemKeychain>) -> (LibraryLogins, Arc<Mute
                     settled,
                 },
                 Holds::Fails => return Err(AppError::Other("The library is locked.".into())),
+                Holds::SupersededOnce => unreachable!(),
             })
         })
     };
@@ -80,6 +92,18 @@ fn what_the_library_holds_is_the_store_answer() {
         assert_eq!((tls, password.as_str(), token.as_str(), answered), (TlsMode::VerifyFull, PASSWORD, "n1", settled));
     }
     assert!(holding(Holds::Absent).0.syncs());
+}
+
+#[test]
+fn a_read_a_sync_round_superseded_is_read_again() {
+    let db = postgres(ORDERS);
+    let (logins, seen) = holding(Holds::SupersededOnce);
+    let Ok(SavedLogin::Password { password, .. }) = logins.get(&db) else { panic!("the read is made again and answers the password") };
+    assert_eq!(password.as_str(), PASSWORD);
+    assert_eq!(seen.lock().unwrap().reads, [false, false]);
+    let (logins, seen) = holding(Holds::SupersededOnce);
+    assert!(matches!(logins.get_noninteractive(&db), Ok(SavedLogin::Password { .. })));
+    assert_eq!(seen.lock().unwrap().reads, [true, true]);
 }
 
 #[test]

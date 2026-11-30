@@ -401,14 +401,22 @@ impl DatabaseSecrets {
         Ok(())
     }
 
-    /// Drops what is remembered; with `saved`, the store's password too, and the mark of a saved password the server refused.
+    /// Drops what is remembered; with `saved`, the store's password too, and the mark of a saved password the server refused. With
+    /// `saved`, the store removes its password first, and what is remembered stays when it refuses: it may be the only one that works.
     pub(crate) fn forget(&self, logins: &dyn SavedLogins, id: &str, saved: bool) -> Result<(), String> {
-        self.remembered.lock().unwrap().remove(id);
         if saved {
-            self.refused.lock().unwrap().remove(id);
             logins.remove(id)?;
         }
+        self.let_go(id, saved);
         Ok(())
+    }
+
+    /// Drops what is remembered for the database `id`; with `refused`, the mark of a saved password the server refused too.
+    pub(crate) fn let_go(&self, id: &str, refused: bool) {
+        self.remembered.lock().unwrap().remove(id);
+        if refused {
+            self.refused.lock().unwrap().remove(id);
+        }
     }
 
     /// Whether there is a password to sign in to `db` with, as `password` would answer it: one in the store (`Saved`), one in memory

@@ -217,6 +217,8 @@ pub(crate) fn delete_database(
         ports.release(id);
         let removed = keychain.delete(&password_account(id));
         let forgotten = secrets.forget(&KeychainLogins(keychain), id, true);
+        // The database is gone: what was remembered for it goes even when the keychain keeps its password.
+        secrets.let_go(id, true);
         removed.map_err(|error| format!("The database was deleted, but its password could not be removed from the keychain: {error}"))?;
         forgotten.map_err(|error| format!("The database was deleted. {error}"))
     })

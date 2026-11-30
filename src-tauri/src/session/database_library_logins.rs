@@ -60,6 +60,15 @@ impl LibraryLogins {
         }
     }
 
+    /// `read` of the database `id`, made once more when a sync round changed the library between the read and its confirmation: the
+    /// person can do nothing about that, so it is not answered as a locked library.
+    fn read_again_if_superseded(read: &Read, id: &str) -> Result<DatabaseLogin, AppError> {
+        match read(id) {
+            Err(error) if crate::sync::runtime::is_superseded(&error) => read(id),
+            answer => answer,
+        }
+    }
+
     /// What `read` answered, as a store's answer: an error is a library that cannot be opened now, such as a locked one.
     fn answer(read: Result<DatabaseLogin, AppError>) -> Result<SavedLogin, LoginError> {
         Ok(match read.map_err(|_| LoginError::Locked)? {
@@ -88,12 +97,12 @@ impl LibraryLogins {
 
 impl SavedLogins for LibraryLogins {
     fn get(&self, db: &SavedDatabase) -> Result<SavedLogin, LoginError> {
-        Self::or_copy(Self::answer((self.read)(&db.id)), || keychain_entry(self.keychain.as_ref(), &db.id).map_err(LoginError::Unreadable))
+        Self::or_copy(Self::answer(Self::read_again_if_superseded(&self.read, &db.id)), || keychain_entry(self.keychain.as_ref(), &db.id).map_err(LoginError::Unreadable))
     }
 
     /// `get`, without interaction: a keychain copy that cannot be read so is none, so that a request is not failed or asked for by it.
     fn get_noninteractive(&self, db: &SavedDatabase) -> Result<SavedLogin, LoginError> {
-        Self::or_copy(Self::answer((self.read_background)(&db.id)), || Ok(keychain_login_noninteractive(self.keychain.as_ref(), &db.id).ok().flatten()))
+        Self::or_copy(Self::answer(Self::read_again_if_superseded(&self.read_background, &db.id)), || Ok(keychain_login_noninteractive(self.keychain.as_ref(), &db.id).ok().flatten()))
     }
 
     fn set(&self, db: &SavedDatabase, password: &str) -> Result<(), String> {
