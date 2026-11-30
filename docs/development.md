@@ -114,6 +114,7 @@ Some tests need more than that:
 | `each_tls_mode`, `connection_test_reports_an_encryption_failure` | `LUNPORT_TEST_POSTGRES_CA` |
 | `a_function_that_opens_its_own_connection_writes_past_the_read_only_transaction`, `an_ordinary_user_writes_past_the_read_only_transaction_through_dblink` | a superuser, and the `dblink` extension available on the server |
 | `an_ordinary_user_can_end_its_own_other_session`, `copy_to_a_server_file_is_refused_to_an_ordinary_user` | a user that may create roles (a superuser, or one with `CREATEROLE`) |
+| `a_read_only_transaction_does_not_stop_copy_to_a_server_file` | a superuser, or a member of `pg_write_server_files` |
 | `localhost_reaches_a_server_that_listens_on_one_family` | a server on a loopback address |
 
 A test that lacks what it needs writes one line to standard error, such as `each_tls_mode skipped: LUNPORT_TEST_POSTGRES_CA is not set`, and passes. With `LUNPORT_TEST_POSTGRES` unset, nothing is written.

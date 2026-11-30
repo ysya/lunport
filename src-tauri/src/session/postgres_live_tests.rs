@@ -1,5 +1,5 @@
 //! Tests against a real PostgreSQL server, opted into with two environment variables. Each test returns at once, passing, unless
-//! `LUNPORT_TEST_POSTGRES` holds the URL of a disposable server whose user may create tables, for example
+//! `LUNPORT_TEST_POSTGRES` holds the URL of a disposable server whose user may create schemas, for example
 //! `postgresql://app:secret@127.0.0.1:5432/orders`. The TLS tests also need `LUNPORT_TEST_POSTGRES_CA`, the path of the CA certificate
 //! that signed the server's certificate, which must be made out to `localhost` and to no IP address. Some tests need more of the server's
 //! user (a superuser, or one that may create roles) or of the server (the dblink extension). A test that cannot show its subject writes
@@ -679,7 +679,8 @@ async fn copy_to_a_server_file_is_refused_to_an_ordinary_user() {
     .await;
 }
 
-/// The server's user, when it may write the server's files, copies to one from a console statement.
+/// The server's user, when it may write the server's files, copies to one from a console statement. A user that may not is only shown to
+/// be refused for that, and the test says it skipped the copy.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_read_only_transaction_does_not_stop_copy_to_a_server_file() {
     in_schema(|ctx| async move {
@@ -694,6 +695,7 @@ async fn a_read_only_transaction_does_not_stop_copy_to_a_server_file() {
         } else {
             // A user that may not write the server's files is refused for that, never for the read-only transaction.
             assert!(matches!(&copied, ConsoleRun::Failed { sqlstate, .. } if sqlstate.as_deref() != Some(READ_ONLY_SQL_TRANSACTION)), "{copied:?}");
+            skipped("a_read_only_transaction_does_not_stop_copy_to_a_server_file", "the server's user may not write the server's files");
         }
     })
     .await;
