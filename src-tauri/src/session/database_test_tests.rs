@@ -330,7 +330,7 @@ async fn test_reports_the_step_that_failed() {
 
     // A server on the network that asks for the password in clear text over a connection in clear text is not given it.
     let (port, server) = serve(Tls::Off, Then::WrongPassword).await;
-    let endpoint = Endpoint { addr: SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port), server_name: "db.example.com".into(), private: false };
+    let endpoint = Endpoint { addrs: vec![SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port)], server_name: "db.example.com".into(), private: false };
     let db = on_loopback(port, TlsMode::Disable);
     let password = Zeroizing::new(PASSWORD.to_string());
     let error = tokio::time::timeout(WITHIN, sign_in(&endpoint, db.server.as_ref().unwrap(), "orders", Some(&password))).await.unwrap().unwrap_err();

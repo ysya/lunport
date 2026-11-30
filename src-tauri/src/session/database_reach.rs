@@ -25,12 +25,13 @@ type Library = Arc<dyn Fn() -> Result<SyncStateV3, String> + Send + Sync>;
 /// Where to open TCP for a database.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Endpoint {
-    /// The server's address, or `127.0.0.1` and the port of the forward through the host the server is reached through.
-    pub addr: SocketAddr,
+    /// The addresses to try, in order, never none: every address the server's name resolves to, in the order the resolver gave them, or
+    /// `127.0.0.1` and the port of the forward through the host the server is reached through.
+    pub addrs: Vec<SocketAddr>,
     /// The server's host name as the record holds it, which TLS names and checks the server's certificate against.
     pub server_name: String,
-    /// Whether the connection stays off the network between here and the host: a server on a loopback address, or one reached through
-    /// a host.
+    /// Whether the connection stays off the network between here and the host: a server whose every address is a loopback address, or
+    /// one reached through a host.
     pub private: bool,
 }
 
@@ -59,7 +60,7 @@ impl Reach {
         Reach { link, library, opening: Mutex::new(()), path: Mutex::new(None) }
     }
 
-    /// Where to open TCP for `db`, a saved server. A server reached directly is resolved here, its first address taken; one reached through
+    /// Where to open TCP for `db`, a saved server. A server reached directly is resolved here, every address kept; one reached through
     /// a host gets a forward on the session to that host, which is opened now unless one lives. The questions of the host's login are put
     /// to `owner` in the name of `ai`, the AI client whose request starts the database (`None`: the person's), and `step` hears
     /// `DatabaseStep::Connect` before a session to the host opens (and `DatabaseStep::Grant` while the host's own grant is asked for).
@@ -77,10 +78,10 @@ impl Reach {
             // A database saved anew to be reached directly lets go of the session to the host it went through, and of the forward on it,
             // which any program on this computer could otherwise still connect to.
             self.close();
-            // Only the direct way resolves the name here; the first address is the one dialled.
-            let addr = (server.host.as_str(), server.port).to_socket_addrs().ok().and_then(|mut addrs| addrs.next());
-            let addr = addr.ok_or_else(|| NotReady::Failed(format!("Lunport could not find {}.", server.host)))?;
-            return Ok(Endpoint { addr, server_name: server.host.clone(), private: addr.ip().is_loopback() });
+            // Only the direct way resolves the name here. Every address is kept, in the resolver's order, and tried in turn: `localhost`
+            // may answer `::1` before `127.0.0.1` for a server that listens on one of them only.
+            let addrs: Vec<SocketAddr> = (server.host.as_str(), server.port).to_socket_addrs().map(Iterator::collect).unwrap_or_default();
+            return direct(&server.host, addrs);
         };
         let _opening = locked(&self.opening);
         let live = {
@@ -102,7 +103,7 @@ impl Reach {
         let through = path.as_mut().ok_or_else(|| NotReady::Failed(PATH_CLOSED.to_string()))?;
         let forwarded = through.path.forward_to_host(&server.host, server.port);
         let port = forwarded.map_err(|reason| NotReady::Failed(format!("Could not reach {}:{} through {}: {reason}", server.host, server.port, label(through.path.alias()))))?;
-        Ok(Endpoint { addr: SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port), server_name: server.host.clone(), private: true })
+        Ok(Endpoint { addrs: vec![SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port)], server_name: server.host.clone(), private: true })
     }
 
     /// Closes the session to the host, if one was opened. An open under way is not stopped by it: the open's cancel token stops that, and
@@ -110,6 +111,17 @@ impl Reach {
     pub(crate) fn close(&self) {
         drop(locked(&self.path).take());
     }
+}
+
+/// Where to open TCP for a server reached directly under the name `host`, which resolved to `addrs`. It stays off the network only when
+/// every address is a loopback address: a name that also resolves to another may be dialled there. A name that resolved to no address
+/// is not found.
+fn direct(host: &str, addrs: Vec<SocketAddr>) -> Result<Endpoint, NotReady> {
+    if addrs.is_empty() {
+        return Err(NotReady::Failed(format!("Lunport could not find {host}.")));
+    }
+    let private = addrs.iter().all(|addr| addr.ip().is_loopback());
+    Ok(Endpoint { addrs, server_name: host.to_string(), private })
 }
 
 #[cfg(test)]

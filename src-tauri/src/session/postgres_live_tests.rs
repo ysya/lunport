@@ -107,7 +107,7 @@ impl Server {
 
     /// The server's address under the name `name`, as a forward through a host reaches it.
     fn endpoint_named(&self, name: &str) -> Endpoint {
-        Endpoint { addr: self.addr, server_name: name.to_string(), private: true }
+        Endpoint { addrs: vec![self.addr], server_name: name.to_string(), private: true }
     }
 
     async fn dial(&self) -> BoxStream {
@@ -790,6 +790,24 @@ async fn connection_test_reports_each_step() {
         let unreachable = connection_test(nowhere, server.password.as_deref()).await.unwrap_err();
         let lead = format!("Could not reach the server: Could not connect to {}: ", server.host);
         assert!(unreachable.starts_with(&lead), "{unreachable}");
+    })
+    .await;
+}
+
+/// A server on a loopback address is reached by the name `localhost`, whichever loopback address it listens on: `localhost` may resolve
+/// to `::1` before `127.0.0.1`, and each address is tried in turn. A server elsewhere is passed over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn localhost_reaches_a_server_that_listens_on_one_family() {
+    in_schema(|ctx| async move {
+        let server = &ctx.server;
+        if !server.addr.ip().is_loopback() {
+            return;
+        }
+        let mut draft = server.saved();
+        draft.id = String::new();
+        draft.server.as_mut().unwrap().host = "localhost".into();
+        let tested = connection_test(draft, server.password.as_deref()).await.expect("localhost reaches the server");
+        assert!(!tested.server_version.is_empty());
     })
     .await;
 }

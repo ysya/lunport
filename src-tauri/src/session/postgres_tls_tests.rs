@@ -130,7 +130,7 @@ async fn pong(stream: &mut (impl AsyncRead + AsyncWrite + Unpin), server_name: O
 }
 
 fn endpoint(addr: SocketAddr, server_name: &str) -> Endpoint {
-    Endpoint { addr, server_name: server_name.to_string(), private: true }
+    Endpoint { addrs: vec![addr], server_name: server_name.to_string(), private: true }
 }
 
 /// Dials `endpoint` within `LIMIT`.
@@ -383,4 +383,62 @@ async fn a_ca_that_cannot_be_read_is_refused() {
 fn tls_state_serializes_in_snake_case() {
     let names = [TlsState::Verified, TlsState::Unverified, TlsState::Plain].map(|state| serde_json::to_string(&state).unwrap());
     assert_eq!(names, ["\"verified\"", "\"unverified\"", "\"plain\""]);
+}
+
+// ---- Several addresses ----
+
+/// A loopback address nothing listens on.
+async fn closed_address() -> SocketAddr {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    listener.local_addr().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connect_falls_through_to_the_address_that_answers() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let listening = listener.local_addr().unwrap();
+    let endpoint = Endpoint { addrs: vec![closed_address().await, listening], server_name: "localhost".into(), private: true };
+    let socket = tokio::time::timeout(LIMIT, super::connect(&endpoint)).await.expect("the connection ends in time").expect("the second address answers");
+    assert_eq!(socket.peer_addr().unwrap(), listening);
+    let (_accepted, from) = tokio::time::timeout(LIMIT, listener.accept()).await.unwrap().unwrap();
+    assert_eq!(from, socket.local_addr().unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connect_reports_the_last_failure_and_the_count() {
+    let (first, last) = (closed_address().await, closed_address().await);
+    let endpoint = Endpoint { addrs: vec![first, last], server_name: "localhost".into(), private: true };
+    let error = tokio::time::timeout(LIMIT, super::connect(&endpoint)).await.unwrap().unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+    let sentence = error.to_string();
+    assert!(sentence.starts_with("Could not connect to localhost: "), "{sentence}");
+    assert!(sentence.ends_with(" (tried 2 addresses)."), "{sentence}");
+    // One address says nothing of a count, as before.
+    let one = Endpoint { addrs: vec![last], server_name: "localhost".into(), private: true };
+    let sentence = super::connect(&one).await.unwrap_err().to_string();
+    assert!(sentence.starts_with("Could not connect to localhost: ") && !sentence.contains("tried"), "{sentence}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_silent_address_is_given_up_after_its_limit() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let listening = listener.local_addr().unwrap();
+    // The first address never answers, as one that drops packets; the second listens.
+    let silent: SocketAddr = "192.0.2.1:5432".parse().unwrap();
+    let endpoint = Endpoint { addrs: vec![silent, listening], server_name: "db.example.com".into(), private: false };
+    let attempt = move |addr: SocketAddr| async move {
+        if addr == silent {
+            std::future::pending::<()>().await;
+        }
+        TcpStream::connect(addr).await
+    };
+    let started = std::time::Instant::now();
+    let socket = tokio::time::timeout(LIMIT, connect_with(&endpoint, Duration::from_millis(100), attempt)).await.expect("the silent address is given up").unwrap();
+    assert_eq!(socket.peer_addr().unwrap(), listening);
+    assert!(started.elapsed() >= Duration::from_millis(100));
+    // A silent last address has no limit of its own: the caller's applies.
+    let last_silent = Endpoint { addrs: vec![listening, silent], ..endpoint.clone() };
+    drop(listener);
+    let waited = tokio::time::timeout(Duration::from_millis(300), connect_with(&last_silent, Duration::from_millis(50), attempt)).await;
+    assert!(waited.is_err(), "the last attempt waits for as long as the caller lets it");
 }

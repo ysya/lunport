@@ -6,8 +6,11 @@
 //! went to, which can be the loopback end of a forward. The caller bounds how long all of this may take.
 #![cfg_attr(not(test), allow(dead_code))]
 
+use std::future::Future;
 use std::io;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::WebPkiServerVerifier;
@@ -28,6 +31,9 @@ use crate::sync::databases::TlsMode;
 const NO_TLS: &str = "The server does not offer TLS.";
 const NO_ANSWER: &str = "The server did not answer the TLS request.";
 const UNREADABLE_CA: &str = "The CA certificate under Advanced could not be read.";
+/// How long an attempt to connect to one of several addresses may take before the next is tried, so that an address that drops packets
+/// does not use up the caller's whole time. The last attempt has no limit of its own.
+const ATTEMPT_WITHIN: Duration = Duration::from_secs(5);
 /// What every sentence about a certificate that failed its check ends with.
 const OWN_CA_ADVICE: &str = " If this server uses its own CA, add its certificate under Advanced.";
 
@@ -42,31 +48,58 @@ pub enum TlsState {
     Plain,
 }
 
-/// Opens TCP to `endpoint.addr` and negotiates TLS on it as `tls` asks, with the certificate checked against `ca_pem` alone when there is
-/// one, else against the system's root certificates, and named `endpoint.server_name`. The stream it returns is the plain TCP connection
-/// or the TLS one, with nothing the server sent read from it but its answer to the SSLRequest. An error is a sentence to show the person.
+/// Opens TCP to one of `endpoint.addrs` (`connect`) and negotiates TLS on it as `tls` asks, with the certificate checked against `ca_pem`
+/// alone when there is one, else against the system's root certificates, and named `endpoint.server_name`. The stream it returns is the
+/// plain TCP connection or the TLS one, with nothing the server sent read from it but its answer to the SSLRequest. An error is a
+/// sentence to show the person.
 pub(crate) async fn dial(endpoint: &Endpoint, tls: TlsMode, ca_pem: Option<&str>) -> io::Result<(BoxStream, TlsState)> {
     // The configuration is built first, so that a CA that cannot be read refuses the connection before anything is sent.
     let encrypted = encryption(tls, ca_pem)?;
-    let name = server_name(endpoint, tls)?;
+    // A name the handshake cannot use is refused before anything is sent, too.
+    server_name(endpoint, tls, first_ip(endpoint))?;
     let socket = connect(endpoint).await?;
-    negotiated(socket, endpoint, tls, encrypted, name).await
+    negotiated(socket, endpoint, tls, encrypted).await
 }
 
-/// Opens TCP to `endpoint.addr`, the first step of `dial`. An error is a sentence to show the person.
+/// Opens TCP to the first of `endpoint.addrs`, tried in order, that connects: the first step of `dial`. Each attempt but the last is
+/// given up after `ATTEMPT_WITHIN`. When none connects, the error is the last attempt's, as a sentence to show the person that says how
+/// many addresses were tried when there were several.
 pub(crate) async fn connect(endpoint: &Endpoint) -> io::Result<TcpStream> {
-    let socket = TcpStream::connect(endpoint.addr).await.map_err(|error| io::Error::new(error.kind(), format!("Could not connect to {}: {error}.", endpoint.server_name)))?;
-    // Nagle is off: the PostgreSQL messages this carries are small, and each one waits for its answer. A socket that refuses the option
-    // still carries them.
-    let _ = socket.set_nodelay(true);
-    Ok(socket)
+    connect_with(endpoint, ATTEMPT_WITHIN, |addr| TcpStream::connect(addr)).await
+}
+
+/// `connect` with each attempt but the last given up after `within`, and each attempt made by `attempt`.
+async fn connect_with<F, Fut>(endpoint: &Endpoint, within: Duration, attempt: F) -> io::Result<TcpStream>
+where
+    F: Fn(SocketAddr) -> Fut,
+    Fut: Future<Output = io::Result<TcpStream>>,
+{
+    let count = endpoint.addrs.len();
+    let mut last = io::Error::new(io::ErrorKind::NotFound, "it has no address");
+    for (index, addr) in endpoint.addrs.iter().enumerate() {
+        let attempted = if index + 1 < count {
+            tokio::time::timeout(within, attempt(*addr)).await.unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "the connection timed out")))
+        } else {
+            attempt(*addr).await
+        };
+        match attempted {
+            Ok(socket) => {
+                // Nagle is off: the PostgreSQL messages this carries are small, and each one waits for its answer. A socket that
+                // refuses the option still carries them.
+                let _ = socket.set_nodelay(true);
+                return Ok(socket);
+            }
+            Err(error) => last = error,
+        }
+    }
+    let tried = if count > 1 { format!(" (tried {count} addresses)") } else { String::new() };
+    Err(io::Error::new(last.kind(), format!("Could not connect to {}: {last}{tried}.", endpoint.server_name)))
 }
 
 /// Negotiates TLS on `socket`, opened by `connect`, as `tls` asks: the rest of `dial`, with the configuration built here.
 pub(crate) async fn negotiate(socket: TcpStream, endpoint: &Endpoint, tls: TlsMode, ca_pem: Option<&str>) -> io::Result<(BoxStream, TlsState)> {
     let encrypted = encryption(tls, ca_pem)?;
-    let name = server_name(endpoint, tls)?;
-    negotiated(socket, endpoint, tls, encrypted, name).await
+    negotiated(socket, endpoint, tls, encrypted).await
 }
 
 /// The TLS configuration `tls` needs; none for `Disable`.
@@ -77,11 +110,13 @@ fn encryption(tls: TlsMode, ca_pem: Option<&str>) -> io::Result<Option<Arc<Clien
     }
 }
 
-/// The SSLRequest and the handshake on `socket`, with the configuration and the name built already.
-async fn negotiated(mut socket: TcpStream, endpoint: &Endpoint, tls: TlsMode, encrypted: Option<Arc<ClientConfig>>, name: ServerName<'static>) -> io::Result<(BoxStream, TlsState)> {
+/// The SSLRequest and the handshake on `socket`, with the configuration built already. A server named by a name the handshake cannot
+/// take is named by the address `socket` went to.
+async fn negotiated(mut socket: TcpStream, endpoint: &Endpoint, tls: TlsMode, encrypted: Option<Arc<ClientConfig>>) -> io::Result<(BoxStream, TlsState)> {
     let Some(config) = encrypted else {
         return Ok((Box::new(socket), TlsState::Plain));
     };
+    let name = server_name(endpoint, tls, socket.peer_addr().map_or_else(|_| first_ip(endpoint), |addr| addr.ip()))?;
     let mut request = [0u8; 8];
     request[..4].copy_from_slice(&8u32.to_be_bytes());
     request[4..].copy_from_slice(&SSL_REQUEST.to_be_bytes());
@@ -123,16 +158,21 @@ fn client_config(tls: TlsMode, ca_pem: Option<&str>) -> io::Result<Arc<ClientCon
 
 /// The name the handshake names the server by: its host name, or its address when the record holds one, which rustls checks against the
 /// certificate's IP addresses and sends no server name (SNI) for. A host name rustls cannot take is refused under `VerifyFull`, which
-/// checks it; the other modes do not, and name the server by the address TCP goes to instead.
-fn server_name(endpoint: &Endpoint, tls: TlsMode) -> io::Result<ServerName<'static>> {
+/// checks it; the other modes do not, and name the server by `ip`, the address TCP goes to, instead.
+fn server_name(endpoint: &Endpoint, tls: TlsMode, ip: IpAddr) -> io::Result<ServerName<'static>> {
     let host = endpoint.server_name.as_str();
     // An IPv6 address may be written in brackets, as in a URL.
     let host = host.strip_prefix('[').and_then(|inner| inner.strip_suffix(']')).unwrap_or(host);
     match ServerName::try_from(host.to_string()) {
         Ok(name) => Ok(name),
-        Err(_) if tls != TlsMode::VerifyFull => Ok(ServerName::IpAddress(endpoint.addr.ip().into())),
+        Err(_) if tls != TlsMode::VerifyFull => Ok(ServerName::IpAddress(ip.into())),
         Err(_) => Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{} is not a host name or address a certificate can be checked against.", endpoint.server_name))),
     }
+}
+
+/// The first address of `endpoint`, which a name is checked with before TCP has gone anywhere.
+fn first_ip(endpoint: &Endpoint) -> IpAddr {
+    endpoint.addrs.first().map_or(IpAddr::from([127, 0, 0, 1]), SocketAddr::ip)
 }
 
 /// webpki's check of the chain, against `ca_pem` alone when there is one, else against the system's root certificates, and of the name.
