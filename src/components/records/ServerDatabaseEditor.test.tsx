@@ -313,6 +313,11 @@ describe("the PostgreSQL connection editor", () => {
       expect(note({ passwordState: state, syncs: false }), state).not.toContain(forgetLine);
     }
     for (const state of ["remembered", "none", "locked"] as const) expect(note({ passwordState: state, syncs: true }), state).not.toContain(forgetLine);
+    // A remembered password may hide a saved one, which Forget password removes too.
+    const forgetRemembered = "Forget password also removes a saved one on all your devices.";
+    expect(note({ passwordState: "remembered", syncs: true })).toContain(forgetRemembered);
+    expect(note({ passwordState: "remembered", syncs: false })).not.toContain(forgetRemembered);
+    for (const state of ["saved", "stale", "refused", "conflict", "none", "locked"] as const) expect(note({ passwordState: state, syncs: true }), state).not.toContain(forgetRemembered);
     // Forget password is offered for a conflict, not for a locked library.
     const forgets = (state: PasswordState) => buttonsIn(editor(SAVED, { passwordState: state }).tree()).some((button) => textIn(button) === "Forget password");
     expect(forgets("conflict")).toBe(true);
