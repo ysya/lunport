@@ -751,3 +751,102 @@ fn a_keychain_that_cannot_be_read_does_not_stop_the_round() {
         value
     }, "readable database password");
 }
+
+// ---- Emptying the keychain copy of a database's password in a sync round ----
+
+use crate::sync::testkit::MemKeychain;
+use std::{collections::BTreeSet, sync::{atomic::{AtomicUsize, Ordering}, Mutex}};
+/// A keychain counting its background reads, whose background read of the account `fails` fails.
+struct Counting<'a> {
+    keychain: &'a MemKeychain,
+    reads: AtomicUsize,
+    fails: Option<String>,
+}
+impl Keychain for Counting<'_> {
+    fn get(&self, _: &str) -> Result<Option<String>, AppError> {
+        panic!("a sync round reads the keychain without interaction")
+    }
+    fn get_noninteractive(&self, account: &str) -> Result<Option<String>, AppError> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        if self.fails.as_deref() == Some(account) {
+            return Err(AppError::Other("needs interaction: synthetic locked keychain".into()));
+        }
+        self.keychain.get_noninteractive(account)
+    }
+    fn set_noninteractive(&self, account: &str, secret: &str) -> Result<(), AppError> {
+        self.keychain.set_noninteractive(account, secret)
+    }
+    fn set(&self, _: &str, _: &str) -> Result<(), AppError> {
+        panic!("a sync round writes the keychain without interaction")
+    }
+    fn delete(&self, _: &str) -> Result<(), AppError> {
+        panic!("a sync round deletes nothing from the keychain")
+    }
+}
+const SETTLED: &str = "00000000000000e1";
+const SETTLED_REMOVAL: &str = "00000000000000e2";
+const PENDING: &str = "00000000000000e3";
+const IN_CONFLICT: &str = "00000000000000e4";
+const COPY: &str = "older keychain copy";
+/// A library holding a settled password, a settled removal, a password waiting to be published over a published one, one in conflict
+/// and a host's settled password; and a keychain holding a copy for each of the databases.
+fn library_with_copies() -> (SyncStateV3, VaultKeys, DeviceKeys, MemKeychain) {
+    let (mut state, keys, signer) = fixture();
+    append_library_for_test(&mut state, &keys, identity_of(SETTLED), password_of(SETTLED, "published password"));
+    append_library_for_test(&mut state, &keys, identity_of(SETTLED_REMOVAL), Data::Deleted);
+    append_library_for_test(&mut state, &keys, identity_of(PENDING), password_of(PENDING, "published password"));
+    let host_password = material(&state, "synthetic SSH password");
+    let host_identity = identity(&repo::get_host(&state, HOST).unwrap());
+    append_library_for_test(&mut state, &keys, host_identity, host_password);
+    let state = enqueue(&state, &keys, &signer, identity_of(PENDING), password_of(PENDING, "waiting password")).unwrap();
+    let mut state = enqueue(&state, &keys, &signer, identity_of(IN_CONFLICT), password_of(IN_CONFLICT, "this device's password")).unwrap();
+    append_library_for_test(&mut state, &keys, identity_of(IN_CONFLICT), password_of(IN_CONFLICT, "another device's password"));
+    let state = projection_capture::public_candidate(&state, &keys, &signer).unwrap();
+    let replica = state.local.central.as_ref().unwrap().replica.as_ref().unwrap();
+    assert!(replica.conflicts.contains_key(&identity_of(IN_CONFLICT).opaque(&keys).unwrap()));
+    let keychain = MemKeychain::default();
+    for id in [SETTLED, SETTLED_REMOVAL, PENDING, IN_CONFLICT] {
+        keychain.set(&crate::session::database_secrets::login_account(id), COPY).unwrap();
+    }
+    (state, keys, signer, keychain)
+}
+fn copy_of(keychain: &MemKeychain, id: &str) -> Option<String> {
+    keychain.entry(&crate::session::database_secrets::login_account(id))
+}
+/// What a sync round's capture and keychain step do, with `done` as the run's record of the databases handled.
+fn round_step(state: &SyncStateV3, keys: &VaultKeys, signer: &DeviceKeys, keychain: &dyn Keychain, done: &Mutex<BTreeSet<String>>) {
+    let (_, settled) = projection_capture::public_candidate_settled(state, keys, signer).unwrap();
+    empty_keychain_copies(keychain, done, &settled);
+}
+#[test]
+fn a_settled_password_or_removal_empties_the_keychain_copy_once_a_run() {
+    let (state, keys, signer, keychain) = library_with_copies();
+    let counting = Counting { keychain: &keychain, reads: AtomicUsize::new(0), fails: None };
+    let done = Mutex::default();
+    round_step(&state, &keys, &signer, &counting, &done);
+    assert_eq!(copy_of(&keychain, SETTLED).as_deref(), Some(""), "a settled password");
+    assert_eq!(copy_of(&keychain, SETTLED_REMOVAL).as_deref(), Some(""), "a settled removal");
+    assert_eq!(copy_of(&keychain, PENDING).as_deref(), Some(COPY), "a change waiting to be published");
+    assert_eq!(copy_of(&keychain, IN_CONFLICT).as_deref(), Some(COPY), "a password in conflict");
+    let reads = counting.reads.load(Ordering::SeqCst);
+    assert_eq!(reads, 2);
+    // A database whose copy was emptied in this run is not read again, even when its keychain holds something again.
+    keychain.set(&crate::session::database_secrets::login_account(SETTLED), COPY).unwrap();
+    round_step(&state, &keys, &signer, &counting, &done);
+    assert_eq!(counting.reads.load(Ordering::SeqCst), reads, "a second round does not read the keychain again");
+    // A host's password is never taken for a database's.
+    assert_eq!(*done.lock().unwrap(), BTreeSet::from([SETTLED.to_string(), SETTLED_REMOVAL.to_string()]));
+}
+#[test]
+fn a_keychain_that_cannot_be_read_does_not_stop_the_round_that_empties_copies() {
+    let (state, keys, signer, keychain) = library_with_copies();
+    let locked = Counting { keychain: &keychain, reads: AtomicUsize::new(0), fails: Some(crate::session::database_secrets::login_account(SETTLED)) };
+    let done = Mutex::default();
+    round_step(&state, &keys, &signer, &locked, &done);
+    assert_eq!(copy_of(&keychain, SETTLED).as_deref(), Some(COPY), "a copy that cannot be read is left as it is");
+    assert_eq!(copy_of(&keychain, SETTLED_REMOVAL).as_deref(), Some(""));
+    assert!(done.lock().unwrap().contains(SETTLED), "it counts as done in this run all the same");
+    let reads = locked.reads.load(Ordering::SeqCst);
+    round_step(&state, &keys, &signer, &locked, &done);
+    assert_eq!(locked.reads.load(Ordering::SeqCst), reads);
+}

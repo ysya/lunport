@@ -369,6 +369,15 @@ pub(super) fn capture_removed(
     keys: &VaultKeys,
     signer: &DeviceKeys,
 ) -> Result<SyncStateV3, AppError> {
+    capture_removed_settled(state, keys, signer).map(|(next, _)| next)
+}
+/// `capture_removed`, with the ids of the databases whose password row is settled in `state`: published, a removal included, with no
+/// change of this device waiting and no conflict (`empty_keychain_copies`).
+pub(super) fn capture_removed_settled(
+    state: &SyncStateV3,
+    keys: &VaultKeys,
+    signer: &DeviceKeys,
+) -> Result<(SyncStateV3, Vec<String>), AppError> {
     let owner = state.local.central.as_ref().ok_or_else(invalid)?;
     let replica = owner.replica.as_ref().ok_or_else(invalid)?;
     let mut rows = std::collections::BTreeMap::new();
@@ -393,6 +402,16 @@ pub(super) fn capture_removed(
             );
         }
     }
+    let settled = rows
+        .iter()
+        .filter(|(opaque, row)| {
+            row.identity.scope.is_none()
+                && replica.current.contains_key(*opaque)
+                && !replica.pending.contains_key(*opaque)
+                && !replica.conflicts.contains_key(*opaque)
+        })
+        .map(|(_, row)| row.identity.id.clone())
+        .collect();
     let mut next = state.clone();
     for (_, row) in rows {
         if matches!(row.data, Data::Deleted) {
@@ -414,7 +433,23 @@ pub(super) fn capture_removed(
             next = enqueue(&next, keys, signer, row.identity, Data::Deleted)?;
         }
     }
-    Ok(next)
+    Ok((next, settled))
+}
+/// Empties this device's keychain entry of each database in `settled` (`capture_removed_settled`) when it holds something, without
+/// interaction: once the library holds a database's password, or its removal, as the other devices have it, an older copy here must not
+/// become its password again. At most once per database in a run of the app (`done`). A keychain that cannot be read or written is left
+/// as it is and the database counts as done all the same; using the database's password empties it later (`LibraryLogins::clean_up`).
+pub(super) fn empty_keychain_copies(keychain: &dyn Keychain, done: &std::sync::Mutex<std::collections::BTreeSet<String>>, settled: &[String]) {
+    for id in settled {
+        if !done.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id.clone()) {
+            continue;
+        }
+        let account = crate::session::database_secrets::login_account(id);
+        let held = keychain.get_noninteractive(&account).ok().flatten().map(Zeroizing::new);
+        if held.is_some_and(|text| !text.is_empty()) {
+            let _ = keychain.set_noninteractive(&account, "");
+        }
+    }
 }
 /// Native editor mutation. The submitted password is never an ordinary record DTO.
 pub(crate) fn change(

@@ -389,3 +389,31 @@ fn deleting_a_database_removes_its_password_everywhere() {
         });
     });
 }
+#[test]
+fn a_forgotten_database_password_empties_an_older_keychain_copy_on_another_device() {
+    let service = Service::automatic();
+    super::super::api::with_test_transport(&service.origin, &service.server.url(), || {
+        let first = device("db-password-source");
+        let peer = device("db-password-receiver");
+        join(&service, &first);
+        put_database(&first, DB, Some(postgres(DB)));
+        passwords::change_database(&first.env(), DB, Some((&DatabaseBinding::of(&postgres(DB)).unwrap(), DB_PASSWORD))).unwrap();
+        settle(&first);
+        passwords::change_database(&first.env(), DB, None).unwrap();
+        settle(&first);
+        // The other device kept the password in its keychain before it joined the library.
+        crate::session::database_secrets::DatabaseSecrets::new()
+            .store(&crate::session::database_secrets::KeychainLogins(&peer.keychain), &postgres(DB), Zeroizing::new(KEYCHAIN_PASSWORD.into()), true)
+            .unwrap();
+        let account = crate::session::database_secrets::login_account(DB);
+        assert!(peer.keychain.entry(&account).is_some_and(|entry| entry.contains(KEYCHAIN_PASSWORD)));
+        join(&service, &peer);
+        settle(&peer);
+        // Nothing on the other device read the database's password: its sync rounds emptied the copy.
+        assert!(peer.keychain.entry(&account).is_none_or(|entry| entry.is_empty()), "the older keychain copy is emptied");
+        settle(&first);
+        for d in [&*first, &*peer] {
+            assert_eq!(password_removed(d, DB), Some(true), "the removal stands");
+        }
+    });
+}

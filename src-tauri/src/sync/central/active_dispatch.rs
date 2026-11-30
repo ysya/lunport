@@ -347,7 +347,8 @@ pub(super) fn prepare(env: &SyncEnv, after: Option<&str>) -> Result<Batch, AppEr
     };
     let adopted = super::passwords::adopt_saved(env, &before, context.keys(), context.signer())?;
     let adopted = super::passwords::adopt_saved_databases(env, &adopted, context.keys(), context.signer())?;
-    let captured = super::capture_public(&adopted, context.keys(), context.signer())?;
+    let (captured, settled) = super::projection_capture::public_candidate_settled(&adopted, context.keys(), context.signer())?;
+    super::passwords::empty_keychain_copies(env.keychain, &env.runtime.emptied_database_logins, &settled);
     let prepared = outbox::prepare(&captured, context.keys(), context.signer(), after)?;
     let mut candidate = captured;
     let vault = prepared
