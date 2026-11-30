@@ -271,6 +271,7 @@ export function ServerDatabaseEditorView(props: ServerDatabaseEditorViewProps) {
                 {saved && passwordState && <p>{passwordLines(passwordState, syncs)}</p>}
                 {keep === "save" && !keepIdle && <p>{syncs ? "Saved passwords sync to your devices, end-to-end encrypted." : "Kept in this computer's keychain."}</p>}
                 {keep === "ask" && password !== "" && <p>Lunport keeps this password until it quits, then asks again.</p>}
+                {saved && syncs && savedPassword(passwordState) && <p>Forget password removes it on all your devices.</p>}
                 {forget.error && <p role="alert" className="text-destructive">{forget.error}</p>}
               </div>
               {saved && hasPassword(passwordState) && (

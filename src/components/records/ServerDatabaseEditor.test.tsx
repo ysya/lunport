@@ -304,8 +304,15 @@ describe("the PostgreSQL connection editor", () => {
     }
     for (const state of ["remembered", "none", "locked"] as const) expect(note({ passwordState: state, syncs: true, state: { keep: "ask", password: "typed" } }), state).not.toContain(removes);
     expect(note({ passwordState: "saved", syncs: true, state: { keep: "save", password: "typed" } })).not.toContain(removes);
-    // Nothing is typed, so the choice waits and nothing is removed.
+    // Nothing is typed, so the choice waits and this line is not shown.
     expect(note({ passwordState: "saved", syncs: true })).not.toContain(removes);
+    // Beside Forget password, whatever is typed or chosen.
+    const forgetLine = "Forget password removes it on all your devices.";
+    for (const state of ["saved", "stale", "refused", "conflict"] as const) {
+      expect(note({ passwordState: state, syncs: true }), state).toContain(forgetLine);
+      expect(note({ passwordState: state, syncs: false }), state).not.toContain(forgetLine);
+    }
+    for (const state of ["remembered", "none", "locked"] as const) expect(note({ passwordState: state, syncs: true }), state).not.toContain(forgetLine);
     // Forget password is offered for a conflict, not for a locked library.
     const forgets = (state: PasswordState) => buttonsIn(editor(SAVED, { passwordState: state }).tree()).some((button) => textIn(button) === "Forget password");
     expect(forgets("conflict")).toBe(true);
