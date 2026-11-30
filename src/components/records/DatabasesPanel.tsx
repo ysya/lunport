@@ -1,13 +1,14 @@
 import "./databases.css";
-import { useLayoutEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
-import { ChevronDown, ChevronUp, Database, LoaderCircle, LockKeyhole, PencilLine, Play, Plus, Search, Square, SquareTerminal, Trash2, X } from "lucide-react";
+import { ChevronDown, ChevronUp, Database, LoaderCircle, LockKeyhole, PencilLine, Play, Plus, Search, Square, SquareTerminal, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { PageHeader } from "@/components/app/PageHeader";
 import { AlertDialog, AlertDialogContent, AlertDialogHeader, AlertDialogTitle, AlertDialogDescription, AlertDialogFooter, AlertDialogAction, AlertDialogCancel } from "@/components/ui/alert-dialog";
-import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from "@/components/ui/dialog";
+import { Dialog, DialogHeader, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import { TaskDialogContent } from "@/components/app/TaskDialog";
+import { DetailPresence } from "@/components/app/DetailPresence";
 import { toast } from "sonner";
 import { useTerminalStore } from "@/stores/terminals";
 import { revealHidden } from "@/lib/reveal-hidden";
@@ -69,6 +70,7 @@ import { ServerDatabaseEditor } from "./ServerDatabaseEditor";
 import type { Login } from "./server-database-editor";
 import { ServerDatabaseRow, SyncedLine, UnsupportedDatabaseRow, detailsPanelId } from "./ServerDatabaseRow";
 import { ServerDatabaseDetails, UnsupportedDatabaseDetails } from "./ServerDatabaseDetails";
+import { DetailPane } from "./DetailPane";
 import type { TunnelRule } from "@/lib/tunnels";
 
 /**
@@ -260,41 +262,24 @@ export function databaseSearchText({ database }: DatabaseView): string {
   return `${database.name} ${kindLabels[databaseKind(database)]} ${database.server?.host ?? ""} ${database.project} ${database.region} ${database.instance}`.toLowerCase();
 }
 
-/** The width of the list and its details from which the details stand beside the list; under it they open over the page. */
-export const DETAILS_BESIDE_FROM = 1100;
-
 /**
- * The database whose details are shown, of those the list can select (`selectable`). `selectedId` is the one the person chose, null once
- * they closed the details, undefined before they chose. Where the details stand beside the list (`beside`), the first database is shown
- * until they choose, and again when the chosen one is gone or filtered out. Where the details open over the page, only a database the
- * person chose is shown, so that nothing covers the list by itself.
+ * The database whose details are open, of those the list can select (`selectable`): the one the person chose (`selectedId`), none once
+ * they closed the details, and none while the chosen one is gone or filtered out. Nothing opens by itself, so the list keeps the page.
  */
-export function shownDatabase(selectable: DatabaseView[], selectedId: string | null | undefined, beside: boolean): DatabaseView | null {
-  if (selectedId === null) return null;
-  return selectable.find((row) => row.database.id === selectedId) ?? (beside ? selectable[0] ?? null : null);
+export function shownDatabase(selectable: DatabaseView[], selectedId: string | null): DatabaseView | null {
+  return selectedId === null ? null : selectable.find((row) => row.database.id === selectedId) ?? null;
 }
 
 /**
  * The Databases page. `createIapHost` opens the host editor for a new host that connects through IAP, which the editor's New IAP host asks
  * for; `createTunnel` opens the Tunnels page with the new-tunnel editor filled in with a draft, which a server's Create tunnel… asks for.
+ * `initialDetailsId` is the database whose details are open when the page is first shown; none when it is left out.
  */
-export function DatabasesPanel({ overview, createIapHost, createTunnel }: { overview: RecordOverview; createIapHost: () => void; createTunnel?: (draft: TunnelRule) => void }) {
+export function DatabasesPanel({ overview, createIapHost, createTunnel, initialDetailsId = null }: { overview: RecordOverview; createIapHost: () => void; createTunnel?: (draft: TunnelRule) => void; initialDetailsId?: string | null }) {
   const query = useQuery(databasesQuery);
   // What became of the connections an earlier version kept on this device; a read that fails says nothing.
   const earlier = earlierConnectionsNotice(useQuery(earlierConnectionsQuery).data);
   const client = useQueryClient();
-  // The list and its details, measured to say whether the details stand beside the list or open over the page. A window too narrow
-  // for both never has them under the list, where they were out of sight below it.
-  const [workspace, setWorkspace] = useState<HTMLDivElement | null>(null);
-  const [beside, setBeside] = useState(true);
-  useLayoutEffect(() => {
-    if (!workspace) return;
-    const measure = () => setBeside(workspace.clientWidth >= DETAILS_BESIDE_FROM);
-    measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(workspace);
-    return () => observer.disconnect();
-  }, [workspace]);
   const [search, setSearch] = useState("");
   const [busy, setBusy] = useState(false);
   const flight = useRef(false);
@@ -302,8 +287,8 @@ export function DatabasesPanel({ overview, createIapHost, createTunnel }: { over
   const [deleting, setDeleting] = useState<DatabaseView | null>(null);
   // The running database whose Stop asks first, because connections are open through its port.
   const [stopping, setStopping] = useState<DatabaseView | null>(null);
-  // The database the person chose to see the details of (`shownDatabase`): undefined before they chose, null once they closed them.
-  const [selectedId, setSelectedId] = useState<string | null | undefined>(undefined);
+  // The database the person chose to see the details of (`shownDatabase`), none before they chose and once they closed them.
+  const [selectedId, setSelectedId] = useState<string | null>(initialDetailsId);
   // The database in the editor, the one it is compared against when saved (none for a new one), its kind (none while New database asks
   // for it) and which opening of the dialog this is, while the dialog is open. The opening keys the editor, so that one that is still
   // mounted never shows the draft of an earlier opening.
@@ -321,10 +306,7 @@ export function DatabasesPanel({ overview, createIapHost, createTunnel }: { over
   const needle = search.trim().toLowerCase();
   const visible = rows.filter((r) => databaseSearchText(r).includes(needle));
   const selectable = visible.filter((row) => !row.removed);
-  const selected = shownDatabase(selectable, selectedId, beside);
-  // The database whose details are open over the page, kept so that closing them hands the focus back to its row.
-  const overPage = useRef<string | null>(null);
-  if (!beside && selected) overPage.current = selected.database.id;
+  const selected = shownDatabase(selectable, selectedId);
   // What had the focus when the editor opened (New database, or Edit in the details), which has it again once the editor closes.
   const editorOpener = useRef<HTMLElement | null>(null);
   const selectedVia = selected ? routeHostGrant(overview, selected.database) : null;
@@ -391,6 +373,15 @@ export function DatabasesPanel({ overview, createIapHost, createTunnel }: { over
     finally { await client.invalidateQueries({ queryKey: pamStatusQuery(hostId).queryKey }); }
   });
   const toggleDetails = (id: string) => setSelectedId(selected?.database.id === id ? null : id);
+  // The pane's own Close and Escape: the focus goes back to the row the details were of, or to the search when that row is gone.
+  const closeDetails = () => {
+    const id = selected?.database.id ?? null;
+    setSelectedId(null);
+    requestAnimationFrame(() => {
+      const row = id === null ? null : document.querySelector<HTMLElement>(`button[aria-controls="${CSS.escape(detailsPanelId(id))}"]`);
+      (row ?? document.getElementById("databases-search"))?.focus();
+    });
+  };
   // A delete can fail once the record is gone, and a dialog that stayed open would offer to delete it again: it closes either way, and
   // the failure is shown on the page beside the list that was read again.
   const remove = (row: DatabaseView) => void action(async () => {
@@ -409,7 +400,7 @@ export function DatabasesPanel({ overview, createIapHost, createTunnel }: { over
   });
   // The question counts the connections the list shows now, which may have changed since Stop was pressed.
   const askedToStop = stopping && (rows.find((row) => row.database.id === stopping.database.id) ?? stopping);
-  // What the details of the shown database hold, beside the list or over the page.
+  // What the details pane holds for the shown database.
   const details = selected && (selectedKind === "postgres" ? <ServerDatabaseDetails row={selected} alias={routeSummary(overview, selected.database).alias} busy={busy}
           grant={selectedVia && <section className="space-y-2 rounded-lg border p-3" aria-label="Access grants">
             <h3 className="text-xs font-medium text-muted-foreground">Access grants</h3>
@@ -418,15 +409,12 @@ export function DatabasesPanel({ overview, createIapHost, createTunnel }: { over
           aiAccess={<DatabaseAiAccess row={selected} overview={overview} />}
           canCreateTunnel={!!createTunnel && !(overview.account && overview.shared_writes_blocked)}
           run={(work) => void action(work)} createTunnel={(draft) => createTunnel?.(draft)}
-          edit={() => edit(selected)} remove={() => setDeleting(selected)} close={() => setSelectedId(null)} />
-        : selectedKind !== "cloud_sql" ? <UnsupportedDatabaseDetails row={selected} busy={busy} remove={() => setDeleting(selected)} close={() => setSelectedId(null)} />
+          edit={() => edit(selected)} remove={() => setDeleting(selected)} />
+        : selectedKind !== "cloud_sql" ? <UnsupportedDatabaseDetails row={selected} busy={busy} remove={() => setDeleting(selected)} />
         : <>
-        <div className="flex items-start justify-between gap-3">
-          <div className="min-w-0 space-y-1">
-            <h2 className="break-words text-base font-semibold">{revealHidden(selected.database.name)}</h2>
-            <p className="text-xs text-muted-foreground">{revealHidden(databaseRoute(selected.database, routeSummary(overview, selected.database).alias))}</p>
-          </div>
-          <Button size="icon-sm" variant="ghost" aria-label="Close database details" onClick={() => setSelectedId(null)}><X className="size-4" /></Button>
+        <div className="min-w-0 space-y-1">
+          <h2 className="break-words text-base font-semibold">{revealHidden(selected.database.name)}</h2>
+          <p className="text-xs text-muted-foreground">{revealHidden(databaseRoute(selected.database, routeSummary(overview, selected.database).alias))}</p>
         </div>
         {(selected.database.pam || selectedVia) && <section className="space-y-2 rounded-lg border p-3" aria-label="Access grants">
           <h3 className="text-xs font-medium text-muted-foreground">Access grants</h3>
@@ -454,7 +442,10 @@ export function DatabasesPanel({ overview, createIapHost, createTunnel }: { over
           <Button variant="outline" size="sm" aria-label={`Delete ${revealHidden(selected.database.name)}`} disabled={databaseBusy(selected) || busy || selected.blocked} onClick={() => setDeleting(selected)}><Trash2 className="size-3.5" />Delete</Button>
         </div>}
         </>);
-  return <div className="databases-panel space-y-5">
+  // The page scrolls in a column of its own, and the details open over its right edge in the pane the Hosts and Keys pages use: the
+  // list stays in reach beside it, and a window too narrow for both gives the pane the whole page.
+  return <div className="library-detail-layout flex min-h-0 flex-1" data-inspecting={!!selected}>
+    <div className="library-main databases-panel min-h-0 min-w-0 flex-1 space-y-5 overflow-y-auto">
     <PageHeader title="Databases" count={rows.length} description="Databases you open in Lunport's console, and Cloud SQL connections Lunport signs in to for your other apps."
       actions={<Button id="new-database-button" onClick={() => edit(null)} disabled={busy || !!overview.account && overview.shared_writes_blocked}><Plus className="size-4" />New database</Button>} />
     <div className="flex flex-wrap items-center gap-3">
@@ -467,7 +458,7 @@ export function DatabasesPanel({ overview, createIapHost, createTunnel }: { over
       <div className="flex flex-col items-center gap-3 rounded-xl border border-dashed px-6 py-14 text-center">
         <Database className="size-7 text-muted-foreground" /><h2 className="font-medium">Your databases, within reach</h2>
         <p className="max-w-sm text-sm text-muted-foreground">Save a PostgreSQL server to query it in Lunport's console, or a Cloud SQL instance that Lunport offers to your other apps on a local port, signed in with your Google account.</p>
-      </div> : <div ref={setWorkspace} className={cn("database-workspace", beside && selected && "has-details")}>
+      </div> :
       <div className="database-list overflow-x-auto rounded-lg border">
       <table className="w-full text-left text-sm"><thead className="border-b bg-muted/30 text-xs text-muted-foreground"><tr><th className="px-4 py-3 font-medium">Database</th><th className="px-4 py-3 font-medium">Connection</th><th className="px-4 py-3"><span className="sr-only">Actions</span></th></tr></thead>
         <tbody>{visible.map((row) => {
@@ -482,23 +473,13 @@ export function DatabasesPanel({ overview, createIapHost, createTunnel }: { over
               details={!row.removed ? { open, toggle: () => toggleDetails(id) } : undefined} />;
         })}</tbody></table>
       {!visible.length && <p className="p-8 text-center text-sm text-muted-foreground">No databases match this search.</p>}
-      </div>
-      {beside && selected && <aside id={detailsPanelId(selected.database.id)} className="database-detail space-y-4" aria-label="Database details">{details}</aside>}
-    </div>}
-    {/* Where the list leaves no room beside it, the details open over the page from its right edge, and close with their X, Escape or a
-        click outside. The dialogs they open (Edit, Delete, Stop, Forget password) open above them. */}
-    <Dialog open={!beside && selected !== null} onOpenChange={(open) => { if (!open) setSelectedId(null); }}>
-      <DialogContent showCloseButton={false} aria-describedby={undefined} className="database-detail-sheet" onCloseAutoFocus={(event) => {
-        const id = overPage.current;
-        overPage.current = null;
-        const row = id === null ? null : document.querySelector<HTMLElement>(`button[aria-controls="${CSS.escape(detailsPanelId(id))}"]`);
-        if (row) { event.preventDefault(); row.focus(); }
-      }}>
-        <DialogTitle className="sr-only">Database details</DialogTitle>
-        {selected && <div id={detailsPanelId(selected.database.id)} className="space-y-4">{details}</div>}
-      </DialogContent>
-    </Dialog>
-    <Dialog open={editing !== null} onOpenChange={(open) => { if (!open) closeEditor(); }}><TaskDialogContent className="sm:max-w-xl" onCloseAutoFocus={(event) => {
+      </div>}
+    </div>
+    <DetailPresence>{selected ? <DetailPane itemId={selected.database.id} title="Database details" label="Database details" close={closeDetails}>
+      <div id={detailsPanelId(selected.database.id)} className="space-y-4">{details}</div>
+    </DetailPane> : null}</DetailPresence>
+    {/* The editor opens from the right edge as the host editor does, above the details when they are open. */}
+    <Dialog open={editing !== null} onOpenChange={(open) => { if (!open) closeEditor(); }}><TaskDialogContent className="library-editor-drawer" onCloseAutoFocus={(event) => {
       const opener = editorOpener.current;
       editorOpener.current = null;
       if (opener?.isConnected) { event.preventDefault(); opener.focus(); }

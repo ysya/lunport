@@ -539,7 +539,7 @@ export function RecordsWorkspace({
           {panel !== "hosts" && (
             <main
               key={panel}
-              className={cn("library-tools-main app-main min-h-0 min-w-0 flex-1", panel === "keys" ? "flex flex-col overflow-hidden" : "overflow-y-auto")}
+              className={cn("library-tools-main app-main min-h-0 min-w-0 flex-1", panel === "keys" || panel === "databases" ? "flex flex-col overflow-hidden" : "overflow-y-auto")}
               aria-label="Workspace content"
             >
               {panel === "keys" && <RecordsKeysPanel overview={overview} syncStatus={central.data} openSync={() => setPanel("account")} />}

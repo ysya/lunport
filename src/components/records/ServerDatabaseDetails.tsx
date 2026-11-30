@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from "react";
 import { queryOptions, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeftRight, Copy, KeyRound, PencilLine, Trash2, TriangleAlert, X } from "lucide-react";
+import { ArrowLeftRight, Copy, KeyRound, PencilLine, Trash2, TriangleAlert } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
@@ -73,7 +73,6 @@ export type ServerDetailsActions = {
   createTunnel: () => void;
   edit: () => void;
   remove: () => void;
-  close: () => void;
 };
 
 const group = "space-y-1.5";
@@ -120,12 +119,9 @@ export function ServerDatabaseDetailsView({ row, alias, password, passwordError,
   const tunnel = routeHost(database) !== null && alias !== null;
   const passwordLine = passwordError !== null ? passwordError : password === null ? CHECKING_PASSWORD : passwordStateLines(password, row.synced);
   return <>
-    <div className="flex items-start justify-between gap-3">
-      <div className="min-w-0 space-y-1">
-        <h2 className="break-words text-base font-semibold">{name}</h2>
-        <p className="text-xs text-muted-foreground">{revealHidden(databaseRoute(database, alias))}</p>
-      </div>
-      <Button size="icon-sm" variant="ghost" aria-label="Close database details" onClick={actions.close}><X className="size-4" /></Button>
+    <div className="min-w-0 space-y-1">
+      <h2 className="break-words text-base font-semibold">{name}</h2>
+      <p className="text-xs text-muted-foreground">{revealHidden(databaseRoute(database, alias))}</p>
     </div>
     <section className="space-y-4 rounded-lg border bg-muted/30 p-4" aria-label={`Connection to ${name}`}>
       <div className={group}>
@@ -179,7 +175,7 @@ export function ServerDatabaseDetailsView({ row, alias, password, passwordError,
  * change: one at a time, the list read again after it, and its failure said on the page. Forget password asks first, then lets go of the
  * password and reads the state again whatever came of it. Copy URL copies `serverUrl`, which never holds a password.
  */
-export function ServerDatabaseDetails({ row, alias, busy, grant, aiAccess, canCreateTunnel, run, createTunnel, edit, remove, close }: {
+export function ServerDatabaseDetails({ row, alias, busy, grant, aiAccess, canCreateTunnel, run, createTunnel, edit, remove }: {
   row: DatabaseView;
   alias: string | null;
   busy: boolean;
@@ -190,7 +186,6 @@ export function ServerDatabaseDetails({ row, alias, busy, grant, aiAccess, canCr
   createTunnel: (draft: TunnelRule) => void;
   edit: () => void;
   remove: () => void;
-  close: () => void;
 }) {
   const client = useQueryClient();
   const id = row.database.id;
@@ -219,7 +214,6 @@ export function ServerDatabaseDetails({ row, alias, busy, grant, aiAccess, canCr
     },
     edit,
     remove,
-    close,
   };
   return <ServerDatabaseDetailsView row={row} alias={alias} password={read.isError ? null : (read.data ?? null)}
     passwordError={read.isError ? errorMessage(read.error) : null} busy={busy} grant={grant} aiAccess={aiAccess}
@@ -227,15 +221,12 @@ export function ServerDatabaseDetails({ row, alias, busy, grant, aiAccess, canCr
 }
 
 /** The details of a database whose kind this version of Lunport cannot open: its name and kind, that it cannot be opened yet, and Delete. */
-export function UnsupportedDatabaseDetails({ row, busy, remove, close }: { row: DatabaseView; busy: boolean; remove: () => void; close: () => void }) {
+export function UnsupportedDatabaseDetails({ row, busy, remove }: { row: DatabaseView; busy: boolean; remove: () => void }) {
   const name = revealHidden(row.database.name);
   return <>
-    <div className="flex items-start justify-between gap-3">
-      <div className="min-w-0 space-y-1">
-        <h2 className="break-words text-base font-semibold">{name}</h2>
-        <p className="text-xs text-muted-foreground">{kindLabels[databaseKind(row.database)]}</p>
-      </div>
-      <Button size="icon-sm" variant="ghost" aria-label="Close database details" onClick={close}><X className="size-4" /></Button>
+    <div className="min-w-0 space-y-1">
+      <h2 className="break-words text-base font-semibold">{name}</h2>
+      <p className="text-xs text-muted-foreground">{kindLabels[databaseKind(row.database)]}</p>
     </div>
     <p className="rounded-lg border bg-muted/30 p-4 text-sm text-muted-foreground">{UNSUPPORTED_KIND}</p>
     <div className="flex flex-wrap gap-2">

@@ -806,7 +806,9 @@
   padding: 0;
   overflow: hidden;
 }
-.library-editor-dialog.library-editor-drawer {
+/* The host editor and the database editor: a dialog that stands at the window's right edge, as tall as the window. */
+.library-editor-dialog.library-editor-drawer,
+[data-slot="dialog-content"].app-task-dialog.library-editor-drawer {
   inset: 0 0 0 auto;
   width: min(32rem, 100%);
   max-width: 100%;
@@ -818,7 +820,8 @@
   box-shadow: -12px 0 32px rgb(0 0 0 / 0.18);
   animation: library-editor-open var(--motion-content) var(--ease-enter) both;
 }
-.library-editor-drawer[data-state="closed"] {
+.library-editor-drawer[data-state="closed"],
+[data-slot="dialog-content"].app-task-dialog.library-editor-drawer[data-state="closed"] {
   animation: library-editor-close var(--motion-content) var(--ease-enter) both;
 }
 @keyframes library-editor-open {
@@ -830,7 +833,8 @@
   to { transform: translateX(100%); }
 }
 @media (prefers-reduced-motion: reduce) {
-  .library-editor-dialog.library-editor-drawer { animation-duration: 1ms; }
+  .library-editor-dialog.library-editor-drawer,
+  [data-slot="dialog-content"].app-task-dialog.library-editor-drawer { animation-duration: 1ms; }
 }
 .library-sync-review {
   display: flex;

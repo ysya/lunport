@@ -2,7 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { DETAILS_BESIDE_FROM, DatabaseAccess, DatabaseRow, DatabasesPanel, RouteGrant, StopDatabaseDialog, databaseSearchText, openDatabaseConsole, saveWithLogin, shownDatabase } from "./DatabasesPanel";
+import { DatabaseAccess, DatabaseRow, DatabasesPanel, RouteGrant, StopDatabaseDialog, databaseSearchText, openDatabaseConsole, saveWithLogin, shownDatabase } from "./DatabasesPanel";
 import { useTerminalStore } from "@/stores/terminals";
 import { toast } from "sonner";
 import { EnvironmentBadge } from "./DatabaseBadges";
@@ -69,12 +69,21 @@ beforeEach(() => {
 });
 afterEach(() => vi.restoreAllMocks());
 
-/** The panel over `rows` (none: the list is still loading), as a server render draws it: the grants its rows read are not read yet. */
-function render(rows?: DatabaseView[], overview = recordOverview(), ai?: McpStatus) {
+/**
+ * The database whose details the tests open: the first one the list of `client` can select, as a click on its name would. A server render
+ * cannot click, and the page opens no details by itself.
+ */
+const opened = (client: QueryClient) => client.getQueryData<DatabaseView[]>(databasesKey)?.find((row) => !row.removed)?.database.id ?? null;
+
+/**
+ * The panel over `rows` (none: the list is still loading), as a server render draws it: the grants its rows read are not read yet.
+ * `details` is the database whose details are open, the first one unless it is given; null leaves the page as it opens.
+ */
+function render(rows?: DatabaseView[], overview = recordOverview(), ai?: McpStatus, details?: string | null) {
   const client = new QueryClient();
   if (rows) client.setQueryData(databasesKey, rows);
   if (ai) client.setQueryData(mcpStatusKey, ai);
-  return renderToStaticMarkup(<QueryClientProvider client={client}><DatabasesPanel overview={overview} createIapHost={vi.fn()} /></QueryClientProvider>);
+  return renderToStaticMarkup(<QueryClientProvider client={client}><DatabasesPanel overview={overview} createIapHost={vi.fn()} initialDetailsId={details === undefined ? opened(client) : details} /></QueryClientProvider>);
 }
 
 /**
@@ -90,7 +99,7 @@ async function renderWithGrants(rows: DatabaseView[], answer: PamStatusView | Er
   // A mounting row reads again whatever the last read found; this one draws what that read left, even a failure.
   const client = new QueryClient({ defaultOptions: { queries: { retryOnMount: false } } });
   client.setQueryData(databasesKey, rows);
-  const draw = () => renderToStaticMarkup(<QueryClientProvider client={client}><DatabasesPanel overview={recordOverview()} createIapHost={vi.fn()} /></QueryClientProvider>);
+  const draw = () => renderToStaticMarkup(<QueryClientProvider client={client}><DatabasesPanel overview={recordOverview()} createIapHost={vi.fn()} initialDetailsId={opened(client)} /></QueryClientProvider>);
   draw();
   await Promise.all(grantQueries(client).map((query) => query.fetch().catch(() => undefined)));
   return { client, html: draw() };
@@ -135,23 +144,25 @@ describe("the Databases page", () => {
     expect(text(html)).toContain("Copy password");
   });
 
-  it("shows the first database beside the list until one is chosen, and over the page only a chosen one", () => {
+  it("opens the details of the database the person chose, and of none by itself", () => {
     const [first, second] = [row({}, { pam: null }), row({}, { id: "00000000000000a2", name: "Scratch", pam: null })];
     const id = (shown: DatabaseView | null) => shown?.database.id ?? null;
-    // Beside the list the details never cover it, so the first database is shown until the person chooses, or once theirs is gone.
-    expect(id(shownDatabase([first, second], undefined, true))).toBe(first.database.id);
-    expect(id(shownDatabase([first, second], second.database.id, true))).toBe(second.database.id);
-    expect(id(shownDatabase([first], second.database.id, true))).toBe(first.database.id);
-    // Over the page they cover the list: nothing opens until the person chooses, and nothing takes the place of one that is gone.
-    expect(shownDatabase([first, second], undefined, false)).toBeNull();
-    expect(id(shownDatabase([first, second], second.database.id, false))).toBe(second.database.id);
-    expect(shownDatabase([first], second.database.id, false)).toBeNull();
-    // Closed stays closed in both.
-    expect(shownDatabase([first, second], null, true)).toBeNull();
-    expect(shownDatabase([first, second], null, false)).toBeNull();
-    expect(shownDatabase([], undefined, true)).toBeNull();
-    // The width the two layouts change at is the one the stylesheet puts the details beside the list from.
-    expect(DETAILS_BESIDE_FROM).toBe(1100);
+    expect(shownDatabase([first, second], null)).toBeNull();
+    expect(id(shownDatabase([first, second], second.database.id))).toBe(second.database.id);
+    // One that is gone or filtered out closes the details: no other database takes its place.
+    expect(shownDatabase([first], second.database.id)).toBeNull();
+    expect(shownDatabase([], first.database.id)).toBeNull();
+    // The page as it opens shows the list alone.
+    const html = render([first, second], recordOverview(), undefined, null);
+    expect(html).not.toContain('aria-label="Database details"');
+    expect(buttonTag(html, "Orders")).toContain('aria-expanded="false"');
+    expect(buttonTag(html, "Scratch")).toContain('aria-expanded="false"');
+    // A chosen one opens in the pane the Hosts and Keys pages use, after the page it stands over.
+    const chosen = render([first, second], recordOverview(), undefined, second.database.id);
+    expect(chosen.indexOf('class="library-host-preview')).toBeGreaterThan(chosen.indexOf("</table>"));
+    expect(buttonTag(chosen, "Orders")).toContain('aria-expanded="false"');
+    expect(buttonTag(chosen, "Scratch")).toContain('aria-expanded="true"');
+    expect(chosen).toContain('id="database-details-00000000000000a2-panel"');
   });
 
   it("keeps grant actions with the selected connection details", () => {
@@ -471,7 +482,7 @@ describe("the grant of the host a database is reached through", () => {
     });
     const client = new QueryClient({ defaultOptions: { queries: { retryOnMount: false } } });
     client.setQueryData(databasesKey, rows);
-    const draw = () => renderToStaticMarkup(<QueryClientProvider client={client}><DatabasesPanel overview={overview} createIapHost={vi.fn()} /></QueryClientProvider>);
+    const draw = () => renderToStaticMarkup(<QueryClientProvider client={client}><DatabasesPanel overview={overview} createIapHost={vi.fn()} initialDetailsId={opened(client)} /></QueryClientProvider>);
     draw();
     await Promise.all(client.getQueryCache().findAll({ queryKey: ["gcp", "pam-status"] }).map((query) => query.fetch().catch(() => undefined)));
     return { client, html: draw() };
@@ -599,7 +610,7 @@ describe("the grant of the host a database is reached through", () => {
     invoke.mockResolvedValue(undefined);
     const client = new QueryClient();
     client.setQueryData(databasesKey, [through()]);
-    const tree = renderHook(client, () => DatabasesPanel({ overview: library(), createIapHost: vi.fn() }));
+    const tree = renderHook(client, () => DatabasesPanel({ overview: library(), createIapHost: vi.fn(), initialDetailsId: opened(client) }));
     const props = elementsOf(tree, RouteGrant)[0].props as unknown as { hostId: string; alias: string; request: () => void };
     expect(props).toMatchObject({ hostId: WEB, alias: "web-1" });
     const invalidated = vi.spyOn(client, "invalidateQueries");
@@ -615,7 +626,7 @@ describe("the grant of the host a database is reached through", () => {
     invoke.mockRejectedValue(sentence);
     const client = new QueryClient();
     client.setQueryData(databasesKey, [through()]);
-    const tree = renderHook(client, () => DatabasesPanel({ overview: library(), createIapHost: vi.fn() }));
+    const tree = renderHook(client, () => DatabasesPanel({ overview: library(), createIapHost: vi.fn(), initialDetailsId: opened(client) }));
     const props = elementsOf(tree, RouteGrant)[0].props as unknown as { request: () => void };
     const invalidated = vi.spyOn(client, "invalidateQueries");
     props.request();
@@ -682,7 +693,7 @@ describe("the route of a database on its row", () => {
   it("hands_each_row_the_alias_of_its_host_and_none_for_one_that_is_gone_or_public", () => {
     const client = new QueryClient();
     client.setQueryData(databasesKey, [through(), through({}, GONE), row({}, { id: "00000000000000a2", name: "Analytics", pam: null })]);
-    const tree = renderHook(client, () => DatabasesPanel({ overview: library, createIapHost: vi.fn() }));
+    const tree = renderHook(client, () => DatabasesPanel({ overview: library, createIapHost: vi.fn(), initialDetailsId: opened(client) }));
     expect(elementsOf(tree, DatabaseRow).map((element) => (element.props as unknown as { hostAlias: string | null }).hostAlias)).toEqual(["web-1", null, null]);
   });
 
@@ -797,7 +808,7 @@ describe("stopping a database", () => {
   const panel = (rows: DatabaseView[]) => {
     const client = new QueryClient();
     client.setQueryData(databasesKey, rows);
-    return renderHook(client, () => DatabasesPanel({ overview: recordOverview(), createIapHost: vi.fn() }));
+    return renderHook(client, () => DatabasesPanel({ overview: recordOverview(), createIapHost: vi.fn(), initialDetailsId: opened(client) }));
   };
   const toggleOf = (tree: ReactNode) => (elementsOf(tree, DatabaseRow)[0].props as unknown as { toggle: () => void }).toggle;
 
@@ -843,19 +854,21 @@ describe("stopping a database", () => {
   });
 });
 
-describe("the connection details beside the list", () => {
+describe("the connection details in the details pane", () => {
   const labelOf = (button: { props: unknown }) => (button.props as { "aria-label"?: string })["aria-label"];
   const noDetails = { pam: null };
   const shared = (name: string, id: string, patch: Partial<DatabaseView> = {}, database: Partial<SavedDatabase> = {}) => row(patch, { id, name, ...noDetails, ...database });
 
-  it("shows the first database's details and lets the person close them", () => {
+  it("shows the chosen database's details and lets the person close them", () => {
     const html = render([row({}, noDetails)]);
     const toggle = iconButton(html, "Connection details for Orders");
     expect(toggle).toContain('aria-expanded="true"');
     expect(toggle).not.toContain(DISABLED);
     expect(html).toContain('aria-label="Database details"');
     expect(text(html)).toMatch(/Copy URL.*Copy password.*Rotate password/);
-    expect(iconButton(html, "Close database details")).not.toContain(DISABLED);
+    // The pane has one Close of its own; the details hold none.
+    expect(iconButton(html, "Close details")).not.toContain(DISABLED);
+    expect(html).not.toContain("Close database details");
     expect(invoke).not.toHaveBeenCalled();
   });
 
@@ -980,7 +993,7 @@ describe("opening the editor from the page", () => {
   it("the_header_opens_the_editor_and_nothing_is_open_until_it_is_asked", () => {
     const client = new QueryClient();
     client.setQueryData(databasesKey, [row()]);
-    const tree = renderHook(client, () => DatabasesPanel({ overview: recordOverview(), createIapHost: vi.fn() }));
+    const tree = renderHook(client, () => DatabasesPanel({ overview: recordOverview(), createIapHost: vi.fn(), initialDetailsId: opened(client) }));
     const header = elementsOf(tree, PageHeader)[0].props as unknown as { actions: ReactNode };
     expect(buttonsIn(header.actions).find((button) => textIn(button) === "New database")?.props.onClick).toBeTypeOf("function");
     expect((elementsOf(tree, Dialog)[0].props as unknown as { open: boolean }).open).toBe(false);
@@ -991,7 +1004,7 @@ describe("opening the editor from the page", () => {
   it("closing_the_dialog_with_changes_asks_with_the_words_the_tunnels_page_uses", () => {
     const client = new QueryClient();
     client.setQueryData(databasesKey, [row()]);
-    const tree = renderHook(client, () => DatabasesPanel({ overview: recordOverview(), createIapHost: vi.fn() }));
+    const tree = renderHook(client, () => DatabasesPanel({ overview: recordOverview(), createIapHost: vi.fn(), initialDetailsId: opened(client) }));
     // The delete confirmation is the other one; the dialog that asks about discarding is closed until a changed dialog is closed.
     const asking = elementsOf(tree, AlertDialog).filter((dialog) => textIn(dialog).includes("Discard database changes?"));
     expect(asking).toHaveLength(1);
@@ -1141,7 +1154,7 @@ describe("PostgreSQL servers and other kinds on the page", () => {
   it("says nothing of earlier connections until the import reports that some wait", () => {
     const client = new QueryClient();
     client.setQueryData(databasesKey, [row({}, SERVER)]);
-    const draw = () => renderToStaticMarkup(<QueryClientProvider client={client}><DatabasesPanel overview={library} createIapHost={vi.fn()} /></QueryClientProvider>);
+    const draw = () => renderToStaticMarkup(<QueryClientProvider client={client}><DatabasesPanel overview={library} createIapHost={vi.fn()} initialDetailsId={opened(client)} /></QueryClientProvider>);
     expect(draw()).not.toContain('role="status"');
     for (const status of ["waiting_for_sync", "left"] as const) {
       client.setQueryData(earlierConnectionsQuery.queryKey, status);
@@ -1243,7 +1256,7 @@ describe("PostgreSQL servers and other kinds on the page", () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false, retryOnMount: false } } });
     client.setQueryData(databasesKey, [row({}, THROUGH)]);
     const overview = recordOverview({ hosts: [hostView({ id: WEB, payload: hostPayload({ alias: "web-1" }) })], transports: [hostTransport({ pam: PAM }, WEB)] });
-    const draw = () => renderToStaticMarkup(<QueryClientProvider client={client}><DatabasesPanel overview={overview} createIapHost={vi.fn()} /></QueryClientProvider>);
+    const draw = () => renderToStaticMarkup(<QueryClientProvider client={client}><DatabasesPanel overview={overview} createIapHost={vi.fn()} initialDetailsId={opened(client)} /></QueryClientProvider>);
     draw();
     await Promise.all(client.getQueryCache().getAll().filter((query) => query.state.data === undefined).map((query) => query.fetch().catch(() => undefined)));
     draw();
@@ -1276,7 +1289,7 @@ describe("changes to a server database from its details", () => {
     invoke.mockRejectedValue("The keychain is locked.");
     const client = new QueryClient();
     client.setQueryData(databasesKey, [row({}, SERVER)]);
-    const tree = renderHook(client, () => DatabasesPanel({ overview: recordOverview(), createIapHost: vi.fn() }));
+    const tree = renderHook(client, () => DatabasesPanel({ overview: recordOverview(), createIapHost: vi.fn(), initialDetailsId: opened(client) }));
     const details = elementsOf(tree, ServerDatabaseDetails)[0].props as unknown as { run: (work: () => Promise<void>) => void };
     const invalidated = vi.spyOn(client, "invalidateQueries");
     details.run(() => forgetLogin(SERVER.id));

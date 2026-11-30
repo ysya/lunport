@@ -38,7 +38,7 @@ const row = (database: SavedDatabase = SERVER, patch: Partial<DatabaseView> = {}
   synced: true, blocked: false, removed: false, changed: false, environment: database.environment, ...patch,
 });
 const actions = (): ServerDetailsActions => ({
-  copyUrl: vi.fn(), askForget: vi.fn(), forget: vi.fn(), createTunnel: vi.fn(), edit: vi.fn(), remove: vi.fn(), close: vi.fn(),
+  copyUrl: vi.fn(), askForget: vi.fn(), forget: vi.fn(), createTunnel: vi.fn(), edit: vi.fn(), remove: vi.fn(),
 });
 type ViewProps = Parameters<typeof ServerDatabaseDetailsView>[0];
 const props = (patch: Partial<ViewProps> = {}): ViewProps => ({
@@ -184,7 +184,7 @@ describe("the details as the page holds them", () => {
     const created = vi.fn();
     const tree = renderHook(client, () => ServerDatabaseDetails({
       row: row(database), alias: database === SERVER ? null : "web-1", busy: false, grant: null, aiAccess: null, canCreateTunnel: true,
-      run, createTunnel: created, edit: vi.fn(), remove: vi.fn(), close: vi.fn(),
+      run, createTunnel: created, edit: vi.fn(), remove: vi.fn(),
     }));
     const view = elementsOf(tree, ServerDatabaseDetailsView)[0].props as unknown as ViewProps;
     return { client, view, run, created };
@@ -236,7 +236,7 @@ describe("the details as the page holds them", () => {
     invoke.mockResolvedValue("saved");
     const client = new QueryClient();
     const element = (children: ReactNode) => <QueryClientProvider client={client}>{children}</QueryClientProvider>;
-    const details = <ServerDatabaseDetails row={row(THROUGH)} alias="web-1" busy={false} grant={null} aiAccess={null} canCreateTunnel run={vi.fn()} createTunnel={vi.fn()} edit={vi.fn()} remove={vi.fn()} close={vi.fn()} />;
+    const details = <ServerDatabaseDetails row={row(THROUGH)} alias="web-1" busy={false} grant={null} aiAccess={null} canCreateTunnel run={vi.fn()} createTunnel={vi.fn()} edit={vi.fn()} remove={vi.fn()} />;
     renderToStaticMarkup(element(details));
     await Promise.all(client.getQueryCache().getAll().map((query) => query.fetch()));
     expect(invoke.mock.calls).toEqual([["databases_login_state", { id: SERVER.id }]]);
@@ -248,7 +248,7 @@ describe("the details of a database Lunport cannot open yet", () => {
   it("offer only delete", () => {
     const sqlite: SavedDatabase = { ...SERVER, engine: "sqlite", server: undefined, file: { path: "/data/orders.db" } };
     const remove = vi.fn();
-    const html = renderToStaticMarkup(<UnsupportedDatabaseDetails row={row(sqlite)} busy={false} remove={remove} close={vi.fn()} />);
+    const html = renderToStaticMarkup(<UnsupportedDatabaseDetails row={row(sqlite)} busy={false} remove={remove} />);
     expect(text(html)).toContain("Lunport cannot open this kind of database yet.");
     expect(text(html)).toContain("SQLite");
     expect(buttonTag(html, "Delete")).toContain('aria-label="Delete Orders"');
