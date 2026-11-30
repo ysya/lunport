@@ -12,6 +12,7 @@ import { hostPayload, hostView, recordOverview } from "./fixtures";
 import { RecordField } from "./form";
 import { ServerDatabaseEditorView, type ServerDatabaseEditorViewProps } from "./ServerDatabaseEditor";
 import {
+  affectsConnection,
   fieldProblem,
   loginFor,
   openingState,
@@ -20,6 +21,9 @@ import {
   testFailureLine,
   testRecord,
   testResultLine,
+  withDraft,
+  withPassword,
+  withTestResult,
   withUrlRead,
   type ServerEditorState,
 } from "./server-database-editor";
@@ -370,6 +374,101 @@ describe("the PostgreSQL connection editor", () => {
     press(dialog.tree(), "Show");
     expect(passwordInput(dialog.tree()).type).toBe("text");
     expect(text(dialog.markup())).toContain("Enter the server's host name or address.");
+  });
+
+  it("only a change that affects the connection drops a test result", () => {
+    const base: DatabaseDraft = { ...SAVED, server: { ...SAVED.server!, ca_pem: "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n", options: "-c search_path=app" } };
+    const changes: [string, DatabaseDraft, boolean][] = [
+      ["host", { ...base, server: { ...base.server!, host: "db2.example.com" } }, true],
+      ["port", { ...base, server: { ...base.server!, port: 6432 } }, true],
+      ["user", { ...base, server: { ...base.server!, user: "report" } }, true],
+      ["database", { ...base, default_database: "billing" }, true],
+      ["encryption", { ...base, server: { ...base.server!, tls: "require" } }, true],
+      ["CA certificate", { ...base, server: { ...base.server!, ca_pem: undefined } }, true],
+      ["options", { ...base, server: { ...base.server!, options: "-c search_path=public" } }, true],
+      ["route", { ...base, network: "private", via_host: WEB_1 }, true],
+      ["name", { ...base, name: "Orders (replica)" }, false],
+      ["environment", { ...base, environment: "prod" }, false],
+      ["nothing", { ...base }, false],
+    ];
+    for (const [what, after, affects] of changes) expect(affectsConnection(base, after), what).toBe(affects);
+    const passed: ServerEditorState = { ...openingState(base), test: { state: "passed", line: "Connected · PostgreSQL 16.4 · TLS · verified · 212 ms" } };
+    const running: ServerEditorState = { ...openingState(base), test: { state: "running", id: "t1" } };
+    for (const [what, after, affects] of changes) {
+      expect(withDraft(passed, after).test.state, what).toBe(affects ? "idle" : "passed");
+      expect(withDraft(running, after).test.state, what).toBe(affects ? "idle" : "running");
+    }
+    // A typed password affects the connection too.
+    expect(withPassword(passed, PASSWORD).test.state).toBe("idle");
+    expect(withPassword(running, PASSWORD).test.state).toBe("idle");
+  });
+
+  it("a result arriving for a superseded run shows nothing", () => {
+    const running: ServerEditorState = { ...openingState(SAVED), test: { state: "running", id: "t1" } };
+    const result = { state: "passed", line: "Connected · PostgreSQL 16.4 · TLS · verified · 212 ms" } as const;
+    expect(withTestResult(running, "t1", result).test).toEqual(result);
+    // The host changed while it ran: its answer no longer describes the fields.
+    const moved = withDraft(running, { ...SAVED, server: { ...SAVED.server!, host: "db2.example.com" } });
+    const after = withTestResult(moved, "t1", result);
+    expect(after.test.state).toBe("idle");
+    const dialog = editor(SAVED, { state: after });
+    expect(text(dialog.markup())).not.toContain("Connected");
+    // Nor does an answer for a run that a newer one replaced.
+    expect(withTestResult({ ...running, test: { state: "running", id: "t2" } }, "t1", result).test).toEqual({ state: "running", id: "t2" });
+  });
+
+  it("saved records come back unchanged when nothing was edited", () => {
+    const CA = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
+    for (const tls of ["require", "verify_full"] as const) {
+      const record: SavedDatabase = { ...SAVED, network: "private", via_host: WEB_1, server: { host: "db.example.com", port: 6432, user: "app", tls, ca_pem: CA, options: " -c search_path=app " } };
+      const opened = openingState(record);
+      expect(serverRecord(opened.draft, String(record.server!.port), opened.draft), tls).toEqual(record);
+    }
+    // A field the person changed is saved without the spaces around it.
+    const record: SavedDatabase = { ...SAVED, server: { ...SAVED.server!, options: " -c a=b " } };
+    const opened = openingState(record).draft;
+    const edited = { ...opened, name: " Orders 2 ", server: { ...opened.server!, options: " -c a=c " } };
+    expect(serverRecord(edited, "5432", opened)).toMatchObject({ name: "Orders 2", server: { options: "-c a=c" } });
+  });
+
+  it("the CA hint claims a check only under a verify mode", () => {
+    const CA = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
+    const verify = text(editor({ ...SAVED, server: { ...SAVED.server!, tls: "verify_ca" } }).markup());
+    expect(verify).toContain("Leave it empty to check the certificate against the system's trusted certificates.");
+    for (const tls of ["disable", "prefer", "require"] as const) {
+      const html = text(editor({ ...SAVED, server: { ...SAVED.server!, tls, ca_pem: CA } }).markup());
+      expect(html, tls).not.toContain("Leave it empty");
+      expect(html, tls).toContain("This mode does not check the server's certificate, so the CA is not used.");
+      expect(fieldProblem({ ...SAVED, server: { ...SAVED.server!, tls, ca_pem: "not a certificate" } }, "5432", "ca"), tls).toBe("Paste the CA certificate as PEM (8 KiB at most).");
+    }
+    // The hints are tied to their controls.
+    const dialog = editor({ ...SAVED, server: { ...SAVED.server!, tls: "verify_ca" } });
+    expect(control(dialog.tree(), "CA certificate")["aria-describedby"]).toBe("server-database-ca-note");
+    expect(control(dialog.tree(), "Options")["aria-describedby"]).toBe("server-database-options-note");
+    const fresh = editor(newServerDatabase("postgres"));
+    expect(propsOf<Record<string, unknown>>(elementsOf(fresh.tree(), RadioGroup.Root).find((element) => propsOf<Record<string, unknown>>(element)["aria-label"] === "Environment")!)["aria-describedby"]).toBe("server-database-environment-note");
+  });
+
+  it("a saved database's keeping choice waits for a typed password", () => {
+    const dialog = editor(SAVED, { passwordState: "saved" });
+    const group = () => propsOf<Record<string, unknown>>(elementsOf(dialog.tree(), RadioGroup.Root).find((element) => propsOf<Record<string, unknown>>(element)["aria-label"] === "Keep the password")!);
+    expect(group().disabled).toBe(true);
+    expect(group()["aria-disabled"]).toBe(true);
+    passwordInput(dialog.tree()).onChange({ target: { value: PASSWORD } });
+    expect(group().disabled).toBe(false);
+    // A new database's choice is open from the start.
+    const fresh = editor(newServerDatabase("postgres"));
+    expect(propsOf<Record<string, unknown>>(elementsOf(fresh.tree(), RadioGroup.Root).find((element) => propsOf<Record<string, unknown>>(element)["aria-label"] === "Keep the password")!).disabled).toBeFalsy();
+    // Show changes its label only.
+    const show = buttonsIn(dialog.tree()).find((button) => textIn(button) === "Show")!;
+    expect(propsOf<Record<string, unknown>>(show)["aria-pressed"]).toBeUndefined();
+  });
+
+  it("testing through a host before one is chosen asks for the host", () => {
+    const dialog = editor({ ...SAVED, network: "private" });
+    press(dialog.tree(), "Test connection");
+    expect(dialog.onTest).not.toHaveBeenCalled();
+    expect(text(dialog.markup())).toContain("Choose a host to connect through.");
   });
 
   it("first focus goes to the URL for a new database and to Name for a saved one", () => {

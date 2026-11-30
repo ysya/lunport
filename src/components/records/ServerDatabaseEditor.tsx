@@ -45,6 +45,8 @@ import {
   serverOf,
   serverRecord,
   showsCa,
+  withPassword,
+  withTestResult,
   testFailureLine,
   testRecord,
   testResultLine,
@@ -127,16 +129,17 @@ export function ServerDatabaseEditorView(props: ServerDatabaseEditorViewProps) {
   const problem = (field: Field) => (state.touched.includes(field) ? fieldProblem(draft, portText, field) : null);
   const errorId = (field: Field) => `${ID}-${field}-error`;
   /** What a checked field's control carries: the field it is for loses focus into `touched`, and is tied to its sentence. */
-  const checked = (field: Field) => ({
+  const checked = (field: Field, hint: string | null = null) => ({
     onBlur: () => onState((current) => touch(current, field)),
     "aria-invalid": problem(field) !== null || undefined,
-    "aria-describedby": problem(field) !== null ? errorId(field) : undefined,
+    "aria-describedby": [problem(field) !== null ? errorId(field) : null, hint].filter(Boolean).join(" ") || undefined,
   });
   const note = (field: Field) => {
     const sentence = problem(field);
     return sentence && <p id={errorId(field)} className="text-xs text-destructive">{sentence}</p>;
   };
   const running = test.state === "running";
+  const keepIdle = saved && password === "";
   const testLine = test.state === "passed" || test.state === "failed" ? test.line : running ? "Testing the connection…" : null;
   return (
     <>
@@ -149,7 +152,7 @@ export function ServerDatabaseEditorView(props: ServerDatabaseEditorViewProps) {
             onState((current) => ({ ...current, touched: FIELDS }));
             return;
           }
-          const record = serverRecord(draft, portText);
+          const record = serverRecord(draft, portText, state.opened);
           if (!record) return;
           if (missing) onState((current) => ({ ...current, hostMissing: true }));
           else onSave(record, loginFor(password, state.keep));
@@ -249,14 +252,15 @@ export function ServerDatabaseEditorView(props: ServerDatabaseEditorViewProps) {
                   aria-describedby={`${ID}-password-note`}
                   onChange={(event) => {
                     const value = event.target.value;
-                    onState((current) => ({ ...current, password: value, test: current.test.state === "running" ? current.test : { state: "idle" } }));
+                    onState((current) => withPassword(current, value));
                   }}
                 />
-                <Button type="button" variant="outline" aria-pressed={shown} aria-controls={`${ID}-password`} onClick={() => onState((current) => ({ ...current, shown: !current.shown }))}>
+                <Button type="button" variant="outline" aria-controls={`${ID}-password`} onClick={() => onState((current) => ({ ...current, shown: !current.shown }))}>
                   {shown ? "Hide" : "Show"}
                 </Button>
               </div>
-              <RadioGroup.Root aria-label="Keep the password" value={keep} onValueChange={(next) => onState((current) => ({ ...current, keep: next as Keep }))} className={segmented}>
+              {/* A saved database's empty field changes nothing: the line under it says what is kept, and the choice waits for a password. */}
+              <RadioGroup.Root aria-label="Keep the password" value={keep} disabled={keepIdle} aria-disabled={keepIdle || undefined} onValueChange={(next) => onState((current) => ({ ...current, keep: next as Keep }))} className={segmented}>
                 <RadioGroup.Item value="save" className={choice}>Save in keychain</RadioGroup.Item>
                 <RadioGroup.Item value="ask" className={choice}>Ask when connecting</RadioGroup.Item>
               </RadioGroup.Root>
@@ -274,14 +278,14 @@ export function ServerDatabaseEditorView(props: ServerDatabaseEditorViewProps) {
             </div>
             <div className="space-y-2">
               <p className="text-sm font-medium">Environment</p>
-              <RadioGroup.Root aria-label="Environment" value={draft.environment} onValueChange={(environment) => redraft((current) => ({ ...current, environment: environment as DatabaseEnvironment }))} className={segmented}>
+              <RadioGroup.Root aria-label="Environment" aria-describedby={draft.environment === null ? `${ID}-environment-note` : undefined} value={draft.environment} onValueChange={(environment) => redraft((current) => ({ ...current, environment: environment as DatabaseEnvironment }))} className={segmented}>
                 {environments.map(([value, label]) => (
                   <RadioGroup.Item key={value} value={value} className={choice}>
                     {label}
                   </RadioGroup.Item>
                 ))}
               </RadioGroup.Root>
-              {draft.environment === null && <p className="text-xs text-muted-foreground">Choose Dev, Staging or Prod.</p>}
+              {draft.environment === null && <p id={`${ID}-environment-note`} className="text-xs text-muted-foreground">Choose Dev, Staging or Prod.</p>}
             </div>
             <div className="space-y-2">
               <p className="text-sm font-medium">Route</p>
@@ -322,14 +326,14 @@ export function ServerDatabaseEditorView(props: ServerDatabaseEditorViewProps) {
                 </RecordField>
                 {showsCa(draft) && (
                   <RecordField label="CA certificate">
-                    <Textarea className="max-h-40 font-mono text-xs" value={server.ca_pem ?? ""} rows={4} placeholder="-----BEGIN CERTIFICATE-----" {...checked("ca")}
+                    <Textarea className="max-h-40 font-mono text-xs" value={server.ca_pem ?? ""} rows={4} placeholder="-----BEGIN CERTIFICATE-----" {...checked("ca", !verifies(server.tls) || !problem("ca") ? `${ID}-ca-note` : null)}
                       onChange={(event) => { const value = event.target.value; patchServer((current) => withOptional(current, "ca_pem", value)); }} />
                     {note("ca")}
                     {verifies(server.tls) ? (
-                      !problem("ca") && <p className="text-xs text-muted-foreground">Leave it empty to check the certificate against the system's.</p>
+                      !problem("ca") && <p id={`${ID}-ca-note`} className="text-xs text-muted-foreground">Leave it empty to check the certificate against the system's trusted certificates.</p>
                     ) : (
                       <>
-                        <p className="text-xs text-muted-foreground">This mode does not check the server's certificate, so the CA is not used.</p>
+                        <p id={`${ID}-ca-note`} className="text-xs text-muted-foreground">This mode does not check the server's certificate, so the CA is not used.</p>
                         <Button type="button" variant="outline" size="sm" className="w-fit" onClick={() => patchServer((current) => withOptional(current, "ca_pem", ""))}>
                           Remove certificate
                         </Button>
@@ -338,9 +342,9 @@ export function ServerDatabaseEditorView(props: ServerDatabaseEditorViewProps) {
                   </RecordField>
                 )}
                 <RecordField label="Options">
-                  <Input className="font-mono" value={server.options ?? ""} placeholder="-c search_path=app" autoCorrect="off" autoCapitalize="off" spellCheck={false}
+                  <Input className="font-mono" value={server.options ?? ""} placeholder="-c search_path=app" aria-describedby={`${ID}-options-note`} autoCorrect="off" autoCapitalize="off" spellCheck={false}
                     onChange={(event) => { const value = event.target.value; patchServer((current) => withOptional(current, "options", value)); }} />
-                  <p className="text-xs text-muted-foreground">Sent to the server when Lunport signs in.</p>
+                  <p id={`${ID}-options-note`} className="text-xs text-muted-foreground">Sent to the server when Lunport signs in.</p>
                 </RecordField>
               </div>
             </details>
@@ -352,7 +356,8 @@ export function ServerDatabaseEditorView(props: ServerDatabaseEditorViewProps) {
           {running ? (
             <Button type="button" variant="outline" className="w-fit" onClick={onCancelTest}>Cancel test</Button>
           ) : (
-            <Button type="button" variant="outline" className="w-fit" disabled={busy} onClick={onTest}>Test connection</Button>
+            <Button type="button" variant="outline" className="w-fit" disabled={busy}
+              onClick={() => { if (missing) onState((current) => ({ ...current, hostMissing: true })); else onTest(); }}>Test connection</Button>
           )}
           {testLine && (
             <p role="status" className={cn("min-w-0 text-xs", test.state === "failed" ? "text-destructive" : "text-muted-foreground")}>
@@ -428,8 +433,16 @@ export function ServerDatabaseEditor({ initial, overview, busy, error, onSave, o
   const finish = (id: string, test: TestRun) => {
     if (!alive.current || testing.current !== id) return;
     testing.current = null;
-    setState((current) => ({ ...current, test }));
+    setState((current) => withTestResult(current, id, test));
   };
+  // A change that affects the connection drops the running test from the state: its answer is no longer wanted, so it is cancelled.
+  useEffect(() => {
+    const id = testing.current;
+    if (id !== null && !(state.test.state === "running" && state.test.id === id)) {
+      testing.current = null;
+      void cancelDatabaseTest(id).catch(() => undefined);
+    }
+  }, [state.test]);
   const runTest = () => {
     const id = crypto.randomUUID();
     testing.current = id;

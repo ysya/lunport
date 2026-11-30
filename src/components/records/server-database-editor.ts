@@ -83,28 +83,31 @@ export function advancedOpen(draft: DatabaseDraft): boolean {
 }
 
 /**
- * The PostgreSQL connection as it is saved: its typed values without the spaces around them, none of Cloud SQL's fields, the host it goes
- * through only when it goes through one, the CA certificate exactly as the draft holds it (whatever the mode, so that an edit never drops
- * one the person did not remove), and options only when there are some. It
- * holds no password, which is not one of its arguments. None while no environment is chosen, which a record needs.
+ * The PostgreSQL connection as it is saved: none of Cloud SQL's fields, the host it goes through only when it goes through one, the CA
+ * certificate exactly as the draft holds it (whatever the mode, so that an edit never drops one the person did not remove), and options
+ * only when there are some. A text field the person changed from what the editor opened with (`opened`; none: every field) is saved
+ * without the spaces around it; one left alone is saved as it was, so that a saved record comes back unchanged when nothing was edited.
+ * It holds no password, which is not one of its arguments. None while no environment is chosen, which a record needs.
  */
-export function serverRecord(draft: DatabaseDraft, portText: string): SavedDatabase | null {
+export function serverRecord(draft: DatabaseDraft, portText: string, opened: DatabaseDraft | null = null): SavedDatabase | null {
   if (draft.environment === null) return null;
   const typed = serverOf(draft);
+  const was = opened ? serverOf(opened) : null;
+  const tidy = (now: string, then: string | undefined) => (opened !== null && now === then ? now : now.trim());
   const ca = typed.ca_pem ?? "";
-  const options = typed.options?.trim() ?? "";
+  const options = tidy(typed.options ?? "", was?.options);
   const server: ServerTarget = {
-    host: typed.host.trim(),
+    host: tidy(typed.host, was?.host),
     port: portOf(portText) ?? 0,
-    user: typed.user.trim(),
+    user: tidy(typed.user, was?.user),
     tls: typed.tls,
     ...(ca.trim() !== "" ? { ca_pem: ca } : {}),
-    ...(options !== "" ? { options } : {}),
+    ...(options.trim() !== "" ? { options } : {}),
   };
   const host = routeHost(draft);
   return {
     id: draft.id,
-    name: draft.name.trim(),
+    name: tidy(draft.name, opened?.name),
     engine: "postgres",
     project: "",
     region: "",
@@ -113,7 +116,7 @@ export function serverRecord(draft: DatabaseDraft, portText: string): SavedDatab
     network: draft.network,
     ...(host === null ? {} : { via_host: host }),
     account: null,
-    default_database: draft.default_database.trim(),
+    default_database: tidy(draft.default_database, opened?.default_database),
     pam: null,
     local_port: null,
     server,
@@ -178,6 +181,8 @@ export type TestRun = { state: "idle" } | { state: "running"; id: string } | { s
 
 /** What the editor keeps while it is open. The password lives here only, never in the draft. */
 export type ServerEditorState = {
+  /** The database the editor opened with, against which a saved field counts as changed. */
+  opened: DatabaseDraft;
   draft: DatabaseDraft;
   /** The port as typed. */
   portText: string;
@@ -201,6 +206,7 @@ export type ServerEditorState = {
 /** The state an editor opens with over `initial`: a saved database's password field is empty. */
 export function openingState(initial: DatabaseDraft): ServerEditorState {
   return {
+    opened: initial,
     draft: initial,
     portText: String(serverOf(initial).port),
     url: "",
@@ -216,10 +222,31 @@ export function openingState(initial: DatabaseDraft): ServerEditorState {
   };
 }
 
-/** `state` with the draft changed: Advanced opens when the change needs it, and the result of an earlier test no longer stands. */
+/** What a connection test depends on: where the server is, who signs in, the database, the encryption, the CA, the options and the route. */
+const connectionOf = (draft: DatabaseDraft) => {
+  const { host, port, user, tls, ca_pem, options } = serverOf(draft);
+  return JSON.stringify([host, port, user, tls, ca_pem ?? "", options ?? "", draft.default_database, draft.network, routeHost(draft)]);
+};
+
+/** Whether going from `before` to `after` changes what a connection test depends on; the name and the environment do not. */
+export const affectsConnection = (before: DatabaseDraft, after: DatabaseDraft) => connectionOf(before) !== connectionOf(after);
+
+/**
+ * `state` with the draft changed: Advanced opens when the change needs it. A change that affects the connection drops a test result,
+ * shown or still to come, since it would describe other fields; the name and the environment leave it.
+ */
 export function withDraft(state: ServerEditorState, draft: DatabaseDraft): ServerEditorState {
-  return { ...state, draft, advanced: state.advanced || advancedOpen(draft), test: state.test.state === "running" ? state.test : { state: "idle" } };
+  const test = affectsConnection(state.draft, draft) ? { state: "idle" as const } : state.test;
+  return { ...state, draft, advanced: state.advanced || advancedOpen(draft), test };
 }
+
+/** `state` with the password typed: a test result, shown or still to come, no longer stands. */
+export const withPassword = (state: ServerEditorState, password: string): ServerEditorState =>
+  password === state.password ? state : { ...state, password, test: { state: "idle" } };
+
+/** `state` once the test `id` answered: shown only while that test is still the one running, else dropped. */
+export const withTestResult = (state: ServerEditorState, id: string, test: TestRun): ServerEditorState =>
+  state.test.state === "running" && state.test.id === id ? { ...state, test } : state;
 
 /** `state` with `field` having lost focus. */
 export const touch = (state: ServerEditorState, field: Field): ServerEditorState =>

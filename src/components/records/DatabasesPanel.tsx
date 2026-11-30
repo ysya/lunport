@@ -479,7 +479,7 @@ export function DatabasesPanel({ overview, createIapHost, createTunnel }: { over
     }}>
       <DialogHeader><DialogTitle>{shown?.expected ? "Edit database" : "New database"}</DialogTitle><DialogDescription>{
         shown?.kind === null ? "Choose the kind of database to add."
-        : shown?.kind === "postgres" ? "Lunport connects to the server directly or through a host of your library, and keeps its password in the keychain when you choose."
+        : shown?.kind === "postgres" ? "Lunport connects to the server directly or through a host of your library, and keeps its password in the keychain if you choose."
         : "Lunport signs in with your Google account, asks for a PAM grant when the database needs one, and can open a local port for your other apps."
       }</DialogDescription>
         {shown?.kind && <p className="text-xs text-muted-foreground">Type: {kindLabels[shown.kind]}</p>}</DialogHeader>
