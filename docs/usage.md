@@ -54,9 +54,11 @@ An AI client can also manage the tunnels of hosts it may use (see [AI access thr
 
 ## Cloud SQL databases
 
-A saved database is a Cloud SQL for PostgreSQL instance that Lunport signs in to for your other apps, such as `psql` or DataGrip. Lunport offers it on a port of this computer, signs in to Cloud SQL as your Google account, asks for a Privileged Access Manager grant first when the database needs one, and keeps a prod database read-only until you unlock writes, all without gcloud or the Cloud SQL Auth Proxy running. This release supports PostgreSQL with IAM database sign-in only, over the instance's public IP or over its private IP through a host saved in your library (see **Route** below): the instance needs IAM sign-in turned on, Lunport signs in as your Google account, whose email is the database user, and it never sends a database password to Cloud SQL. On Google's side, your Google account must be an IAM database user of the instance, which needs IAM database authentication on (its `cloudsql.iam_authentication` flag), and the account needs the Cloud SQL Instance User role (`roles/cloudsql.instanceUser`) to sign in and the Cloud SQL Client role (`roles/cloudsql.client`) to connect.
+The **Databases** page holds two kinds of saved database: a Cloud SQL instance, described here, and a PostgreSQL connection to any other PostgreSQL server (see [PostgreSQL connections](#postgresql-connections)).
 
-Open **Cloud SQL** under **Connections** in the Records workspace, beside **Tunnels**, and choose **New database**. Choose an instance first; its connection, local access and advanced settings appear after you select or enter one:
+A saved Cloud SQL database is a Cloud SQL for PostgreSQL instance that Lunport signs in to for your other apps, such as `psql` or DataGrip. Lunport offers it on a port of this computer, signs in to Cloud SQL as your Google account, asks for a Privileged Access Manager grant first when the database needs one, and keeps a prod database read-only until you unlock writes, all without gcloud or the Cloud SQL Auth Proxy running. This release supports PostgreSQL with IAM database sign-in only, over the instance's public IP or over its private IP through a host saved in your library (see **Route** below): the instance needs IAM sign-in turned on, Lunport signs in as your Google account, whose email is the database user, and it never sends a database password to Cloud SQL. On Google's side, your Google account must be an IAM database user of the instance, which needs IAM database authentication on (its `cloudsql.iam_authentication` flag), and the account needs the Cloud SQL Instance User role (`roles/cloudsql.instanceUser`) to sign in and the Cloud SQL Client role (`roles/cloudsql.client`) to connect.
+
+Open **Databases** under **Connections** in the Records workspace, beside **Tunnels**, choose **New database**, then **Cloud SQL** and **Continue**. Choose an instance first; its connection, local access and advanced settings appear after you select or enter one:
 
 - **Instance:** **Pick from Google Cloud** lists the PostgreSQL instances of a project for the chosen **Google account** (gcloud's active account unless you choose another); enter the project id and pick an instance. An instance with IAM sign-in off is listed but cannot be picked, and the list says why: "IAM sign-in is off on this instance." Each row names the addresses the instance has (**Public IP**, **Public IP and private IP**, **Private IP only** or **No IP address**) and, for an instance with no public IP, the host it will go through, as **Route** below describes. When Google cannot list the instances, the dialog shows its sentence instead. **Enter a connection name** takes `project:region:instance` as the Google Cloud console shows it, such as `acme-dev-654321:asia-east1:orders-pg`.
 - **Route:** how Lunport reaches the instance: **Public IP**, or **Through a host** saved in your library, which reaches the instance's private IP. Lunport connects to that host exactly as a connection to it does, with its Google Cloud IAP route or jump hosts, its grant, its saved server identity and your keys, and the path it opens ends at the instance's private IP on port 3307, which the host must be able to reach; the host's SSH server must allow TCP forwarding. Picking an instance without a public IP chooses the host for you when exactly one host in your library has its own Google Cloud IAP route in the instance's project, and the instance's row then says "Private IP only · via web-1". With several such hosts the row says "Private IP only · Choose a host", and you choose one in **Route**, which shows up to six suggested hosts and the current selection, then lets you search all hosts by name, address or full Group path, including hosts outside the project; with none it says "Private IP only · Needs a jump host", and **Route** offers **New IAP host**, which closes the dialog (after asking, when you have unsaved changes) and opens the host editor with Google Cloud IAP already chosen. **Save database** saves nothing and says "Choose a host to connect through." while a database over its private IP has no host, and picking an instance that has a public IP sets the route back to **Public IP**. The route is saved with the database, so it syncs with it. When the host is no longer in your library, the route stays: the row, the editor and the route line say **Host unavailable**, and Start fails with "Orders connects through a host that is no longer in your library. Choose another host in its settings." until you choose another.
@@ -88,11 +90,115 @@ Databases sync as encrypted library records, port numbers and routes included, w
 
 An AI client can also manage saved databases (see [AI access through MCP](#ai-access-through-mcp)): a database on its public IP while AI access is on, and a database reached through a host only while the client may use that host. A database it started keeps running when you turn off the client's access to its host, because it serves your apps; stop it from the Databases page.
 
+## PostgreSQL connections
+
+A PostgreSQL connection saves any PostgreSQL server under **Databases**, so that you can query it in Lunport's console (see [Database console](#database-console)) and let an AI client run SQL on it. Lunport opens no local port for it; see **Other apps** below.
+
+### Create a connection
+
+Choose **New database**, then **PostgreSQL** ("Any PostgreSQL server, by connection URL or address") and **Continue**.
+
+**Connection URL** is optional. Paste a `postgresql://`, `postgres://` or `jdbc:postgresql://` URL, such as `postgresql://app@db.example.com:5432/orders?sslmode=verify-full`, and Lunport fills in the fields below and says "Filled in from the URL." It reads the URL when you paste it or leave the field; nothing connects and nothing is saved. The field is then emptied, so that a password in the URL does not stay on screen: that password moves to **Password**, set to **Save in keychain**.
+
+A URL may hold:
+
+- the user and password, the host, the port (5432 when it names none) and the database (the user's name when it names none). A JDBC URL names the user and password in its parameters instead.
+- `user`, `password`, `dbname` and `options`.
+- `sslmode`: `disable`, `prefer`, `require`, `verify-ca` or `verify-full`, and `allow`, which is treated as `prefer`. Without it the encryption is **Prefer**. In a JDBC URL, `ssl=true` means **Verify full**.
+- `sslrootcert`: a CA certificate file on this computer, which Lunport reads into **CA certificate**. A file it cannot use leaves a note to paste the certificate under **Advanced** instead.
+
+Some parameters are accepted without effect. `application_name` and `connect_timeout` leave a note such as "application_name is not used: Lunport sets its own."; the keepalive parameters, `tcp_user_timeout` and `load_balance_hosts` are passed over. Lunport refuses the URL, with a sentence that names the parameter, for:
+
+- `sslcert`, `sslkey`, `sslpassword`, `service`, `passfile`, `requirepeer`, `host`, `hostaddr` and `port` as parameters, for example "sslcert is not supported.";
+- `gssencmode` or `channel_binding` other than `disable` or `prefer`, `sslnegotiation` other than `postgres`, and `target_session_attrs` other than `any`;
+- more than one host ("More than one host is not supported."), or a socket directory as the host;
+- a parameter Lunport does not know, such as "ssl is not a connection parameter Lunport knows." In a JDBC URL an unknown parameter is ignored with a note instead.
+
+The fields are **Name**, **Host**, **Port**, **Database**, **User**, **Password**, **Environment** (Dev, Staging or Prod, required before **Save database**), **Route**, and under **Advanced**, **Encryption**, **CA certificate** and **Options**, which are "Sent to the server when Lunport signs in.", such as `-c search_path=app`.
+
+### Route
+
+**Direct** connects from this computer to the host and port. **Through a host** connects to a host saved in your library exactly as a connection to it does, with its Google Cloud IAP route or jump hosts, its grant, its saved server identity and your keys, and forwards a port that the system picks on 127.0.0.1 through that SSH session to the server's host and port, as the host resolves them. The host's SSH server must allow TCP forwarding.
+
+As the editor says: "Lunport forwards a local port through this host while you use the database. Other programs on this computer can reach that port, so the database's own sign-in is what protects it."
+
+### Password
+
+Under **Password**, choose where Lunport keeps it:
+
+- **Save in keychain** keeps it in the system keychain of this computer. It is the choice when you type a password.
+- **Ask when connecting** keeps the password in memory only: "Lunport keeps this password until it quits, then asks again." Saving a password typed with this choice removes one saved in the keychain before. When Lunport has no password, it asks in its own window, such as "Password for app on Orders (db.example.com:5432)", and keeps the answer until it quits.
+
+A password belongs to the server it was given for. Lunport asks again, rather than send it, when the connection's host, port, user, route or CA certificate changes, or when its encryption is set to a lower mode; the details then say "The saved password belongs to the earlier address or user. Lunport asks when you connect." A password the server refuses gives "Wrong password for app on Orders.": one kept until Lunport quits is forgotten, and a saved one stays until you type a new one in the editor or choose **Forget password**.
+
+The password never syncs, never appears in the URL that **Copy URL** copies (such as `postgresql://app@db.example.com:5432/orders?sslmode=verify-full`), and is never given to an AI client. When the server asks for the password in clear text over a connection that is not encrypted and leaves this computer directly, Lunport ends the connection: "The server asked for the password in clear text over an unencrypted connection. Use a TLS mode that encrypts, or connect through a host."
+
+### Encryption
+
+| Encryption | Encrypted | Certificate checked | Server name checked |
+| --- | --- | --- | --- |
+| **Off** | No | No | No |
+| **Prefer** | When the server offers it | No | No |
+| **Require** | Yes | No | No |
+| **Verify CA** | Yes | Yes | No |
+| **Verify full** | Yes | Yes | Yes |
+
+The certificate is checked against **CA certificate**, which appears for **Verify CA** and **Verify full**: one or more PEM certificates, 8 KiB at most. Left empty, the system's trusted certificates are used. The name checked is the **Host** as saved, also through a host, where Lunport connects to a loopback port. Under **Verify full**, a Host saved as an IP address needs a certificate made out to that address. A certificate that fails its check ends the connection with, for example, "The server's certificate is not signed by a trusted certificate authority. If this server uses its own CA, add its certificate under Advanced." or "The server's certificate is not made out to db.example.com. If this server uses its own CA, add its certificate under Advanced."
+
+A console tab's status bar says how the connection turned out:
+
+- **TLS · verified**: encrypted, and the server's certificate was checked.
+- **TLS · not verified**: encrypted, but the server's certificate was not checked.
+- **Not encrypted**: nothing is encrypted, as with **Off**, or with **Prefer** when the server does not offer TLS.
+
+### Test connection
+
+**Test connection** in the editor tries the connection as it is filled in, in three steps: it reaches the server (through the host, when the route goes through one), negotiates the encryption, and signs in and runs `SHOW server_version`. Then it closes everything it opened. It uses the password typed in the field or, for a saved connection with none typed, the one this computer holds.
+
+A test that connects says, for example, "Connected · PostgreSQL 16.4 · TLS · verified · 212 ms". A failure begins with its step: "Could not reach the server: …", "Encryption failed: …" or "Sign-in failed: …", such as "Sign-in failed: Wrong password for app." A test ends after 30 seconds, not counting the time a host's login questions wait for you, and **Cancel test** stops it.
+
+A test saves nothing, remembers no password and never asks for one; a host's own login questions are asked as when connecting to it. It runs no statement of yours, so it does not show what the user may read or write.
+
+### Other apps
+
+A PostgreSQL connection has no local port, and its row shows "—" under **Local address**. Apps on this computer connect to the server themselves, with the address from **Copy URL** and the server's own password. For a connection through a host, **Create tunnel…** in its details opens the tunnel editor with a local tunnel named after the connection, through the same host, listening on 127.0.0.1 on a free port and leading to the server's host and port (see [SSH tunnels](#ssh-tunnels)).
+
+### Read-only console
+
+A console tab on a PostgreSQL connection runs each statement in a read-only transaction of its own, which ends with the statement. The server refuses a statement that would change data in it, such as "cannot execute INSERT in a read-only transaction". The status bar says "Read-only (not locked)", and pointing at it explains: "Each statement runs in its own read-only transaction. A determined statement can get around it; use a read-only database user for real protection."
+
+Lunport refuses some statements before sending them:
+
+- transaction commands, also after a semicolon: `BEGIN`, `START`, `COMMIT`, `END`, `ROLLBACK`, `ABORT`, `SAVEPOINT`, `RELEASE`, `PREPARE`, `SET TRANSACTION`, `SET transaction_read_only`, `SET SESSION CHARACTERISTICS` and `RESET transaction_read_only`. The tab says "This console is read-only: each statement runs in its own read-only transaction, so transaction commands are not available here."
+- `COPY` to or from `STDIN` or `STDOUT`, as in every console.
+
+The server takes one statement at a time: a text with two is refused with "cannot insert multiple commands into a prepared statement". It also refuses the ways around the transaction that were tried against it: a `DO` block or `set_config` that switches the transaction to read-write ("transaction read-write mode must be set before any query"), and a write inside `EXPLAIN ANALYZE`, a `WITH` clause, a procedure or a function.
+
+This keeps a statement from changing data in tables. It is not a permission, and it does not stop what a database user with wide privileges can do in other ways, such as:
+
+- writing files on the server with `COPY … TO`;
+- ending other sessions with `pg_terminate_backend`;
+- calling a function that opens its own connection, such as `dblink`, which writes outside the transaction.
+
+It does not keep the session as it was either: a plain `SET`, such as `SET search_path`, and a session advisory lock stay on the connection for the statements after it. When this matters, sign in as a database user that can only read.
+
+### Connection poolers
+
+The console and AI SQL prepare each statement before running it. A connection pooler in transaction mode may refuse prepared statements. The console then adds to the server's message: "This server does not take prepared statements, as a pooler in transaction mode may not. Use its session-mode or direct connection string." Save the connection with the pooler's session-mode address, or the server's direct one, instead.
+
+### Sync
+
+PostgreSQL connections sync as encrypted library records with your other databases, routes included, where the library uses central sync, and otherwise stay on the computer where you saved them, as Cloud SQL databases do. Their passwords stay on each computer, which saves or asks for its own. A library that holds a PostgreSQL connection needs this release on every device. Devices on older releases stop syncing it until they update. On the same computer, an older release cannot open the library once this release has stored a PostgreSQL connection in it; removing the connection afterwards does not change this.
+
+An AI client can save, change and delete PostgreSQL connections, and run SQL on them, as [AI access through MCP](#ai-access-through-mcp) describes.
+
 ## Database console
 
-**Open console** on a saved database's row in **Databases** opens a console tab beside your terminal tabs, up to 8 tabs in all. It is there for every database that is not marked as deleted on another device, whether its local port is running or not: the console signs in to Cloud SQL on its own and never uses that port.
+**Open console** on a saved database's row in **Databases** opens a console tab beside your terminal tabs, up to 8 tabs in all. It is there for every database that is not marked as deleted on another device, whether its local port is running or not: the console signs in on its own and never uses a local port. A tab of a Prod database says **PROD** beside its name.
 
-Every console tab is read-only, whatever the database's environment. Lunport opens the session with Cloud SQL's `cloudsql_session_read_only` lock, checks that the lock is on, closes the session if it cannot confirm that, and the status bar says "Read-only (locked)". A statement that writes is refused by the database. For an older instance without that flag, the tab says so and offers **Open read-only (not locked)**. That choice sets `default_transaction_read_only` instead, which a statement in the session could turn off, and the status bar says "Read-only (not locked)". Lunport never switches to it on its own.
+The status bar names the database's environment (**DEV**, **STAGING** or **PROD**). For a PostgreSQL connection it then shows `user@host:port · database`, the host it goes through (such as "via web-1"), and how the connection is encrypted: **TLS · verified**, **TLS · not verified** or **Not encrypted** (see [Encryption](#encryption)).
+
+Every console tab is read-only, whatever the database's environment. A tab of a PostgreSQL connection runs each statement in a read-only transaction of its own, and the status bar says "Read-only (not locked)": a statement can get around it, as [Read-only console](#read-only-console) explains. For a Cloud SQL database, Lunport opens the session with Cloud SQL's `cloudsql_session_read_only` lock, checks that the lock is on, closes the session if it cannot confirm that, and the status bar says "Read-only (locked)". A statement that writes is refused by the database. For an older instance without that flag, the tab says so and offers **Open read-only (not locked)**. That choice sets `default_transaction_read_only` instead, which a statement in the session could turn off, and the status bar says "Read-only (not locked)". Lunport never switches to it on its own.
 
 **Run** runs the selected statements, or the statement at the cursor when nothing is selected: ⌘↩ (Ctrl+↩ on Windows and Linux). **Run all** runs every statement in the editor: ⇧⌘↩ (Shift+Ctrl+↩). Run on a selection of several statements and Run all each start at most 50. Statements run one at a time, each in a result tab of its own. **Cancel** stops the running statement, as does Escape while it runs.
 
@@ -188,9 +294,9 @@ Passkey account sync is available on macOS, Windows and Linux.
 
 Open **Sync** in the upper-right toolbar, or **Settings → Local data → Open sync**. The account-service URL starts blank: deploy your own Cloudflare or Docker service, enter its HTTPS URL and choose **Sign in and sync with Passkey**. Local use needs no account. Passkey needs no external identity provider; OIDC remains optional.
 
-On the first device, create and confirm a **sync unlock password** of at least 12 characters. Lunport prepares and syncs your encrypted library automatically. Hosts, Groups, tunnel rules, Google Cloud IAP routes, saved Cloud SQL databases, saved SSH passwords and managed SSH private keys are included. The server stores encrypted library content.
+On the first device, create and confirm a **sync unlock password** of at least 12 characters. Lunport prepares and syncs your encrypted library automatically. Hosts, Groups, tunnel rules, Google Cloud IAP routes, saved databases, saved SSH passwords and managed SSH private keys are included. The server stores encrypted library content.
 
-On another device, sign in to the same account on the same server, then enter the same sync unlock password once. Lunport securely connects the device, downloads your library and merges local records automatically. Imported host references, tunnel rules, Google Cloud IAP routes and the hosts that saved Cloud SQL databases connect through are remapped together. No pairing code is required. Passkey signs you into the account; the sync password unlocks encrypted data inside the app.
+On another device, sign in to the same account on the same server, then enter the same sync unlock password once. Lunport securely connects the device, downloads your library and merges local records automatically. Imported host references, tunnel rules, Google Cloud IAP routes and the hosts that saved databases connect through are remapped together. No pairing code is required. Passkey signs you into the account; the sync password unlocks encrypted data inside the app.
 
 The former sync-code controls are removed. To change an already selected service, edit its URL and choose **Change server and restart**. This opens a separate empty local library and closes terminal sessions. Reimport your SSH config explicitly; old account, Vault and backup contents are not silently uploaded to the new service. First-time sign-in from a local library keeps that library.
 
@@ -231,14 +337,14 @@ The Records adapter uses an OS-authenticated local session broker. It can start 
 | `delete_tunnel` | Propose deleting a tunnel; Lunport asks first. A running tunnel must be stopped first. |
 | `start_tunnel` | Start a saved tunnel under Ask or Auto-log, as `ssh_exec` connects, and answer where it listens. It keeps running until stopped; Lunport stops it when AI access to its host ends. |
 | `stop_tunnel` | Stop a running tunnel through a permitted host, including one you started, without asking. |
-| `list_databases` | List the saved Cloud SQL databases the client may use, with their route, their state on this computer and where a running one listens: databases on their public IP, and databases reached through a permitted host. No port password is returned. |
-| `create_database` | Propose a saved database, on its public IP or through a permitted host (`via_host`); Lunport shows every setting, the route included, and asks before saving. |
-| `update_database` | Propose changes to a database (a field given replaces that field only; `via_host` set to null returns it to its public IP, `pam` set to null removes the grant check); Lunport shows each change as old → new and asks before saving. A running database must be stopped first. |
-| `delete_database` | Propose deleting a database, with its port password on this computer; Lunport asks first. A running database must be stopped first. |
-| `start_database` | Start a saved database under Ask or Auto-log, as `start_tunnel` starts a tunnel, and answer where it listens. It keeps running until stopped, also after AI access to its host ends. |
-| `query_database` | Query an explicitly AI-approved saved database over a short-lived Cloud SQL connection. The server locks the session read-only. Ask reviews the SQL; Auto-log records it without per-query approval. Returns at most 100 rows and 256 KiB. |
+| `list_databases` | List the saved databases the client may use, with their kind and route: a Cloud SQL database with its state on this computer and where a running one listens, or a PostgreSQL connection with its host, port, user, database and encryption. A database reached through a host is listed only while the client may use that host. No password or CA certificate is returned. |
+| `create_database` | Propose a saved database, directly or through a permitted host (`via_host`): a Cloud SQL database (`kind` `cloud_sql`, the default) or a PostgreSQL connection (`kind` `postgres`, with a `url` or a `host` and `user`). Lunport shows every setting, the route included, and asks before saving. A password is never accepted. |
+| `update_database` | Propose changes to a database (a field given replaces that field only; `via_host` set to null connects directly, `pam`, `ca_pem` or `options` set to null removes it, and a `url` replaces the server fields it names); Lunport shows each change as old → new and asks before saving. The kind cannot change. A running database must be stopped first. |
+| `delete_database` | Propose deleting a database, with its port password or its saved sign-in password on this computer; Lunport asks first. A running database must be stopped first. |
+| `start_database` | Start a saved Cloud SQL database under Ask or Auto-log, as `start_tunnel` starts a tunnel, and answer where it listens. It keeps running until stopped, also after AI access to its host ends. A PostgreSQL connection has no local port, so the call is refused. |
+| `query_database` | Query an explicitly AI-approved saved database over a short-lived connection. On Cloud SQL the server locks the session read-only; on a PostgreSQL connection the statement runs in a read-only transaction that is rolled back, which a database user with wide privileges can get around. Ask reviews the SQL; Auto-log records it without per-query approval. Returns at most 100 rows and 256 KiB. |
 | `execute_database` | Execute one SQL statement on an explicitly AI-approved saved database. Lunport always asks for approval before writes, even in Auto-log. A production write also requests system authorization where available. |
-| `stop_database` | Stop a running database the client may use, including one you started, without asking. |
+| `stop_database` | Stop a running Cloud SQL database the client may use, including one you started, without asking. A PostgreSQL connection has nothing to stop. |
 
 The tools whose call may need a Privileged Access Manager grant (`ssh_exec`, `ssh_sudo_exec`, `scp_upload`, `scp_download`, `start_tunnel`, `start_database`, `query_database`, `execute_database` and `verify_host_key`) take an optional `grant` suggestion, such as `{"alias":"web-1","command":"systemctl restart app-api","grant":{"justification":"Restart app-api after the deploy","minutes":30}}`. It only prefills the **Request a grant** window when the call needs a grant, and it is ignored when one is active. The justification is one line of up to 512 characters and the length 1 to 480 minutes; anything else refuses the call before any window opens. Other tools refuse a `grant` argument.
 
@@ -248,9 +354,11 @@ To change a host the client may use, it proposes `update_host` with `{"alias":"w
 
 To reach a database behind a server, a client proposes `create_tunnel` with `{"name":"Database","host":"web-1","port":15432,"target_host":"db.internal","target_port":5432}` and then `start_tunnel` with `{"tunnel":"Database"}`. Saving always opens the approval window, in Auto-log mode too. Starting opens it in Ask mode; Auto-log starts without it. In both modes a new or changed server key opens the trust window, and a grant the route needs the **Request a grant** window, as for `ssh_exec`; the call keeps waiting while one of Lunport's windows is open. The answer names the address to connect to, such as `127.0.0.1:15432`. Tunnels are named by their ID or exact name, and only tunnels through hosts the client may use are listed or changed.
 
-To reach a Cloud SQL database, a client proposes `create_database` with `{"name":"Orders","connection_name":"acme-prod-123456:asia-east1:orders-pg","environment":"prod","via_host":"web-1"}` and then `start_database` with `{"database":"Orders"}`. `via_host` is a host the client may use, by its ID or exact alias; without it the database is reached over its public IP. Without `local_port` the database gets the first free port from 6543 up, as the Cloud SQL page proposes one. Saving and deleting a database always open the approval window, which lists every setting, and changing one opens it with each change listed as `old → new`, in Auto-log mode too. Starting opens it in Ask mode; Auto-log starts without it, and the windows on the way then say that the database starts without review. In both modes a server key of the host that this computer has not verified opens the trust window before the database starts, and a grant the database or its host needs the **Request a grant** window, as for `ssh_exec`, each naming the AI client. The call answers once the port runs or fails, and after 90 seconds it answers that the database is still starting, for example while one of Lunport's windows waits for you; `list_databases` then shows how it goes. The answer names the address to connect to, such as `127.0.0.1:6543`. No tool returns or accepts the port password: apps sign in with it, and you copy it from the Cloud SQL page. Databases are named by their ID or exact name, and a database reached through a host is listed or changed only while the client may use that host.
+To reach a Cloud SQL database, a client proposes `create_database` with `{"name":"Orders","connection_name":"acme-prod-123456:asia-east1:orders-pg","environment":"prod","via_host":"web-1"}` and then `start_database` with `{"database":"Orders"}`. `via_host` is a host the client may use, by its ID or exact alias; without it the database is reached over its public IP. Without `local_port` the database gets the first free port from 6543 up, as the Databases page proposes one. Saving and deleting a database always open the approval window, which lists every setting, and changing one opens it with each change listed as `old → new`, in Auto-log mode too. Starting opens it in Ask mode; Auto-log starts without it, and the windows on the way then say that the database starts without review. In both modes a server key of the host that this computer has not verified opens the trust window before the database starts, and a grant the database or its host needs the **Request a grant** window, as for `ssh_exec`, each naming the AI client. The call answers once the port runs or fails, and after 90 seconds it answers that the database is still starting, for example while one of Lunport's windows waits for you; `list_databases` then shows how it goes. The answer names the address to connect to, such as `127.0.0.1:6543`. No tool returns or accepts the port password: apps sign in with it, and you copy it from the Databases page. Databases are named by their ID or exact name, and a database reached through a host is listed or changed only while the client may use that host.
 
-For direct SQL, enable **AI SQL access** for a saved database in **Cloud SQL** on this device. For a database reached through a host, allow its Host or Group too. `query_database` and `execute_database` use Lunport's existing IAM sign-in, grants, host route and TLS connection without starting a local port or using its password. Each accepts `{"database":"Orders","sql":"SELECT count(*) FROM orders"}` with one SQL statement up to 16 KiB. Read queries run with Cloud SQL's irreversible read-only session lock in Dev, Staging and Prod. Every write requires the native Lunport approval window; Prod additionally uses Touch ID or the Mac password when system authorization is available. If a write's answer is lost, Lunport reports an uncertain outcome and never retries automatically. AI activity stores the exact SQL, review, outcome and row count, but never result rows or credentials. SQL literals can contain sensitive data, so review the statement before approval.
+To save a PostgreSQL connection, a client proposes `create_database` with `{"kind":"postgres","name":"Orders","environment":"prod","url":"postgresql://app@db.example.com:5432/orders?sslmode=verify-full","via_host":"web-1"}`, or the `host`, `port`, `user`, `database`, `tls`, `ca_pem` and `options` fields in place of `url`. The URL must not hold a password, and a CA certificate is given as PEM in `ca_pem`, never as a file path. The approval window lists every setting, with **Password** "asked in Lunport when you connect". There is nothing to start: the client runs SQL on it with `query_database` and `execute_database`.
+
+For direct SQL, enable **AI SQL access** for a saved database in **Databases** on this device. For a database reached through a host, allow its Host or Group too. `query_database` and `execute_database` use Lunport's own connection, host route and TLS without starting a local port or using its password: for Cloud SQL its IAM sign-in and grants, for a PostgreSQL connection the password this computer holds, which Lunport asks you for in its own window, naming the AI client, when it has none. Each accepts `{"database":"Orders","sql":"SELECT count(*) FROM orders"}` with one SQL statement up to 16 KiB. Read queries run with Cloud SQL's irreversible read-only session lock in Dev, Staging and Prod. On a PostgreSQL connection a read query runs in a read-only transaction that is always rolled back, and a write in a transaction that is committed only when it succeeds; transaction commands are refused. A write must not return rows: "Write statements must not return rows. Remove RETURNING and retry." The read-only transaction has the limits [Read-only console](#read-only-console) describes, so give such a connection a database user that can only read when that matters. Every write requires the native Lunport approval window; Prod additionally uses Touch ID or the Mac password when system authorization is available. If a write's answer is lost, Lunport reports an uncertain outcome and never retries automatically. AI activity stores the exact SQL, review, outcome and row count, but never result rows or credentials. SQL literals can contain sensitive data, so review the statement before approval.
 
 `verify_host_key` accepts a host ID or exact alias; the client cannot supply a trust decision. You can also use **Edit host → Server identity → Verify server fingerprint**. Verification stops before destination login or remote commands. Jump hosts may need their own credentials. A matching saved fingerprint does not prompt again; a changed destination, route, permission or pin requires verification again.
 
