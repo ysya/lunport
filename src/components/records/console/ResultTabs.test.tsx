@@ -95,6 +95,18 @@ describe("ResultTabs", () => {
     expect(text(html)).toContain("Lunport kept no rows: this result does not fit in its memory limit.");
   });
 
+  it("a result cut short by the console's shared limit on kept results says what frees room", () => {
+    const SHARED = " Results in this console's other tabs count toward the limit; closing them frees room.";
+    const none = text(render([result(1, rows({ row_count: 0, truncated: "kept", first_page: [] }))]));
+    expect(none).toContain("Lunport kept no rows: this result does not fit in its memory limit." + SHARED);
+    const some = text(render([result(1, rows({ row_count: 1_234, truncated: "kept" }))]));
+    expect(some).toContain("Lunport kept the first 1,234 rows, as many as fit in its memory limit." + SHARED);
+    // One result's own row and byte limits are not the console's: closing other tabs does not help.
+    for (const truncated of ["rows", "bytes"] as const) {
+      expect(text(render([result(1, rows({ row_count: 1_234, truncated }))])), truncated).not.toContain("closing them frees room");
+    }
+  });
+
   it("a_long_value_draws_its_first_2000_characters", () => {
     const long = "a".repeat(5_000);
     const html = render([result(1, rows({ row_count: 1, first_page: [["1", long]] }))]);

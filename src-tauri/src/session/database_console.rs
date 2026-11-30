@@ -87,8 +87,13 @@ pub struct ConsoleColumn {
 #[cfg_attr(test, ts(export, export_to = "../../src/bindings/"))]
 #[serde(rename_all = "snake_case")]
 pub enum Truncation {
+    /// One result's row limit (`MAX_RESULT_ROWS`).
     Rows,
+    /// One result's byte limit (`MAX_RESULT_BYTES`).
     Bytes,
+    /// The room the session's kept results leave (`MAX_KEPT_BYTES`), shared by every document of the session: less than one result's
+    /// byte limit.
+    Kept,
 }
 
 /// What running one statement answers.
@@ -574,7 +579,7 @@ impl Inner {
                     let past = if streamed.rows.len() >= caps.rows {
                         Some(Truncation::Rows)
                     } else if streamed.bytes + size > caps.bytes {
-                        Some(Truncation::Bytes)
+                        Some(if caps.kept { Truncation::Kept } else { Truncation::Bytes })
                     } else {
                         None
                     };
@@ -628,8 +633,9 @@ impl Inner {
             Err(_) => return Err(self.lost()),
         };
 
-        let room = MAX_RESULT_BYTES.min(MAX_KEPT_BYTES.saturating_sub(self.results.lock().unwrap().bytes));
-        let streamed = self.stream(sql, running, bound, Caps { rows: MAX_RESULT_ROWS, bytes: room }).await?;
+        let left = MAX_KEPT_BYTES.saturating_sub(self.results.lock().unwrap().bytes);
+        let caps = Caps { rows: MAX_RESULT_ROWS, bytes: MAX_RESULT_BYTES.min(left), kept: left < MAX_RESULT_BYTES };
+        let streamed = self.stream(sql, running, bound, caps).await?;
         if let Some(error) = &streamed.error {
             if streamed.truncated.is_none() {
                 return Ok(Answered::Finished(server_error(error, running, started)));
@@ -666,6 +672,8 @@ impl Answered {
 struct Caps {
     rows: usize,
     bytes: usize,
+    /// The byte limit is the room the session's kept results leave, not one result's own.
+    kept: bool,
 }
 
 struct Streamed {
@@ -1196,7 +1204,7 @@ impl ConsoleConnection {
             }
             open = Some(opening);
         }
-        let streamed = inner.stream(sql, &running, &mut bound, Caps { rows: usize::MAX, bytes: MAX_KEPT_BYTES }).await?;
+        let streamed = inner.stream(sql, &running, &mut bound, Caps { rows: usize::MAX, bytes: MAX_KEPT_BYTES, kept: false }).await?;
         if let Some(open) = open {
             // A catalog read changes nothing: its transaction always rolls back. A refused rollback ended the session.
             let closed = inner.close_transaction(false).await;

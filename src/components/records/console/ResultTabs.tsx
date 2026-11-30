@@ -27,12 +27,16 @@ export function resultSummary(run: ConsoleRun | null): string {
   }
 }
 
+/** What a result cut short by the console's limit on kept results adds: that limit is shared by the SQL editor and every table tab. */
+export const SHARED_LIMIT = " Results in this console's other tabs count toward the limit; closing them frees room.";
+
 function truncation(run: Rows): string | null {
   if (run.truncated === "rows") return `Lunport kept the first ${count(run.row_count)} rows.`;
-  if (run.truncated === "bytes") {
-    return run.row_count === 0
+  if (run.truncated === "bytes" || run.truncated === "kept") {
+    const kept = run.row_count === 0
       ? "Lunport kept no rows: this result does not fit in its memory limit."
       : `Lunport kept the first ${count(run.row_count)} rows, as many as fit in its memory limit.`;
+    return run.truncated === "kept" ? kept + SHARED_LIMIT : kept;
   }
   return null;
 }

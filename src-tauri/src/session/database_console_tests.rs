@@ -1415,7 +1415,7 @@ async fn a_later_result_gets_what_is_left_of_the_session_room() {
     match console.run("SELECT payload FROM archive", false).await.unwrap() {
         ConsoleRun::Rows { row_count, truncated, .. } => {
             assert_eq!(row_count as usize, fits);
-            assert_eq!(truncated, Some(Truncation::Bytes));
+            assert_eq!(truncated, Some(Truncation::Kept), "cut short by the room the session's kept results leave");
         }
         other => panic!("{other:?}"),
     }
@@ -1452,7 +1452,7 @@ async fn documents_share_the_session_result_room() {
     match console.run_for_document("SELECT payload FROM archive", true, Some("archive")).await.unwrap() {
         ConsoleRun::Rows { row_count, truncated, .. } => {
             assert_eq!(row_count as usize, fits);
-            assert_eq!(truncated, Some(Truncation::Bytes));
+            assert_eq!(truncated, Some(Truncation::Kept), "cut short by the room the session's kept results leave");
         }
         other => panic!("{other:?}"),
     }
