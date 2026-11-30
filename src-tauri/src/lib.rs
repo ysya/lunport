@@ -449,6 +449,7 @@ fn run_app(host: bool, start_hidden: bool) {
             session::database_secrets::databases_login_state,
             session::database_secrets::databases_set_login,
             session::database_secrets::databases_forget_login,
+            session::legacy_postgres_profiles::databases_earlier_connections,
             session::database_console::database_console_open,
             session::database_console::database_console_close,
             session::database_console::database_console_run,

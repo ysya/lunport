@@ -29,6 +29,10 @@ import {
   databaseRoute,
   passwordSyncs,
   databasesKey,
+  databasesSyncHint,
+  earlierConnectionsNotice,
+  earlierConnectionsQuery,
+  type EarlierConnectionsStatus,
   databasesQuery,
   deleteDatabase,
   jdbcUrl,
@@ -221,6 +225,27 @@ describe("the Databases page's reads and actions", () => {
       ["databases_request_grant", { id: ORDERS.id }],
       ["databases_request_route_grant", { id: ORDERS.id }],
     ]);
+  });
+
+  it("reads what became of an earlier version's connections again only while some wait", () => {
+    expect(earlierConnectionsQuery.queryKey).toEqual([...databasesKey, "earlier-connections"]);
+    const every = (data: EarlierConnectionsStatus | undefined) => (earlierConnectionsQuery.refetchInterval as (query: { state: { data: unknown } }) => number | false)({ state: { data } });
+    expect(every(undefined)).toBe(false);
+    expect(every("none")).toBe(false);
+    expect(every("waiting_for_sync")).toBe(3000);
+    expect(every("left")).toBe(3000);
+  });
+
+  it("says that earlier connections wait for a sync or for the next start, and nothing when none waits", () => {
+    expect(earlierConnectionsNotice(undefined)).toBeNull();
+    expect(earlierConnectionsNotice("none")).toBeNull();
+    expect(earlierConnectionsNotice("waiting_for_sync")).toBe("PostgreSQL connections saved in an earlier version of Lunport are imported once this device has synced.");
+    expect(earlierConnectionsNotice("left")).toBe("Some PostgreSQL connections saved in an earlier version of Lunport could not be imported. Lunport tries again the next time it starts.");
+  });
+
+  it("says beside the search what syncs, the same for every kind of database", () => {
+    expect(databasesSyncHint(true)).toBe("Databases sync · Local ports start separately on each device");
+    expect(databasesSyncHint(false)).toBe("Databases sync when you connect an account");
   });
 
   it("reads the list every 1.5 seconds and a database's grant every minute, once", async () => {

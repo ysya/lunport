@@ -1,6 +1,6 @@
 import { ChevronDown, ChevronUp, SquareTerminal, TriangleAlert } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { HOST_UNAVAILABLE, databaseDetailsId, databaseKind, databaseRoute, routeHost, type DatabaseView } from "@/lib/databases";
+import { HOST_UNAVAILABLE, databaseDetailsId, databaseKind, databaseRoute, routeHost, tlsLabels, type DatabaseView } from "@/lib/databases";
 import { revealHidden } from "@/lib/reveal-hidden";
 import { cn } from "@/lib/utils";
 import { EnvironmentBadge, KindBadge } from "./DatabaseBadges";
@@ -10,9 +10,6 @@ export const detailsPanelId = (id: string) => `${databaseDetailsId(id)}-panel`;
 
 /** What the page says of a database whose kind this version of Lunport cannot open, saved by a later version on another device. */
 export const UNSUPPORTED_KIND = "Lunport cannot open this kind of database yet.";
-
-/** What a row of a database with no local port shows in the Local address column. */
-const NO_LOCAL_ADDRESS = "—";
 
 type RowDetails = { open: boolean; toggle: () => void };
 
@@ -33,22 +30,28 @@ function DetailsButton({ row, details }: { row: DatabaseView; details: RowDetail
   </Button>;
 }
 
-/** The Status column: nothing runs for such a database, so it says only that a sync review holds its changes back, as a Cloud SQL row does. */
-function StatusCell({ row }: { row: DatabaseView }) {
-  return <td className="px-4 py-3">{row.blocked && <span className="block text-xs text-muted-foreground">Sync review needed</span>}</td>;
+/** Whether the record syncs with the library or stays on this computer, under what a row's Connection column says. */
+export function SyncedLine({ row }: { row: DatabaseView }) {
+  return <span className="mt-1 block text-xs text-muted-foreground">{row.removed ? "Removed elsewhere" : row.synced ? "Synced database" : "On this computer"}</span>;
 }
 
-function LocalAddressCell({ row }: { row: DatabaseView }) {
-  return <td className="database-address-column max-w-60 px-4 py-3">
-    <span className="block font-mono text-xs text-muted-foreground">{NO_LOCAL_ADDRESS}</span>
-    <span className="mt-1 block text-xs text-muted-foreground">{row.synced ? "Synced database" : "On this computer"}</span>
+/**
+ * The Connection column of a database with no local port. Nothing runs for it, so it says how the connection is encrypted (`line`,
+ * none for a kind this version cannot open), that a sync review holds its changes back, as a Cloud SQL row does, and whether it syncs.
+ */
+function ConnectionCell({ row, line }: { row: DatabaseView; line?: string }) {
+  return <td className="max-w-64 px-4 py-3">
+    {line && <span className="block">{line}</span>}
+    {row.blocked && <span className="mt-1 block text-xs text-muted-foreground">Sync review needed</span>}
+    <SyncedLine row={row} />
   </td>;
 }
 
 /**
  * A database on a PostgreSQL server. It has no local port, so there is nothing to start or stop: its row says where the server is, and
  * the host it is reached through, by `hostAlias`, or that the host is unavailable when the library has not got it, in words beside the
- * warning colour. Open console opens the console tab. No hooks: exported for the tests.
+ * warning colour, and its Connection column the encryption mode it is saved with. Open opens it in the workspace. No hooks: exported
+ * for the tests.
  */
 export function ServerDatabaseRow({ row, hostAlias, details, openConsole }: { row: DatabaseView; hostAlias: string | null; details: RowDetails; openConsole: () => void }) {
   const { database } = row;
@@ -61,11 +64,10 @@ export function ServerDatabaseRow({ row, hostAlias, details, openConsole }: { ro
       <span className="mt-1 block truncate text-xs text-muted-foreground" title={place}>{place}</span>
       {unavailable && <span className="mt-1 flex items-center gap-1 text-xs text-warning"><TriangleAlert className="size-3 shrink-0" aria-hidden="true" />{HOST_UNAVAILABLE}</span>}
     </td>
-    <LocalAddressCell row={row} />
-    <StatusCell row={row} />
+    <ConnectionCell row={row} line={database.server ? `Encryption: ${tlsLabels[database.server.tls]}` : undefined} />
     <td className="px-3 py-3"><div className="flex items-center justify-end gap-1">
       <DetailsButton row={row} details={details} />
-      <Button size="sm" variant="outline" aria-label={`Open console for ${name}`} onClick={openConsole}><SquareTerminal className="size-3" />Open console</Button>
+      <Button size="sm" variant="outline" aria-label={`Open ${name}`} onClick={openConsole}><SquareTerminal className="size-3" />Open</Button>
     </div></td>
   </tr>;
 }
@@ -80,8 +82,7 @@ export function UnsupportedDatabaseRow({ row, details }: { row: DatabaseView; de
       <NameCell row={row} details={details} />
       <span className="mt-1 block text-xs text-muted-foreground">{UNSUPPORTED_KIND}</span>
     </td>
-    <LocalAddressCell row={row} />
-    <StatusCell row={row} />
+    <ConnectionCell row={row} />
     <td className="px-3 py-3"><div className="flex items-center justify-end gap-1">
       <DetailsButton row={row} details={details} />
     </div></td>

@@ -2,7 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { DatabaseAccess, DatabaseRow, DatabasesPanel, RouteGrant, StopDatabaseDialog, databaseSearchText, openDatabaseConsole, saveWithLogin } from "./DatabasesPanel";
+import { DETAILS_BESIDE_FROM, DatabaseAccess, DatabaseRow, DatabasesPanel, RouteGrant, StopDatabaseDialog, databaseSearchText, openDatabaseConsole, saveWithLogin, shownDatabase } from "./DatabasesPanel";
 import { useTerminalStore } from "@/stores/terminals";
 import { toast } from "sonner";
 import { EnvironmentBadge } from "./DatabaseBadges";
@@ -19,7 +19,7 @@ import { useNow } from "@/lib/use-now";
 import { mcpStatusKey } from "@/lib/mcp";
 import type { McpStatus } from "@/bindings/McpStatus";
 import type { RecordOverview } from "@/lib/records";
-import { databasesKey, forgetLogin, type DatabasePhase, type DatabaseStep, type DatabaseView, type SavedDatabase } from "@/lib/databases";
+import { databasesKey, earlierConnectionsNotice, earlierConnectionsQuery, forgetLogin, type DatabasePhase, type DatabaseStep, type DatabaseView, type SavedDatabase } from "@/lib/databases";
 import { gcloudAccountsKey, pamStatusQuery, type GcloudAccountsView, type PamStatusView } from "@/lib/transports";
 
 const ui = vi.hoisted(() => ({ librarySidebarCollapsed: false }));
@@ -129,11 +129,29 @@ describe("the Databases page", () => {
     const html = render([row({}, { pam: null })]);
     expect(html).toContain('aria-label="Database details"');
     expect(html).toContain('id="database-details-00000000000000a1-panel"');
-    expect(html).toContain('tabindex="-1"');
     expect(buttonTag(html, "Orders")).toContain('aria-expanded="true"');
     expect(buttonTag(html, "Orders")).toContain('aria-controls="database-details-00000000000000a1-panel"');
     expect(text(html)).toContain("Connection URL");
     expect(text(html)).toContain("Copy password");
+  });
+
+  it("shows the first database beside the list until one is chosen, and over the page only a chosen one", () => {
+    const [first, second] = [row({}, { pam: null }), row({}, { id: "00000000000000a2", name: "Scratch", pam: null })];
+    const id = (shown: DatabaseView | null) => shown?.database.id ?? null;
+    // Beside the list the details never cover it, so the first database is shown until the person chooses, or once theirs is gone.
+    expect(id(shownDatabase([first, second], undefined, true))).toBe(first.database.id);
+    expect(id(shownDatabase([first, second], second.database.id, true))).toBe(second.database.id);
+    expect(id(shownDatabase([first], second.database.id, true))).toBe(first.database.id);
+    // Over the page they cover the list: nothing opens until the person chooses, and nothing takes the place of one that is gone.
+    expect(shownDatabase([first, second], undefined, false)).toBeNull();
+    expect(id(shownDatabase([first, second], second.database.id, false))).toBe(second.database.id);
+    expect(shownDatabase([first], second.database.id, false)).toBeNull();
+    // Closed stays closed in both.
+    expect(shownDatabase([first, second], null, true)).toBeNull();
+    expect(shownDatabase([first, second], null, false)).toBeNull();
+    expect(shownDatabase([], undefined, true)).toBeNull();
+    // The width the two layouts change at is the one the stylesheet puts the details beside the list from.
+    expect(DETAILS_BESIDE_FROM).toBe(1100);
   });
 
   it("keeps grant actions with the selected connection details", () => {
@@ -172,7 +190,9 @@ describe("the Databases page", () => {
     expect(buttonTag(html, "New database")).not.toContain(DISABLED);
     expect(html).toContain('id="databases-search"');
     expect(html).toContain('placeholder="Search databases…"');
-    expect(text(html)).toMatch(/Database\s+Local address\s+Status\s+Actions/);
+    // One Connection column serves both kinds: there is no column a PostgreSQL connection leaves empty.
+    expect(text(html)).toMatch(/Database\s+Connection\s+Actions/);
+    expect(text(html)).not.toMatch(/Local address/);
   });
 
   it("loads_before_it_lists_and_explains_an_empty_list", () => {
@@ -373,7 +393,7 @@ describe("the Databases page", () => {
   it("a_failed_database_says_why_under_failed_and_can_be_started_again", () => {
     const sentence = "Port 6543 is already in use on this computer.";
     const html = render([row({ live: live("error", { error: sentence }) }, { pam: null })]);
-    expect(text(html)).toMatch(/Failed\s+Port 6543 is already in use on this computer\./);
+    expect(text(html)).toMatch(/Failed\s+127\.0\.0\.1:6543\s+Port 6543 is already in use on this computer\./);
     expect(html).toContain(">Retry</button>");
     expect(buttonTag(html, "Retry")).not.toContain(DISABLED);
     // It stays editable and deletable: nothing runs.
@@ -1049,12 +1069,25 @@ describe("opening a console from a database row", () => {
   beforeEach(() => useTerminalStore.getState().reset());
   afterEach(() => useTerminalStore.getState().reset());
 
-  it("open_console_shows_on_every_row_that_is_not_removed", () => {
+  it("open_shows_on_every_row_that_is_not_removed", () => {
     for (const phase of ["stopped", "starting", "running", "stopping", "error"] as const) {
-      expect(buttonTag(drawRow(row({ live: live(phase) })), "Open console"), phase).not.toContain(DISABLED);
+      expect(buttonTag(drawRow(row({ live: live(phase) })), "Open"), phase).not.toContain(DISABLED);
     }
-    expect(buttonTag(drawRow(row({ live: live("stopped") }, { local_port: null })), "Open console")).not.toContain(DISABLED);
-    expect(drawRow(row({ removed: true, live: live("running") }))).not.toContain("Open console");
+    const unshared = drawRow(row({ live: live("stopped") }, { local_port: null }));
+    expect(buttonTag(unshared, "Open")).toContain('aria-label="Open Orders"');
+    expect(buttonTag(unshared, "Open")).not.toContain(DISABLED);
+    expect(drawRow(row({ removed: true, live: live("running") }))).not.toMatch(/>Open<\/button>/);
+  });
+
+  it("the_connection_column_says_what_the_port_does_beside_its_address", () => {
+    expect(text(drawRow(row({ live: live("running", { connections: 2 }) })))).toMatch(/Running\s+127\.0\.0\.1:6543\s+2 active connections\s+Synced database/);
+    expect(text(drawRow(row({ synced: false })))).toMatch(/Stopped\s+127\.0\.0\.1:6543\s+On this computer/);
+    // A database that offers no port has nothing running or stopped: the column says only that it is not shared.
+    const unshared = text(drawRow(row({}, { local_port: null })));
+    expect(unshared).toMatch(/Not shared\s+Synced database/);
+    expect(unshared).not.toContain("Stopped");
+    // One that still runs here although its record is gone says so where the others say that they sync.
+    expect(text(drawRow(row({ removed: true, live: live("running") })))).toMatch(/Running\s+127\.0\.0\.1:6543\s+\d+ active connections?\s+Removed elsewhere/);
   });
 
   it("opens_a_locked_tab_in_the_row_environment_with_the_instance_and_project_as_its_address", () => {
@@ -1093,15 +1126,30 @@ describe("PostgreSQL servers and other kinds on the page", () => {
   beforeEach(() => useTerminalStore.getState().reset());
   afterEach(() => useTerminalStore.getState().reset());
 
-  it("the line beside the search says saved passwords sync once the list holds a PostgreSQL connection", () => {
+  it("the line beside the search is the same whatever kinds the list holds", () => {
     const synced = recordOverview({ hosts: library.hosts, account: { chain_id: "c".repeat(32), device_name: "laptop" } });
-    expect(text(render([row({}, SERVER), row({}, { pam: null })], synced))).toContain("Databases and saved passwords sync");
-    expect(text(render([row({}, SERVER)], synced))).not.toContain("Start separately on each device");
-    expect(text(render([row({}, SERVER)], synced))).not.toContain("Passwords stay on each device");
-    // Every database Cloud SQL: the line reads as before.
-    expect(text(render([row({}, { pam: null })], synced))).toContain("Databases sync · Start separately on each device");
+    const line = "Databases sync · Local ports start separately on each device";
+    expect(text(render([row({}, SERVER), row({}, { pam: null })], synced))).toContain(line);
+    expect(text(render([row({}, SERVER)], synced))).toContain(line);
+    expect(text(render([row({}, { pam: null })], synced))).toContain(line);
+    // It promises nothing of passwords: a PostgreSQL connection's details say whether its password syncs, and a port's never does.
+    expect(text(render([row({}, SERVER)], synced)).split("Database details")[0]).not.toMatch(/passwords? sync|Passwords stay/i);
     // Without an account nothing syncs, whatever the list holds.
     expect(text(render([row({}, SERVER)], library))).toContain("Databases sync when you connect an account");
+  });
+
+  it("says nothing of earlier connections until the import reports that some wait", () => {
+    const client = new QueryClient();
+    client.setQueryData(databasesKey, [row({}, SERVER)]);
+    const draw = () => renderToStaticMarkup(<QueryClientProvider client={client}><DatabasesPanel overview={library} createIapHost={vi.fn()} /></QueryClientProvider>);
+    expect(draw()).not.toContain('role="status"');
+    for (const status of ["waiting_for_sync", "left"] as const) {
+      client.setQueryData(earlierConnectionsQuery.queryKey, status);
+      const notice = draw().match(/<p role="status"[^>]*>([^<]*)<\/p>/)?.[1];
+      expect(notice, status).toBe(earlierConnectionsNotice(status));
+    }
+    client.setQueryData(earlierConnectionsQuery.queryKey, "none");
+    expect(draw()).not.toContain('role="status"');
   });
 
   it("sidebar says Databases", () => {
@@ -1116,7 +1164,7 @@ describe("PostgreSQL servers and other kinds on the page", () => {
   it("a server row has no Start", () => {
     const html = drawRow(row({}, SERVER));
     expect(html).not.toMatch(/>(Start|Stop|Retry)<\/button>/);
-    expect(buttonTag(html, "Open console")).toContain('aria-label="Open console for Shop"');
+    expect(buttonTag(html, "Open")).toContain('aria-label="Open Shop"');
     expect(html).toContain('aria-label="Connection details for Shop"');
     // No local port and no status: nothing runs for it.
     expect(text(html)).not.toMatch(/Stopped|Not shared|127\.0\.0\.1/);
@@ -1127,7 +1175,10 @@ describe("PostgreSQL servers and other kinds on the page", () => {
     expect(direct).toMatch(/Shop\s+DEV\s+PostgreSQL/);
     expect(direct).toContain("app@db.example.com:5432 · orders");
     expect(direct).not.toContain("via");
-    expect(direct).toContain("—");
+    // Its Connection column says how it is encrypted and whether it syncs, in place of a port it has not got.
+    expect(direct).toMatch(/Encryption: Prefer\s+Synced database/);
+    expect(direct).not.toContain("—");
+    expect(text(drawRow(row({ synced: false }, { ...SERVER, server: { ...SERVER.server!, tls: "verify_full" } })))).toMatch(/Encryption: Verify full\s+On this computer/);
     const through = text(drawRow(row({}, THROUGH)));
     expect(through).toMatch(/Shop prod\s+PROD\s+PostgreSQL/);
     expect(through).toContain("app@db.example.com:5432 · orders · via web-1");
@@ -1145,10 +1196,11 @@ describe("PostgreSQL servers and other kinds on the page", () => {
       const [list, details] = html.split("<aside");
       expect(text(list), database.engine).toContain("Lunport cannot open this kind of database yet.");
       expect(text(list), database.engine).toContain(database.engine === "sqlite" ? "SQLite" : "MySQL / MariaDB");
-      expect(list, database.engine).not.toMatch(/>(Open console|Start)<\/button>/);
+      expect(list, database.engine).not.toMatch(/>(Open|Start)<\/button>/);
+      expect(text(list), database.engine).not.toContain("Encryption:");
       expect(list, database.engine).toContain(`aria-label="Connection details for ${database.name}"`);
       expect(buttonTag(details, "Delete"), database.engine).toContain(`aria-label="Delete ${database.name}"`);
-      expect(details, database.engine).not.toMatch(/>(Edit|Copy URL|Open console)<\/button>/);
+      expect(details, database.engine).not.toMatch(/>(Edit|Copy URL|Open)<\/button>/);
       expect(details, database.engine).not.toContain("Manage AI access");
     }
   });

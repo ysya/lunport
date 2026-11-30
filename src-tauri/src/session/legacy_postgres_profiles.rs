@@ -27,15 +27,18 @@
 //! that are both online and import within the same moment, before either's record has reached the other, can still each save one: the
 //! person deletes one of the two.
 //!
-//! Nothing here prints or answers a name, a host or a password: the structs of the file have no `Debug`, and the one line a run prints
-//! holds counts only (`summary`).
+//! The Databases page says when the file waits for a sync round, or when a run left connections in it (`EarlierConnectionsStatus`,
+//! which the import's thread keeps and `databases_earlier_connections` answers).
+//!
+//! Nothing here prints or answers a name, a host or a password: the structs of the file have no `Debug`, the one line a run prints
+//! holds counts only (`summary`), and the page is told a state only.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::OnceLock;
 
@@ -134,6 +137,35 @@ pub(crate) fn summary(imported: &Imported) -> String {
         line.push_str(&format!("; {} could not be imported and {stays} in its file", imported.left));
     }
     line
+}
+
+/// What the Databases page says of the earlier build's connections, in this run of the app. It holds no name and no count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../../src/bindings/"))]
+#[serde(rename_all = "snake_case")]
+pub enum EarlierConnectionsStatus {
+    /// Nothing waits: there is no earlier file, or a run imported all it held.
+    None,
+    /// The file waits until this device has completed a sync round in this run of the app (`may_save`).
+    WaitingForSync,
+    /// A run left connections in the file, or the library could not be read: they wait for a later run, else for the next start.
+    Left,
+}
+
+impl EarlierConnectionsStatus {
+    fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::WaitingForSync,
+            2 => Self::Left,
+            _ => Self::None,
+        }
+    }
+}
+
+/// What the page says once a run is done: that connections stay in the file, or nothing.
+fn status_after(imported: &Imported) -> EarlierConnectionsStatus {
+    if imported.left > 0 { EarlierConnectionsStatus::Left } else { EarlierConnectionsStatus::None }
 }
 
 /// The saved database a profile becomes, without an id: `save` gives it one.
@@ -422,11 +454,21 @@ struct Runs {
     pending: AtomicBool,
     /// What asks the import's thread for a run. It holds one request: a request made while one waits joins it.
     sender: OnceLock<SyncSender<()>>,
+    /// What the Databases page says of the file (`EarlierConnectionsStatus`), as the import's thread last found it.
+    status: AtomicU8,
 }
 
 impl Runs {
     const fn new() -> Self {
-        Runs { round_completed: AtomicBool::new(false), pending: AtomicBool::new(false), sender: OnceLock::new() }
+        Runs { round_completed: AtomicBool::new(false), pending: AtomicBool::new(false), sender: OnceLock::new(), status: AtomicU8::new(0) }
+    }
+
+    fn set_status(&self, status: EarlierConnectionsStatus) {
+        self.status.store(status as u8, Ordering::SeqCst);
+    }
+
+    fn status(&self) -> EarlierConnectionsStatus {
+        EarlierConnectionsStatus::from_u8(self.status.load(Ordering::SeqCst))
     }
 
     /// Asks the import's thread for a run, without waiting: nothing once the file is gone or before `start`.
@@ -479,17 +521,24 @@ pub(crate) fn start(app: &tauri::AppHandle) {
         let mut last = None;
         loop {
             if !present(&dir) {
+                RUNS.set_status(EarlierConnectionsStatus::None);
                 break;
             }
-            // A state that cannot be read now saves nothing; a later request tries again.
-            let ready = super::tunnels::snapshot(&app).is_ok_and(|state| may_save(&state, RUNS.round_completed.load(Ordering::SeqCst)));
-            if ready {
-                let imported = import_in_app(&app, &dir);
-                if printed(last.as_ref(), &imported) {
-                    eprintln!("{}", summary(&imported));
+            let ready = super::tunnels::snapshot(&app).map(|state| may_save(&state, RUNS.round_completed.load(Ordering::SeqCst)));
+            RUNS.set_status(match ready {
+                Ok(true) => {
+                    let imported = import_in_app(&app, &dir);
+                    if printed(last.as_ref(), &imported) {
+                        eprintln!("{}", summary(&imported));
+                    }
+                    let status = status_after(&imported);
+                    last = Some(imported);
+                    status
                 }
-                last = Some(imported);
-            }
+                Ok(false) => EarlierConnectionsStatus::WaitingForSync,
+                // A state that cannot be read now saves nothing; a later request tries again.
+                Err(_) => EarlierConnectionsStatus::Left,
+            });
             if requests.recv().is_err() {
                 break;
             }
@@ -499,6 +548,14 @@ pub(crate) fn start(app: &tauri::AppHandle) {
     if spawned.is_err() {
         RUNS.pending.store(false, Ordering::SeqCst);
     }
+}
+
+/// What the Databases page says of the earlier build's connections in this run of the app: that they wait for this device to sync, or
+/// that a run left some in their file.
+#[tauri::command]
+pub fn databases_earlier_connections(window: tauri::WebviewWindow) -> Result<EarlierConnectionsStatus, String> {
+    super::tunnels::main_only(&window, "Database")?;
+    Ok(RUNS.status())
 }
 
 #[cfg(test)]

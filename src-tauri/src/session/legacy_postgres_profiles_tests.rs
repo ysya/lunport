@@ -568,6 +568,31 @@ fn a_run_prints_what_it_imported_and_a_change_in_what_stays_not_the_same_line_ag
     assert!(printed(Some(&Imported { saved: 1, left: 0 }), &Imported { saved: 1, left: 0 }), "a run that saved something");
 }
 
+#[test]
+fn the_page_is_told_that_a_run_left_connections_and_nothing_after_one_that_left_none() {
+    assert_eq!(status_after(&Imported::default()), EarlierConnectionsStatus::None);
+    assert_eq!(status_after(&Imported { saved: 2, left: 0 }), EarlierConnectionsStatus::None);
+    assert_eq!(status_after(&Imported { saved: 1, left: 1 }), EarlierConnectionsStatus::Left);
+}
+
+#[test]
+fn the_status_the_page_reads_is_the_last_one_set_and_none_before_any() {
+    let runs = Runs::new();
+    assert_eq!(runs.status(), EarlierConnectionsStatus::None);
+    for status in [EarlierConnectionsStatus::WaitingForSync, EarlierConnectionsStatus::Left, EarlierConnectionsStatus::None] {
+        runs.set_status(status);
+        assert_eq!(runs.status(), status);
+    }
+}
+
+#[test]
+fn the_status_reaches_the_page_in_snake_case() {
+    let sent = |status| serde_json::to_string(&status).unwrap();
+    assert_eq!(sent(EarlierConnectionsStatus::None), "\"none\"");
+    assert_eq!(sent(EarlierConnectionsStatus::WaitingForSync), "\"waiting_for_sync\"");
+    assert_eq!(sent(EarlierConnectionsStatus::Left), "\"left\"");
+}
+
 /// `Runs` with the import's thread waiting, and what it was asked.
 fn waiting_runs() -> (Runs, std::sync::mpsc::Receiver<()>) {
     let runs = Runs::new();

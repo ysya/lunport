@@ -291,6 +291,8 @@ else {
           if (command === "database_console_page") return [];
           if (["database_console_close", "database_console_cancel", "database_console_discard_document", "database_console_export", "plugin:clipboard-manager|write_text"].includes(command)) return;
         }
+        // Nothing of an earlier version waits to be imported, unless the address asks for the notice: ?earlier=waiting_for_sync or ?earlier=left.
+        if (command === "databases_earlier_connections") return (["waiting_for_sync", "left"] as const).find((status) => status === new URLSearchParams(window.location.search).get("earlier")) ?? "none";
         if (command === failure) throw new Error("Disposable fixture read failure. Retry after changing the preview scenario.");
         if (command === "secrets_has") return passwords.has(String(args.alias));
         if (command === "records_password_status") return passwords.has(String(args.hostId));

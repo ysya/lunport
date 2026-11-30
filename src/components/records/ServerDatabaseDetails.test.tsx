@@ -252,6 +252,6 @@ describe("the details of a database Lunport cannot open yet", () => {
     expect(text(html)).toContain("Lunport cannot open this kind of database yet.");
     expect(text(html)).toContain("SQLite");
     expect(buttonTag(html, "Delete")).toContain('aria-label="Delete Orders"');
-    expect(html).not.toMatch(/>(Edit|Open console|Start|Copy URL)<\/button>/);
+    expect(html).not.toMatch(/>(Edit|Open|Start|Copy URL)<\/button>/);
   });
 });

@@ -19,8 +19,9 @@ import type { TlsState } from "@/bindings/TlsState";
 import type { PasswordState } from "@/bindings/PasswordState";
 import type { ParsedDatabaseUrl } from "@/bindings/ParsedDatabaseUrl";
 import type { ConnectionTest } from "@/bindings/ConnectionTest";
+import type { EarlierConnectionsStatus } from "@/bindings/EarlierConnectionsStatus";
 export type { SavedDatabase, DatabaseView, DatabaseLive, DatabasePhase, DatabaseStep, DatabaseEnvironment, InstanceSummary, UnlockMethod };
-export type { DatabaseKind, TlsMode, TlsState, PasswordState, ParsedDatabaseUrl, ConnectionTest };
+export type { DatabaseKind, TlsMode, TlsState, PasswordState, ParsedDatabaseUrl, ConnectionTest, EarlierConnectionsStatus };
 
 export const databasesKey = ["databases"] as const;
 export const listDatabases = () => tauriInvoke<DatabaseView[]>("databases_list");
@@ -440,6 +441,24 @@ export const cancelDatabaseTest = (testId: string) => tauriInvoke<void>("databas
 export const loginStateKey = (id: string) => [...databasesKey, "login", id] as const;
 /** Whether this device has a password to sign in to the saved server with, and whether it still belongs to the server the record names. */
 export const loginState = (id: string) => tauriInvoke<PasswordState>("databases_login_state", { id });
+/**
+ * What became of the PostgreSQL connections an earlier version kept on this device, in this run of Lunport: read when the Databases
+ * page opens, and every three seconds while something waits, so that the page's notice goes once they are imported. Under the databases'
+ * key so that every change the page makes reads it again.
+ */
+export const earlierConnectionsQuery = queryOptions({
+  queryKey: [...databasesKey, "earlier-connections"] as const,
+  queryFn: () => tauriInvoke<EarlierConnectionsStatus>("databases_earlier_connections"),
+  refetchInterval: (query) => (query.state.data ?? "none") === "none" ? false : 3000,
+});
+/** What the Databases page says while connections of an earlier version wait to be imported; nothing when none waits. */
+export const earlierConnectionsNotice = (status: EarlierConnectionsStatus | undefined): string | null =>
+  status === "waiting_for_sync" ? "PostgreSQL connections saved in an earlier version of Lunport are imported once this device has synced."
+  : status === "left" ? "Some PostgreSQL connections saved in an earlier version of Lunport could not be imported. Lunport tries again the next time it starts."
+  : null;
+/** What the Databases page says beside its search of what syncs: the records do, and a local port is started on each device by itself. */
+export const databasesSyncHint = (account: boolean): string =>
+  account ? "Databases sync · Local ports start separately on each device" : "Databases sync when you connect an account";
 /** Keeps the password the saved server is signed in to with: in the keychain with `save`, else in memory until Lunport quits. */
 export const setLogin = (id: string, password: string, save: boolean) => tauriInvoke<void>("databases_set_login", { id, password, save });
 /** Lets go of the password the saved server is signed in to with, remembered or saved. */
