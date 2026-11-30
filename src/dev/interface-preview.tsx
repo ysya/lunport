@@ -27,7 +27,9 @@ import type { ConsoleOpen } from "@/bindings/ConsoleOpen";
 import type { ConsoleRun } from "@/bindings/ConsoleRun";
 import type { ConsoleColumn } from "@/bindings/ConsoleColumn";
 import type { SchemaTree } from "@/bindings/SchemaTree";
-import type { DatabaseView } from "@/lib/databases";
+import type { DatabaseView, PasswordState } from "@/lib/databases";
+import type { ParsedDatabaseUrl } from "@/bindings/ParsedDatabaseUrl";
+import type { ConnectionTest } from "@/bindings/ConnectionTest";
 import { useTerminalStore } from "@/stores/terminals";
 import "@/index.css";
 
@@ -197,6 +199,21 @@ else {
     live: { phase: "stopped", port: null, connections: 0, writable_until_ms: null, error: null, step: null, address: null },
     synced: true, blocked: false, removed: false, changed: false, environment: "prod",
   };
+  // Two PostgreSQL servers beside it: one reached directly (Dev), one through the host web-1 (Prod). Neither runs a local port.
+  const webHost = hostView({ id: "0000000000000005", payload: hostPayload({ alias: "web-1", hostname: "web-1.example.com", user: "deploy" }) });
+  if (scenario === "database-console") overview = { ...overview, hosts: [...overview.hosts, webHost] };
+  const serverDatabase = (id: string, name: string, environment: "dev" | "prod", via: string | null): DatabaseView => ({
+    database: {
+      id, name, engine: "postgres", project: "", region: "", instance: "", environment, account: null, default_database: "orders", pam: null, local_port: null,
+      ...(via === null ? { network: "public" as const } : { network: "private" as const, via_host: via }),
+      server: { host: "db.example.com", port: 5432, user: "app", tls: environment === "prod" ? "verify_full" : "prefer" },
+    },
+    live: { phase: "stopped", port: null, connections: 0, writable_until_ms: null, error: null, step: null, address: null },
+    synced: true, blocked: false, removed: false, changed: false, environment,
+  });
+  const serverDatabases = [serverDatabase("00000000000000c1", "orders-dev", "dev", null), serverDatabase("00000000000000c2", "orders-prod", "prod", webHost.id)];
+  // What this preview holds of each server's password: never the password itself.
+  const logins = new Map<string, PasswordState>([["00000000000000c2", "saved"]]);
   const consoleColumns: ConsoleColumn[] = [{ name: "id", type_name: "int8" }, { name: "customer", type_name: "text" }, { name: "total", type_name: "numeric" }, { name: "shipped_at", type_name: "timestamptz" }];
   const consoleRows: (string | null)[][] = [["1", "Acme Retail", "129.00", "2027-01-04 09:12:00+00"], ["2", "Globex", "58.50", null], ["3", "Initech", "1042.75", "2027-01-05 14:30:00+00"]];
   const consoleSchema: SchemaTree = { truncated: false, schemas: [{ name: "public", functions: [], relations: [{ name: "orders", kind: "table", columns: [
@@ -224,8 +241,22 @@ else {
         }
         if (scenario === "terminal-missing-key" && ["terminal_close", "terminal_ack"].includes(command)) return;
         if (scenario === "database-console") {
-          if (command === "databases_list") return [consoleDatabase];
-          if (command === "database_console_open") return { kind: "opened", read_only: args.readOnly as ReadOnlyMode, user: "frank@example.com", server_version: "PostgreSQL 16.4", tls: null } satisfies ConsoleOpen;
+          if (command === "databases_list") return [consoleDatabase, ...serverDatabases];
+          if (command === "database_console_open") {
+            const server = args.readOnly === "transaction";
+            return { kind: "opened", read_only: args.readOnly as ReadOnlyMode, user: server ? "app" : "frank@example.com", server_version: "PostgreSQL 16.4", tls: server ? "verified" : null } satisfies ConsoleOpen;
+          }
+          if (command === "databases_login_state") return logins.get(String(args.id)) ?? "none";
+          if (command === "databases_forget_login") { logins.delete(String(args.id)); return; }
+          if (command === "databases_set_login") { logins.set(String(args.id), args.save === true ? "saved" : "remembered"); return; }
+          if (command === "databases_parse_url") return { engine: "postgres", server: { host: "db.example.com", port: 5432, user: "app", tls: "prefer" }, database: "orders", password: null, notes: [] } satisfies ParsedDatabaseUrl;
+          if (command === "databases_test") {
+            await new Promise((resolve) => setTimeout(resolve, 600));
+            return { tls: "verified", server_version: "16.4", elapsed_ms: 212 } satisfies ConnectionTest;
+          }
+          if (command === "databases_cancel_test") return;
+          // Create tunnel… opens the Tunnels page, which lists the saved tunnels: none here.
+          if (command === "tunnels_list") return [];
           if (command === "database_console_schema") return consoleSchema;
           if (command === "database_console_run") return /^\s*select\b/i.test(String(args.sql))
             ? { kind: "rows", result_id: 1, columns: consoleColumns, row_count: consoleRows.length, truncated: null, elapsed_ms: 12, first_page: consoleRows } satisfies ConsoleRun

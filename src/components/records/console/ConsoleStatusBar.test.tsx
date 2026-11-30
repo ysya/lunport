@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { text } from "@/components/keychain/test-markup";
 import { routeSummary, type SavedDatabase } from "@/lib/databases";
 import { hostPayload, hostView, recordOverview } from "../fixtures";
-import { ConsoleStatusBar } from "./ConsoleStatusBar";
+import { ConsoleStatusBar, TRANSACTION_TITLE } from "./ConsoleStatusBar";
 
 const ORDERS: SavedDatabase = {
   id: "00000000000000a1",
@@ -68,4 +68,51 @@ describe("ConsoleStatusBar", () => {
     const words = text(render({ grant: { text: "Grant ends in 4 min", tone: "warning", request: false } }));
     expect(words).toContain("Grant ends in 4 min");
   });
+
+  const SERVER: SavedDatabase = {
+    ...ORDERS, id: "00000000000000c1", project: "", region: "", instance: "", account: null, environment: "dev",
+    default_database: "orders", server: { host: "db.example.com", port: 5432, user: "app", tls: "verify_full" },
+  };
+  const serverBar = (props: Partial<Parameters<typeof ConsoleStatusBar>[0]> = {}) =>
+    render({ environment: "dev", database: SERVER, route: routeSummary(recordOverview(), SERVER), iamUser: null, readOnly: "transaction", tls: null, ...props });
+
+  it("status bar shows the TLS state in words", () => {
+    const cases = [
+      ["verified", "TLS · verified", "The connection is encrypted and the server's certificate was checked.", "lucide-lock"],
+      ["unverified", "TLS · not verified", "The connection is encrypted, but the server's certificate was not checked.", "lucide-lock-open"],
+      ["plain", "Not encrypted", "The connection is not encrypted.", "lucide-triangle-alert"],
+    ] as const;
+    for (const [tls, words, title, icon] of cases) {
+      const html = serverBar({ tls, iamUser: "app" });
+      const pill = html.match(/<span class="console-status-tls"[^>]*>[\s\S]*?<\/span>/)?.[0] ?? "";
+      expect(text(pill), tls).toContain(words);
+      expect(pill, tls).toContain(`title="${title.replace(/'/g, "&#x27;")}"`);
+      expect(pill, tls).toContain(icon);
+    }
+    // Until the session is open nothing is said of how it is encrypted.
+    expect(serverBar()).not.toContain("console-status-tls");
+  });
+
+  it("transaction mode is labelled not locked", () => {
+    const html = serverBar();
+    expect(text(html)).toContain("Read-only (not locked)");
+    expect(html).toContain(`title="${TRANSACTION_TITLE.replace(/'/g, "&#x27;")}"`);
+    expect(TRANSACTION_TITLE).toBe("Each statement runs in its own read-only transaction. A determined statement can get around it; use a read-only database user for real protection.");
+  });
+
+  it("a server session names its user, address and database, then its route", () => {
+    const words = text(serverBar({ tls: "verified", iamUser: "app_reader" }));
+    expect(words).toContain("DEV");
+    expect(words).toContain("app_reader@db.example.com:5432 · orders");
+    expect(words).not.toMatch(/IAM|Public IP|orders-pg/);
+    // Before it has signed in, the record's user.
+    expect(text(serverBar())).toContain("app@db.example.com:5432 · orders");
+    const through: SavedDatabase = { ...SERVER, network: "private", via_host: WEB };
+    const overview = recordOverview({ hosts: [hostView({ id: WEB, payload: hostPayload({ alias: "web-1" }) })] });
+    const html = serverBar({ database: through, route: routeSummary(overview, through), tls: "plain", iamUser: "app" });
+    const order = ["app@db.example.com:5432 · orders", "via web-1", "Not encrypted", "Read-only (not locked)"].map((part) => text(html).indexOf(part));
+    expect(order.every((at) => at >= 0)).toBe(true);
+    expect(order).toEqual([...order].sort((a, b) => a - b));
+  });
 });
+

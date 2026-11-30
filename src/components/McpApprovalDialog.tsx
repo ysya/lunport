@@ -100,13 +100,13 @@ const PROPOSAL_WORDS: Record<string, ProposalWords> = {
   },
   query_database: {
     title: "Run this SQL query?",
-    description: "Lunport will run this SQL once on a read-only Cloud SQL session. Review the full statement and database. The AI client cannot approve it.",
+    description: "Lunport will run this SQL once, read-only, on the database. Review the full statement and database. The AI client cannot approve it.",
     button: "Run query", targetLine: databaseLine,
     note: "SQL text is saved in AI activity. Query results are not logged. Requests expire after 120 seconds.",
   },
   execute_database: {
     title: "Execute this database write?",
-    description: "Lunport will execute this SQL once on Cloud SQL. Review the full statement and database. This confirmation is required in Ask and Auto-log modes.",
+    description: "Lunport will execute this SQL once on the database. Review the full statement and database. This confirmation is required in Ask and Auto-log modes.",
     button: "Execute SQL", targetLine: databaseLine,
     note: "SQL text and outcome are saved in AI activity. A lost response may leave the write outcome uncertain; Lunport will not retry it.",
   },

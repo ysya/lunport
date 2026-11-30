@@ -39,9 +39,9 @@ const actions = (): ConsoleActions => ({
   exportResult: vi.fn(),
 });
 
-function render(current: ConsoleState, { mac = true, notice = null as string | null } = {}) {
+function render(current: ConsoleState, { mac = true, notice = null as string | null, tab = TAB } = {}) {
   return renderToStaticMarkup(
-    <ConsoleView tab={TAB} state={current} mac={mac} notice={notice} viewRef={{ current: null }} statusBar={null} actions={actions()} />,
+    <ConsoleView tab={tab} state={current} mac={mac} notice={notice} viewRef={{ current: null }} statusBar={null} actions={actions()} />,
   );
 }
 
@@ -108,4 +108,20 @@ describe("ConsoleView", () => {
   it("a_notice_shows_why_nothing_ran", () => {
     expect(text(render(state(), { notice: "Place the cursor in a statement." }))).toContain("Place the cursor in a statement.");
   });
+
+  it("a_server_session_never_offers_to_open_without_the_lock", () => {
+    const server: DatabaseTab = { ...TAB, address: "db.example.com:5432", readOnly: "transaction" };
+    const html = render(state({ status: "lock_unsupported", opened: null, message: "The server refused the session." }), { tab: server });
+    expect(text(html)).toContain("The server refused the session.");
+    expect(text(html)).not.toContain("default_transaction_read_only");
+    expect(html).not.toContain("Open read-only (not locked)");
+    expect(buttonTag(html, "Reconnect")).not.toContain(DISABLED);
+  });
+
+  it("a_server_session_says_what_its_read_only_mode_does", () => {
+    const html = render(state({ opened: { read_only: "transaction", user: "app", server_version: "16.3", tls: "verified" } }), { tab: { ...TAB, readOnly: "transaction" } });
+    expect(text(html)).toContain("Read-only (not locked)");
+    expect(html).toContain('title="Each statement runs in its own read-only transaction.');
+  });
 });
+

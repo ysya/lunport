@@ -3,7 +3,10 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TunnelsPanel } from "./TunnelsPanel";
 import { hostPayload, hostTransport, hostView, recordOverview } from "./fixtures";
-import { text } from "@/components/keychain/test-markup";
+import { elementsOf, text, textIn } from "@/components/keychain/test-markup";
+import { Dialog } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { renderHook } from "@/lib/test-ipc";
 import { tauriInvoke } from "@/lib/ipc";
 import type { RecordHostView, RecordOverview } from "@/lib/records";
 import { tunnelGrantLine, type PamStatusView } from "@/lib/transports";
@@ -193,5 +196,28 @@ describe("the grant a tunnel's first hop needs", () => {
     expect(tunnelGrantLine(none, { ...pam, entitlements: ["prod-deploy"] })).toBe("Needs a grant: prod-deploy");
     expect(tunnelGrantLine(unchecked, pam)).toBe(refused);
     expect(tunnelGrantLine({ ...unchecked, message: null }, pam)).toBe("The grant could not be checked.");
+  });
+});
+
+describe("a tunnel draft another page asks to open", () => {
+  const DRAFT = { id: "", name: "Orders", host_id: "0000000000000001", forward: { kind: "local" as const, bind_address: "127.0.0.1", port: 0, target_host: "db.example.com", target_port: 5432 } };
+
+  it("opens the new-tunnel editor with it, saving nothing", () => {
+    const client = new QueryClient();
+    client.setQueryData(tunnelsKey, []);
+    const tree = renderHook(client, () => TunnelsPanel({ overview: recordOverview(), openDraft: DRAFT, onDraftOpened: vi.fn() }));
+    const dialog = elementsOf(tree, Dialog)[0].props as unknown as { open: boolean };
+    expect(dialog.open).toBe(true);
+    expect(textIn(tree)).toContain("New tunnel");
+    const values = elementsOf(tree, Input).map((input) => (input.props as unknown as { value: unknown }).value);
+    expect(values).toEqual(expect.arrayContaining(["Orders", "127.0.0.1", 0, "db.example.com", 5432]));
+    expect(vi.mocked(tauriInvoke).mock.calls.map(([command]) => command)).not.toContain("tunnels_save");
+  });
+
+  it("opens nothing without one", () => {
+    const client = new QueryClient();
+    client.setQueryData(tunnelsKey, []);
+    const tree = renderHook(client, () => TunnelsPanel({ overview: recordOverview() }));
+    expect((elementsOf(tree, Dialog)[0].props as unknown as { open: boolean }).open).toBe(false);
   });
 });

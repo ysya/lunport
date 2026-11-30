@@ -27,6 +27,18 @@ describe("a database tab in the strip", () => {
     expect(html).toContain('data-environment="prod"');
     expect(html).toContain('aria-label="Close console orders"');
   });
+
+  it("names a prod database in words, not by its colour alone", () => {
+    const tab = (environment: DatabaseTab["environment"]): DatabaseTab => ({ kind: "database", id: `d-${environment}`, databaseId: "db-1", name: "orders", address: "db.example.com:5432", environment, readOnly: "transaction", state: "open" });
+    const html = renderToStaticMarkup(<SessionTabBar tabs={[tab("prod")]} activeId={null} activate={() => {}} requestClose={() => {}} strip={{ current: null }} />);
+    expect(html).toContain('aria-label="orders, prod, open"');
+    expect(html).toMatch(/>orders<\/span><span class="embedded-tab-environment"[^>]*>PROD<\/span>/);
+    for (const environment of ["dev", "staging"] as const) {
+      const other = renderToStaticMarkup(<SessionTabBar tabs={[tab(environment)]} activeId={null} activate={() => {}} requestClose={() => {}} strip={{ current: null }} />);
+      expect(other, environment).not.toContain("embedded-tab-environment");
+      expect(other, environment).toContain('aria-label="orders, open"');
+    }
+  });
 });
 
 afterEach(() => {

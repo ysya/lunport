@@ -1,5 +1,5 @@
 import "./tunnels.css";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { AlertCircle, ArrowLeftRight, Bot, LoaderCircle, LockKeyhole, PencilLine, Play, Plus, Search, Square, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -33,10 +33,14 @@ function TunnelGrant({ hostId, pam }: { hostId: string; pam: PamCheck }) {
   return <span className={`mt-1 flex min-w-0 items-center gap-1 text-xs ${held ? "text-primary" : "text-muted-foreground"}`} title={line}><LockKeyhole className="size-3 shrink-0" aria-hidden="true" /><span className="truncate">{line}</span></span>;
 }
 
-export function TunnelsPanel({ overview }: { overview: RecordOverview }) {
+/**
+ * The Tunnels page. `openDraft` is a new tunnel another page asks to open, such as a database's Create tunnel…: the page opens with the
+ * new-tunnel editor filled in with it, nothing saved until the person saves, and `onDraftOpened` says it was taken so that it opens once.
+ */
+export function TunnelsPanel({ overview, openDraft = null, onDraftOpened }: { overview: RecordOverview; openDraft?: TunnelRule | null; onDraftOpened?: () => void }) {
   const query = useQuery({ queryKey: tunnelsKey, queryFn: listTunnels, refetchInterval: 1500 });
   const [search, setSearch] = useState("");
-  const [draft, setDraft] = useState<TunnelRule | null>(null);
+  const [draft, setDraft] = useState<TunnelRule | null>(() => openDraft && structuredClone(openDraft));
   const [original, setOriginal] = useState<TunnelRule | null>(null);
   const [busy, setBusy] = useState(false);
   const flight = useRef(false);
@@ -44,7 +48,9 @@ export function TunnelsPanel({ overview }: { overview: RecordOverview }) {
   const [editorError, setEditorError] = useState<string | null>(null);
   const [discarding, setDiscarding] = useState(false);
   const [deleting, setDeleting] = useState<TunnelView | null>(null);
-  const baseline = useRef("");
+  const baseline = useRef(openDraft ? JSON.stringify(openDraft) : "");
+  // The draft is taken once, when the page opens with it.
+  useEffect(() => { if (openDraft) onDraftOpened?.(); }, []);
   const rows = query.data ?? [];
   const visible = rows.filter((r) => `${r.rule.name} ${overview.hosts.find((h) => h.id === r.rule.host_id)?.payload.alias ?? ""} ${tunnelRoute(r.rule)}`.toLowerCase().includes(search.trim().toLowerCase()));
   const edit = (rule: TunnelRule | null) => {

@@ -43,6 +43,7 @@ import {
   routeSummary,
   runDatabaseAction,
   saveDatabase,
+  serverAddress,
   setLogin,
   startDatabase,
   stepSentence,
@@ -56,11 +57,14 @@ import {
 import { DatabaseAccessCard, WritesOnMarker } from "./DatabaseAccessCard";
 import { useMcpStatus, useSetMcpDatabaseAllowed } from "@/lib/mcp";
 import { Switch } from "@/components/ui/switch";
-import { EnvironmentBadge } from "./DatabaseBadges";
+import { EnvironmentBadge, KindBadge } from "./DatabaseBadges";
 import { DatabaseEditor } from "./DatabaseEditor";
 import { DatabaseTypePicker, type NewDatabaseKind } from "./DatabaseTypePicker";
 import { ServerDatabaseEditor } from "./ServerDatabaseEditor";
 import type { Login } from "./server-database-editor";
+import { ServerDatabaseRow, UnsupportedDatabaseRow, detailsPanelId } from "./ServerDatabaseRow";
+import { ServerDatabaseDetails, UnsupportedDatabaseDetails } from "./ServerDatabaseDetails";
+import type { TunnelRule } from "@/lib/tunnels";
 
 /**
  * A grant line in a database's details, from the grant `read` found: the line itself, in the warning color when the grant is missing or
@@ -96,7 +100,6 @@ function DatabaseGrant({ id, name, pam, busy, request }: { id: string; name: str
 
 /** The grant of the host a database is reached through, with the request that its button makes. */
 type RouteGrantRequest = RouteHostGrant & { request: () => void };
-const detailsPanelId = (id: string) => `${databaseDetailsId(id)}-panel`;
 
 /**
  * The grant the host a database is reached through needs, beside the database's own and read the same way, through the
@@ -109,32 +112,46 @@ export function RouteGrant({ hostId, alias, pam, busy, request }: RouteGrantRequ
   return <GrantLine read={read} pam={pam} subject={alias} led={`${alias}: `} busy={busy} request={request} />;
 }
 
+/**
+ * Whether AI tools on this device may run SQL on the database. A Cloud SQL database is reached over Cloud SQL itself; a server over the
+ * connection Lunport makes to it, whose read-only promise is a read-only transaction, which the section says once access is on.
+ */
 function DatabaseAiAccess({ database }: { database: SavedDatabase }) {
   const status = useMcpStatus();
   const change = useSetMcpDatabaseAllowed();
   const allowed = status.data?.allowed_databases?.includes(database.id) ?? false;
+  const server = databaseKind(database) !== "cloud_sql";
   return <section className="space-y-2 rounded-lg border p-3" aria-label="AI SQL access">
     <div className="flex items-start justify-between gap-3">
       <div className="space-y-1">
         <h3 className="text-sm font-medium">AI SQL access</h3>
-        <p className="text-xs text-muted-foreground">Allow AI tools on this device to query this database through Lunport. SQL runs directly over Cloud SQL; no local port or password is shared.</p>
+        <p className="text-xs text-muted-foreground">{server
+          ? "Allow AI tools on this device to query this database through Lunport. SQL runs over Lunport's own connection to the server; no password is shared."
+          : "Allow AI tools on this device to query this database through Lunport. SQL runs directly over Cloud SQL; no local port or password is shared."}</p>
       </div>
       <Switch aria-label={`Allow AI SQL access to ${revealHidden(database.name)}`} checked={allowed} disabled={!status.data || change.isPending} onCheckedChange={(next) => change.mutate({ id: database.id, allowed: next })} />
     </div>
     {status.isError && <p role="alert" className="text-xs text-destructive">AI access status is unavailable.</p>}
     {allowed && <p className="text-xs text-muted-foreground">Queries follow Ask or Auto-log. Every write asks for confirmation; production writes also request system authorization where available. SQL text and outcome are saved in AI activity, without result rows.</p>}
+    {allowed && server && <p className="text-xs text-muted-foreground">Read queries run in read-only transactions. A database user with wide privileges can get around that, so use one that can only read.</p>}
     {allowed && routeHost(database) && <p className="text-xs text-muted-foreground">This private route also requires AI access to its Host or Group.</p>}
     {allowed && status.data && !status.data.enabled && <p className="text-xs text-muted-foreground">Global AI access is off. This rule is saved for when you turn it on.</p>}
   </section>;
 }
 
-/** Opens a read-only console tab for the database in the workspace; a refusal (too many tabs) is shown as a toast. The console connects on its own, so the local port is not involved. */
+/**
+ * Opens a read-only console tab for the database in the workspace; a refusal (too many tabs) is shown as a toast. The console connects on
+ * its own, so the local port is not involved. A Cloud SQL console holds Cloud SQL's read-only lock and is named by its instance; a server's
+ * runs each statement in a read-only transaction and is named by the server's address.
+ */
 export function openDatabaseConsole(row: DatabaseView) {
   const { database } = row;
+  const server = databaseKind(database) === "postgres";
   try {
     useTerminalStore.getState().open({
-      kind: "database", databaseId: database.id, name: database.name, address: `${database.instance} · ${database.project}`,
-      environment: row.environment, readOnly: "locked",
+      kind: "database", databaseId: database.id, name: database.name,
+      address: server ? serverAddress(database) : `${database.instance} · ${database.project}`,
+      environment: row.environment, readOnly: server ? "transaction" : "locked",
     });
   } catch (error) {
     toast.error(errorMessage(error));
@@ -172,6 +189,7 @@ export function DatabaseRow({ row, hostAlias, busy, toggle, details }: { row: Da
       <div className="flex min-w-0 items-center gap-2">
         {row.removed ? <span className="truncate font-medium" title={name}>{name}</span> : <button type="button" className="min-w-0 truncate text-left font-medium hover:text-primary" title={name} aria-expanded={details?.open} aria-controls={detailsPanelId(database.id)} onClick={details?.toggle}>{name}</button>}
         {!row.removed && <EnvironmentBadge environment={row.environment} />}
+        {!row.removed && <KindBadge kind="cloud_sql" />}
       </div>
       {row.removed ? <span className="mt-1 block text-xs text-warning">Deleted on another device. Stop this running database to remove it here.</span> : <>
         <span className="mt-1 block truncate text-xs text-muted-foreground" title={route}>{route}</span>
@@ -236,8 +254,16 @@ export async function saveWithLogin(next: SavedDatabase, expected: SavedDatabase
   }
 }
 
-/** The Databases page. `createIapHost` opens the host editor for a new host that connects through IAP, which the editor's New IAP host asks for. */
-export function DatabasesPanel({ overview, createIapHost }: { overview: RecordOverview; createIapHost: () => void }) {
+/** What the page's search looks in: the database's name, its kind, its server's host, and a Cloud SQL instance's project, region and name. */
+export function databaseSearchText({ database }: DatabaseView): string {
+  return `${database.name} ${kindLabels[databaseKind(database)]} ${database.server?.host ?? ""} ${database.project} ${database.region} ${database.instance}`.toLowerCase();
+}
+
+/**
+ * The Databases page. `createIapHost` opens the host editor for a new host that connects through IAP, which the editor's New IAP host asks
+ * for; `createTunnel` opens the Tunnels page with the new-tunnel editor filled in with a draft, which a server's Create tunnel… asks for.
+ */
+export function DatabasesPanel({ overview, createIapHost, createTunnel }: { overview: RecordOverview; createIapHost: () => void; createTunnel?: (draft: TunnelRule) => void }) {
   const query = useQuery(databasesQuery);
   const client = useQueryClient();
   const workspaceRef = useRef<HTMLDivElement>(null);
@@ -268,10 +294,11 @@ export function DatabasesPanel({ overview, createIapHost }: { overview: RecordOv
   const shown = useLastNonNull(editing);
   const rows = query.data ?? [];
   const needle = search.trim().toLowerCase();
-  const visible = rows.filter((r) => `${r.database.name} ${r.database.project} ${r.database.region} ${r.database.instance}`.toLowerCase().includes(needle));
+  const visible = rows.filter((r) => databaseSearchText(r).includes(needle));
   const selectable = visible.filter((row) => !row.removed);
   const selected = selectedId === null ? null : selectable.find((row) => row.database.id === selectedId) ?? selectable[0] ?? null;
   const selectedVia = selected ? routeHostGrant(overview, selected.database) : null;
+  const selectedKind = selected ? databaseKind(selected.database) : null;
   useEffect(() => {
     if (focusAfterSelection !== null && selected?.database.id === focusAfterSelection) {
       if (workspaceRef.current && workspaceRef.current.clientWidth < 1100) {
@@ -366,7 +393,7 @@ export function DatabasesPanel({ overview, createIapHost }: { overview: RecordOv
   // The question counts the connections the list shows now, which may have changed since Stop was pressed.
   const askedToStop = stopping && (rows.find((row) => row.database.id === stopping.database.id) ?? stopping);
   return <div className="databases-panel space-y-5">
-    <PageHeader title="Cloud SQL" count={rows.length} description="Cloud SQL connections that Lunport signs in to for your other apps."
+    <PageHeader title="Databases" count={rows.length} description="Databases you open in Lunport's console, and Cloud SQL connections Lunport signs in to for your other apps."
       actions={<Button id="new-database-button" onClick={() => edit(null)} disabled={busy || !!overview.account && overview.shared_writes_blocked}><Plus className="size-4" />New database</Button>} />
     <div className="flex flex-wrap items-center gap-3">
       <div className="relative min-w-48 flex-1"><Search className="pointer-events-none absolute left-3 top-2.5 size-4 text-muted-foreground" /><Input id="databases-search" aria-label="Search databases" placeholder="Search databases or projects…" className="pl-9" value={search} onChange={(e) => setSearch(e.target.value)} /></div>
@@ -375,8 +402,8 @@ export function DatabasesPanel({ overview, createIapHost }: { overview: RecordOv
     {(error || query.error) && <p role="alert" className="rounded-lg border border-destructive/30 p-3 text-sm text-destructive">{error ?? revealHidden(String(query.error))}<Button variant="ghost" size="sm" onClick={() => void query.refetch()}>Refresh</Button></p>}
     {query.isPending ? <p role="status" className="py-12 text-center text-sm text-muted-foreground">Loading databases…</p> : rows.length === 0 ?
       <div className="flex flex-col items-center gap-3 rounded-xl border border-dashed px-6 py-14 text-center">
-        <Database className="size-7 text-muted-foreground" /><h2 className="font-medium">Your Cloud SQL databases, within reach</h2>
-        <p className="max-w-sm text-sm text-muted-foreground">Save a PostgreSQL instance and Lunport offers it to your other apps on a local port, signed in with your Google account.</p>
+        <Database className="size-7 text-muted-foreground" /><h2 className="font-medium">Your databases, within reach</h2>
+        <p className="max-w-sm text-sm text-muted-foreground">Save a PostgreSQL server to query it in Lunport's console, or a Cloud SQL instance that Lunport offers to your other apps on a local port, signed in with your Google account.</p>
       </div> : <div ref={workspaceRef} className={cn("database-workspace", selected && "has-details")}>
       <div className="database-list overflow-x-auto rounded-lg border">
       <table className="w-full text-left text-sm"><thead className="border-b bg-muted/30 text-xs text-muted-foreground"><tr><th className="px-4 py-3 font-medium">Database</th><th className="database-address-column px-4 py-3 font-medium">Local address</th><th className="px-4 py-3 font-medium">Status</th><th className="px-4 py-3"><span className="sr-only">Actions</span></th></tr></thead>
@@ -384,6 +411,9 @@ export function DatabasesPanel({ overview, createIapHost }: { overview: RecordOv
           const id = row.database.id;
           const open = selected?.database.id === id;
           const route = routeSummary(overview, row.database);
+          const kind = databaseKind(row.database);
+          if (!row.removed && kind === "postgres") return <ServerDatabaseRow key={id} row={row} hostAlias={route.alias} details={{ open, toggle: () => toggleDetails(id) }} openConsole={() => openDatabaseConsole(row)} />;
+          if (!row.removed && kind !== "cloud_sql") return <UnsupportedDatabaseRow key={id} row={row} details={{ open, toggle: () => toggleDetails(id) }} />;
           return <DatabaseRow key={id} row={row} hostAlias={route.alias} busy={busy}
               toggle={() => toggle(row)}
               details={!row.removed ? { open, toggle: () => toggleDetails(id) } : undefined} />;
@@ -391,6 +421,17 @@ export function DatabasesPanel({ overview, createIapHost }: { overview: RecordOv
       {!visible.length && <p className="p-8 text-center text-sm text-muted-foreground">No databases match this search.</p>}
       </div>
       {selected && <aside ref={detailRef} id={detailsPanelId(selected.database.id)} tabIndex={-1} className="database-detail space-y-4" aria-label="Database details">
+        {selectedKind === "postgres" ? <ServerDatabaseDetails row={selected} alias={routeSummary(overview, selected.database).alias} busy={busy}
+          grant={selectedVia && <section className="space-y-2 rounded-lg border p-3" aria-label="Access grants">
+            <h3 className="text-xs font-medium text-muted-foreground">Access grants</h3>
+            <RouteGrant {...selectedVia} busy={busy} request={() => requestHostGrant(selected.database.id, selectedVia.hostId)} />
+          </section>}
+          aiAccess={<DatabaseAiAccess database={selected.database} />}
+          canCreateTunnel={!!createTunnel && !(overview.account && overview.shared_writes_blocked)}
+          run={(work) => void action(work)} createTunnel={(draft) => createTunnel?.(draft)}
+          edit={() => edit(selected)} remove={() => setDeleting(selected)} close={() => setSelectedId(null)} />
+        : selectedKind !== "cloud_sql" ? <UnsupportedDatabaseDetails row={selected} busy={busy} remove={() => setDeleting(selected)} close={() => setSelectedId(null)} />
+        : <>
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0 space-y-1">
             <h2 className="break-words text-base font-semibold">{revealHidden(selected.database.name)}</h2>
@@ -423,6 +464,7 @@ export function DatabasesPanel({ overview, createIapHost }: { overview: RecordOv
           <Button variant="outline" size="sm" aria-label={`Edit ${revealHidden(selected.database.name)}`} disabled={databaseBusy(selected) || busy || selected.blocked} onClick={() => edit(selected)}><PencilLine className="size-3.5" />Edit</Button>
           <Button variant="outline" size="sm" aria-label={`Delete ${revealHidden(selected.database.name)}`} disabled={databaseBusy(selected) || busy || selected.blocked} onClick={() => setDeleting(selected)}><Trash2 className="size-3.5" />Delete</Button>
         </div>}
+        </>}
       </aside>}
     </div>}
     <Dialog open={editing !== null} onOpenChange={(open) => { if (!open) closeEditor(); }}><TaskDialogContent className="sm:max-w-xl" onCloseAutoFocus={(event) => {
@@ -449,6 +491,6 @@ export function DatabasesPanel({ overview, createIapHost }: { overview: RecordOv
     </TaskDialogContent></Dialog>
     <AlertDialog open={discarding} onOpenChange={setDiscarding}><AlertDialogContent><AlertDialogHeader><AlertDialogTitle>Discard database changes?</AlertDialogTitle><AlertDialogDescription>Your unsaved changes will be lost.</AlertDialogDescription></AlertDialogHeader><AlertDialogFooter><AlertDialogCancel>Keep editing</AlertDialogCancel><AlertDialogAction onClick={discard}>Discard</AlertDialogAction></AlertDialogFooter></AlertDialogContent></AlertDialog>
     <StopDatabaseDialog row={askedToStop} busy={busy} onCancel={() => setStopping(null)} onStop={stop} />
-    <AlertDialog open={!!deleting} onOpenChange={(open) => { if (!open && !busy) setDeleting(null); }}><AlertDialogContent><AlertDialogHeader><AlertDialogTitle>Delete {deleting && revealHidden(deleting.database.name)}?</AlertDialogTitle><AlertDialogDescription>{deleting?.synced ? "This removes the saved database from your synced devices. A database already running on another device keeps running there until it is stopped." : "This removes the saved database."}</AlertDialogDescription></AlertDialogHeader><AlertDialogFooter><AlertDialogCancel disabled={busy}>Cancel</AlertDialogCancel><Button variant="destructive" disabled={busy} onClick={() => { if (deleting) remove(deleting); }}>Delete database</Button></AlertDialogFooter></AlertDialogContent></AlertDialog>
+    <AlertDialog open={!!deleting} onOpenChange={(open) => { if (!open && !busy) setDeleting(null); }}><AlertDialogContent><AlertDialogHeader><AlertDialogTitle>Delete {deleting && revealHidden(deleting.database.name)}?</AlertDialogTitle><AlertDialogDescription>{deleting?.synced ? (databaseKind(deleting.database) === "cloud_sql" ? "This removes the saved database from your synced devices. A database already running on another device keeps running there until it is stopped." : "This removes the saved database from your synced devices.") : "This removes the saved database."}</AlertDialogDescription></AlertDialogHeader><AlertDialogFooter><AlertDialogCancel disabled={busy}>Cancel</AlertDialogCancel><Button variant="destructive" disabled={busy} onClick={() => { if (deleting) remove(deleting); }}>Delete database</Button></AlertDialogFooter></AlertDialogContent></AlertDialog>
   </div>;
 }

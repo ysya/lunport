@@ -1,6 +1,6 @@
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
-import type { DatabaseEnvironment } from "@/lib/databases";
+import { kindLabels, type DatabaseEnvironment, type DatabaseKind } from "@/lib/databases";
 
 /** How each environment reads and is drawn: PROD stands out as a solid badge, STAGING in a warning tint, DEV stays quiet. */
 const looks: Record<DatabaseEnvironment, { label: string; className: string }> = {
@@ -13,4 +13,9 @@ const looks: Record<DatabaseEnvironment, { label: string; className: string }> =
 export function EnvironmentBadge({ environment }: { environment: DatabaseEnvironment }) {
   const look = looks[environment];
   return <Badge variant="outline" className={cn("font-semibold tracking-wide", look.className)}>{look.label}</Badge>;
+}
+
+/** What kind of database it is (`kindLabels`), as a quiet badge after its environment. */
+export function KindBadge({ kind }: { kind: DatabaseKind }) {
+  return <Badge variant="outline" className="font-normal text-muted-foreground">{kindLabels[kind]}</Badge>;
 }

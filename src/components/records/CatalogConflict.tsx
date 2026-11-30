@@ -1,6 +1,6 @@
 import { Button } from "@/components/ui/button";
 import type { CatalogCollision, CatalogReview } from "@/lib/central-sync";
-import { routeHost } from "@/lib/databases";
+import { databaseKind, kindLabels, routeHost, serverAddress, type SavedDatabase } from "@/lib/databases";
 import type { RecordOverview } from "@/lib/records";
 import { revealHidden } from "@/lib/reveal-hidden";
 import { iapTarget, parentLabel } from "@/lib/transports";
@@ -38,9 +38,16 @@ export function collisionLabel(item: CatalogCollision, overview?: RecordOverview
   }
 }
 
+/** Where a database is: a Cloud SQL instance by its project, instance and region, a server by its address, and a kind Lunport cannot open by its kind. */
+function databasePlace(database: SavedDatabase): string {
+  const kind = databaseKind(database);
+  if (kind === "cloud_sql") return `${revealHidden(`${database.project} / ${database.instance}`)} · ${revealHidden(database.region)}`;
+  return kind === "postgres" ? revealHidden(serverAddress(database)) : kindLabels[kind];
+}
+
 /**
- * One side's version of the item, or "Removed". A database says, after where it is, the way it is reached: over its public IP, or through
- * a host, named by its alias (by its id when the library at hand has not got it).
+ * One side's version of the item, or "Removed". A database says, after where it is, the way it is reached: over its public IP (directly,
+ * for a database that is not Cloud SQL), or through a host, named by its alias (by its id when the library at hand has not got it).
  */
 export function collisionValue(item: CatalogCollision, side: "local" | "remote", overview?: RecordOverview): string {
   switch (item.kind) {
@@ -79,10 +86,10 @@ export function collisionValue(item: CatalogCollision, side: "local" | "remote",
       const name = other && other.name !== database.name ? `${quoted(database.name)} · ` : "";
       const via = routeHost(database);
       return `${name}${[
-        `${revealHidden(`${database.project} / ${database.instance}`)} · ${revealHidden(database.region)}`,
-        via === null ? "Public IP" : `Through ${revealHidden(hostName(via, overview))}`,
+        databasePlace(database),
+        via === null ? (databaseKind(database) === "cloud_sql" ? "Public IP" : "Direct") : `Through ${revealHidden(hostName(via, overview))}`,
         database.environment,
-        `database ${revealHidden(database.default_database)}`,
+        database.default_database && `database ${revealHidden(database.default_database)}`,
         database.account && `account ${revealHidden(database.account)}`,
         database.pam && `PAM ${database.pam.entitlements.map(revealHidden).join(", ")}`,
         database.local_port && `local port ${database.local_port}`,

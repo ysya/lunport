@@ -10,14 +10,14 @@ import type { ReadOnlyMode } from "@/bindings/ReadOnlyMode";
 import { Button } from "@/components/ui/button";
 import { exportResult } from "@/lib/database-console";
 import { ConsoleSession, type ConsoleState, type ResultTab } from "@/lib/database-console-session";
-import { databaseGrantLine, databasePamStatusQuery, databasesQuery, routeSummary, type SavedDatabase } from "@/lib/databases";
+import { databaseGrantLine, databasePamStatusQuery, databasesQuery, routeSummary, type SavedDatabase, type TlsState } from "@/lib/databases";
 import { useRecordsStatus } from "@/lib/records";
 import { revealHidden } from "@/lib/reveal-hidden";
 import { statementsToRun } from "@/lib/sql-statements";
 import { useNow } from "@/lib/use-now";
 import { errorMessage } from "@/lib/utils";
 import { useTerminalStore, type DatabaseTab, type TerminalState } from "@/stores/terminals";
-import { ConsoleStatusBar, readOnlyLabel } from "./ConsoleStatusBar";
+import { ConsoleStatusBar, readOnlyLabel, readOnlyTitle } from "./ConsoleStatusBar";
 import { ResultTabs } from "./ResultTabs";
 import { SchemaTree } from "./SchemaTree";
 import { SqlEditor } from "./SqlEditor";
@@ -45,8 +45,12 @@ export type ConsoleActions = {
   exportResult: (result: ResultTab, index: number, format: ExportFormat) => void;
 };
 
-function Banner({ state, actions }: { state: ConsoleState; actions: ConsoleActions }) {
-  if (state.status === "lock_unsupported") {
+/**
+ * What the console says above the editor when it is not open. Opening without Cloud SQL's lock is offered only to a Cloud SQL console: a
+ * server's console never holds that lock, so one that is refused offers to reconnect as any failed open does.
+ */
+function Banner({ tab, state, actions }: { tab: DatabaseTab; state: ConsoleState; actions: ConsoleActions }) {
+  if (state.status === "lock_unsupported" && tab.readOnly !== "transaction") {
     return <div className="console-banner" role="alert">
       {state.message && <p>{revealHidden(state.message)}</p>}
       <p>{LOCK_OFFER}</p>
@@ -56,7 +60,7 @@ function Banner({ state, actions }: { state: ConsoleState; actions: ConsoleActio
       </div>
     </div>;
   }
-  if (state.status === "ended" || state.status === "error") {
+  if (state.status === "ended" || state.status === "error" || state.status === "lock_unsupported") {
     return <div className="console-banner" role="alert">
       {state.message && <p>{revealHidden(state.message)}</p>}
       <div className="console-banner-actions">
@@ -102,9 +106,9 @@ export function ConsoleView({ tab, state, mac, notice, viewRef, statusBar, actio
           {(state.status === "opening" || state.running) && <LoaderCircle className="size-4 text-muted-foreground motion-safe:animate-spin" aria-label={state.running ? "Running" : "Connecting"} />}
           {notice && <span className="console-notice" role="status">{revealHidden(notice)}</span>}
           <span className="console-spacer" />
-          <span className="console-read-only" data-mode={mode}><LockKeyhole className="size-3" aria-hidden="true" />{readOnlyLabel(mode)}</span>
+          <span className="console-read-only" data-mode={mode} title={readOnlyTitle(mode)}><LockKeyhole className="size-3" aria-hidden="true" />{readOnlyLabel(mode)}</span>
         </div>
-        <Banner state={state} actions={actions} />
+        <Banner tab={tab} state={state} actions={actions} />
         <SqlEditor viewRef={viewRef} schema={state.schema} running={state.running} onRun={actions.run} onCancel={actions.cancel} />
         <ResultTabs
           results={state.results}
@@ -122,11 +126,12 @@ export function ConsoleView({ tab, state, mac, notice, viewRef, statusBar, actio
 }
 
 /** The status bar with what the library knows of the database: its route, and its grant when it has a grant check. */
-function ConsoleFooter({ environment, database, iamUser, readOnly }: {
+function ConsoleFooter({ environment, database, iamUser, readOnly, tls }: {
   environment: DatabaseEnvironment;
   database: SavedDatabase | null;
   iamUser: string | null;
   readOnly: ReadOnlyMode;
+  tls: TlsState | null;
 }) {
   const overview = useRecordsStatus().data?.overview ?? null;
   const pam = database?.pam ?? null;
@@ -134,7 +139,7 @@ function ConsoleFooter({ environment, database, iamUser, readOnly }: {
   const now = useNow(1000);
   const route = database && overview ? routeSummary(overview, database) : { alias: null, iap: false };
   const grant = pam && read.data && !read.isError ? databaseGrantLine(read.data, pam, now) : null;
-  return <ConsoleStatusBar environment={environment} database={database} route={route} iamUser={iamUser} readOnly={readOnly} grant={grant} />;
+  return <ConsoleStatusBar environment={environment} database={database} route={route} iamUser={iamUser} readOnly={readOnly} grant={grant} tls={tls} />;
 }
 
 /**
@@ -245,7 +250,7 @@ export function DatabaseConsolePane({ tab, active }: { tab: DatabaseTab; active:
     notice={notice}
     viewRef={viewRef}
     actions={actions}
-    statusBar={<ConsoleFooter environment={tab.environment} database={database} iamUser={state.opened?.user ?? null} readOnly={mode} />}
+    statusBar={<ConsoleFooter environment={tab.environment} database={database} iamUser={state.opened?.user ?? null} readOnly={mode} tls={state.opened?.tls ?? null} />}
   />;
 }
 

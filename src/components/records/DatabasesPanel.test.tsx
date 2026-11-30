@@ -2,7 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { DatabaseAccess, DatabaseRow, DatabasesPanel, RouteGrant, StopDatabaseDialog, openDatabaseConsole, saveWithLogin } from "./DatabasesPanel";
+import { DatabaseAccess, DatabaseRow, DatabasesPanel, RouteGrant, StopDatabaseDialog, databaseSearchText, openDatabaseConsole, saveWithLogin } from "./DatabasesPanel";
 import { useTerminalStore } from "@/stores/terminals";
 import { toast } from "sonner";
 import { EnvironmentBadge } from "./DatabaseBadges";
@@ -151,8 +151,8 @@ describe("the Databases page", () => {
   it("renders_a_prod_database_with_its_badge_route_and_grant_line", async () => {
     const { html } = await renderWithGrants([row()]);
     const shown = text(html);
-    expect(shown).toContain("Cloud SQL 1");
-    expect(shown).toContain("Cloud SQL connections that Lunport signs in to for your other apps.");
+    expect(shown).toContain("Databases 1");
+    expect(shown).toContain("Databases you open in Lunport's console, and Cloud SQL connections Lunport signs in to for your other apps.");
     expect(shown).toMatch(/Orders\s+PROD/);
     expect(shown).toContain("PostgreSQL · acme-prod-123456 · asia-east1 · orders-pg");
     expect(shown).toContain("127.0.0.1:6543");
@@ -173,7 +173,7 @@ describe("the Databases page", () => {
 
   it("loads_before_it_lists_and_explains_an_empty_list", () => {
     expect(text(render())).toContain("Loading databases…");
-    expect(text(render([]))).toContain("Your Cloud SQL databases, within reach");
+    expect(text(render([]))).toContain("Your databases, within reach");
     expect(render([])).toContain('id="new-database-button"');
   });
 
@@ -254,22 +254,22 @@ describe("the Databases page", () => {
     );
     const html = navigation("hosts");
     const library = html.slice(html.indexOf('aria-label="Workspace sections"'), html.indexOf('aria-label="Cloud providers"'));
-    const order = ["Hosts (1)", "Keys (0)", "AI activity", "Tunnels", "Cloud SQL"].map((label) => library.indexOf(`aria-label="${label}"`));
+    const order = ["Hosts (1)", "Keys (0)", "AI activity", "Tunnels", "Databases"].map((label) => library.indexOf(`aria-label="${label}"`));
     expect(order.every((at) => at >= 0), "every row is there").toBe(true);
     expect(order, "in this order").toEqual([...order].sort((a, b) => a - b));
     // It shows no count, as Tunnels shows none, and is the current page only on its own page.
-    expect(html).not.toContain('aria-label="Cloud SQL (');
-    expect(html).not.toContain('aria-current="page" aria-label="Cloud SQL"');
-    expect(navigation("databases")).toContain('aria-current="page" aria-label="Cloud SQL"');
+    expect(html).not.toContain('aria-label="Databases (');
+    expect(html).not.toContain('aria-current="page" aria-label="Databases"');
+    expect(navigation("databases")).toContain('aria-current="page" aria-label="Databases"');
     expect(navigation("databases")).not.toContain('aria-current="page" aria-label="Tunnels"');
   });
 
-  it("groups tunnels and Cloud SQL as connections", () => {
+  it("groups tunnels and databases as connections", () => {
     const html = renderToStaticMarkup(
       <LibraryNavigation overview={recordOverview()} panel="databases" navigate={vi.fn()} changeFilter={vi.fn()} />,
     );
     expect(text(html)).toContain("Connections");
-    expect(html).toContain('aria-current="page" aria-label="Cloud SQL"');
+    expect(html).toContain('aria-current="page" aria-label="Databases"');
   });
 
   it("a_grant_ending_within_five_minutes_warns_without_a_request_button", async () => {
@@ -1067,5 +1067,127 @@ describe("opening a console from a database row", () => {
     openDatabaseConsole(row());
     expect(toast.error).toHaveBeenCalledWith("Close a tab before opening another (maximum 8).");
     expect(useTerminalStore.getState().tabs).toHaveLength(8);
+  });
+});
+
+describe("PostgreSQL servers and other kinds on the page", () => {
+  const WEB = "00000000000000b1";
+  const SERVER: SavedDatabase = {
+    ...ORDERS, id: "00000000000000c1", name: "Shop", project: "", region: "", instance: "", account: null, pam: null, local_port: null,
+    environment: "dev", default_database: "orders", server: { host: "db.example.com", port: 5432, user: "app", tls: "prefer" },
+  };
+  const THROUGH: SavedDatabase = { ...SERVER, id: "00000000000000c2", name: "Shop prod", environment: "prod", network: "private", via_host: WEB };
+  const SQLITE: SavedDatabase = { ...SERVER, id: "00000000000000c3", name: "Local cache", engine: "sqlite", server: undefined, file: { path: "/data/cache.db" } };
+  const MYSQL: SavedDatabase = { ...SERVER, id: "00000000000000c4", name: "Legacy shop", engine: "mysql", server: { ...SERVER.server!, port: 3306 } };
+  const library = recordOverview({ hosts: [hostView({ id: WEB, payload: hostPayload({ alias: "web-1" }) })] });
+  const ai = (allowed: string[]): McpStatus => ({
+    enabled: true, bridge_active: true, approval_mode: "auto_log", max_transfer_mib: 1024,
+    noninteractive_credentials_supported: false, noninteractive_credentials_notice: "", audit_error: null,
+    allowed_hosts: [], allowed_groups: [], allowed_databases: allowed, pending: [], recent: [], executable: "lunport", last_client_at_ms: null,
+  });
+  const drawRow = (view: DatabaseView, overview = library) => render([view], overview).split("<aside")[0];
+  beforeEach(() => useTerminalStore.getState().reset());
+  afterEach(() => useTerminalStore.getState().reset());
+
+  it("sidebar says Databases", () => {
+    const html = renderToStaticMarkup(<LibraryNavigation overview={recordOverview()} panel="databases" navigate={vi.fn()} changeFilter={vi.fn()} />);
+    expect(html).toContain('aria-label="Databases"');
+    expect(html).not.toContain("Cloud SQL");
+    const page = text(render([row({}, { pam: null })]));
+    expect(page).toContain("Databases 1");
+    expect(page).toContain("Databases you open in Lunport's console, and Cloud SQL connections Lunport signs in to for your other apps.");
+  });
+
+  it("a server row has no Start", () => {
+    const html = drawRow(row({}, SERVER));
+    expect(html).not.toMatch(/>(Start|Stop|Retry)<\/button>/);
+    expect(buttonTag(html, "Open console")).toContain('aria-label="Open console for Shop"');
+    expect(html).toContain('aria-label="Connection details for Shop"');
+    // No local port and no status: nothing runs for it.
+    expect(text(html)).not.toMatch(/Stopped|Not shared|127\.0\.0\.1/);
+  });
+
+  it("a server row shows its address and kind", () => {
+    const direct = text(drawRow(row({}, SERVER)));
+    expect(direct).toMatch(/Shop\s+DEV\s+PostgreSQL/);
+    expect(direct).toContain("app@db.example.com:5432 · orders");
+    expect(direct).not.toContain("via");
+    expect(direct).toContain("—");
+    const through = text(drawRow(row({}, THROUGH)));
+    expect(through).toMatch(/Shop prod\s+PROD\s+PostgreSQL/);
+    expect(through).toContain("app@db.example.com:5432 · orders · via web-1");
+    // A host that is not in the library is unavailable, in words.
+    expect(text(drawRow(row({}, THROUGH), recordOverview({ hosts: [] })))).toContain("Host unavailable");
+  });
+
+  it("a Cloud SQL row gains its kind badge and nothing else", () => {
+    expect(text(drawRow(row({}, { pam: null })))).toMatch(/Orders\s+PROD\s+Cloud SQL/);
+  });
+
+  it("a kind Lunport cannot open yet can be selected and deleted only", () => {
+    for (const database of [SQLITE, MYSQL]) {
+      const html = render([row({}, database)], library);
+      const [list, details] = html.split("<aside");
+      expect(text(list), database.engine).toContain("Lunport cannot open this kind of database yet.");
+      expect(text(list), database.engine).toContain(database.engine === "sqlite" ? "SQLite" : "MySQL / MariaDB");
+      expect(list, database.engine).not.toMatch(/>(Open console|Start)<\/button>/);
+      expect(list, database.engine).toContain(`aria-label="Connection details for ${database.name}"`);
+      expect(buttonTag(details, "Delete"), database.engine).toContain(`aria-label="Delete ${database.name}"`);
+      expect(details, database.engine).not.toMatch(/>(Edit|Copy URL|Open console)<\/button>/);
+      expect(details, database.engine).not.toContain("AI SQL access");
+    }
+  });
+
+  it("the details of a selected server are its own, with nothing of a local port", () => {
+    const html = render([row({}, THROUGH)], library, ai([]));
+    const details = text(html.slice(html.indexOf('aria-label="Database details"')));
+    expect(details).toContain("Lunport → web-1 → db.example.com:5432");
+    expect(details).toContain("postgresql://app@db.example.com:5432/orders");
+    expect(details).toContain("AI SQL access");
+    expect(details).toContain("Create tunnel…");
+    expect(details).not.toMatch(/Start this database|No local port is shared|Copy password|Rotate password|Write lock/);
+  });
+
+  it("says what read-only means for a server once AI SQL access is on", () => {
+    const sentence = "Read queries run in read-only transactions. A database user with wide privileges can get around that, so use one that can only read.";
+    expect(text(render([row({}, SERVER)], library, ai([SERVER.id])))).toContain(sentence);
+    expect(text(render([row({}, SERVER)], library, ai([])))).not.toContain(sentence);
+    // The section of a Cloud SQL database reads as before.
+    const cloud = text(render([row({}, { pam: null })], library, ai([ORDERS.id])));
+    expect(cloud).not.toContain(sentence);
+    expect(cloud).toContain("SQL runs directly over Cloud SQL; no local port or password is shared.");
+    expect(text(render([row({}, SERVER)], library, ai([])))).not.toContain("Cloud SQL; no local port");
+  });
+
+  it("a selected server asks for nothing that only Cloud SQL has", async () => {
+    invoke.mockImplementation(async (command: string) => {
+      if (command === "databases_login_state") return "none";
+      if (command === "transports_pam_status") return status({});
+      if (command === "mcp_status") return ai([]);
+      throw new Error(`unexpected command ${command}`);
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, retryOnMount: false } } });
+    client.setQueryData(databasesKey, [row({}, THROUGH)]);
+    const overview = recordOverview({ hosts: [hostView({ id: WEB, payload: hostPayload({ alias: "web-1" }) })], transports: [hostTransport({ pam: PAM }, WEB)] });
+    const draw = () => renderToStaticMarkup(<QueryClientProvider client={client}><DatabasesPanel overview={overview} createIapHost={vi.fn()} /></QueryClientProvider>);
+    draw();
+    await Promise.all(client.getQueryCache().getAll().filter((query) => query.state.data === undefined).map((query) => query.fetch().catch(() => undefined)));
+    draw();
+    const commands = invoke.mock.calls.map(([command]) => command);
+    expect(commands).toContain("databases_login_state");
+    expect(commands.filter((command) => /start|password|unlock|lock_writes|databases_pam_status|databases_request_grant/.test(command))).toEqual([]);
+  });
+
+  it("opens a server's console read-only by transaction, named by its address", () => {
+    openDatabaseConsole(row({}, THROUGH));
+    expect(useTerminalStore.getState().tabs[0]).toMatchObject({
+      kind: "database", databaseId: THROUGH.id, name: "Shop prod", address: "db.example.com:5432", environment: "prod", readOnly: "transaction",
+    });
+  });
+
+  it("finds a database by its kind and its server's host", () => {
+    expect(databaseSearchText(row({}, SERVER))).toContain("postgresql");
+    expect(databaseSearchText(row({}, SERVER))).toContain("db.example.com");
+    expect(databaseSearchText(row({}, { pam: null }))).toMatch(/cloud sql.*acme-prod-123456.*orders-pg/);
   });
 });

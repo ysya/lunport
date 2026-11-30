@@ -113,6 +113,20 @@ describe("a Catalog conflict", () => {
     expect(spoofed).not.toContain("\u202e");
   });
 
+  it("conflict view names a server database", () => {
+    const server = savedDatabase({ project: "", region: "", instance: "", account: null, local_port: null, default_database: "orders", server: { host: "db.example.com", port: 5432, user: "app", tls: "prefer" } });
+    const sqlite = savedDatabase({ id: "00000000000000d2", name: "Cache", engine: "sqlite", project: "", region: "", instance: "", account: null, local_port: null, default_database: "", file: { path: "/data/cache.db" } });
+    const words = shown(review({ items: [
+      { kind: "database", id: "00000000000000d1", local: { ...server, network: "private", via_host: jump.id }, remote: server },
+      { kind: "database", id: "00000000000000d2", local: sqlite, remote: null },
+    ] }));
+    expect(words).toContain("db.example.com:5432, Through prod-jump, prod, database orders");
+    expect(words).toContain("db.example.com:5432, Direct, prod, database orders");
+    expect(words).toContain("SQLite, Direct, prod");
+    expect(words).not.toContain("prod, database ,");
+    expect(words).not.toContain(" / ");
+  });
+
   it("names a database's two names only when they differ", () => {
     const renamed = shown(review({ items: [{ kind: "database", id: "00000000000000d1", local: savedDatabase({ name: "Orders (eu)" }), remote: savedDatabase() }] }));
     expect(renamed).toContain("Database “Orders (eu)”");

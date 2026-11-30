@@ -78,6 +78,7 @@ import { connectSavedHost } from "./operations";
 import { TerminalWorkspace } from "./TerminalWorkspace";
 import { useTerminalStore } from "@/stores/terminals";
 import { TunnelsPanel } from "./TunnelsPanel";
+import type { TunnelRule } from "@/lib/tunnels";
 import { DatabasesPanel } from "./DatabasesPanel";
 import { AiActivityPanel } from "./AiActivityPanel";
 import { GoogleCloudPanel } from "./GoogleCloudPanel";
@@ -105,6 +106,8 @@ export function RecordsWorkspace({
   };
   const client = useQueryClient();
   const [panel, setPanel] = useState<WorkspacePanel>("hosts");
+  // A new tunnel a database's Create tunnel… asks the Tunnels page to open in its editor, once.
+  const [tunnelDraft, setTunnelDraft] = useState<TunnelRule | null>(null);
   const activeTerminal = useTerminalStore((state) => state.activeId);
   const setActiveTerminal = useTerminalStore((state) => state.activate);
   const [filter, setFilter] = useState<LibraryFilter>({ kind: "all" });
@@ -526,8 +529,8 @@ export function RecordsWorkspace({
               aria-label="Workspace content"
             >
               {panel === "keys" && <RecordsKeysPanel overview={overview} syncStatus={central.data} openSync={() => setPanel("account")} />}
-              {panel === "tunnels" && <TunnelsPanel overview={overview} />}
-              {panel === "databases" && <DatabasesPanel overview={overview} createIapHost={createIapHost} />}
+              {panel === "tunnels" && <TunnelsPanel overview={overview} openDraft={tunnelDraft} onDraftOpened={() => setTunnelDraft(null)} />}
+              {panel === "databases" && <DatabasesPanel overview={overview} createIapHost={createIapHost} createTunnel={(draft) => { setTunnelDraft(draft); setPanel("tunnels"); }} />}
               {panel === "activity" && <AiActivityPanel overview={overview} showHost={showHost} openAiSettings={() => openSettings("ai")} />}
               {panel === "transports" && <GoogleCloudPanel overview={overview} accept={accept} createIapHost={createIapHost} editHost={editHost} />}
               {panel === "account" && (
