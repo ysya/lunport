@@ -41,10 +41,15 @@ function truncation(run: Rows): string | null {
  * What a click on a result row does: select it, or with Shift also open its details. Dragging across cells to select text keeps the
  * grid in place, unless Shift is held.
  */
-export function rowClickAction({ shiftKey, detail, textSelectedInRow }: { shiftKey: boolean; detail: number; textSelectedInRow: boolean }): "ignore" | "select" | "details" {
-  if (shiftKey) return "details";
-  if (detail !== 0 && textSelectedInRow) return "ignore";
-  return "select";
+export function rowClick(
+  { shiftKey, detail, textSelectedInRow }: { shiftKey: boolean; detail: number; textSelectedInRow: boolean },
+  row: number,
+  set: { selectRow: (row: number) => void; openDetailsFromRow: () => void },
+): boolean {
+  if (!shiftKey && detail !== 0 && textSelectedInRow) return false;
+  set.selectRow(row);
+  if (shiftKey) set.openDetailsFromRow();
+  return true;
 }
 
 function Cell({ value }: { value: string }) {
@@ -101,14 +106,14 @@ function ResultPage(props: ResultPageProps) {
               }} onClick={(event) => {
                 const selection = event.currentTarget.ownerDocument.getSelection();
                 const textSelectedInRow = !!selection && !selection.isCollapsed && event.currentTarget.contains(selection.anchorNode);
-                const action = rowClickAction({ shiftKey: event.shiftKey, detail: event.detail, textSelectedInRow });
-                if (action === "ignore") return;
-                setSelectedRow(rowIndex);
-                if (action === "details") {
-                  openedFromRow.current = true;
-                  setDetailsOpen(true);
-                }
-                if (event.detail !== 0) event.currentTarget.querySelector("button")?.focus({ preventScroll: true });
+                const handled = rowClick({ shiftKey: event.shiftKey, detail: event.detail, textSelectedInRow }, rowIndex, {
+                  selectRow: setSelectedRow,
+                  openDetailsFromRow: () => {
+                    openedFromRow.current = true;
+                    setDetailsOpen(true);
+                  },
+                });
+                if (handled && event.detail !== 0) event.currentTarget.querySelector("button")?.focus({ preventScroll: true });
               }}>
                 <td className="console-row-number">
                   <button

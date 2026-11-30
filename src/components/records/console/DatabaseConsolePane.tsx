@@ -15,7 +15,7 @@ import { useRecordsStatus } from "@/lib/records";
 import { revealHidden } from "@/lib/reveal-hidden";
 import { statementsToRun } from "@/lib/sql-statements";
 import { useNow } from "@/lib/use-now";
-import { shownDocument, SQL_DOCUMENT, type RelationDocument } from "@/lib/use-database-workspace";
+import { showWorkspaceDocument, SQL_DOCUMENT, type RelationDocument } from "@/lib/use-database-workspace";
 import { errorMessage } from "@/lib/utils";
 import { useTerminalStore, type DatabaseTab, type TerminalState } from "@/stores/terminals";
 import { ConsoleStatusBar, settingsChanged } from "./ConsoleStatusBar";
@@ -105,12 +105,47 @@ export type ConsoleWorkspace = {
  * own pane, outside the editor and any dialog or menu.
  */
 export function escapeCancelsRun(
-  press: Pick<KeyboardEvent, "key" | "defaultPrevented" | "repeat" | "isComposing">,
-  where: { editorFocused: boolean; inDialog: boolean; inThisPane: boolean },
+  event: Pick<KeyboardEvent, "key" | "defaultPrevented" | "repeat" | "isComposing"> & { target: unknown },
+  editor: { hasFocus: boolean; dom: { closest: (selector: string) => { contains: (node: never) => boolean } | null } } | null,
   runningHere: boolean,
 ): boolean {
-  if (press.key !== "Escape" || press.defaultPrevented || press.repeat || press.isComposing) return false;
-  return !where.editorFocused && !where.inDialog && where.inThisPane && runningHere;
+  if (event.key !== "Escape" || event.defaultPrevented || event.repeat || event.isComposing) return false;
+  if (!runningHere || !editor || editor.hasFocus) return false;
+  const target = event.target as Partial<Element> | null;
+  if (typeof target?.closest !== "function") return false;
+  if (target.closest('[role="dialog"], [role="alertdialog"], [role="menu"]')) return false;
+  return editor.dom.closest(".console-pane")?.contains(target as never) ?? false;
+}
+
+/** What the console's schema does with a table: in the workspace it opens in a tab of its own, elsewhere `browseHere` shows it in place. */
+export function treeBrowse(workspace: Pick<ConsoleWorkspace, "browse"> | undefined, browseHere: (schema: string, relation: string) => void) {
+  return workspace ? workspace.browse : browseHere;
+}
+
+/** The table a shown table tab still has to read its first rows from, once the session is open and idle; none otherwise. */
+export function firstRowsToRead(active: boolean, document: RelationDocument | undefined, state: ConsoleState): TablePreview | null {
+  if (!active || !document || state.status !== "open" || state.running || state.results.length || state.messages.length) return null;
+  if (state.preview?.schema !== document.schema || state.preview.relation !== document.relation) return null;
+  return { schema: document.schema, relation: document.relation };
+}
+
+/**
+ * Puts the editor's cursor, once, where each statement of the SQL editor failed, and gives the editor the focus. A table tab moves
+ * nothing.
+ */
+export function placeFailedStatements(
+  view: { state: { doc: { length: number } }; dispatch: (change: { selection: { anchor: number }; scrollIntoView: boolean }) => void; focus: () => void },
+  state: Pick<ConsoleState, "preview" | "results">,
+  placed: Set<string>,
+): void {
+  if (state.preview) return;
+  for (const result of state.results) {
+    if (result.run?.kind !== "failed" || result.run.position === null || placed.has(result.key)) continue;
+    placed.add(result.key);
+    const at = Math.min(Math.max(0, result.statement.from + result.run.position - 1), view.state.doc.length);
+    view.dispatch({ selection: { anchor: at }, scrollIntoView: true });
+    view.focus();
+  }
 }
 
 /** The console keeps the editor mounted when browsing data or reconnecting. */
@@ -147,15 +182,11 @@ export function ConsoleView({ readOnly, state, mac, notice, viewRef, connectionS
     if (showSqlEditor) viewRef.current?.focus();
   }, [editorVisible, showSqlEditor, viewRef]);
 
-  function browse(schema: string, relation: string) {
-    if (workspace) {
-      workspace.browse(schema, relation);
-      return;
-    }
+  const browse = treeBrowse(workspace, (schema, relation) => {
     setShowSqlEditor(false);
     setPreviewView({ id: undefined, pane: "data" });
     actions.browse(schema, relation);
-  }
+  });
 
   const cancel = runningHere && <Button size="sm" variant="outline" onClick={actions.cancel}>
     <Square className="size-3" aria-hidden="true" />Cancel
@@ -302,17 +333,14 @@ export function DatabaseConsolePane({ tab, active, workspace }: { tab: DatabaseT
   // In the workspace every run goes under a named document, the SQL editor's included, and the pane shows its document before the
   // session opens, so nothing can run under the unnamed one.
   useLayoutEffect(() => {
-    if (!workspaceMode) return;
-    const { id, preview } = shownDocument(documentView);
-    session.showDocument(id, preview);
+    if (workspaceMode) showWorkspaceDocument(session, documentView);
   }, [session, workspaceMode, documentView]);
   useEffect(() => register?.(tab.id, session), [register, tab.id, session]);
 
   // A table tab shown with nothing in it yet reads its first rows.
   useEffect(() => {
-    if (!active || !documentView || state.status !== "open" || state.running || state.results.length || state.messages.length) return;
-    if (state.preview?.schema !== documentView.schema || state.preview.relation !== documentView.relation) return;
-    void session.browse(documentView.schema, documentView.relation);
+    const table = firstRowsToRead(active, documentView, state);
+    if (table) void session.browse(table.schema, table.relation);
   }, [active, documentView, session, state]);
 
   // The close waits a turn: StrictMode unmounts and mounts a pane again at once, and that mount keeps the session it already opened
@@ -347,13 +375,7 @@ export function DatabaseConsolePane({ tab, active, workspace }: { tab: DatabaseT
   useEffect(() => {
     if (!active || !state.preview || !state.running) return;
     const cancelPreview = (event: KeyboardEvent) => {
-      const target = event.target;
-      const where = {
-        editorFocused: viewRef.current?.hasFocus ?? false,
-        inDialog: target instanceof Element && target.closest('[role="dialog"], [role="alertdialog"], [role="menu"]') !== null,
-        inThisPane: target instanceof Node && !!viewRef.current?.dom.closest(".console-pane")?.contains(target),
-      };
-      if (!escapeCancelsRun(event, where, session.runningHere)) return;
+      if (!escapeCancelsRun(event, viewRef.current, session.runningHere)) return;
       event.preventDefault();
       void session.cancel();
     };
@@ -365,13 +387,7 @@ export function DatabaseConsolePane({ tab, active, workspace }: { tab: DatabaseT
   const placed = useRef(new Set<string>());
   useEffect(() => {
     const view = viewRef.current;
-    if (!view || state.preview) return;
-    for (const result of state.results) {
-      if (result.run?.kind !== "failed" || result.run.position === null || placed.current.has(result.key)) continue;
-      placed.current.add(result.key);
-      const at = Math.min(Math.max(0, result.statement.from + result.run.position - 1), view.state.doc.length);
-      view.dispatch({ selection: { anchor: at }, scrollIntoView: true });
-    }
+    if (view) placeFailedStatements(view, { preview: state.preview, results: state.results }, placed.current);
   }, [state.preview, state.results]);
 
   const exportTo = async (result: ResultTab, index: number, format: ExportFormat) => {

@@ -116,11 +116,31 @@ export class ConsoleSession {
     this.update(results);
   }
 
-  /** Forgets document `id` and releases its results, once its run under way, if any, has settled. */
+  /**
+   * Forgets document `id` and releases its results. A run of the document still under way is canceled, as Cancel does, and its results
+   * are released once it settles.
+   */
   closeDocument(id: string): void {
     this.documents.delete(id);
-    if (this.pending?.document === id) this.pending.discarded = true;
-    else void this.discard(id);
+    const pending = this.pending;
+    if (pending?.document === id) {
+      if (!pending.discarded) {
+        pending.discarded = true;
+        void this.cancelClosed();
+      }
+    } else {
+      void this.discard(id);
+    }
+    // Whether a run belongs to the shown document may have changed.
+    this.update({});
+  }
+
+  private async cancelClosed(): Promise<void> {
+    try {
+      await cancelStatement(this.tabId);
+    } catch {
+      // The run ends by itself; its results are released all the same.
+    }
   }
 
   private async discard(id: string): Promise<void> {

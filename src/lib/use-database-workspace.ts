@@ -9,9 +9,13 @@ export type WorkspaceDocuments = { relations: RelationDocument[]; selected: Reco
 /** The SQL editor's document. Every run the interface starts goes under a named document, so a table tab never takes the editor's results. */
 export const SQL_DOCUMENT = "sql";
 
-/** The document a console shows: the table tab `relation`, or its SQL editor. */
-export function shownDocument(relation: RelationDocument | undefined): { id: string; preview: TablePreview | null } {
-  return relation ? { id: relation.id, preview: relation } : { id: SQL_DOCUMENT, preview: null };
+/** A change to state held by React, as its setter takes it. */
+type Update<T> = (change: (current: T) => T) => void;
+
+/** Shows in `session` the document its console shows: the table tab `relation`, or the SQL editor. */
+export function showWorkspaceDocument(session: Pick<ConsoleSession, "showDocument">, relation: RelationDocument | undefined): void {
+  if (relation) session.showDocument(relation.id, relation);
+  else session.showDocument(SQL_DOCUMENT, null);
 }
 
 /** Opens `schema.relation` of console `sessionId` in a tab of its own, or selects the tab it already has. */
@@ -39,9 +43,28 @@ export function keepLive(current: WorkspaceDocuments, live: Set<string>): Worksp
   return { relations, selected: Object.fromEntries(Object.entries(current.selected).filter(([id]) => live.has(id))) };
 }
 
-/** Releases the results a closed table tab holds in its console's session. */
-export function releaseRelation(sources: ReadonlyMap<string, Pick<ConsoleSession, "closeDocument">>, doc: RelationDocument): void {
+/** Opens `schema.relation` of console `sessionId` in a tab of its own, as `id`, and shows the console; a console that is gone opens nothing. */
+export function browseRelation(update: Update<WorkspaceDocuments>, sessionId: string, schema: string, relation: string, id: string): void {
+  if (!useTerminalStore.getState().tabs.some((tab) => tab.id === sessionId && tab.kind === "database")) return;
+  update((current) => openRelation(current, sessionId, schema, relation, id));
+  useTerminalStore.getState().activate(sessionId);
+}
+
+/** Closes table tab `doc` and releases its results in the session its console registered. */
+export function closeRelationView(doc: RelationDocument, update: Update<WorkspaceDocuments>, sources: ReadonlyMap<string, Pick<ConsoleSession, "closeDocument">>): void {
+  update((current) => closeRelation(current, doc));
   sources.get(doc.sessionId)?.closeDocument(doc.id);
+}
+
+/** Records `session` as console `id`'s, until the returned function is called; that call leaves a session registered after it. */
+export function registerSource(update: Update<Map<string, ConsoleSession>>, id: string, session: ConsoleSession): () => void {
+  update((current) => new Map(current).set(id, session));
+  return () => update((current) => {
+    if (current.get(id) !== session) return current;
+    const next = new Map(current);
+    next.delete(id);
+    return next;
+  });
 }
 
 /** The table tabs of the workspace's database consoles. */
@@ -49,15 +72,7 @@ export function useDatabaseWorkspace(tabs: SessionTab[]) {
   const [documents, setDocuments] = useState<WorkspaceDocuments>({ relations: [], selected: {} });
   const [sources, setSources] = useState(new Map<string, ConsoleSession>());
 
-  const register = useCallback((id: string, session: ConsoleSession) => {
-    setSources((current) => new Map(current).set(id, session));
-    return () => setSources((current) => {
-      if (current.get(id) !== session) return current;
-      const next = new Map(current);
-      next.delete(id);
-      return next;
-    });
-  }, []);
+  const register = useCallback((id: string, session: ConsoleSession) => registerSource(setSources, id, session), []);
 
   useEffect(() => {
     const live = new Set(tabs.map((tab) => tab.id));
@@ -72,10 +87,7 @@ export function useDatabaseWorkspace(tabs: SessionTab[]) {
   }
 
   function browse(sessionId: string, schema: string, relation: string) {
-    if (!useTerminalStore.getState().tabs.some((tab) => tab.id === sessionId && tab.kind === "database")) return;
-    const id = crypto.randomUUID();
-    setDocuments((current) => openRelation(current, sessionId, schema, relation, id));
-    useTerminalStore.getState().activate(sessionId);
+    browseRelation(setDocuments, sessionId, schema, relation, crypto.randomUUID());
   }
 
   function findView(id: string | null) {
@@ -92,8 +104,7 @@ export function useDatabaseWorkspace(tabs: SessionTab[]) {
   }
 
   function closeView(doc: RelationDocument) {
-    setDocuments((current) => closeRelation(current, doc));
-    releaseRelation(sources, doc);
+    closeRelationView(doc, setDocuments, sources);
   }
 
   return { ...documents, sources, register, openQuery, browse, findView, activateView, closeView };

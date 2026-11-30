@@ -4,7 +4,7 @@ import type { ConsoleState } from "@/lib/database-console-session";
 import { DISABLED, buttonTag, text } from "@/components/keychain/test-markup";
 import type { ReadOnlyMode } from "@/bindings/ReadOnlyMode";
 import type { SavedDatabase } from "@/lib/databases";
-import { ConsoleView, escapeCancelsRun, statusRecord, type ConsoleActions } from "./DatabaseConsolePane";
+import { ConsoleView, escapeCancelsRun, firstRowsToRead, placeFailedStatements, statusRecord, treeBrowse, type ConsoleActions } from "./DatabaseConsolePane";
 import { ConnectionDetails, ConsoleStatusBar } from "./ConsoleStatusBar";
 
 const state = (patch: Partial<ConsoleState> = {}): ConsoleState => ({
@@ -188,21 +188,81 @@ describe("a table tab of the workspace", () => {
 
 describe("Escape while a table loads", () => {
   const press = { key: "Escape", defaultPrevented: false, repeat: false, isComposing: false };
-  const where = { editorFocused: false, inDialog: false, inThisPane: true };
+  /** An element of the page, inside a dialog or not, and an editor whose pane holds `inside`. */
+  const element = (dialog = false) => ({ closest: (selector: string) => (dialog && selector.includes("dialog") ? {} : null) });
+  const editor = (inside: unknown, hasFocus = false) => ({ hasFocus, dom: { closest: () => ({ contains: (node: unknown) => node === inside }) } });
 
   it("cancels only a run of the shown document, pressed inside its own pane", () => {
-    expect(escapeCancelsRun(press, where, true)).toBe(true);
-    expect(escapeCancelsRun(press, where, false)).toBe(false);
-    expect(escapeCancelsRun(press, { ...where, inThisPane: false }, true)).toBe(false);
+    const target = element();
+    expect(escapeCancelsRun({ ...press, target }, editor(target), true)).toBe(true);
+    expect(escapeCancelsRun({ ...press, target }, editor(target), false)).toBe(false);
+    expect(escapeCancelsRun({ ...press, target }, editor(element()), true)).toBe(false);
+    expect(escapeCancelsRun({ ...press, target }, null, true)).toBe(false);
+    expect(escapeCancelsRun({ ...press, target: null }, editor(null), true)).toBe(false);
   });
 
   it("leaves Escape to the editor, a dialog, and other keys", () => {
-    expect(escapeCancelsRun(press, { ...where, editorFocused: true }, true)).toBe(false);
-    expect(escapeCancelsRun(press, { ...where, inDialog: true }, true)).toBe(false);
-    expect(escapeCancelsRun({ ...press, key: "Enter" }, where, true)).toBe(false);
-    expect(escapeCancelsRun({ ...press, repeat: true }, where, true)).toBe(false);
-    expect(escapeCancelsRun({ ...press, isComposing: true }, where, true)).toBe(false);
-    expect(escapeCancelsRun({ ...press, defaultPrevented: true }, where, true)).toBe(false);
+    const target = element();
+    expect(escapeCancelsRun({ ...press, target }, editor(target, true), true)).toBe(false);
+    const inDialog = element(true);
+    expect(escapeCancelsRun({ ...press, target: inDialog }, editor(inDialog), true)).toBe(false);
+    for (const change of [{ key: "Enter" }, { repeat: true }, { isComposing: true }, { defaultPrevented: true }]) {
+      expect(escapeCancelsRun({ ...press, ...change, target }, editor(target), true), JSON.stringify(change)).toBe(false);
+    }
+  });
+});
+
+describe("a table opened from the console's schema", () => {
+  it("opens in a tab of its own in the workspace, and in place elsewhere", () => {
+    const here = vi.fn();
+    const workspace = { browse: vi.fn() };
+    treeBrowse(workspace, here)("public", "orders");
+    expect(workspace.browse).toHaveBeenCalledExactlyOnceWith("public", "orders");
+    expect(here).not.toHaveBeenCalled();
+    treeBrowse(undefined, here)("public", "orders");
+    expect(here).toHaveBeenCalledExactlyOnceWith("public", "orders");
+  });
+});
+
+describe("a table tab shown with nothing in it yet", () => {
+  const table = { id: "view-1", sessionId: "d1", schema: "public", relation: "orders" };
+  const shown = state({ preview: { schema: "public", relation: "orders" } });
+
+  it("reads its first rows once the session is open and idle", () => {
+    expect(firstRowsToRead(true, table, shown)).toEqual({ schema: "public", relation: "orders" });
+  });
+
+  it("waits while hidden, opening, running or already filled, and never reads for the SQL editor", () => {
+    expect(firstRowsToRead(false, table, shown)).toBeNull();
+    expect(firstRowsToRead(true, undefined, shown)).toBeNull();
+    expect(firstRowsToRead(true, table, { ...shown, status: "opening" })).toBeNull();
+    expect(firstRowsToRead(true, table, { ...shown, running: true })).toBeNull();
+    expect(firstRowsToRead(true, table, { ...shown, messages: ["Preview · Canceled"] })).toBeNull();
+    expect(firstRowsToRead(true, table, { ...shown, preview: { schema: "audit", relation: "orders" } })).toBeNull();
+  });
+});
+
+describe("a statement that failed at a position", () => {
+  const failed = (key: string) => ({
+    key, title: "Result 1", statement: { from: 10, to: 30, text: "SELECT nope FROM orders;" }, page: [], offset: 0,
+    run: { kind: "failed" as const, message: "column does not exist", sqlstate: "42703", position: 8, elapsed_ms: 1 },
+  });
+  const view = () => ({ state: { doc: { length: 100 } }, dispatch: vi.fn(), focus: vi.fn() });
+
+  it("puts the cursor there once and gives the SQL editor the focus again", () => {
+    const editor = view();
+    const placed = new Set<string>();
+    placeFailedStatements(editor, state({ results: [failed("run-1-1")] }), placed);
+    placeFailedStatements(editor, state({ results: [failed("run-1-1")] }), placed);
+    expect(editor.dispatch).toHaveBeenCalledExactlyOnceWith({ selection: { anchor: 17 }, scrollIntoView: true });
+    expect(editor.focus).toHaveBeenCalledOnce();
+  });
+
+  it("moves nothing while a table tab is shown", () => {
+    const editor = view();
+    placeFailedStatements(editor, state({ results: [failed("run-1-1")], preview: { schema: "public", relation: "orders" } }), new Set());
+    expect(editor.dispatch).not.toHaveBeenCalled();
+    expect(editor.focus).not.toHaveBeenCalled();
   });
 });
 

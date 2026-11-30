@@ -4,7 +4,7 @@ import type { ConsoleRun } from "@/bindings/ConsoleRun";
 import type { ResultTab } from "@/lib/database-console-session";
 import { DISABLED, buttonTag, text } from "@/components/keychain/test-markup";
 import { cellText } from "./RecordDetails";
-import { ResultTabs, rowClickAction } from "./ResultTabs";
+import { ResultTabs, rowClick } from "./ResultTabs";
 
 type Rows = Extract<ConsoleRun, { kind: "rows" }>;
 const statement = { from: 0, to: 21, text: "SELECT * FROM orders;" };
@@ -139,16 +139,22 @@ describe("ResultTabs", () => {
 });
 
 describe("a click on a result row", () => {
+  const click = (input: Partial<Parameters<typeof rowClick>[0]>) => {
+    const set = { selectRow: vi.fn(), openDetailsFromRow: vi.fn() };
+    const handled = rowClick({ shiftKey: false, detail: 1, textSelectedInRow: false, ...input }, 3, set);
+    return { handled, selected: set.selectRow.mock.calls, details: set.openDetailsFromRow.mock.calls.length };
+  };
+
   it("selects the row, and with Shift opens its details", () => {
-    expect(rowClickAction({ shiftKey: false, detail: 1, textSelectedInRow: false })).toBe("select");
-    expect(rowClickAction({ shiftKey: true, detail: 1, textSelectedInRow: false })).toBe("details");
+    expect(click({})).toEqual({ handled: true, selected: [[3]], details: 0 });
+    expect(click({ shiftKey: true })).toEqual({ handled: true, selected: [[3]], details: 1 });
   });
 
   it("leaves the grid alone after a drag selected text in the row, unless Shift is held", () => {
-    expect(rowClickAction({ shiftKey: false, detail: 1, textSelectedInRow: true })).toBe("ignore");
-    expect(rowClickAction({ shiftKey: true, detail: 1, textSelectedInRow: true })).toBe("details");
+    expect(click({ textSelectedInRow: true })).toEqual({ handled: false, selected: [], details: 0 });
+    expect(click({ shiftKey: true, textSelectedInRow: true })).toEqual({ handled: true, selected: [[3]], details: 1 });
     // A click from the keyboard selects whatever text is selected.
-    expect(rowClickAction({ shiftKey: false, detail: 0, textSelectedInRow: true })).toBe("select");
+    expect(click({ detail: 0, textSelectedInRow: true })).toEqual({ handled: true, selected: [[3]], details: 0 });
   });
 });
 
