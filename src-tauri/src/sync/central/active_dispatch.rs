@@ -240,7 +240,7 @@ impl Operation {
             let api=Api::bounded(&self.session.profile.origin, budget)?;
             if records.iter().any(|r|r.header.kind=="password")
                 && !api.info()?.features.iter().any(|f|f=="ssh-password-sync-v1") {
-                return Err(AppError::Other("Update your sync server to enable encrypted SSH password sync. Local changes are retained.".into()));
+                return Err(AppError::Other("Update your sync server to enable encrypted password sync. Local changes are retained.".into()));
             }
             api.push(device, vault, records)
         })

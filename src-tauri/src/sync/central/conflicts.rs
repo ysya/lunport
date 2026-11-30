@@ -131,7 +131,10 @@ fn views(state: &SyncStateV3, generation: u64, keys: &VaultKeys) -> Result<Vec<V
             .and_then(|v| v.as_str())
             .unwrap_or(&kind)
             .to_owned();
-        let name = if kind=="password" {
+        let name = if kind=="password" && local.identity.scope.is_none() {
+            crate::sync::databases::library_database(state,&local.identity.id)
+                .map_or_else(||"Saved database password".into(),|db|format!("Saved database password · {}",db.name))
+        } else if kind=="password" {
             repo::get_host(state,&local.identity.id).ok()
                 .filter(|host|Some(&host.host.scope)==local.identity.scope.as_ref())
                 .map_or_else(||"Saved SSH password".into(),|host|host.host.payload.alias)
@@ -512,6 +515,61 @@ mod tests {
             let replica=chosen.local.central.as_ref().unwrap().replica.as_ref().unwrap();
             assert!(!replica.conflicts.contains_key(&opaque));
             assert_eq!(replica.pending.contains_key(&opaque),matches!(choice,Choice::Local));
+        }
+    }
+    const DB: &str = "00000000000000d1";
+    fn database_password_identity() -> payload::Identity {
+        payload::Identity { kind: "password".into(), id: DB.into(), scope: None }
+    }
+    /// A password for the PostgreSQL database `DB` of `databases::tests::postgres`.
+    fn database_password(value: &str) -> Data {
+        let binding = super::super::passwords::DatabaseBinding::of(&crate::sync::databases::tests::postgres(DB)).unwrap();
+        Data::Password(serde_json::from_value(serde_json::json!({"binding":binding,"nonce":crypto::random_id(16).unwrap(),"value":value})).unwrap())
+    }
+    #[test]
+    fn a_database_password_conflict_is_named_after_its_database() {
+        let (state, keys, _) = initial();
+        let signer = DeviceKeys::decode_secret(&B64.encode([1u8; 64])).unwrap();
+        let id = database_password_identity();
+        let conflicted = |state: &SyncStateV3| {
+            let mut state = super::super::passwords::enqueue(state, &keys, &signer, id.clone(), database_password("local synthetic password")).unwrap();
+            super::super::append_library_for_test(&mut state, &keys, id.clone(), database_password("remote synthetic password"));
+            state
+        };
+        let opaque = id.opaque(&keys).unwrap();
+        let name = |state: &SyncStateV3| views(state, 1, &keys).unwrap().into_iter().find(|row| row.id == opaque).unwrap().name;
+        let held = crate::sync::databases::set(&state, DB, None, Some(crate::sync::databases::tests::postgres(DB)), 100).unwrap();
+        assert_eq!(name(&conflicted(&held)), "Saved database password · Orders");
+        assert_eq!(name(&conflicted(&state)), "Saved database password", "the library holds no database under the id");
+    }
+    /// Either choice on a database password's conflict leaves the library answering the version chosen.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_database_password_conflict_resolves_to_the_chosen_version() {
+        use super::super::passwords::{self, DatabaseBinding, DatabaseLogin};
+        use crate::sync::databases::{self, tests::postgres};
+        for (choice, kept) in [(Choice::Local, "this device's password"), (Choice::Remote, "another device's password")] {
+            let d = crate::sync::record_import::central_local::tests::fixture();
+            let env = d.env();
+            crate::sync::record_commands::edit_records(&env, |s, now| {
+                databases::set(s, DB, None, Some(postgres(DB)), now).map_err(|e| AppError::Other(e.to_string()))
+            })
+            .unwrap();
+            let binding = DatabaseBinding::of(&postgres(DB)).unwrap();
+            passwords::change_database(&env, DB, Some((&binding, "this device's password"))).unwrap();
+            let (mut state, generation) = record_runtime::snapshot(&env).unwrap();
+            let context = Context::load(&env, &state).unwrap();
+            super::super::append_library_for_test(&mut state, context.keys(), database_password_identity(), database_password("another device's password"));
+            let state = super::super::capture_public(&state, context.keys(), context.signer()).unwrap();
+            let generation = record_runtime::commit_candidate(&env, generation, state.clone()).unwrap();
+            let id = database_password_identity().opaque(context.keys()).unwrap();
+            assert!(matches!(passwords::read_database(&env, DB).unwrap(), DatabaseLogin::Conflict));
+            resolve(&env, &id, &token(&state, generation, &id).unwrap(), choice, None).unwrap();
+            let DatabaseLogin::Saved { value, settled, .. } = passwords::read_database(&env, DB).unwrap() else {
+                panic!("expected a saved password")
+            };
+            assert_eq!(&*value, kept);
+            assert_eq!(settled, matches!(choice, Choice::Remote), "this device's version waits to be published");
         }
     }
     #[test]
