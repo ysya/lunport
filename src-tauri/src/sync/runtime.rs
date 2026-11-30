@@ -78,6 +78,8 @@ pub struct SyncRuntime {
     pub(crate) format_publication: Mutex<()>,
     /// The databases whose keychain copy a sync round has emptied, or tried to, in this run (`passwords::empty_keychain_copies`).
     pub(crate) emptied_database_logins: Mutex<std::collections::BTreeSet<String>>,
+    /// Whether a sync round has said in this run that the keychain could not be read for a saved database password.
+    pub(crate) database_keychain_unreadable: AtomicBool,
     pub syncing: AtomicBool,
     pub focused: AtomicBool,
     pub last_activity_ms: AtomicU64,

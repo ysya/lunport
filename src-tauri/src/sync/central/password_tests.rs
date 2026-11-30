@@ -741,8 +741,10 @@ fn a_keychain_that_cannot_be_read_does_not_stop_the_round() {
     let (state, _) = device_state(&d);
     let library = device_library(&d);
     let signer = DeviceKeys::decode_secret(&B64.encode([1u8; 64])).unwrap();
+    assert!(!d.runtime.database_keychain_unreadable.load(std::sync::atomic::Ordering::SeqCst));
     let adopted = adopt_saved_databases(&env, &state, library.keys(), &signer).unwrap();
     assert!(!has_row(&adopted, library.keys(), &identity_of(DB)).unwrap(), "an entry that cannot be read is tried again in a later round");
+    assert!(d.runtime.database_keychain_unreadable.load(std::sync::atomic::Ordering::SeqCst), "the round says so once");
     assert!(has_row(&adopted, library.keys(), &identity_of(READABLE)).unwrap());
     install(&d, |_| adopted);
     assert!(matches!(read_database(&d.env(), DB).unwrap(), DatabaseLogin::Absent));

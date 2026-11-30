@@ -1,4 +1,4 @@
-//! SSH passwords use their own authenticated ciphertext rows, never public host payloads.
+//! Saved SSH passwords and databases' sign-in passwords use their own authenticated ciphertext rows, never public payloads.
 //! No password material is Debug/Serialize or returned by a native command.
 use super::{
     crypto::{self, DeviceKeys, VaultKeys},
@@ -341,10 +341,16 @@ pub(super) fn adopt_saved_databases(
             continue;
         }
         // Adopting is opportunistic: an entry that cannot be read without interaction now is tried again in a later round.
-        let Ok(Some((key, tls, value))) =
-            crate::session::database_secrets::keychain_login_noninteractive(env.keychain, &stored.database.id)
-        else {
-            continue;
+        let (key, tls, value) = match crate::session::database_secrets::keychain_login_noninteractive(env.keychain, &stored.database.id) {
+            Ok(Some(entry)) => entry,
+            Ok(None) => continue,
+            Err(_) => {
+                // Said once a run, without the keychain's error text.
+                if !env.runtime.database_keychain_unreadable.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    eprintln!("[sync] saved database passwords could not be read from the keychain in the background; they stay on this device until a password is used or saved again");
+                }
+                continue;
+            }
         };
         // A password saved to be sent over a stricter TLS mode than the record's is not uploaded for the record to send it with less.
         if key != binding.key() || tls > binding.tls {
