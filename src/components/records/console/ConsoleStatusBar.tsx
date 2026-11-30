@@ -115,20 +115,32 @@ export function ConnectionDetails(props: ConsoleStatusBarProps) {
 }
 
 /**
- * The console's connection button in its toolbar: its environment and lock, with the rest (the instance or server, the account, the
- * route, the grant, a server's encryption) in a Connection details popover. Its colors follow the environment.
+ * The console's connection button in its toolbar: its environment and read-only mode, with the rest (the instance or server, the
+ * account, the route, the grant, a server's encryption) in a Connection details popover. A server's button also warns, without being
+ * opened, of a connection whose certificate was not checked or that is not encrypted, and of settings changed since the tab opened.
+ * Its colors follow the environment.
  */
 export function ConsoleStatusBar(props: ConsoleStatusBarProps) {
-  const { environment, readOnly, grant } = props;
+  const { environment, readOnly, grant, tls = null, changed = false } = props;
   const label = ENVIRONMENT_LABELS[environment];
-  const lock = readOnly === "locked" ? "Read-only (locked)" : readOnly === "not_locked" ? "Read-only (not locked)" : null;
+  const lock = readOnly === null ? null : readOnlyLabel(readOnly);
+  const server = isServer(props);
+  const weakTls = server && tls !== null && tls !== "verified" ? tlsStateLabels[tls] : null;
+  const settings = server && changed ? SETTINGS_CHANGED : null;
   return <div className="console-status" data-environment={environment}>
     {grant?.tone === "warning" && <span className="console-status-grant" title={grant.note}>{revealHidden(grant.text)}</span>}
     <Popover.Root>
       <Popover.Trigger asChild>
-        <button type="button" className="console-status-trigger" data-mode={readOnly ?? undefined} aria-label={["Connection details", label, lock].filter(Boolean).join(", ")}>
+        <button type="button" className="console-status-trigger" data-mode={readOnly ?? undefined}
+          aria-label={["Connection details", label, lock, weakTls, settings].filter(Boolean).join(", ")}>
           <span className="console-status-environment">{label}</span>
-          {lock && <span className="console-lock"><LockKeyhole className="size-3" aria-hidden="true" />{lock}</span>}
+          {lock && <span className="console-lock" title={readOnly === null ? undefined : readOnlyTitle(readOnly)}>
+            <LockKeyhole className="size-3" aria-hidden="true" />{lock}
+          </span>}
+          {weakTls && <span className="console-status-warning" data-tls={tls} title={tls === null ? undefined : TLS_LOOKS[tls].title}>
+            <TriangleAlert className="size-3" aria-hidden="true" />{weakTls}
+          </span>}
+          {settings && <span className="console-status-warning" title={settings}><TriangleAlert className="size-3" aria-hidden="true" /></span>}
           <ChevronDown className="size-3" aria-hidden="true" />
         </button>
       </Popover.Trigger>

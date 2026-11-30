@@ -99,6 +99,7 @@
 .console-status-trigger:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
 .console-status-trigger[data-mode="not_locked"], .console-status-trigger[data-mode="transaction"] { border-color: var(--warning); }
 .console-lock { display: inline-flex; align-items: center; gap: 4px; }
+.console-status-warning { display: inline-flex; align-items: center; gap: 4px; color: var(--warning); font-weight: 600; }
 .console-status-environment { padding: 0 5px; border-radius: 3px; font-size: 10px; font-weight: 700; letter-spacing: 0.04em; line-height: 16px; }
 .console-status[data-environment="prod"] .console-status-environment { background: var(--console-env-prod-bg); color: var(--console-env-prod-fg); }
 .console-status[data-environment="staging"] .console-status-environment { background: var(--console-env-staging-bg); color: var(--console-env-staging-fg); }

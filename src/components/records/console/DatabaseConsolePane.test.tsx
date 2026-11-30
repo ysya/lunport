@@ -140,15 +140,20 @@ describe("ConsoleView", () => {
       readOnly="transaction" grant={null} tls="verified" />);
     expect(text(html)).toContain("Read-only (not locked)");
     expect(html).toContain('title="Each statement runs in its own read-only transaction.');
+    // The console's toolbar says so too, without the popover being open.
+    const view = render(state({ opened: { read_only: "transaction", user: "app", server_version: "16.3", tls: "verified" } }), { readOnly: "transaction" });
+    expect(text(view)).toContain("Read-only (not locked)");
+    expect(view).toContain('title="Each statement runs in its own read-only transaction.');
   });
 
-  it("a_server_session_browsing_a_table_keeps_its_read_only_mode_and_never_offers_the_lock", () => {
+  it("a_server_session_browsing_a_table_keeps_its_read_only_title_and_never_offers_the_lock", () => {
     const preview = { schema: "public", relation: "orders" };
     const browsing = render(state({ preview, opened: { read_only: "transaction", user: "app", server_version: "16.3", tls: "verified" } }), { readOnly: "transaction" });
     expect(text(browsing)).toContain("public.orders");
     expect(browsing).not.toContain('class="console-banner"');
     const toolbar = browsing.slice(browsing.indexOf('class="console-toolbar"'), browsing.indexOf('class="console-editor"'));
     expect(toolbar).toMatch(/class="console-status-trigger" data-mode="transaction"/);
+    expect(toolbar).toMatch(/<span class="console-lock" title="Each statement runs in its own read-only transaction\./);
 
     const refused = render(state({ preview, status: "lock_unsupported", opened: null, message: "The server refused the session." }), { readOnly: "transaction" });
     expect(text(refused)).not.toContain("default_transaction_read_only");

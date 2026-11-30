@@ -142,6 +142,60 @@ describe("ConsoleStatusBar", () => {
     expect(text(details({ changed: true }))).not.toContain(SETTINGS_CHANGED);
   });
 
+  /** The connection button alone, as it shows with its popover closed. */
+  const trigger = (html: string) => html.match(/<button[^>]*console-status-trigger[^>]*>[\s\S]*?<\/button>/)?.[0] ?? "";
+  const ariaLabel = (button: string) => button.match(/aria-label="([^"]*)"/)?.[1].replace(/&#x27;/g, "'") ?? "";
+  const quoted = (title: string) => `title="${title.replace(/'/g, "&#x27;")}"`;
+
+  it("a server's connection button warns that its settings changed without being opened", () => {
+    const button = trigger(serverBar({ tls: "verified", iamUser: "app", changed: true }));
+    expect(button).toContain(quoted(SETTINGS_CHANGED));
+    expect(button).toContain("lucide-triangle-alert");
+    expect(ariaLabel(button)).toContain(SETTINGS_CHANGED);
+    const unchanged = trigger(serverBar({ tls: "verified", iamUser: "app", changed: false }));
+    expect(unchanged).not.toContain(SETTINGS_CHANGED);
+    expect(unchanged).not.toContain("lucide-triangle-alert");
+  });
+
+  it("a server's connection button warns of a connection that is not verified or not encrypted", () => {
+    for (const [tls, words] of [["unverified", "TLS · not verified"], ["plain", "Not encrypted"]] as const) {
+      const button = trigger(serverBar({ tls, iamUser: "app" }));
+      expect(text(button), tls).toContain(words);
+      expect(button, tls).toContain("lucide-triangle-alert");
+      expect(ariaLabel(button), tls).toContain(words);
+    }
+    for (const tls of ["verified", null] as const) {
+      const button = trigger(serverBar({ tls, iamUser: "app" }));
+      expect(text(button), String(tls)).not.toMatch(/TLS|encrypted/);
+      expect(button, String(tls)).not.toContain("lucide-triangle-alert");
+    }
+  });
+
+  it("a server's connection button says its transaction mode is not locked, and what that means", () => {
+    const button = trigger(serverBar({ tls: "verified", iamUser: "app" }));
+    expect(text(button)).toContain("Read-only (not locked)");
+    expect(button).toContain(quoted(TRANSACTION_TITLE));
+    expect(ariaLabel(button)).toContain("Read-only (not locked)");
+    // Until the session confirms its mode, the button names none.
+    expect(text(trigger(serverBar({ readOnly: null })))).not.toContain("Read-only");
+  });
+
+  it("a Cloud SQL connection button shows neither warning", () => {
+    const button = trigger(render({ changed: true, tls: "unverified" }));
+    expect(button).not.toContain(SETTINGS_CHANGED);
+    expect(text(button)).not.toMatch(/TLS|encrypted/);
+    expect(button).not.toContain("lucide-triangle-alert");
+    expect(text(button)).toContain("Read-only (locked)");
+  });
+
+  it("Cloud SQL's connection details name its instance, project, account and route", () => {
+    const words = text(details());
+    for (const part of ["orders-pg", "acme-prod-123456", "frank@example.com", "Public IP"]) expect(words).toContain(part);
+    const through: SavedDatabase = { ...ORDERS, network: "private", via_host: WEB };
+    const overview = recordOverview({ hosts: [hostView({ id: WEB, payload: hostPayload({ alias: "web-1" }) })] });
+    expect(text(details({ database: through, route: routeSummary(overview, through) }))).toContain("via web-1");
+  });
+
   it("the settings a server session depends on are the connection's, not the name or the environment", () => {
     const through: SavedDatabase = { ...SERVER, network: "private", via_host: WEB };
     const changes: [string, SavedDatabase, boolean][] = [
