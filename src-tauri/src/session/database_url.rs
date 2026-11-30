@@ -1,9 +1,6 @@
 //! Turns a pasted PostgreSQL connection URL (`postgresql://`, `postgres://` or `jdbc:postgresql://`) into the fields of a saved
 //! database. Pure: no network connection, nothing saved. A CA file the URL names is read only when the caller allows it.
 
-// Nothing outside the tests calls this yet; the editor and the AI tools will.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::io::Read;
 
 use zeroize::Zeroizing;
@@ -13,6 +10,8 @@ use crate::sync::databases::{is_ca_pem, is_host_name, DatabaseEngine, ServerTarg
 /// Whether a `sslrootcert` path in the URL may be read from this device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CaFiles {
+    // Only the tests read a CA file yet; the editor will, while an AI client's URL never does.
+    #[cfg_attr(not(test), allow(dead_code))]
     Read,
     Refuse,
 }

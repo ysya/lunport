@@ -9,6 +9,9 @@ use crate::ssh::{
     AuthMethod, Hop, HostId,
 };
 use crate::sync::testkit::{MemKeychain, TestClock, TestDevice};
+use crate::session::database_ports::NO_LOCAL_PORT;
+use crate::session::databases::TYPE_IS_FIXED;
+use crate::sync::databases::{DatabaseKind, FileTarget, ServerTarget, TlsMode};
 use crate::sync::transports::PamCheck;
 use std::sync::atomic::AtomicUsize;
 use zeroize::Zeroizing;
@@ -451,7 +454,7 @@ fn invalid_settings_are_refused_before_the_window() {
         (with("account", json!("frank")), "Enter the Google account as an email address."),
         (with("pam", json!({"entitlements": []})), "Enter at least one PAM entitlement."),
         (with("environment", json!("production")), SETTINGS_ONLY),
-        (with("password", json!("hunter2")), SETTINGS_ONLY),
+        (with("password", json!("hunter2")), NO_PASSWORDS),
         (with("pam", json!({"entitlements": ["orders-operate"], "justification": "hunter2"})), SETTINGS_ONLY),
         (json!({"name": "orders-dev", "environment": "dev"}), SETTINGS_ONLY),
     ] {
@@ -561,7 +564,7 @@ fn an_update_moves_a_database_to_its_public_ip_and_drops_what_is_given_as_null()
     for (input, sentence) in [
         (json!({"database": "orders-staging"}), "Provide at least one setting to change."),
         (json!({"database": "orders-staging", "environment": "staging"}), "Nothing would change."),
-        (json!({"database": "orders-staging", "password": "hunter2"}), SETTINGS_ONLY),
+        (json!({"database": "orders-staging", "password": "hunter2"}), NO_PASSWORDS),
         (json!({"database": "orders-staging", "local_port": 80}), "Choose a local port from 1024 to 65535."),
     ] {
         assert_eq!(update(&d.env(), &r, &ports, &input, RequestContext::default(), &CancelToken::default(), &never).unwrap_err(), sentence, "{input}");
@@ -929,12 +932,12 @@ fn the_tools_are_listed_with_their_words_and_hints() {
     assert_eq!(
         listed,
         vec![
-            ("list_databases", "List the saved Cloud SQL databases this client may use: name, environment, connection name, route, status and local address. A database reached through a host is listed only when that host is allowed for AI access. Never returns port passwords."),
-            ("create_database", "Propose a new saved Cloud SQL for PostgreSQL database. connection_name is project:region:instance; environment is dev, staging or prod; via_host names an allowed host to reach the instance's private IP through (omit it for the public IP). Lunport always asks the user before saving, including in Auto-log mode. Does not start the database or connect."),
-            ("update_database", "Propose changes to a saved database this client may use. A field given replaces that field only: via_host null switches to the public IP, pam null removes the grant check. Lunport always asks the user before saving and shows each change as old → new. A running database must be stopped first."),
-            ("delete_database", "Propose deleting a saved database this client may use, with its port password on this computer. Lunport always asks the user. A running database must be stopped first."),
-            ("start_database", "Start a saved database's local port. Lunport requests the grants it needs, connects through its host and gets the Cloud SQL certificate, asking the user in its own windows. Follows Ask or Auto-log like start_tunnel. Answers when the port runs or fails, or after 90 seconds while it is still starting. Apps connect with the port password, which no tool returns."),
-            ("stop_database", "Stop a saved database's local port and close its connections. Never asks."),
+            ("list_databases", "List the saved databases this client may use, with their kind: a Cloud SQL instance with its connection name, status and local address, or a PostgreSQL server with its host, port, user, database and tls. A database reached through a host is listed only when that host is allowed for AI access. Never returns passwords or CA certificates."),
+            ("create_database", "Propose a new saved database: name, environment (dev, staging or prod) and, to connect through an allowed host, via_host. kind cloud_sql (the default) takes connection_name (project:region:instance), default_database, account, pam and local_port; kind postgres takes either url or host and user, with port, database, tls, ca_pem and options. Never send a password: Lunport asks the person for it when they connect. Lunport always asks the user before saving, including in Auto-log mode. Does not start the database or connect."),
+            ("update_database", "Propose changes to a saved database this client may use, with the fields of its kind as create_database takes them; default_database is the database to open for either kind. A field given replaces that field only: via_host null connects directly, pam, ca_pem or options null removes it, and a url replaces the server fields it names. The kind cannot change. Lunport always asks the user before saving and shows each change as old → new. A running database must be stopped first."),
+            ("delete_database", "Propose deleting a saved database this client may use, with its port password and its saved sign-in password on this computer. Lunport always asks the user. A running database must be stopped first."),
+            ("start_database", "Start a saved Cloud SQL database's local port; a PostgreSQL server has none. Lunport requests the grants it needs, connects through its host and gets the Cloud SQL certificate, asking the user in its own windows. Follows Ask or Auto-log like start_tunnel. Answers when the port runs or fails, or after 90 seconds while it is still starting. Apps connect with the port password, which no tool returns."),
+            ("stop_database", "Stop a saved Cloud SQL database's local port and close its connections. Never asks."),
         ]
     );
     let hints = |name: &str| {
@@ -949,7 +952,7 @@ fn the_tools_are_listed_with_their_words_and_hints() {
     assert_eq!(hints("start_database"), (false, false, true, true));
     assert_eq!(hints("stop_database"), (false, true, true, false));
     let required = |name: &str| tools.iter().find(|tool| tool["name"] == name).unwrap()["inputSchema"]["required"].clone();
-    assert_eq!(required("create_database"), json!(["name", "connection_name", "environment"]));
+    assert_eq!(required("create_database"), json!(["name", "environment"]));
     for name in ["update_database", "delete_database", "start_database", "stop_database"] {
         assert_eq!(required(name), json!(["database"]), "{name}");
     }
@@ -962,4 +965,410 @@ fn the_server_instructions_say_how_databases_are_reached() {
     assert!(instructions.ends_with(
         "Databases on a public IP, and databases reached through permitted hosts, can be listed; create_database, update_database and delete_database always need native human approval; start_database follows Ask or Auto-log like start_tunnel, and stop_database never asks. No tool returns or accepts a database port password."
     ), "{instructions}");
+}
+
+// ---- PostgreSQL servers ----
+
+const SERVER: &str = "00000000000000c1";
+const SERVER_HIDDEN: &str = "00000000000000c2";
+const FILE: &str = "00000000000000c3";
+/// A CA certificate as a client pastes it: a public certificate, never a secret, but never returned either.
+const CA_PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIBszCCAVmgAwIBAgIUZmFrZS1jYS1mb3ItdGVzdHM=\n-----END CERTIFICATE-----\n";
+const NO_PASSWORDS: &str = "Passwords are never accepted from an AI client. Create the database without one; Lunport asks the person for it.";
+
+/// A PostgreSQL server of the fixtures: `orders` on db.example.com as `app`, reached directly or through the host `via`.
+fn server(id: &str, name: &str, via: Option<&str>) -> SavedDatabase {
+    SavedDatabase {
+        id: id.into(),
+        name: name.into(),
+        engine: DatabaseEngine::Postgres,
+        project: String::new(),
+        region: String::new(),
+        instance: String::new(),
+        environment: DatabaseEnvironment::Dev,
+        network: if via.is_some() { DatabaseNetwork::Private } else { DatabaseNetwork::Public },
+        via_host: via.map(str::to_owned),
+        account: None,
+        default_database: "orders".into(),
+        pam: None,
+        local_port: None,
+        server: Some(ServerTarget { host: "db.example.com".into(), port: 5432, user: "app".into(), tls: TlsMode::Require, ca_pem: None, options: None }),
+        file: None,
+    }
+}
+/// A SQLite file, which another device may have saved: listed, deleted, never created or changed here.
+fn sqlite_file() -> SavedDatabase {
+    SavedDatabase {
+        id: FILE.into(),
+        name: "orders-local".into(),
+        engine: DatabaseEngine::Sqlite,
+        project: String::new(),
+        region: String::new(),
+        instance: String::new(),
+        environment: DatabaseEnvironment::Dev,
+        network: DatabaseNetwork::Public,
+        via_host: None,
+        account: None,
+        default_database: String::new(),
+        pam: None,
+        local_port: None,
+        server: None,
+        file: Some(FileTarget { path: "/var/lib/acme/orders.db".into() }),
+    }
+}
+fn keys_of(row: &Value) -> Vec<&str> {
+    let mut keys: Vec<&str> = row.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    keys
+}
+
+#[test]
+fn lists_a_postgres_source_without_secrets() {
+    let d = device();
+    let r = runtime(ApprovalMode::Ask);
+    let (ports, _) = ports();
+    let web = host(&d, &r, "web-1", true);
+    save_directly(&d, &orders_dev());
+    let mut with_ca = server(SERVER, "orders-pg", Some(&web));
+    with_ca.server.as_mut().unwrap().ca_pem = Some(CA_PEM.into());
+    save_directly(&d, &with_ca);
+    save_directly(&d, &sqlite_file());
+    let listed = list(&d.env(), &r, &ports).unwrap();
+    let rows = listed["databases"].as_array().unwrap();
+    let by_name = |name: &str| rows.iter().find(|row| row["name"] == name).unwrap();
+    assert_eq!(by_name("orders-dev")["kind"], "cloud_sql");
+    let pg = by_name("orders-pg");
+    assert_eq!(
+        keys_of(pg),
+        ["ca_certificate", "default_database", "environment", "host", "id", "kind", "name", "port", "route", "synced", "tls", "user"]
+    );
+    assert_eq!((&pg["kind"], &pg["host"], &pg["port"], &pg["user"]), (&json!("postgres"), &json!("db.example.com"), &json!(5432), &json!("app")));
+    assert_eq!((&pg["default_database"], &pg["tls"], &pg["ca_certificate"]), (&json!("orders"), &json!("require"), &json!(true)));
+    assert_eq!(pg["route"], "through web-1");
+    let file = by_name("orders-local");
+    assert_eq!(keys_of(file), ["environment", "id", "kind", "name", "synced"]);
+    assert_eq!(file["kind"], "sqlite");
+    let text = listed.to_string();
+    assert!(!text.contains("MIIBszCCAVmgAwIBAgIU"), "{text}");
+    assert!(!text.to_lowercase().contains("password"), "{text}");
+    assert!(!text.contains("/var/lib/acme"), "{text}");
+}
+
+#[test]
+fn creates_from_a_url() {
+    let d = device();
+    let r = runtime(ApprovalMode::AutoLog);
+    let (ports, _) = ports();
+    let web = host(&d, &r, "web-1", true);
+    let input = json!({
+        "kind": "postgres",
+        "name": "orders-pg",
+        "environment": "staging",
+        "url": "postgresql://app@db.example.com:5433/orders?sslmode=verify-full&options=-c%20search_path%3Dapp",
+        "via_host": "web-1",
+    });
+    let value = create(&d.env(), &r, &ports, &input, RequestContext::default(), &CancelToken::default(), &|q| {
+        assert!(saved(&d).is_empty(), "nothing saved before consent");
+        assert_eq!(kind_of(q), proposal_kinds::CREATE_DATABASE);
+        assert_eq!((q.alias.as_str(), q.host_id.as_deref()), ("orders-pg", Some(web.as_str())));
+        assert_eq!(
+            rows_of(q),
+            vec![
+                row("Name", "orders-pg"),
+                row("Type", "PostgreSQL"),
+                row("Server", "db.example.com:5433"),
+                row("Database", "orders"),
+                row("User", "app"),
+                row("Encryption", "Verify full"),
+                row("Options", "-c search_path=app"),
+                row("Environment", "Staging"),
+                row("Route", "via web-1"),
+                row("Password", "asked in Lunport when you connect"),
+                row("Storage", "This device's library"),
+            ]
+        );
+        ApprovalDecision::Allow
+    })
+    .unwrap();
+    let database = &saved(&d)[0];
+    assert_eq!(database.kind(), DatabaseKind::Postgres);
+    assert_eq!((database.network, database.via_host.as_deref()), (DatabaseNetwork::Private, Some(web.as_str())));
+    assert_eq!((database.default_database.as_str(), database.local_port, database.account.as_deref()), ("orders", None, None));
+    assert_eq!(
+        database.server,
+        Some(ServerTarget { host: "db.example.com".into(), port: 5433, user: "app".into(), tls: TlsMode::VerifyFull, ca_pem: None, options: Some("-c search_path=app".into()) })
+    );
+    assert_eq!((&value["database"]["kind"], &value["database"]["route"]), (&json!("postgres"), &json!("through web-1")));
+    assert_eq!(last_entry(&r).outcome, "database_created");
+}
+
+#[test]
+fn creates_from_fields() {
+    let d = device();
+    let r = runtime(ApprovalMode::Ask);
+    let (ports, _) = ports();
+    let input = json!({"kind": "postgres", "name": "orders-pg", "environment": "dev", "host": "db.example.com", "user": "app", "ca_pem": CA_PEM});
+    create(&d.env(), &r, &ports, &input, RequestContext::default(), &CancelToken::default(), &|q| {
+        assert_eq!(q.host_id, None);
+        assert_eq!(
+            rows_of(q),
+            vec![
+                row("Name", "orders-pg"),
+                row("Type", "PostgreSQL"),
+                row("Server", "db.example.com:5432"),
+                row("Database", "app"),
+                row("User", "app"),
+                row("Encryption", "Prefer"),
+                row("CA certificate", &format!("provided ({} bytes)", CA_PEM.len())),
+                row("Environment", "Dev"),
+                row("Route", "Direct"),
+                row("Password", "asked in Lunport when you connect"),
+                row("Storage", "This device's library"),
+            ]
+        );
+        ApprovalDecision::Allow
+    })
+    .unwrap();
+    let database = &saved(&d)[0];
+    assert_eq!((database.network, database.via_host.as_deref(), database.default_database.as_str()), (DatabaseNetwork::Public, None, "app"));
+    let target = database.server.as_ref().unwrap();
+    assert_eq!((target.port, target.tls, target.ca_pem.as_deref(), target.options.as_deref()), (5432, TlsMode::Prefer, Some(CA_PEM), None));
+    // A server named by neither its url nor its host and user is refused before the window.
+    let without_host = json!({"kind": "postgres", "name": "orders-pg-2", "environment": "dev", "user": "app"});
+    assert_eq!(create(&d.env(), &r, &ports, &without_host, RequestContext::default(), &CancelToken::default(), &never).unwrap_err(), "Give the server's url, or its host and user.");
+}
+
+#[test]
+fn a_password_is_refused_before_any_window() {
+    let d = device();
+    let r = runtime(ApprovalMode::Ask);
+    let (ports, _) = ports();
+    save_directly(&d, &server(SERVER, "orders-pg", None));
+    let before = saved(&d);
+    let url = "postgresql://app:hunter2@db.example.com/orders";
+    let creates = [
+        json!({"kind": "postgres", "name": "orders-qa", "environment": "dev", "host": "db.example.com", "user": "app", "password": "hunter2"}),
+        json!({"kind": "postgres", "name": "orders-qa", "environment": "dev", "host": "db.example.com", "user": "app", "Password": "hunter2"}),
+        json!({"name": "orders-qa", "connection_name": "acme-dev-654321:asia-east1:orders-qa", "environment": "dev", "pam": {"entitlements": ["orders-operate"], "PASSWORD": "hunter2"}}),
+        json!({"kind": "postgres", "name": "orders-qa", "environment": "dev", "url": url}),
+        json!({"kind": "postgres", "name": "orders-qa", "environment": "dev", "url": "postgresql://db.example.com/orders?user=app&password=hunter2"}),
+    ];
+    for input in &creates {
+        let error = create(&d.env(), &r, &ports, input, RequestContext::default(), &CancelToken::default(), &never).unwrap_err();
+        assert_eq!(error, NO_PASSWORDS, "{input}");
+    }
+    let updates = [json!({"database": "orders-pg", "password": "hunter2"}), json!({"database": "orders-pg", "url": url})];
+    for input in &updates {
+        let error = update(&d.env(), &r, &ports, input, RequestContext::default(), &CancelToken::default(), &never).unwrap_err();
+        assert_eq!(error, NO_PASSWORDS, "{input}");
+    }
+    // Even before AI access is checked: a password never gets further than the first look at the request.
+    r.policy.lock().unwrap().enabled = false;
+    assert_eq!(create(&d.env(), &r, &ports, &creates[0], RequestContext::default(), &CancelToken::default(), &never).unwrap_err(), NO_PASSWORDS);
+    assert_eq!(saved(&d), before);
+    assert_eq!(audited(&r), 0, "no window opened");
+}
+
+#[test]
+fn a_ca_path_is_refused() {
+    let d = device();
+    let r = runtime(ApprovalMode::Ask);
+    let (ports, _) = ports();
+    save_directly(&d, &server(SERVER, "orders-pg", None));
+    let url = "postgresql://app@db.example.com/orders?sslmode=verify-full&sslrootcert=/etc/acme/ca.pem";
+    let sentence = "A CA certificate file path is not accepted here. Give the certificate itself.";
+    let new = json!({"kind": "postgres", "name": "orders-qa", "environment": "dev", "url": url});
+    let error = create(&d.env(), &r, &ports, &new, RequestContext::default(), &CancelToken::default(), &never).unwrap_err();
+    assert_eq!(error, sentence);
+    let change = json!({"database": "orders-pg", "url": url});
+    assert_eq!(update(&d.env(), &r, &ports, &change, RequestContext::default(), &CancelToken::default(), &never).unwrap_err(), sentence);
+    assert_eq!(saved(&d).len(), 1);
+    assert_eq!(audited(&r), 0);
+}
+
+#[test]
+fn mixed_fields_are_refused() {
+    let d = device();
+    let r = runtime(ApprovalMode::Ask);
+    let (ports, _) = ports();
+    host(&d, &r, "web-1", true);
+    save_directly(&d, &orders_dev());
+    save_directly(&d, &server(SERVER, "orders-pg", None));
+    save_directly(&d, &sqlite_file());
+    let pg = |extra: Value| {
+        let mut input = json!({"kind": "postgres", "name": "orders-qa", "environment": "dev", "host": "db.example.com", "user": "app"});
+        input.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        input
+    };
+    let cloud = |extra: Value| {
+        let mut input = json!({"name": "orders-qa", "connection_name": "acme-dev-654321:asia-east1:orders-qa", "environment": "dev"});
+        input.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        input
+    };
+    for (input, sentence) in [
+        (pg(json!({"connection_name": "acme-dev-654321:asia-east1:orders-qa"})), "connection_name does not belong to a PostgreSQL database."),
+        (pg(json!({"account": null})), "account does not belong to a PostgreSQL database."),
+        (pg(json!({"pam": {"entitlements": ["orders-operate"]}})), "pam does not belong to a PostgreSQL database."),
+        (pg(json!({"local_port": 6550})), "local_port does not belong to a PostgreSQL database."),
+        (cloud(json!({"host": "db.example.com"})), "host does not belong to a Cloud SQL database."),
+        (cloud(json!({"kind": "cloud_sql", "url": "postgresql://app@db.example.com/orders"})), "url does not belong to a Cloud SQL database."),
+        (pg(json!({"url": "postgresql://app@db.example.com/orders"})), "Give either url or the server's fields, not both."),
+        (json!({"kind": "mysql", "name": "orders-my", "environment": "dev"}), "Lunport cannot create this kind of database yet."),
+        (json!({"kind": "sqlite", "name": "orders-lite", "environment": "dev"}), "Lunport cannot create this kind of database yet."),
+    ] {
+        let error = create(&d.env(), &r, &ports, &input, RequestContext::default(), &CancelToken::default(), &never).unwrap_err();
+        assert_eq!(error, sentence, "{input}");
+    }
+    for (input, sentence) in [
+        (json!({"database": "orders-pg", "pam": null}), "pam does not belong to a PostgreSQL database."),
+        (json!({"database": "orders-pg", "connection_name": "acme-dev-654321:asia-east1:orders-qa"}), "connection_name does not belong to a PostgreSQL database."),
+        (json!({"database": "orders-dev", "tls": "require"}), "tls does not belong to a Cloud SQL database."),
+        (json!({"database": "orders-dev", "url": "postgresql://app@db.example.com/orders"}), "url does not belong to a Cloud SQL database."),
+        (json!({"database": "orders-pg", "url": "postgresql://app@db.example.com/orders", "port": 5433}), "Give either url or the server's fields, not both."),
+        (json!({"database": "orders-local", "name": "orders-file"}), "Lunport cannot change this kind of database yet."),
+    ] {
+        let error = update(&d.env(), &r, &ports, &input, RequestContext::default(), &CancelToken::default(), &never).unwrap_err();
+        assert_eq!(error, sentence, "{input}");
+    }
+    assert_eq!(audited(&r), 0, "no window opened");
+    // A kind Lunport cannot change is still deleted, with the person's consent.
+    let named = json!({"database": "orders-local"});
+    delete(&d.env(), &r, &ports, &d.keychain, &DatabaseSecrets::new(), &named, RequestContext::default(), &CancelToken::default(), &|q| {
+        assert_eq!(rows_of(q), vec![row("Name", "orders-local"), row("Type", "SQLite"), row("Environment", "Dev"), row("Route", "Direct")]);
+        ApprovalDecision::Allow
+    })
+    .unwrap();
+    assert!(saved(&d).iter().all(|database| database.id != FILE));
+}
+
+#[test]
+fn the_type_cannot_be_changed() {
+    let d = device();
+    let r = runtime(ApprovalMode::Ask);
+    let (ports, _) = ports();
+    save_directly(&d, &orders_dev());
+    save_directly(&d, &server(SERVER, "orders-pg", None));
+    for input in [json!({"database": "orders-dev", "kind": "postgres"}), json!({"database": "orders-pg", "kind": "cloud_sql", "name": "orders"})] {
+        assert_eq!(update(&d.env(), &r, &ports, &input, RequestContext::default(), &CancelToken::default(), &never).unwrap_err(), TYPE_IS_FIXED, "{input}");
+    }
+    assert_eq!(audited(&r), 0);
+}
+
+#[test]
+fn renaming_a_postgres_source_keeps_its_server() {
+    let d = device();
+    let r = runtime(ApprovalMode::Ask);
+    let (ports, _) = ports();
+    let mut before = server(SERVER, "orders-pg", None);
+    before.server.as_mut().unwrap().ca_pem = Some(CA_PEM.into());
+    save_directly(&d, &before);
+    update(&d.env(), &r, &ports, &json!({"database": "orders-pg", "name": "orders"}), RequestContext::default(), &CancelToken::default(), &|q| {
+        assert_eq!(rows_of(q), vec![row("Name", "orders-pg → orders")]);
+        ApprovalDecision::Allow
+    })
+    .unwrap();
+    assert_eq!(saved_one(&d, SERVER), SavedDatabase { name: "orders".into(), ..before });
+}
+
+#[test]
+fn a_postgres_update_shows_each_change_and_never_the_certificate() {
+    let d = device();
+    let r = runtime(ApprovalMode::Ask);
+    let (ports, _) = ports();
+    let web = host(&d, &r, "web-1", true);
+    let mut before = server(SERVER, "orders-pg", None);
+    before.server.as_mut().unwrap().ca_pem = Some(CA_PEM.into());
+    save_directly(&d, &before);
+    let other_ca = CA_PEM.replace("ZmFrZS1jYS1mb3ItdGVzdHM=", "b3RoZXItY2EtZm9yLXRlc3Q=");
+    let input = json!({"database": "orders-pg", "tls": "verify_full", "ca_pem": other_ca, "port": 6432, "options": "-c search_path=app", "via_host": "web-1"});
+    update(&d.env(), &r, &ports, &input, RequestContext::default(), &CancelToken::default(), &|q| {
+        assert_eq!(
+            rows_of(q),
+            vec![
+                row("Server", "db.example.com:5432 → db.example.com:6432"),
+                row("Encryption", "Require → Verify full"),
+                row("CA certificate", "changed"),
+                row("Options", "None → -c search_path=app"),
+                row("Route", "Direct → via web-1"),
+            ]
+        );
+        ApprovalDecision::Allow
+    })
+    .unwrap();
+    let after = saved_one(&d, SERVER);
+    let target = after.server.as_ref().unwrap();
+    assert_eq!((target.port, target.tls, target.ca_pem.as_deref()), (6432, TlsMode::VerifyFull, Some(other_ca.as_str())));
+    assert_eq!(after.via_host.as_deref(), Some(web.as_str()));
+    // A url replaces the server fields it carries and the database to open; the certificate stays. via_host null goes direct again.
+    let input = json!({"database": "orders-pg", "url": "postgresql://reporter@db2.example.com/reports", "via_host": null, "ca_pem": null});
+    assert_eq!(update(&d.env(), &r, &ports, &input, RequestContext::default(), &CancelToken::default(), &never).unwrap_err(), "Give either url or the server's fields, not both.");
+    let input = json!({"database": "orders-pg", "url": "postgresql://reporter@db2.example.com/reports", "via_host": null});
+    update(&d.env(), &r, &ports, &input, RequestContext::default(), &CancelToken::default(), &|q| {
+        assert_eq!(
+            rows_of(q),
+            vec![
+                row("Server", "db.example.com:6432 → db2.example.com:5432"),
+                row("Database", "orders → reports"),
+                row("User", "app → reporter"),
+                row("Encryption", "Verify full → Prefer"),
+                row("Route", "via web-1 → Direct"),
+            ]
+        );
+        ApprovalDecision::Allow
+    })
+    .unwrap();
+    let after = saved_one(&d, SERVER);
+    let target = after.server.as_ref().unwrap();
+    assert_eq!((target.host.as_str(), target.user.as_str(), after.default_database.as_str()), ("db2.example.com", "reporter", "reports"));
+    assert_eq!((target.ca_pem.as_deref(), target.options.as_deref(), after.via_host.as_deref()), (Some(other_ca.as_str()), Some("-c search_path=app"), None));
+    // Removing the certificate says so.
+    update(&d.env(), &r, &ports, &json!({"database": "orders-pg", "ca_pem": null}), RequestContext::default(), &CancelToken::default(), &|q| {
+        assert_eq!(rows_of(q), vec![row("CA certificate", &format!("provided ({} bytes) → None", other_ca.len()))]);
+        ApprovalDecision::Allow
+    })
+    .unwrap();
+}
+
+#[test]
+fn start_answers_that_there_is_no_port() {
+    let d = device();
+    let r = runtime(ApprovalMode::Ask);
+    let (ports, _) = ports();
+    save_directly(&d, &server(SERVER, "orders-pg", None));
+    let route = Route::to("0000000000000000", true);
+    let named = json!({"database": "orders-pg"});
+    let error = start(&d.env(), &r, &ports, &route.connector(), &FakeOwner::default(), &named, RequestContext::default(), &CancelToken::default(), &never, &no_start, WAIT).unwrap_err();
+    assert_eq!(error, NO_LOCAL_PORT);
+    assert_eq!(stop(&d.env(), &r, &ports, &named, RequestContext::default(), &CancelToken::default()).unwrap_err(), NO_LOCAL_PORT);
+    assert_eq!(audited(&r), 0);
+}
+
+#[test]
+fn a_source_through_a_host_needs_the_host() {
+    let d = device();
+    let r = runtime(ApprovalMode::Ask);
+    let (ports, _) = ports();
+    let web1 = host(&d, &r, "web-1", true);
+    let web2 = host(&d, &r, "web-2", false);
+    save_directly(&d, &server(SERVER, "orders-pg", Some(&web1)));
+    save_directly(&d, &server(SERVER_HIDDEN, "orders-pg-prod", Some(&web2)));
+    let names: Vec<String> = list(&d.env(), &r, &ports).unwrap()["databases"].as_array().unwrap().iter().map(|row| row["name"].as_str().unwrap().to_string()).collect();
+    assert_eq!(names, ["orders-pg"]);
+    let route = Route::to(&web2, true);
+    for key in ["orders-pg-prod", SERVER_HIDDEN] {
+        let unknown = format!("No database this client may use is named or identified as '{key}'.");
+        let named = json!({"database": key});
+        for result in [
+            update(&d.env(), &r, &ports, &json!({"database": key, "name": "orders"}), RequestContext::default(), &CancelToken::default(), &never),
+            delete(&d.env(), &r, &ports, &d.keychain, &DatabaseSecrets::new(), &named, RequestContext::default(), &CancelToken::default(), &never),
+            start(&d.env(), &r, &ports, &route.connector(), &FakeOwner::default(), &named, RequestContext::default(), &CancelToken::default(), &never, &no_start, WAIT),
+            stop(&d.env(), &r, &ports, &named, RequestContext::default(), &CancelToken::default()),
+        ] {
+            assert_eq!(result.unwrap_err(), unknown);
+        }
+    }
+    // A new server through a host the client may not use is refused too.
+    let new = json!({"kind": "postgres", "name": "orders-qa", "environment": "dev", "host": "db.example.com", "user": "app", "via_host": "web-2"});
+    assert_eq!(create(&d.env(), &r, &ports, &new, RequestContext::default(), &CancelToken::default(), &never).unwrap_err(), format!("host '{web2}' is not allowed for AI access"));
+    assert_eq!(audited(&r), 0);
 }
