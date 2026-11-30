@@ -53,6 +53,8 @@
   border-bottom: 1px solid var(--library-line);
   background: var(--card);
 }
+.workspace-hosts-button { flex-shrink: 0; }
+.workspace-hosts-count { min-width: 1.1rem; padding: 0 0.2rem; border-radius: 0.3rem; background: var(--muted); font-size: 0.7rem; text-align: center; font-variant-numeric: tabular-nums; }
 .library-titlebar-actions { display: flex; flex-shrink: 0; align-items: center; gap: 0.25rem; }
 .library-titlebar-actions [aria-current="page"] { color: var(--primary); background: var(--library-selected); }
 .library-app-name {

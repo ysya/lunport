@@ -98,6 +98,9 @@ export function RecordsWorkspace({
   const settingsOpen = useUiStore((state) => state.settingsOpen);
   const setSettingsCategory = useUiStore((state) => state.setSettingsCategory);
   const setPaletteOpen = useUiStore((state) => state.setPaletteOpen);
+  // The palette opened by the Hosts button lists hosts and open SSH sessions only.
+  const [hostPicker, setHostPicker] = useState(false);
+  const closeHostPicker = useCallback(() => setHostPicker(false), []);
   const librarySidebarCollapsed = useUiStore((state) => state.librarySidebarCollapsed);
   const toggleLibrarySidebar = useUiStore((state) => state.toggleLibrarySidebar);
   const openSettings = (category: "general" | "ai") => {
@@ -110,8 +113,9 @@ export function RecordsWorkspace({
   const [tunnelDraft, setTunnelDraft] = useState<TunnelRule | null>(null);
   const activeTerminal = useTerminalStore((state) => state.activeId);
   const databaseActive = useTerminalStore((state) => state.tabs.some((tab) => tab.id === state.activeId && tab.kind === "database"));
-  const [databaseSidebarCollapsed, setDatabaseSidebarCollapsed] = useState(true);
-  const sidebarCollapsed = databaseActive ? databaseSidebarCollapsed : librarySidebarCollapsed;
+  // While a database tab is active, the Library keeps to its compact rail.
+  const sidebarCollapsed = databaseActive || librarySidebarCollapsed;
+  const openSshCount = useTerminalStore((state) => state.tabs.filter((tab) => tab.kind === "terminal" && (tab.state === "open" || tab.state === "connecting")).length);
   const setActiveTerminal = useTerminalStore((state) => state.activate);
   const [filter, setFilter] = useState<LibraryFilter>({ kind: "all" });
   const [inspectedId, setInspectedId] = useState<string | null>(null);
@@ -373,11 +377,10 @@ export function RecordsWorkspace({
           className="library-titlebar"
           data-has-sessions={!!tabs}
         >
-          <Button type="button" variant="ghost" size="icon" aria-label={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
-            aria-expanded={!sidebarCollapsed} aria-controls={LIBRARY_NAVIGATION_ID}
-            onClick={databaseActive ? () => setDatabaseSidebarCollapsed((collapsed) => !collapsed) : toggleLibrarySidebar}>
-            {sidebarCollapsed ? <PanelLeftOpen className="size-4" /> : <PanelLeftClose className="size-4" />}
-          </Button>
+          {!databaseActive && <Button type="button" variant="ghost" size="icon" aria-label={librarySidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+            aria-expanded={!librarySidebarCollapsed} aria-controls={LIBRARY_NAVIGATION_ID} onClick={toggleLibrarySidebar}>
+            {librarySidebarCollapsed ? <PanelLeftOpen className="size-4" /> : <PanelLeftClose className="size-4" />}
+          </Button>}
           {tabs ?? <button
             type="button"
             className="library-quick-connect"
@@ -388,6 +391,13 @@ export function RecordsWorkspace({
             <kbd>{shortcut}</kbd>
           </button>}
           <div className="library-titlebar-actions">
+            <Button type="button" variant="ghost" size="sm" className="workspace-hosts-button" aria-haspopup="dialog" aria-label="Hosts"
+              aria-description={openSshCount ? `${openSshCount} open SSH ${openSshCount === 1 ? "session" : "sessions"}` : undefined}
+              onClick={() => { setHostPicker(true); setPaletteOpen(true); }}>
+              <Terminal className="size-4" />
+              Hosts
+              {openSshCount > 0 && <span className="workspace-hosts-count" aria-hidden="true">{openSshCount}</span>}
+            </Button>
             <UpdateIndicator />
             <Button type="button" variant="ghost" size="sm" title="Sync settings"
               aria-label="Sync settings" aria-current={panel === "account" ? "page" : undefined} onClick={() => { setActiveTerminal(null); setPanel("account"); }}>
@@ -770,6 +780,8 @@ export function RecordsWorkspace({
         editorBusy={editorBusy}
         edit={editHost}
         create={createHost}
+        hostsOnly={hostPicker}
+        onClose={closeHostPicker}
       />
       <WorkspaceTransfer open={transferOpen} onOpenChange={setTransferOpen} onImport={() => { setTransferOpen(false); setPanel("import"); }} />
       <SettingsPage

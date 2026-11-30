@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
-import { CircleAlert, Database, Library, LoaderCircle, Plus, SquareTerminal, Table2, Terminal, Unplug, X } from "lucide-react";
+import { CircleAlert, Database, Library, LoaderCircle, Maximize2, Minus, PanelBottom, Plus, SquareTerminal, Table2, Terminal, Unplug, X } from "lucide-react";
 import { useTerminalStore, type SessionTab } from "@/stores/terminals";
 import { useSettingsStore } from "@/stores/settings";
 import { useUiStore } from "@/stores/ui";
@@ -84,6 +84,13 @@ export function SessionTabBar({ tabs, activeId, activate, requestClose, strip, l
 export function TerminalWorkspace({ children, renderHeader, openKeys }: { children: ReactNode; renderHeader?: (tabs: ReactNode) => ReactNode; openKeys?: () => void }) {
   const tabs = useTerminalStore((state) => state.tabs);
   const activeId = useTerminalStore((state) => state.activeId);
+  const dockedId = useTerminalStore((state) => state.dockedId);
+  const dockMaximized = useTerminalStore((state) => state.dockMaximized);
+  const setDockMaximized = useTerminalStore((state) => state.setDockMaximized);
+  const hideDock = useTerminalStore((state) => state.hideDock);
+  const databaseActive = tabs.some((tab) => tab.id === activeId && tab.kind === "database");
+  // The docked terminal shows only under a database tab; elsewhere it is an ordinary tab.
+  const dockVisible = !!dockedId && databaseActive;
   const settingsOpen = useUiStore((state) => state.settingsOpen);
   const database = useDatabaseWorkspace(tabs);
   // The tab shown: a database session's table tab when it shows one, or the session itself.
@@ -101,7 +108,9 @@ export function TerminalWorkspace({ children, renderHeader, openKeys }: { childr
   const closingTmux = closingTab?.kind === "terminal" && closingTab.mode === "tmux";
   const closingSession = closingTab?.kind === "terminal" ? closingTab.tmuxSession : undefined;
   const strip = useRef<HTMLElement>(null);
+  const closeOrigin = useRef<HTMLElement | null>(null);
   const requestClose = (id: string) => {
+    closeOrigin.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setDoNotAskAgain(false);
     requestTerminalClose(id, setClosing);
   };
@@ -129,7 +138,10 @@ export function TerminalWorkspace({ children, renderHeader, openKeys }: { childr
       if (!current.tabs.length) return;
       const mac = /Mac/.test(navigator.platform);
       if (current.activeId && (mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && event.shiftKey) && event.key.toLowerCase() === "w") {
-        event.preventDefault(); event.stopPropagation(); views.closeView(views.viewId ?? current.activeId);
+        // In the dock, or with the dock maximized, the shortcut closes the docked terminal.
+        const dockFocused = event.target instanceof Element && event.target.closest("[data-terminal-dock]");
+        const closeId = (current.dockMaximized || dockFocused) && current.dockedId ? current.dockedId : views.viewId ?? current.activeId;
+        event.preventDefault(); event.stopPropagation(); views.closeView(closeId);
       } else if (event.ctrlKey && !event.metaKey && event.key === "Tab") {
         event.preventDefault(); event.stopPropagation();
         const ids = [null, ...views.workTabs.map((tab) => tab.id)];
@@ -143,10 +155,12 @@ export function TerminalWorkspace({ children, renderHeader, openKeys }: { childr
   const tabBar = tabs.length > 0 ? <SessionTabBar tabs={workTabs} activeId={viewId} activate={database.activateView} requestClose={closeView} strip={strip} /> : null;
   return <div className="terminal-workspace">
     {renderHeader ? renderHeader(tabBar) : tabBar}
-    <div id="terminal-library" className="terminal-library" role={tabs.length ? "tabpanel" : undefined} aria-labelledby={tabs.length ? "terminal-tab-library" : undefined} hidden={!!activeId}>{children}</div>
-    <Suspense fallback={activeId ? <div className="flex flex-1 items-center justify-center text-muted-foreground">Loading terminal…</div> : null}>
+    <div className="terminal-workspace-body" data-dock-open={dockVisible && !dockMaximized}>
+      <div id="terminal-library" className="terminal-library" role={tabs.length ? "tabpanel" : undefined} aria-labelledby={tabs.length ? "terminal-tab-library" : undefined} hidden={!!activeId}>{children}</div>
       {tabs.map((tab) => {
-        const active = activeId === tab.id && !settingsOpen;
+        const docked = dockVisible && dockedId === tab.id;
+        // A maximized dock covers the database; a docked terminal is active beside it.
+        const active = !settingsOpen && (docked || (activeId === tab.id && !(dockVisible && dockMaximized)));
         if (tab.kind === "database") return <div key={tab.id} id={`terminal-panel-${tab.id}`} className="embedded-pane" role="tabpanel" aria-labelledby={`terminal-tab-${database.selected[tab.id] ?? tab.id}`} hidden={!active}>
           <Suspense fallback={<div className="flex flex-1 items-center justify-center text-muted-foreground">Loading console…</div>}>
             <DatabaseConsolePane tab={tab} active={active} workspace={{
@@ -157,15 +171,40 @@ export function TerminalWorkspace({ children, renderHeader, openKeys }: { childr
             }} />
           </Suspense>
         </div>;
-        return tab.mode === "tmux"
-          ? <TmuxWorkspace key={tab.id} tab={tab} active={active} />
-          : <TerminalPane key={tab.id} tab={tab} active={active} openKeys={openKeys} />;
+        return <div key={tab.id} className="embedded-terminal-slot" hidden={!active} data-terminal-dock={docked ? (dockMaximized ? "maximized" : "docked") : undefined}>
+          {docked && <header className="terminal-dock-header">
+            <div className="terminal-dock-title">
+              {tab.mode === "tmux" ? <SquareTerminal aria-hidden="true" /> : <Terminal aria-hidden="true" />}
+              <span title={tab.address}>{tab.name}{tab.tmuxSession ? ` / ${revealHidden(tab.tmuxSession.name)}` : ""}</span>
+            </div>
+            <div className="terminal-dock-actions">
+              <Button size="sm" variant="ghost" onClick={() => setDockMaximized(!dockMaximized)}>
+                {dockMaximized ? <PanelBottom /> : <Maximize2 />}{dockMaximized ? "Dock" : "Maximize"}
+              </Button>
+              <Button size="sm" variant="ghost" onClick={() => {
+                hideDock();
+                document.getElementById(`terminal-tab-${viewId}`)?.focus();
+              }}><Minus />Hide</Button>
+              <Button size="sm" variant="ghost" onClick={() => requestClose(tab.id)}>{tab.mode === "tmux" ? "Detach" : "Disconnect"}</Button>
+            </div>
+          </header>}
+          <Suspense fallback={active ? <div className="flex flex-1 items-center justify-center text-muted-foreground">Loading terminal…</div> : null}>
+            {tab.mode === "tmux"
+              ? <TmuxWorkspace tab={tab} active={active} docked={docked && !dockMaximized} />
+              : <TerminalPane tab={tab} active={active} docked={docked && !dockMaximized} openKeys={openKeys} />}
+          </Suspense>
+        </div>;
       })}
-    </Suspense>
+    </div>
     <Dialog open={closing !== null} onOpenChange={(open) => { if (!open) { setClosing(null); setDoNotAskAgain(false); } }}>
       <DialogContent onCloseAutoFocus={(event) => {
         event.preventDefault();
         requestAnimationFrame(() => {
+          const origin = closeOrigin.current;
+          if (origin?.isConnected && !origin.closest("[hidden]")) {
+            origin.focus();
+            return;
+          }
           const id = useTerminalStore.getState().activeId;
           const panel = document.getElementById(id ? `terminal-panel-${id}` : "terminal-library");
           const input = panel?.querySelector<HTMLElement>("input, textarea");
