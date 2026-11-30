@@ -2215,6 +2215,34 @@ async fn a_cancel_that_does_not_stop_ends_a_transaction_mode_session_without_end
     cancel_side.await.unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_closing_statement_that_goes_unanswered_ends_the_session() {
+    for (failing, closing) in [(false, "COMMIT"), (true, "ROLLBACK")] {
+        let (console, _, mut peer, _) = opened_in_transaction_mode(unreachable_dial(), server_login(None, None)).await;
+        let fake = tokio::spawn(async move {
+            answer_begin(&mut peer).await;
+            answer_prepare(&mut peer, &[("id", 23)]).await;
+            assert_eq!(expect_query_next(&mut peer).await, "SELECT id FROM orders");
+            if failing {
+                peer.write_all(&frame(b'E', &error_response("22012", "division by zero", None))).await.unwrap();
+                peer.write_all(&frame(b'Z', b"E")).await.unwrap();
+            } else {
+                peer.write_all(&rows_answer(&[("id", 23)], &one_row(), "SELECT 1")).await.unwrap();
+            }
+            assert_eq!(expect_query_next(&mut peer).await, closing);
+            // The network drops as the transaction closes: no answer ever comes, and the connection stays open.
+            kinds_until_closed(&mut peer).await
+        });
+        let started = tokio::time::Instant::now();
+        let run = tokio::time::timeout(CANCEL_WITHIN * 3, console.run("SELECT id FROM orders", true)).await;
+        assert_eq!(run.expect("the run ends").unwrap_err(), ENDED, "an unanswered {closing}");
+        assert!(started.elapsed() >= CANCEL_WITHIN, "it waited for the answer as long as a cancel");
+        assert_eq!(console.run("SELECT 1", true).await.unwrap_err(), ENDED);
+        drop(console);
+        assert!(!fake.await.unwrap().contains(&b'Q'), "nothing more was sent after {closing}");
+    }
+}
+
 #[tokio::test]
 async fn a_lost_connection_mid_statement_sends_no_end_of_transaction() {
     let (console, _, mut peer, _) = opened_in_transaction_mode(unreachable_dial(), server_login(None, None)).await;

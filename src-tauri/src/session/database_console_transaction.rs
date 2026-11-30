@@ -13,7 +13,7 @@ use std::sync::Arc;
 use tokio::time::Instant;
 use tokio_postgres::error::SqlState;
 
-use super::{server_error, statement_tokens, Answered, ConsoleRun, Inner, ReadOnlyMode, Running, Token, CANCEL_DID_NOT_STOP, ENDED};
+use super::{server_error, statement_tokens, Answered, ConsoleRun, Inner, ReadOnlyMode, Running, Token, CANCEL_DID_NOT_STOP, CANCEL_WITHIN, ENDED};
 
 /// What a transaction command is refused with on a session that runs each statement in a transaction of its own.
 pub(crate) const TRANSACTION_COMMANDS: &str = "This console is read-only: each statement runs in its own read-only transaction, so transaction commands are not available here.";
@@ -129,27 +129,32 @@ impl Inner {
     /// Ends the statement's transaction with `COMMIT`, or with `ROLLBACK` when `commit` is false. The statement stops being the running
     /// one first, and the cancel requests sent for it are waited for, so that none reaches the command that ends the transaction. The
     /// inner `Err` is a `COMMIT` the server refused, which is then rolled back. A `ROLLBACK` the server refuses leaves the transaction in
-    /// doubt, so it ends the session; so does a connection that is gone (the outer `Err`, the sentence of a session that ended).
+    /// doubt, so it ends the session; so does a connection that is gone (the outer `Err`, the sentence of a session that ended). Neither
+    /// command can be cancelled, so each is waited for `CANCEL_WITHIN` at most: one unanswered by then ends the session as a lost
+    /// connection does.
     pub(super) async fn close_transaction(&self, commit: bool) -> Result<Result<(), tokio_postgres::Error>, String> {
         self.state.lock().unwrap().running = None;
         self.cancels_closed().await;
         if commit {
-            match self.client.batch_execute("COMMIT").await {
-                Ok(()) => return Ok(Ok(())),
-                Err(error) if error.as_db_error().is_some() => {
+            match tokio::time::timeout(CANCEL_WITHIN, self.client.batch_execute("COMMIT")).await {
+                Ok(Ok(())) => return Ok(Ok(())),
+                Ok(Err(error)) if error.as_db_error().is_some() => {
                     self.roll_back().await?;
                     return Ok(Err(error));
                 }
-                Err(_) => return Err(self.lost()),
+                Ok(Err(_)) | Err(_) => return Err(self.lost()),
             }
         }
         self.roll_back().await?;
         Ok(Ok(()))
     }
 
-    /// Sends `ROLLBACK`; any failure ends the session with the ended sentence.
+    /// Sends `ROLLBACK`, waited for `CANCEL_WITHIN` at most; any failure ends the session with the ended sentence.
     async fn roll_back(&self) -> Result<(), String> {
-        self.client.batch_execute("ROLLBACK").await.map_err(|_| self.lost())
+        match tokio::time::timeout(CANCEL_WITHIN, self.client.batch_execute("ROLLBACK")).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) | Err(_) => Err(self.lost()),
+        }
     }
 
     /// The answer to a statement the server refused to prepare, as `server_error` gives it. In `Transaction` mode a refusal of prepared
