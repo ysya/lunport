@@ -507,7 +507,7 @@ fn a_hidden_start_imports_only_the_profiles_without_a_password() {
 
     assert_eq!(run_as(Start::Hidden, &folder, &keychain, &library, &passwords), Imported { saved: 1, left: 1 });
     assert_eq!(library.databases().iter().map(|db| db.name.clone()).collect::<Vec<_>>(), vec!["Orders reports".to_string()]);
-    assert_eq!(folder.profiles(), vec![ORDERS.to_string()], "the profile with a password waits for a normal start");
+    assert_eq!(folder.profiles(), vec![ORDERS.to_string()], "the profile with a password waits until the window is shown");
     assert_eq!(keychain.entry(ORDERS_LOGIN).as_deref(), Some(ORDERS_PASSWORD));
 
     assert_eq!(run(&folder, &keychain, &library, &passwords), Imported { saved: 1, left: 0 });
@@ -531,4 +531,39 @@ fn a_rewritten_file_keeps_the_fields_of_the_profiles_it_still_holds() {
     assert_eq!(kept["revision"], "dddddddddddddddddddddddddddddddd");
     assert_eq!(kept["route_pin"], ROUTE_PIN);
     assert_eq!(kept["credential_id"], REFUSED_LOGIN);
+}
+
+#[test]
+fn a_library_without_central_sync_imports_at_once_and_one_with_it_after_a_completed_round() {
+    let no_account = state();
+    assert!(may_save(&no_account, false), "no account: at start-up");
+    assert!(may_save(&no_account, true));
+    let central = crate::sync::transports::tests::in_central_mode(state());
+    assert!(!may_save(&central, false), "a library that uses central sync waits for a completed round");
+    assert!(may_save(&central, true));
+}
+
+#[test]
+fn only_a_folder_that_holds_the_file_is_present() {
+    let folder = Folder::new();
+    assert!(!present(&folder.dir));
+    fs::create_dir_all(&folder.dir).unwrap();
+    assert!(!present(&folder.dir), "a folder without the file");
+    folder.write_profiles(&[(ORDERS, orders())], &[]);
+    assert!(present(&folder.dir));
+    let keychain = keychain_with(&[(ORDERS_LOGIN, ORDERS_PASSWORD)]);
+    let (library, passwords) = (Library::new(), Passwords::default());
+    assert_eq!(run(&folder, &keychain, &library, &passwords), Imported { saved: 1, left: 0 });
+    assert!(!present(&folder.dir), "imported, the file is gone");
+}
+
+#[test]
+fn a_run_prints_what_it_imported_and_a_change_in_what_stays_not_the_same_line_again() {
+    let nothing = Imported::default();
+    let left = Imported { saved: 0, left: 1 };
+    assert!(!printed(None, &nothing));
+    assert!(printed(None, &left));
+    assert!(!printed(Some(&left), &left), "a file that stays is not reported after every round");
+    assert!(printed(Some(&left), &Imported { saved: 0, left: 2 }));
+    assert!(printed(Some(&Imported { saved: 1, left: 0 }), &Imported { saved: 1, left: 0 }), "a run that saved something");
 }

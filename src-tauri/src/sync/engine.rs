@@ -210,21 +210,27 @@ fn worker_loop(app: AppHandle, rx: Receiver<Wake>) {
         backoff = Duration::ZERO;
         records = app.state::<AppState>().sync.core.lock().unwrap().format
             == crate::sync::record_runtime::RuntimeFormat::Records;
-        if let Ok(Some((central_delay, central_backoff))) =
+        if let Ok(Some((central_delay, central_backoff, completed))) =
             with_background_account_env(&app, |env| {
                 if !crate::sync::central::round::configured(env) {
                     return None;
                 }
-                let _ = crate::sync::central::round::sync_once(env);
+                let completed = crate::sync::central::round::sync_once(env).is_ok_and(|report| report.completed);
                 Some((
                     crate::sync::central::round::next_delay(env),
                     crate::sync::central::round::cooldown(env),
+                    completed,
                 ))
             })
         {
             delay = delay.max(central_delay);
             backoff = backoff.max(central_backoff);
             records = true;
+            // This device's rows hold what the other devices saved: the import of an earlier build's PostgreSQL connections may save
+            // now. It runs on a thread of its own; this only marks the round and wakes that thread, if it still has a file to import.
+            if completed {
+                crate::session::legacy_postgres_profiles::round_completed();
+            }
         }
         wait = Wait::after_round(Instant::now(), delay, backoff);
         // Records Sync now coalesces during a failed round's cooldown. It must not

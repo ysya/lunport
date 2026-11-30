@@ -26,6 +26,9 @@ pub struct Report {
     pub requests: usize,
     pub more: bool,
     pub staged: usize,
+    /// The round pulled every version the library holds, read them into this device's rows, and had nothing left to push: what the
+    /// other devices have saved is in this device's library now.
+    pub completed: bool,
 }
 pub fn configured(env: &SyncEnv) -> bool {
     if !controller::enabled() {

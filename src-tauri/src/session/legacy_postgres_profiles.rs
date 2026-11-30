@@ -8,13 +8,23 @@
 //! database and route is taken as its record (`find_or_set`), so that a run that stopped after saving it does not save it twice; the
 //! password is stored for that record, unless the record has a password of its own, which is kept; the profile is removed from the file,
 //! and its keychain entry is listed in `pending_cleanup` in the same write; the entry is deleted. A step that fails stops that profile
-//! there, before anything of it is deleted, and leaves it for the next start. Once the file holds no profile and every listed entry is
+//! there, before anything of it is deleted, and leaves it for the next run. Once the file holds no profile and every listed entry is
 //! deleted, the file, its lock and the folder go.
 //!
 //! So a connection the person saved by hand keeps the password they saved for it, and two profiles of the same connection become one
 //! record with the first profile's password; the second is removed without storing its own. A password this app would refuse (over 1024
-//! bytes, or with a control character) is left out: the record is saved without it. A hidden start, at login, reads and stores no
-//! password, since either could ask the person first: a profile that has one waits for a normal start, and one without is imported.
+//! bytes, or with a control character) is left out: the record is saved without it. A hidden start, made without a window by an AI
+//! client or by `lunport connect`, reads and stores no password, since either could ask the person first: a profile that has one waits
+//! until the window is first shown, and one without is imported.
+//!
+//! When it runs (`start`): one thread of its own runs the import, one run at a time, from start-up until the file is gone. Where the
+//! library does not use central sync, it runs at once. Where it does, it saves nothing until this device has completed a sync round in
+//! this run of the app (`may_save`), so that this device's rows hold what the other devices saved, and a connection another device
+//! already imported is found (`find_or_set`) instead of being saved a second time. It runs again after each completed round
+//! (`round_completed`), and when the window is first shown after a hidden start (`window_shown`), until the file is gone; a round that
+//! cannot complete, offline or with a locked or signed-out library, leaves the profiles for a later round or a later start. Two devices
+//! that are both online and import within the same moment, before either's record has reached the other, can still each save one: the
+//! person deletes one of the two.
 //!
 //! Nothing here prints or answers a name, a host or a password: the structs of the file have no `Debug`, and the one line a run prints
 //! holds counts only (`summary`).
@@ -24,6 +34,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, SyncSender};
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 use tauri::Manager;
@@ -103,11 +116,11 @@ fn valid_id(value: &str, prefix: &str) -> bool {
 }
 
 /// What one run of the import did. It holds no secret.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Imported {
     /// The profiles saved as databases and removed from the file in this run.
     pub saved: usize,
-    /// The profiles that stay in the file for the next start; a file that could not be read counts as one.
+    /// The profiles that stay in the file for the next run; a file that could not be read counts as one.
     pub left: usize,
 }
 
@@ -190,14 +203,10 @@ enum Opened {
 
 fn open(dir: &Path) -> Opened {
     // Nothing is created unless the earlier build's folder and file are there.
-    match fs::symlink_metadata(dir) {
-        Ok(metadata) if metadata.is_dir() => {}
-        _ => return Opened::Nothing,
-    }
-    let path = dir.join(FILE_NAME);
-    if matches!(fs::symlink_metadata(&path), Err(error) if error.kind() == ErrorKind::NotFound) {
+    if !present(dir) {
         return Opened::Nothing;
     }
+    let path = dir.join(FILE_NAME);
     let lock_path = dir.join(LOCK_NAME);
     match fs::symlink_metadata(&lock_path) {
         Ok(metadata) if metadata.is_file() => {}
@@ -250,7 +259,8 @@ struct Stays;
 pub(crate) enum Start {
     /// The person started it: a password may be stored, which may ask them first.
     Normal,
-    /// It started hidden, at login: nothing may ask, so a profile that has a password waits for a normal start.
+    /// It started hidden, without a window, for an AI client or `lunport connect`: nothing may ask, so a profile that has a password
+    /// waits until the window is first shown.
     Hidden,
 }
 
@@ -309,8 +319,8 @@ pub(crate) fn import(
     save: &dyn Fn(SavedDatabase) -> Result<SavedDatabase, String>,
     store_password: &dyn Fn(&SavedDatabase, Zeroizing<String>) -> Result<Password, String>,
 ) -> Imported {
-    let imported = match open(dir) {
-        Opened::Nothing => return Imported::default(),
+    match open(dir) {
+        Opened::Nothing => Imported::default(),
         Opened::Unreadable => Imported { saved: 0, left: 1 },
         Opened::Found(locked, mut file) => {
             let mut saved = 0;
@@ -332,9 +342,7 @@ pub(crate) fn import(
             }
             Imported { saved, left }
         }
-    };
-    eprintln!("{}", summary(&imported));
-    imported
+    }
 }
 
 /// Saves `database` in the app's library under a new id, unless the library holds its record already (`find_or_set`).
@@ -358,7 +366,7 @@ fn save_in_app(app: &tauri::AppHandle, mut database: SavedDatabase) -> Result<Sa
 
 /// Stores the password of the saved database `database` in its store, as the person saving it would, under the edit lock, unless the
 /// record has a password of its own: one the person saved is never replaced. A store that cannot be read, such as a locked library, is
-/// not taken as one without a password: the profile waits for the next start.
+/// not taken as one without a password: the profile waits for a later run.
 fn store_in_app(app: &tauri::AppHandle, database: &SavedDatabase, password: Zeroizing<String>) -> Result<Password, String> {
     let session = &app.state::<AppState>().session;
     let _editing = session.databases.editing();
@@ -376,17 +384,101 @@ fn store_in_app(app: &tauri::AppHandle, database: &SavedDatabase, password: Zero
     }
 }
 
-/// The import for the running app: off the main thread, after the sync engine is initialised. A start that runs hidden reads nothing
-/// from the keychain and stores no password, since either could ask the person first: a profile that has a password waits for a normal
-/// start, and a keychain entry it could not delete without asking is deleted then.
-pub(crate) fn import_in_app(app: &tauri::AppHandle) {
+/// One run of the import in the running app, against the folder `dir`. A hidden start reads nothing from the keychain and stores no
+/// password, since either could ask the person first: a profile that has a password waits until the window is first shown, and a
+/// keychain entry it could not delete without asking is deleted then.
+fn import_in_app(app: &tauri::AppHandle, dir: &Path) -> Imported {
+    let hidden = app.state::<AppState>().background_credentials_only.load(Ordering::SeqCst);
+    let noninteractive = NonInteractiveKeychain(&OsKeychain);
+    let (keychain, start): (&dyn Keychain, Start) = if hidden { (&noninteractive, Start::Hidden) } else { (&OsKeychain, Start::Normal) };
+    import(dir, keychain, start, &|database| save_in_app(app, database), &|database, password| store_in_app(app, database, password))
+}
+
+/// Whether the import may save now: at once where the library does not use central sync, else once this device has completed a sync
+/// round in this run of the app, so that its rows hold what the other devices saved and `find_or_set` finds a connection one of them
+/// already imported.
+pub(crate) fn may_save(state: &SyncStateV3, round_completed: bool) -> bool {
+    !crate::sync::transports::central_library(state) || round_completed
+}
+
+/// Whether the folder `dir` holds the earlier build's file: one `stat` of each.
+fn present(dir: &Path) -> bool {
+    matches!(fs::symlink_metadata(dir), Ok(metadata) if metadata.is_dir())
+        && !matches!(fs::symlink_metadata(dir.join(FILE_NAME)), Err(error) if error.kind() == ErrorKind::NotFound)
+}
+
+/// Whether a run prints its line (`summary`): when it saved something, or when what stays changed since the line printed last, so that a
+/// file that stays is not reported again after every round.
+fn printed(last: Option<&Imported>, imported: &Imported) -> bool {
+    imported.saved > 0 || (*imported != Imported::default() && last != Some(imported))
+}
+
+/// Whether this device has completed a sync round in this run of the app (`round_completed`).
+static ROUND_COMPLETED: AtomicBool = AtomicBool::new(false);
+/// Whether the import's thread still waits for runs: from `start` until a run finds no file.
+static PENDING: AtomicBool = AtomicBool::new(false);
+/// What asks the import's thread for a run. It holds one request: a request made while one waits joins it.
+static RUNS: OnceLock<SyncSender<()>> = OnceLock::new();
+
+/// Asks the import's thread for a run, without waiting: nothing once the file is gone or before `start`.
+fn request() {
+    if !PENDING.load(Ordering::SeqCst) {
+        return;
+    }
+    if let Some(runs) = RUNS.get() {
+        let _ = runs.try_send(());
+    }
+}
+
+/// The sync worker completed a round: this device's rows hold what the other devices saved. Once the file is gone this is one check of a
+/// flag.
+pub(crate) fn round_completed() {
+    ROUND_COMPLETED.store(true, Ordering::SeqCst);
+    request();
+}
+
+/// The window is shown for the first time after a hidden start: a profile that has a password, which waited, may be imported now.
+pub(crate) fn window_shown() {
+    request();
+}
+
+/// Starts the import's thread, once, after the sync engine is initialised. It runs once now and again on each request, one run at a time
+/// (the earlier build's lock keeps other processes out), and ends once a run finds no file. It neither holds up nor fails the start.
+pub(crate) fn start(app: &tauri::AppHandle) {
+    let (runs, requests) = mpsc::sync_channel(1);
+    if RUNS.set(runs).is_err() {
+        return;
+    }
     let Ok(root) = fsutil::app_data_root() else {
         return;
     };
-    let hidden = app.state::<AppState>().background_credentials_only.load(std::sync::atomic::Ordering::SeqCst);
-    let noninteractive = NonInteractiveKeychain(&OsKeychain);
-    let (keychain, start): (&dyn Keychain, Start) = if hidden { (&noninteractive, Start::Hidden) } else { (&OsKeychain, Start::Normal) };
-    import(&root.join(DIR_NAME), keychain, start, &|database| save_in_app(app, database), &|database, password| store_in_app(app, database, password));
+    let dir = root.join(DIR_NAME);
+    let app = app.clone();
+    PENDING.store(true, Ordering::SeqCst);
+    let spawned = std::thread::Builder::new().name("legacy-postgres-import".into()).spawn(move || {
+        let mut last = None;
+        loop {
+            if !present(&dir) {
+                break;
+            }
+            // A state that cannot be read now saves nothing; a later request tries again.
+            let ready = super::tunnels::snapshot(&app).is_ok_and(|state| may_save(&state, ROUND_COMPLETED.load(Ordering::SeqCst)));
+            if ready {
+                let imported = import_in_app(&app, &dir);
+                if printed(last.as_ref(), &imported) {
+                    eprintln!("{}", summary(&imported));
+                }
+                last = Some(imported);
+            }
+            if requests.recv().is_err() {
+                break;
+            }
+        }
+        PENDING.store(false, Ordering::SeqCst);
+    });
+    if spawned.is_err() {
+        PENDING.store(false, Ordering::SeqCst);
+    }
 }
 
 #[cfg(test)]

@@ -140,8 +140,12 @@ pub(crate) fn show_main_window_now(app: &tauri::AppHandle) {
 
 /// Only native user activation clears the hidden-host credential gate.
 pub(crate) fn show_main_window_by_user(app: &tauri::AppHandle) {
-    app.state::<state::AppState>().background_credentials_only.store(false, std::sync::atomic::Ordering::SeqCst);
+    let hidden = app.state::<state::AppState>().background_credentials_only.swap(false, std::sync::atomic::Ordering::SeqCst);
     show_main_window(app);
+    // The window is shown for the first time after a hidden start: the import's profiles that have a password may be imported now.
+    if hidden {
+        session::legacy_postgres_profiles::window_shown();
+    }
 }
 
 /// What a second launch does in the running Lunport. `args` are the second process's
@@ -269,12 +273,9 @@ fn run_app(host: bool, start_hidden: bool) {
             }
             diagnostics::stage(diagnostics::Stage::Sync);
             sync::engine::initialize(app.handle())?;
-            // The PostgreSQL connections an earlier build kept in a file of its own become saved databases, off the main thread: the
-            // import neither holds up nor fails the start, and what it cannot do now it does at a later start.
-            let importing = app.handle().clone();
-            let _ = std::thread::Builder::new()
-                .name("legacy-postgres-import".into())
-                .spawn(move || session::legacy_postgres_profiles::import_in_app(&importing));
+            // The PostgreSQL connections an earlier build kept in a file of its own become saved databases, on a thread of their own:
+            // the import neither holds up nor fails the start, and what it cannot do now it does after a later sync round or start.
+            session::legacy_postgres_profiles::start(app.handle());
             diagnostics::stage(diagnostics::Stage::Mcp);
             mcp::initialize(app.handle(), host)?;
             // The session broker that `lunport connect` talks to: a failure is recorded, it does not stop the app.
