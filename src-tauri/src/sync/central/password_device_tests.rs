@@ -417,3 +417,97 @@ fn a_forgotten_database_password_empties_an_older_keychain_copy_on_another_devic
         }
     });
 }
+/// What `d` reads for the database's password: `Conflict`, `Removed`, the saved password, or `Absent`.
+fn login_on(d: &TestDevice, id: &str) -> String {
+    match passwords::read_database(&d.env(), id).unwrap() {
+        DatabaseLogin::Absent => "absent".into(),
+        DatabaseLogin::Removed => "removed".into(),
+        DatabaseLogin::Conflict => "conflict".into(),
+        DatabaseLogin::Saved { value, .. } if &*value == KEYCHAIN_PASSWORD => "the adopted password".into(),
+        DatabaseLogin::Saved { .. } => "another password".into(),
+    }
+}
+#[test]
+fn a_removal_and_an_adoption_that_did_not_know_of_it_end_in_a_conflict() {
+    let service = Service::automatic();
+    super::super::api::with_test_transport(&service.origin, &service.server.url(), || {
+        let first = device("db-password-source");
+        let peer = device("db-password-receiver");
+        join(&service, &first);
+        put_database(&first, DB, Some(postgres(DB)));
+        settle(&first);
+        join(&service, &peer);
+        settle(&first);
+        settle(&peer);
+        assert!(databases::library_database(&record_runtime::snapshot(&peer.env()).unwrap().0, DB).is_some());
+        assert_eq!(password_removed(&peer, DB), None, "no password row yet");
+        // The other device holds an older keychain copy, which its next round would adopt.
+        crate::session::database_secrets::DatabaseSecrets::new()
+            .store(&crate::session::database_secrets::KeychainLogins(&peer.keychain), &postgres(DB), Zeroizing::new(KEYCHAIN_PASSWORD.into()), true)
+            .unwrap();
+        // The first device removes the password and publishes the removal.
+        passwords::change_database(&first.env(), DB, None).unwrap();
+        settle(&first);
+        assert_eq!(password_removed(&first, DB), Some(true));
+        // The other device adopts its copy in a round that has not pulled the removal: built by running the adoption on its state as it
+        // is, with nothing pulled, as the round's prepare step runs it.
+        let (state, generation) = record_runtime::snapshot(&peer.env()).unwrap();
+        let context = central_local::Context::load(&peer.env(), &state).unwrap();
+        let adopted = passwords::adopt_saved_databases(&peer.env(), &state, context.keys(), context.signer()).unwrap();
+        assert!(adopted != state, "the copy is adopted");
+        record_runtime::commit_candidate(&peer.env(), generation, adopted).unwrap();
+        assert_eq!(password_removed(&peer, DB), Some(false));
+        settle(&peer);
+        settle(&first);
+        settle(&peer);
+        let answers = [login_on(&first, DB), login_on(&peer, DB)];
+        assert!(answers.iter().any(|answer| answer == "conflict"), "{answers:?}");
+        assert!(answers.iter().all(|answer| answer == "conflict" || answer == "removed"), "the removal is never overwritten silently: {answers:?}");
+    });
+}
+#[test]
+fn a_password_that_arrives_before_the_catalog_naming_its_database_is_kept() {
+    const OTHER: &str = "00000000000000d3";
+    let service = Service::automatic();
+    super::super::api::with_test_transport(&service.origin, &service.server.url(), || {
+        let first = device("db-password-source");
+        let peer = device("db-password-receiver");
+        let other_at = |host: &str| SavedDatabase { server: Some(ServerTarget { host: host.into(), ..postgres(OTHER).server.unwrap() }), ..postgres(OTHER) };
+        join(&service, &first);
+        put_database(&first, OTHER, Some(postgres(OTHER)));
+        settle(&first);
+        join(&service, &peer);
+        settle(&first);
+        settle(&peer);
+        // Both devices change one database differently, so the first device's Catalog waits in a conflict; its new database's password
+        // has no conflict and goes out without the Catalog that names the database.
+        put_database(&first, OTHER, Some(other_at("db-a.example.com")));
+        put_database(&first, DB, Some(postgres(DB)));
+        passwords::change_database(&first.env(), DB, Some((&DatabaseBinding::of(&postgres(DB)).unwrap(), DB_PASSWORD))).unwrap();
+        put_database(&peer, OTHER, Some(other_at("db-b.example.com")));
+        settle(&peer);
+        settle(&first);
+        let catalog_held = |d: &TestDevice| {
+            let state = record_runtime::snapshot(&d.env()).unwrap().0;
+            let context = central_local::Context::load(&d.env(), &state).unwrap();
+            let opaque = super::super::catalog_conflict::catalog_identity().opaque(context.keys()).unwrap();
+            state.local.central.as_ref().unwrap().replica.as_ref().unwrap().conflicts.contains_key(&opaque)
+        };
+        assert!(catalog_held(&first), "the first device's Catalog is in conflict");
+        assert_eq!(password_removed(&first, DB), Some(false));
+        // The other device receives the password in a round whose Catalog does not name the database, and keeps it.
+        settle(&peer);
+        let state = record_runtime::snapshot(&peer.env()).unwrap().0;
+        assert!(databases::library_database(&state, DB).is_none() && !databases::deleted_in_library(&state, DB));
+        assert_eq!(password_removed(&peer, DB), Some(false), "the password record is kept");
+        // Once both devices agree on the database they changed, the Catalog merges and names the new database there too.
+        put_database(&peer, OTHER, Some(other_at("db-a.example.com")));
+        settle(&peer);
+        settle(&first);
+        settle(&peer);
+        assert!(!catalog_held(&first));
+        assert!(databases::library_database(&record_runtime::snapshot(&peer.env()).unwrap().0, DB).is_some());
+        assert_eq!(saved_value(&peer, DB), DB_PASSWORD);
+        assert_eq!(password_removed(&first, DB), Some(false), "no removal was written");
+    });
+}
