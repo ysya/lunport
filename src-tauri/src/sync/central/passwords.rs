@@ -8,6 +8,7 @@ use super::{
 use crate::{
     error::AppError,
     sync::{
+        databases::{DatabaseKind, SavedDatabase, ServerTarget, TlsMode},
         env::{Keychain, SyncEnv},
         record_import::central_local::{self, Context, Invocation},
         record_repository::{self as repo, HostView, RecordRevision},
@@ -18,12 +19,70 @@ use crate::{
 use serde::{Deserialize, Deserializer, Serialize};
 use zeroize::Zeroizing;
 
+/// What an SSH password was saved for: the host's address and the user signed in as.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Binding {
+pub struct HostBinding {
     hostname: String,
     port: u16,
     user: String,
+}
+/// What a database's sign-in password was saved for: the server, the user, the route and the CA, and the TLS mode it was saved under.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DatabaseBinding {
+    /// `postgres` or `mysql`.
+    pub kind: String,
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    /// The library host the database is reached through; written as `null` when it is reached directly.
+    pub via_host: Option<String>,
+    /// The lowercase hex SHA-256 of the record's `ca_pem` bytes; written as `null` when it has none.
+    pub ca_sha256: Option<String>,
+    pub tls: TlsMode,
+}
+impl DatabaseBinding {
+    /// `None` for a database that is not a PostgreSQL or MySQL server.
+    pub(crate) fn of(db: &SavedDatabase) -> Option<DatabaseBinding> {
+        let kind = match db.kind() {
+            DatabaseKind::Postgres => "postgres",
+            DatabaseKind::Mysql => "mysql",
+            DatabaseKind::CloudSql | DatabaseKind::Sqlite => return None,
+        };
+        let ServerTarget { host, port, user, tls, ca_pem, .. } = db.server.as_ref()?;
+        Some(DatabaseBinding {
+            kind: kind.into(),
+            host: host.clone(),
+            port: *port,
+            user: user.clone(),
+            via_host: db.via_host.clone(),
+            ca_sha256: ca_pem.as_deref().map(|pem| crypto::hash(pem.as_bytes())),
+            tls: *tls,
+        })
+    }
+    /// The JSON text of `[kind, host, port, user, via_host, ca_sha256]`, which a keychain entry for the database holds.
+    pub(crate) fn key(&self) -> String {
+        serde_json::to_string(&(&self.kind, &self.host, self.port, &self.user, &self.via_host, &self.ca_sha256))
+            .unwrap_or_default()
+    }
+    fn valid(&self) -> bool {
+        let text = |s: &str| !s.is_empty() && s.len() <= 1024 && !s.chars().any(char::is_control);
+        matches!(self.kind.as_str(), "postgres" | "mysql")
+            && text(&self.host)
+            && self.port != 0
+            && text(&self.user)
+            && self.via_host.as_deref().is_none_or(|id| super::wire::hex(id, 16))
+            && self.ca_sha256.as_deref().is_none_or(|digest| super::wire::hex(digest, 64))
+    }
+}
+/// A host's binding or a database's. Their fields differ, so a record holding one never parses as the other.
+/// Only the binding is untagged: untagged deserialising buffers its input, and a password must stay outside that buffer.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Binding {
+    Host(HostBinding),
+    Database(DatabaseBinding),
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -39,24 +98,36 @@ fn secret<'de, D: Deserializer<'de>>(d: D) -> Result<Zeroizing<String>, D::Error
 }
 impl Material {
     pub fn validate(&self) -> Result<(), AppError> {
-        if self.value.is_empty()
-            || self.value.len() > 16 * 1024
-            || !super::wire::hex(&self.nonce, 32)
-            || self.binding.hostname.is_empty()
-            || self.binding.hostname.len() > 1024
-            || self.binding.hostname.chars().any(char::is_control)
-            || self.binding.port == 0
-            || self.binding.user.is_empty()
-            || self.binding.user.len() > 1024
-            || self
-                .binding
-                .user
-                .chars()
-                .any(|c| c.is_whitespace() || c.is_control())
-        {
+        if self.value.is_empty() || !super::wire::hex(&self.nonce, 32) {
             return Err(invalid());
         }
+        match &self.binding {
+            Binding::Host(binding) => {
+                if self.value.len() > 16 * 1024
+                    || binding.hostname.is_empty()
+                    || binding.hostname.len() > 1024
+                    || binding.hostname.chars().any(char::is_control)
+                    || binding.port == 0
+                    || binding.user.is_empty()
+                    || binding.user.len() > 1024
+                    || binding
+                        .user
+                        .chars()
+                        .any(|c| c.is_whitespace() || c.is_control())
+                {
+                    return Err(invalid());
+                }
+            }
+            Binding::Database(binding) => {
+                if self.value.len() > 1024 || self.value.chars().any(char::is_control) || !binding.valid() {
+                    return Err(invalid());
+                }
+            }
+        }
         Ok(())
+    }
+    pub(crate) fn binding(&self) -> &Binding {
+        &self.binding
     }
     pub(super) fn outgoing(&self) -> impl Serialize + '_ {
         #[derive(Serialize)]
@@ -72,7 +143,7 @@ impl Material {
         }
     }
 }
-fn binding(host: &HostView) -> Result<Binding, AppError> {
+fn binding(host: &HostView) -> Result<HostBinding, AppError> {
     if host.group_error.is_some() {
         return Err(invalid());
     }
@@ -82,7 +153,7 @@ fn binding(host: &HostView) -> Result<Binding, AppError> {
     } else {
         p.user.clone()
     };
-    Ok(Binding {
+    Ok(HostBinding {
         hostname: p.hostname.clone(),
         port: p.port,
         user,
@@ -226,7 +297,7 @@ pub(super) fn adopt_saved(
         if let Some(value) = saved.filter(|s| !s.is_empty()) {
             let value=Zeroizing::new(value);
             let material = Material {
-                binding: bound,
+                binding: Binding::Host(bound),
                 nonce: crypto::random_id(16)?,
                 value,
             };
@@ -307,7 +378,7 @@ pub(crate) fn change(
     }
     if let Some(value) = value {
         Material {
-            binding: binding(&host)?,
+            binding: Binding::Host(binding(&host)?),
             nonce: "0".repeat(32),
             value: Zeroizing::new(value.into()),
         }
@@ -322,7 +393,7 @@ pub(crate) fn change(
         let context = Context::load(env, &state)?;
         let data = match value {
             Some(value) => Data::Password(Material {
-                binding: binding(&host)?,
+                binding: Binding::Host(binding(&host)?),
                 nonce: crypto::random_id(16)?,
                 value: Zeroizing::new(value.into()),
             }),
@@ -393,7 +464,9 @@ pub(crate) fn read(env: &SyncEnv, id: &str) -> Result<Option<Zeroizing<String>>,
     };
     let value = match admitted {
         Some(row) if row.identity == expected => match row.data {
-            Data::Password(material) if material.binding == binding(&host)? => Some(material.value),
+            Data::Password(material) if material.binding == Binding::Host(binding(&host)?) => {
+                Some(material.value)
+            }
             _ => None,
         },
         Some(_) => return Err(invalid()),

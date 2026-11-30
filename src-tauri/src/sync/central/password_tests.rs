@@ -14,7 +14,7 @@ fn fixture() -> (SyncStateV3, VaultKeys, DeviceKeys) {
 }
 fn material(state: &SyncStateV3, value: &str) -> Data {
     Data::Password(Material {
-        binding: binding(&repo::get_host(state, HOST).unwrap()).unwrap(),
+        binding: Binding::Host(binding(&repo::get_host(state, HOST).unwrap()).unwrap()),
         nonce: crypto::random_id(16).unwrap(),
         value: Zeroizing::new(value.into()),
     })
@@ -265,4 +265,152 @@ fn password_sync_rejects_stale_editor_and_wrong_account_before_changing_saved_ma
         read(&d.env(), HOST).unwrap().as_deref().map(String::as_str),
         Some("correct synthetic password")
     );
+}
+
+// ---- A password that belongs to a database ----
+
+const DB: &str = "00000000000000d1";
+const VIA: &str = "aaaaaaaaaaaaaaaa";
+/// A synthetic certificate block; only its bytes are hashed.
+const CA_PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIBszCCAVmgAwIBAgIUQ2FTeW50aGV0aWM=\n-----END CERTIFICATE-----\n";
+fn database_binding() -> DatabaseBinding {
+    DatabaseBinding {
+        kind: "postgres".into(),
+        host: "db.example.com".into(),
+        port: 5432,
+        user: "app".into(),
+        via_host: Some(VIA.into()),
+        ca_sha256: Some(crypto::hash(CA_PEM.as_bytes())),
+        tls: crate::sync::databases::TlsMode::VerifyFull,
+    }
+}
+fn database_material(binding: DatabaseBinding, value: &str) -> Material {
+    Material {
+        binding: Binding::Database(binding),
+        nonce: "0".repeat(32),
+        value: Zeroizing::new(value.into()),
+    }
+}
+fn database_identity() -> Identity {
+    Identity {
+        kind: "password".into(),
+        id: DB.into(),
+        scope: None,
+    }
+}
+fn record_header(id: &Identity, keys: &VaultKeys) -> RecordHeader {
+    RecordHeader {
+        origin: "https://relay.test".into(),
+        account_id: "a".repeat(64),
+        genesis_hash: "b".repeat(64),
+        vault_id: "c".repeat(64),
+        record_id: id.opaque(keys).unwrap(),
+        key_epoch: "1".into(),
+        membership_head: "b".repeat(64),
+        author: "d".repeat(32),
+        operation_id: "e".repeat(32),
+        expected_revision: "0".into(),
+        kind: id.kind.clone(),
+        deleted: false,
+    }
+}
+#[test]
+fn an_ssh_password_record_keeps_its_bytes() {
+    let material = Material {
+        binding: Binding::Host(HostBinding {
+            hostname: "web-1.example.com".into(),
+            port: 22,
+            user: "frank".into(),
+        }),
+        nonce: "0".repeat(32),
+        value: Zeroizing::new("secret".into()),
+    };
+    assert_eq!(
+        serde_json::to_string(&material.outgoing()).unwrap(),
+        r#"{"binding":{"hostname":"web-1.example.com","port":22,"user":"frank"},"nonce":"00000000000000000000000000000000","value":"secret"}"#
+    );
+}
+#[test]
+fn a_database_password_round_trips_under_an_account_identity() {
+    let keys = VaultKeys::generate().unwrap();
+    let id = database_identity();
+    let data = Data::Password(database_material(database_binding(), "synthetic database password"));
+    let bytes = payload::encode(&id, &data).unwrap();
+    let admitted = payload::admit(&keys, &record_header(&id, &keys), &bytes).unwrap();
+    assert_eq!(admitted.identity, id);
+    let Data::Password(material) = admitted.data else { panic!("expected a password") };
+    assert!(material.binding == Binding::Database(database_binding()));
+    assert_eq!(&*material.value, "synthetic database password");
+    let direct = DatabaseBinding { via_host: None, ca_sha256: None, ..database_binding() };
+    let bytes = payload::encode(&id, &Data::Password(database_material(direct.clone(), "x"))).unwrap();
+    let text = std::str::from_utf8(&bytes).unwrap();
+    assert!(text.contains(r#""via_host":null,"ca_sha256":null,"tls":"verify_full""#), "{text}");
+    let Data::Password(material) = payload::admit(&keys, &record_header(&id, &keys), &bytes).unwrap().data else { panic!("expected a password") };
+    assert!(material.binding == Binding::Database(direct));
+}
+#[test]
+fn a_database_binding_does_not_parse_as_a_host_binding() {
+    let database = serde_json::to_string(&database_binding()).unwrap();
+    assert!(serde_json::from_str::<HostBinding>(&database).is_err());
+    let host = serde_json::to_string(&HostBinding { hostname: "web-1".into(), port: 22, user: "frank".into() }).unwrap();
+    assert!(serde_json::from_str::<DatabaseBinding>(&host).is_err());
+}
+#[test]
+fn a_binding_must_match_its_identity() {
+    let host = Data::Password(Material {
+        binding: Binding::Host(HostBinding { hostname: "web-1".into(), port: 22, user: "frank".into() }),
+        nonce: "0".repeat(32),
+        value: Zeroizing::new("secret".into()),
+    });
+    assert!(payload::encode(&database_identity(), &host).is_err());
+    let scoped = Identity { scope: Some(HostScope::Local), ..database_identity() };
+    assert!(payload::encode(&scoped, &host).is_ok());
+    let database = Data::Password(database_material(database_binding(), "secret"));
+    assert!(payload::encode(&scoped, &database).is_err());
+    assert!(payload::encode(&database_identity(), &database).is_ok());
+}
+#[test]
+fn a_database_binding_is_checked() {
+    assert!(database_material(database_binding(), "a password with spaces").validate().is_ok());
+    let spaced = DatabaseBinding { user: "app user".into(), ..database_binding() };
+    assert!(database_material(spaced, "secret").validate().is_ok(), "a database user may hold a space");
+    let at_most = "x".repeat(1024);
+    assert!(database_material(database_binding(), &at_most).validate().is_ok());
+    let refused: Vec<(&str, DatabaseBinding)> = vec![
+        ("kind sqlite", DatabaseBinding { kind: "sqlite".into(), ..database_binding() }),
+        ("an empty host", DatabaseBinding { host: String::new(), ..database_binding() }),
+        ("port 0", DatabaseBinding { port: 0, ..database_binding() }),
+        ("an empty user", DatabaseBinding { user: String::new(), ..database_binding() }),
+        ("a short via_host", DatabaseBinding { via_host: Some("a".repeat(15)), ..database_binding() }),
+        ("an uppercase via_host", DatabaseBinding { via_host: Some("A".repeat(16)), ..database_binding() }),
+        ("a short ca_sha256", DatabaseBinding { ca_sha256: Some("a".repeat(63)), ..database_binding() }),
+        ("an uppercase ca_sha256", DatabaseBinding { ca_sha256: Some("A".repeat(64)), ..database_binding() }),
+    ];
+    for (what, binding) in refused {
+        assert!(database_material(binding, "secret").validate().is_err(), "{what}");
+    }
+    assert!(database_material(database_binding(), &"x".repeat(1025)).validate().is_err(), "a value longer than 1024 bytes");
+    assert!(database_material(database_binding(), "line\nbreak").validate().is_err(), "a value with a control character");
+    assert!(database_material(database_binding(), "").validate().is_err(), "an empty value");
+}
+#[test]
+fn the_key_of_a_binding_is_what_the_keychain_entry_holds() {
+    use crate::sync::databases::{tests::{database, postgres, sqlite}, DatabaseNetwork, ServerTarget};
+    use sha2::Digest as _;
+    let server = ServerTarget { ca_pem: Some(CA_PEM.into()), ..postgres(DB).server.unwrap() };
+    let db = crate::sync::databases::SavedDatabase {
+        network: DatabaseNetwork::Private,
+        via_host: Some(VIA.into()),
+        server: Some(server),
+        ..postgres(DB)
+    };
+    let ca = format!("{:x}", sha2::Sha256::digest(CA_PEM.as_bytes()));
+    let binding = DatabaseBinding::of(&db).unwrap();
+    assert_eq!(
+        binding.key(),
+        serde_json::to_string(&("postgres", "db.example.com", 5432u16, "app", Some(VIA), Some(ca.as_str()))).unwrap()
+    );
+    assert!(binding == database_binding());
+    assert!(DatabaseBinding::of(&sqlite(DB)).is_none());
+    assert!(DatabaseBinding::of(&database(DB)).is_none(), "a Cloud SQL instance");
 }

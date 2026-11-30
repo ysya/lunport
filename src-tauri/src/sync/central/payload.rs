@@ -32,7 +32,9 @@ impl Identity {
             }
         }
         match self.kind.as_str() {
-            "host" | "group" | "password" if hex(&self.id, 16) && self.scope.is_some() => Ok(()),
+            "host" | "group" if hex(&self.id, 16) && self.scope.is_some() => Ok(()),
+            // A host's password is scoped like its host; a database's belongs to the account.
+            "password" if hex(&self.id, 16) => Ok(()),
             "keyslot" | "key" if hex(&self.id, 32) && self.scope.is_none() => Ok(()),
             "meta" if self.id == "catalog" && self.scope.is_none() => Ok(()),
             _ => Err(invalid()),
@@ -294,7 +296,12 @@ fn check(identity: &Identity, data: &Data) -> Result<(), AppError> {
         .map_err(|_| invalid()),
         ("keyslot", Data::Keyslot(slot)) => slot.validate(&identity.id),
         ("key", Data::Key(material)) => material.validate(),
-        ("password", Data::Password(material)) => material.validate(),
+        ("password", Data::Password(material)) => match (&identity.scope, material.binding()) {
+            (Some(_), super::passwords::Binding::Host(_)) | (None, super::passwords::Binding::Database(_)) => {
+                material.validate()
+            }
+            _ => Err(invalid()),
+        },
         ("meta", Data::Catalog(catalog)) => catalog.validate(),
         _ => Err(invalid()),
     }
