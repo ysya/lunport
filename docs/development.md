@@ -98,6 +98,22 @@ The MCP database tools are `mcp/databases.rs` (`list_databases`, `create_databas
 
 Validation without Google: `cargo test --locked --lib -- gcp::cloudsql sync::databases session::pgwire session::grants session::database os_auth mcp::databases` runs the Admin API client against mockito, the TLS handshakes, the record storage with its room in the Catalog and its publish step, the start-up codec, the grant steps, the material cache, the ports over real loopback sockets with a fake `Upstream` standing for Cloud SQL and clocks the tests move themselves, the path through a host over a scripted `HostLink` and scripted sessions and forwards (the steps of a start and the step it fails at, one shared session, the reopen after a drop, the close on release, the sentences), and the six MCP tools over a test library and ports with a fake upstream (what each client sees, the approval windows and their rows, Ask and Auto-log, the route host's server key, a database that outlives AI access to its host, and that no tool takes or returns a password). `session::connect::tests` covers the route host's grant request (`Connector::request_route_grant`). `sync::central::payload`, `sync::central::catalog_merge`, `sync::central::projection_local`, `sync::central::projection_delta`, `sync::central::initial_projection`, `sync::central::adoption` and `sync::central::device_tests::active_cycle_tests` cover the Catalog's field, both projections, the merge, the version a database through a host needs and the move of a device's databases into the library, an adoption's remap of the route host included. `pnpm exec vitest run src/lib/databases.test.ts src/components/records/DatabasesPanel.test.tsx src/components/records/DatabaseEditor.test.tsx src/components/records/DatabaseAccessCard.test.tsx` runs the page, its Route field, the steps, the route line and Copy JDBC URL, and `pnpm exec vitest run src/components/McpQuestions.test.tsx src/components/records/AiActivityPanel.test.tsx src/lib/mcp-activity.test.ts` the approval windows for databases and the AI activity page. The live check against a real instance is manual.
 
+## PostgreSQL live tests
+
+`session::postgres_live_tests` runs the PostgreSQL connection code against a real server: the sign-in, each TLS mode, the console's read-only transactions and the statements that try to get around them, Cancel, the AI client's reads and writes, and the editor's connection test. The tests are opt-in. With `LUNPORT_TEST_POSTGRES` unset, each one returns at once and passes, so the normal suite runs them as no-ops.
+
+To run them, start a disposable server whose user may create tables, and set:
+
+- `LUNPORT_TEST_POSTGRES`: the server's connection URL, for example `postgresql://app:secret@127.0.0.1:5432/orders`. Use the address rather than `localhost`, which can resolve to `::1` first.
+- `LUNPORT_TEST_POSTGRES_CA` (for `each_tls_mode`): the path of the CA certificate that signed the server's certificate. That certificate must be made out to `localhost` and to no IP address, the server must have `ssl = on` and its `pg_hba.conf` must take connections with and without TLS (`host` lines, not `hostssl`).
+
+```bash
+cd src-tauri
+cargo test --locked --profile ci --lib session::postgres_live_tests -- --test-threads=1
+```
+
+Each test works in a schema of its own, `lunport_live_…`, and drops it when it ends. The tests that show what a read-only transaction does not stop end another session of the same user, and, for a user that may, write `/dev/null` on the server with `COPY … TO` and install `dblink` in the test's schema.
+
 ## Embedded SSH terminal
 
 Choose **Lunport (in app)** in **Settings → Connections** or the Records connection menu. The choice, terminal text size and cursor preference persist locally through the existing settings store and settings export/import. New installations default to the app terminal; existing terminal preferences are preserved. Records connections use stable host IDs and Legacy connections use saved aliases through the same broker. Unsupported Legacy directives are refused by the existing adapter; Development still refuses external OpenSSH evaluation.

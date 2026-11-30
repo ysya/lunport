@@ -187,12 +187,12 @@ impl Drop for Driver {
 
 /// What a test runs with: the hosts a server may be reached through, the library, this device's passwords and the person's questions.
 pub(crate) struct Tester {
-    link: Arc<dyn HostLink>,
-    library: Library,
-    secrets: Arc<DatabaseSecrets>,
-    keychain: Arc<dyn Keychain>,
-    make_owner: MakeOwner,
-    limit: Duration,
+    pub(crate) link: Arc<dyn HostLink>,
+    pub(crate) library: Library,
+    pub(crate) secrets: Arc<DatabaseSecrets>,
+    pub(crate) keychain: Arc<dyn Keychain>,
+    pub(crate) make_owner: MakeOwner,
+    pub(crate) limit: Duration,
 }
 
 impl Tester {

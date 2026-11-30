@@ -69,6 +69,8 @@ pub(crate) mod postgres_tls;
 pub(crate) mod postgres_upstream;
 #[cfg(test)]
 pub(crate) mod pg_fake;
+#[cfg(test)]
+mod postgres_live_tests;
 pub mod embedded;
 pub mod auth;
 pub(crate) mod credential_approval;
