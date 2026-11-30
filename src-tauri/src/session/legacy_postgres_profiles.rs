@@ -20,9 +20,10 @@
 //! When it runs (`start`): one thread of its own runs the import, one run at a time, from start-up until the file is gone. Where the
 //! library does not use central sync, it runs at once. Where it does, it saves nothing until this device has completed a sync round in
 //! this run of the app (`may_save`), so that this device's rows hold what the other devices saved, and a connection another device
-//! already imported is found (`find_or_set`) instead of being saved a second time. It runs again after each completed round
-//! (`round_completed`), and when the window is first shown after a hidden start (`window_shown`), until the file is gone; a round that
-//! cannot complete, offline or with a locked or signed-out library, leaves the profiles for a later round or a later start. Two devices
+//! already imported is found (`find_or_set`) instead of being saved a second time. It runs again after the first completed round of the
+//! run (`round_completed`; later rounds ask nothing) and when the window is first shown after a hidden start (`window_shown`), so at
+//! most three times in one run; a profile that is still in the file after that, or that no completed round reached, offline or with a
+//! locked or signed-out library, waits for the next start. Two devices
 //! that are both online and import within the same moment, before either's record has reached the other, can still each save one: the
 //! person deletes one of the two.
 //!
@@ -408,45 +409,64 @@ fn present(dir: &Path) -> bool {
 }
 
 /// Whether a run prints its line (`summary`): when it saved something, or when what stays changed since the line printed last, so that a
-/// file that stays is not reported again after every round.
+/// file that stays is not reported again by a later run.
 fn printed(last: Option<&Imported>, imported: &Imported) -> bool {
     imported.saved > 0 || (*imported != Imported::default() && last != Some(imported))
 }
 
-/// Whether this device has completed a sync round in this run of the app (`round_completed`).
-static ROUND_COMPLETED: AtomicBool = AtomicBool::new(false);
-/// Whether the import's thread still waits for runs: from `start` until a run finds no file.
-static PENDING: AtomicBool = AtomicBool::new(false);
-/// What asks the import's thread for a run. It holds one request: a request made while one waits joins it.
-static RUNS: OnceLock<SyncSender<()>> = OnceLock::new();
+/// When the import's thread is asked for a run, in this run of the app.
+struct Runs {
+    /// Whether this device has completed a sync round in this run of the app (`round_completed`); set by the first one, never reset.
+    round_completed: AtomicBool,
+    /// Whether the import's thread still waits for runs: from `start` until a run finds no file.
+    pending: AtomicBool,
+    /// What asks the import's thread for a run. It holds one request: a request made while one waits joins it.
+    sender: OnceLock<SyncSender<()>>,
+}
 
-/// Asks the import's thread for a run, without waiting: nothing once the file is gone or before `start`.
-fn request() {
-    if !PENDING.load(Ordering::SeqCst) {
-        return;
+impl Runs {
+    const fn new() -> Self {
+        Runs { round_completed: AtomicBool::new(false), pending: AtomicBool::new(false), sender: OnceLock::new() }
     }
-    if let Some(runs) = RUNS.get() {
-        let _ = runs.try_send(());
+
+    /// Asks the import's thread for a run, without waiting: nothing once the file is gone or before `start`.
+    fn request(&self) {
+        if !self.pending.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Some(sender) = self.sender.get() {
+            let _ = sender.try_send(());
+        }
+    }
+
+    /// Only the first completed round of the run asks for a run; a later one asks nothing, so that a file that stays (a keychain read the
+    /// person refused, a step that failed after the save, whose own library edit wakes the worker) waits for the next start.
+    fn round_completed(&self) {
+        if !self.round_completed.swap(true, Ordering::SeqCst) {
+            self.request();
+        }
     }
 }
 
-/// The sync worker completed a round: this device's rows hold what the other devices saved. Once the file is gone this is one check of a
-/// flag.
+static RUNS: Runs = Runs::new();
+
+/// The sync worker completed a round: this device's rows hold what the other devices saved. The first one of the run asks for a run of
+/// the import; every later one is one atomic operation on a flag.
 pub(crate) fn round_completed() {
-    ROUND_COMPLETED.store(true, Ordering::SeqCst);
-    request();
+    RUNS.round_completed();
 }
 
 /// The window is shown for the first time after a hidden start: a profile that has a password, which waited, may be imported now.
 pub(crate) fn window_shown() {
-    request();
+    RUNS.request();
 }
 
-/// Starts the import's thread, once, after the sync engine is initialised. It runs once now and again on each request, one run at a time
-/// (the earlier build's lock keeps other processes out), and ends once a run finds no file. It neither holds up nor fails the start.
+/// Starts the import's thread, once, after the sync engine is initialised. It runs once now and again on each request (the first completed
+/// round, the window first shown after a hidden start), one run at a time (the earlier build's lock keeps other processes out), and ends
+/// once a run finds no file. It neither holds up nor fails the start.
 pub(crate) fn start(app: &tauri::AppHandle) {
     let (runs, requests) = mpsc::sync_channel(1);
-    if RUNS.set(runs).is_err() {
+    if RUNS.sender.set(runs).is_err() {
         return;
     }
     let Ok(root) = fsutil::app_data_root() else {
@@ -454,7 +474,7 @@ pub(crate) fn start(app: &tauri::AppHandle) {
     };
     let dir = root.join(DIR_NAME);
     let app = app.clone();
-    PENDING.store(true, Ordering::SeqCst);
+    RUNS.pending.store(true, Ordering::SeqCst);
     let spawned = std::thread::Builder::new().name("legacy-postgres-import".into()).spawn(move || {
         let mut last = None;
         loop {
@@ -462,7 +482,7 @@ pub(crate) fn start(app: &tauri::AppHandle) {
                 break;
             }
             // A state that cannot be read now saves nothing; a later request tries again.
-            let ready = super::tunnels::snapshot(&app).is_ok_and(|state| may_save(&state, ROUND_COMPLETED.load(Ordering::SeqCst)));
+            let ready = super::tunnels::snapshot(&app).is_ok_and(|state| may_save(&state, RUNS.round_completed.load(Ordering::SeqCst)));
             if ready {
                 let imported = import_in_app(&app, &dir);
                 if printed(last.as_ref(), &imported) {
@@ -474,10 +494,10 @@ pub(crate) fn start(app: &tauri::AppHandle) {
                 break;
             }
         }
-        PENDING.store(false, Ordering::SeqCst);
+        RUNS.pending.store(false, Ordering::SeqCst);
     });
     if spawned.is_err() {
-        PENDING.store(false, Ordering::SeqCst);
+        RUNS.pending.store(false, Ordering::SeqCst);
     }
 }
 

@@ -567,3 +567,38 @@ fn a_run_prints_what_it_imported_and_a_change_in_what_stays_not_the_same_line_ag
     assert!(printed(Some(&left), &Imported { saved: 0, left: 2 }));
     assert!(printed(Some(&Imported { saved: 1, left: 0 }), &Imported { saved: 1, left: 0 }), "a run that saved something");
 }
+
+/// `Runs` with the import's thread waiting, and what it was asked.
+fn waiting_runs() -> (Runs, std::sync::mpsc::Receiver<()>) {
+    let runs = Runs::new();
+    let (sender, requests) = std::sync::mpsc::sync_channel(1);
+    runs.sender.set(sender).unwrap();
+    runs.pending.store(true, Ordering::SeqCst);
+    (runs, requests)
+}
+
+#[test]
+fn only_the_first_completed_round_of_a_run_asks_for_an_import() {
+    let (runs, requests) = waiting_runs();
+    runs.round_completed();
+    assert!(requests.try_recv().is_ok(), "the first completed round asks for a run");
+    assert!(runs.round_completed.load(Ordering::SeqCst));
+    for _ in 0..3 {
+        runs.round_completed();
+    }
+    assert!(requests.try_recv().is_err(), "later rounds, woken by the import's own edit or not, ask nothing");
+    runs.request();
+    assert!(requests.try_recv().is_ok(), "the window first shown after a hidden start still asks for a run");
+    assert!(requests.try_recv().is_err(), "once");
+}
+
+#[test]
+fn without_an_old_file_a_completed_round_asks_nothing() {
+    let (runs, requests) = waiting_runs();
+    runs.pending.store(false, Ordering::SeqCst);
+    runs.round_completed();
+    runs.round_completed();
+    runs.request();
+    assert!(requests.try_recv().is_err());
+    assert!(runs.round_completed.load(Ordering::SeqCst), "the import that starts later still knows a round completed");
+}
