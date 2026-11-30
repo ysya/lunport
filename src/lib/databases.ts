@@ -147,6 +147,10 @@ export function routeHostGrant(overview: RecordOverview, database: SavedDatabase
   return hostId && pam ? { hostId, alias: host.payload.alias, pam } : null;
 }
 
+/** Whether a password saved for this database reaches the person's other devices: the library holds the database. */
+export const passwordSyncs = (row: { synced: boolean } | null, overview: RecordOverview): boolean =>
+  row ? row.synced : overview.central_mode === true && Boolean(overview.account);
+
 /** A library host a database can be reached through: its identity and its alias. */
 export type JumpHost = { id: string; alias: string };
 const byAlias = (a: JumpHost, b: JumpHost) => a.alias.localeCompare(b.alias) || a.id.localeCompare(b.id);

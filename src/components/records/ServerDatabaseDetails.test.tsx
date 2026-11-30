@@ -97,20 +97,33 @@ describe("the details of a PostgreSQL server", () => {
       ["none", "No password is saved. Lunport asks when you connect.", false],
       ["stale", "The saved password belongs to earlier settings of this database. Lunport asks when you connect.", true],
       ["refused", "The saved password was refused. Lunport asks when you connect.", true],
-      ["conflict", "This password was changed on two devices. Choose which to keep in Sync.", false],
+      ["conflict", "This password was changed on two devices. Choose which to keep in Sync.", true],
       ["locked", "Unlock your library to use the saved password.", false],
     ];
     for (const [state, line, forget] of lines) {
-      const html = draw({ password: state });
+      const html = draw({ password: state, row: row(SERVER, { synced: false }) });
       expect(text(html), state).toContain(line);
       if (forget) expect(buttonTag(html, "Forget password"), state).not.toContain(DISABLED);
       else expect(html, state).not.toContain("Forget password");
     }
   });
 
+  it("says that a saved password syncs when the library holds the database", () => {
+    expect(text(draw({ password: "saved", row: row(SERVER, { synced: true }) }))).toContain("A password is saved. It syncs to your devices.");
+    expect(text(draw({ password: "saved", row: row(SERVER, { synced: false }) }))).toContain("A password is saved in the keychain.");
+    expect(text(draw({ password: "saved", row: row(SERVER, { synced: false }) }))).not.toContain("syncs");
+  });
+
+  it("the forget question says the password goes from all devices only when it syncs", () => {
+    const body = (synced: boolean) => textIn(elementsOf(ServerDatabaseDetailsView(props({ password: "saved", forgetting: true, row: row(SERVER, { synced }) })), AlertDialog)[0]);
+    expect(body(true)).toContain("The saved password is removed from all your devices. Lunport asks for it the next time you connect.");
+    expect(body(false)).toContain("Lunport asks for it the next time you connect.");
+    expect(body(false)).not.toContain("all your devices");
+  });
+
   it("asks before it forgets the password", () => {
     const pressed = actions();
-    const tree = ServerDatabaseDetailsView(props({ password: "saved", actions: pressed, forgetting: true }));
+    const tree = ServerDatabaseDetailsView(props({ password: "saved", actions: pressed, forgetting: true, row: row(SERVER, { synced: false }) }));
     const asking = elementsOf(tree, AlertDialog)[0];
     expect((asking.props as unknown as { open: boolean }).open).toBe(true);
     expect(textIn(asking)).toContain("Forget the password of Orders?");
@@ -227,7 +240,7 @@ describe("the details as the page holds them", () => {
     renderToStaticMarkup(element(details));
     await Promise.all(client.getQueryCache().getAll().map((query) => query.fetch()));
     expect(invoke.mock.calls).toEqual([["databases_login_state", { id: SERVER.id }]]);
-    expect(text(renderToStaticMarkup(element(details)))).toContain("A password is saved in the keychain.");
+    expect(text(renderToStaticMarkup(element(details)))).toContain("A password is saved. It syncs to your devices.");
   });
 });
 

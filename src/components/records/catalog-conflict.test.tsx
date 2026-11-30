@@ -183,6 +183,7 @@ describe("a conflict row", () => {
     token: "b".repeat(64),
     kind: "host",
     name: "web",
+    database: false,
     local: { alias: "web", hostname: "a.invalid" },
     remote: { alias: "web", hostname: "b.invalid" },
     local_deleted: false,
@@ -209,5 +210,17 @@ describe("a conflict row", () => {
     expect(words).not.toContain("key material or library structure");
     expect(words).not.toContain("Keep this device’s version…");
     expect(words).toContain("Keep this device’s versions…");
+  });
+
+  it("names a saved database's password after its database and a host's after its host", () => {
+    const password = (p: Partial<CentralConflict>) => row(conflict({ kind: "password", local: null, remote: null, can_copy: false, ...p }));
+    const database = password({ name: "Saved database password · Orders", database: true });
+    expect(database).toContain("Saved database password · Orders");
+    expect(database).not.toContain("SSH password");
+    expect(database).toContain("Saved database passwords differ. Choose which version to keep; passwords are never displayed.");
+    const host = password({ name: "web-1" });
+    expect(host).toContain("web-1 · SSH password");
+    expect(host).toContain("Saved SSH passwords differ. Choose which version to keep; passwords are never displayed.");
+    expect(host).not.toContain("database");
   });
 });

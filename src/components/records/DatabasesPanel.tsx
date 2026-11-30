@@ -41,6 +41,7 @@ import {
   routeHost,
   routeHostGrant,
   routeSummary,
+  passwordSyncs,
   runDatabaseAction,
   saveDatabase,
   serverAddress,
@@ -397,7 +398,7 @@ export function DatabasesPanel({ overview, createIapHost, createTunnel }: { over
       actions={<Button id="new-database-button" onClick={() => edit(null)} disabled={busy || !!overview.account && overview.shared_writes_blocked}><Plus className="size-4" />New database</Button>} />
     <div className="flex flex-wrap items-center gap-3">
       <div className="relative min-w-48 flex-1"><Search className="pointer-events-none absolute left-3 top-2.5 size-4 text-muted-foreground" /><Input id="databases-search" aria-label="Search databases" placeholder="Search databases…" className="pl-9" value={search} onChange={(e) => setSearch(e.target.value)} /></div>
-      <span className="text-xs text-muted-foreground">{!overview.account ? "Databases sync when you connect an account" : rows.some((row) => databaseKind(row.database) === "postgres") ? "Databases sync · Passwords stay on each device" : "Databases sync · Start separately on each device"}</span>
+      <span className="text-xs text-muted-foreground">{!overview.account ? "Databases sync when you connect an account" : rows.some((row) => databaseKind(row.database) === "postgres") ? "Databases and saved passwords sync" : "Databases sync · Start separately on each device"}</span>
     </div>
     {(error || query.error) && <p role="alert" className="rounded-lg border border-destructive/30 p-3 text-sm text-destructive">{error ?? revealHidden(String(query.error))}<Button variant="ghost" size="sm" onClick={() => void query.refetch()}>Refresh</Button></p>}
     {query.isPending ? <p role="status" className="py-12 text-center text-sm text-muted-foreground">Loading databases…</p> : rows.length === 0 ?
@@ -486,7 +487,7 @@ export function DatabasesPanel({ overview, createIapHost, createTunnel }: { over
       {shown && (shown.kind === null
         ? <DatabaseTypePicker key={shown.key} onChoose={choose} onCancel={() => closeEditor()} />
         : shown.kind === "postgres"
-          ? <ServerDatabaseEditor key={shown.key} initial={shown.initial} existing={otherDatabases(rows, shown.initial.id)} overview={overview} busy={busy} error={editorError} onSave={save} onCancel={() => closeEditor()} createIapHost={() => closeEditor(createIapHost)} onDirty={setDirty} />
+          ? <ServerDatabaseEditor key={shown.key} initial={shown.initial} existing={otherDatabases(rows, shown.initial.id)} overview={overview} syncs={passwordSyncs(rows.find((row) => row.database.id === shown.initial.id) ?? null, overview)} busy={busy} error={editorError} onSave={save} onCancel={() => closeEditor()} createIapHost={() => closeEditor(createIapHost)} onDirty={setDirty} />
           : <DatabaseEditor key={shown.key} initial={shown.initial} existing={otherDatabases(rows, shown.initial.id)} overview={overview} busy={busy} error={editorError} onSave={(next) => save(next)} onCancel={() => closeEditor()} createIapHost={() => closeEditor(createIapHost)} onDirty={setDirty} />)}
     </TaskDialogContent></Dialog>
     <AlertDialog open={discarding} onOpenChange={setDiscarding}><AlertDialogContent><AlertDialogHeader><AlertDialogTitle>Discard database changes?</AlertDialogTitle><AlertDialogDescription>Your unsaved changes will be lost.</AlertDialogDescription></AlertDialogHeader><AlertDialogFooter><AlertDialogCancel>Keep editing</AlertDialogCancel><AlertDialogAction onClick={discard}>Discard</AlertDialogAction></AlertDialogFooter></AlertDialogContent></AlertDialog>

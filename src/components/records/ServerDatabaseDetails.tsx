@@ -39,15 +39,15 @@ import { UNSUPPORTED_KIND } from "./ServerDatabaseRow";
 export const loginStateQuery = (id: string) => queryOptions({ queryKey: loginStateKey(id), queryFn: () => loginState(id) });
 
 /** What the Password part says of the password this device holds for the server. */
-export const passwordStateLines: Record<PasswordState, string> = {
-  saved: "A password is saved in the keychain.",
+export const passwordStateLines = (state: PasswordState, syncs: boolean): string => ({
+  saved: syncs ? "A password is saved. It syncs to your devices." : "A password is saved in the keychain.",
   remembered: "Remembered until Lunport quits.",
   none: "No password is saved. Lunport asks when you connect.",
   stale: "The saved password belongs to earlier settings of this database. Lunport asks when you connect.",
   refused: "The saved password was refused. Lunport asks when you connect.",
   conflict: "This password was changed on two devices. Choose which to keep in Sync.",
   locked: "Unlock your library to use the saved password.",
-};
+})[state];
 const CHECKING_PASSWORD = "Checking for a saved password…";
 const COPY_FAILED = "Could not copy to the clipboard.";
 
@@ -118,7 +118,7 @@ export function ServerDatabaseDetailsView({ row, alias, password, passwordError,
   const server = database.server!;
   const name = revealHidden(database.name);
   const tunnel = routeHost(database) !== null && alias !== null;
-  const passwordLine = passwordError !== null ? passwordError : password === null ? CHECKING_PASSWORD : passwordStateLines[password];
+  const passwordLine = passwordError !== null ? passwordError : password === null ? CHECKING_PASSWORD : passwordStateLines(password, row.synced);
   return <>
     <div className="flex items-start justify-between gap-3">
       <div className="min-w-0 space-y-1">
@@ -163,7 +163,7 @@ export function ServerDatabaseDetailsView({ row, alias, password, passwordError,
       <AlertDialogContent>
         <AlertDialogHeader>
           <AlertDialogTitle>{`Forget the password of ${name}?`}</AlertDialogTitle>
-          <AlertDialogDescription>Lunport asks for it the next time you connect.</AlertDialogDescription>
+          <AlertDialogDescription>{row.synced ? "The saved password is removed from all your devices. Lunport asks for it the next time you connect." : "Lunport asks for it the next time you connect."}</AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
           <AlertDialogCancel>Cancel</AlertDialogCancel>

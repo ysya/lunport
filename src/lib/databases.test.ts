@@ -27,6 +27,7 @@ import {
   databasePamStatusQuery,
   databasePassword,
   databaseRoute,
+  passwordSyncs,
   databasesKey,
   databasesQuery,
   deleteDatabase,
@@ -649,3 +650,16 @@ describe("databases on a server", () => {
     ]);
   });
 });
+
+describe("whether a saved password syncs", () => {
+  const account = { chain_id: "c".repeat(32), device_name: "laptop" };
+  const central = (patch: Record<string, unknown> = {}) => recordOverview({ central_mode: true, account, ...patch });
+  it("follows the library holding the database, and for a new one whether the library uses central sync", () => {
+    expect(passwordSyncs({ synced: true }, recordOverview())).toBe(true);
+    expect(passwordSyncs({ synced: false }, central())).toBe(false);
+    expect(passwordSyncs(null, central())).toBe(true);
+    expect(passwordSyncs(null, recordOverview({ central_mode: true, account: null }))).toBe(false);
+    expect(passwordSyncs(null, recordOverview({ central_mode: false, account }))).toBe(false);
+  });
+});
+

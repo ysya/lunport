@@ -149,7 +149,7 @@ export type CatalogCollision =
   | { kind: "database"; id: string; local: SavedDatabase | null; remote: SavedDatabase | null };
 /** The Catalog's review: its colliding items, which choice fits, and why none does (`over`). Without items the merge waits for the next sync. */
 export type CatalogReview = { items: CatalogCollision[]; over: string | null; can_local: boolean; can_remote: boolean };
-export type CentralConflict = { id: string; token: string; kind: string; name: string; local: Record<string, unknown> | null; remote: Record<string, unknown> | null; local_deleted: boolean; remote_deleted: boolean; remote_revision: string; can_resolve: boolean; can_remote: boolean; can_copy: boolean; catalog: CatalogReview | null };
+export type CentralConflict = { id: string; token: string; kind: string; name: string; database: boolean; local: Record<string, unknown> | null; remote: Record<string, unknown> | null; local_deleted: boolean; remote_deleted: boolean; remote_revision: string; can_resolve: boolean; can_remote: boolean; can_copy: boolean; catalog: CatalogReview | null };
 export const centralConflicts = () => tauriInvoke<CentralConflict[]>("central_conflicts");
 export const centralResolveConflict = (row: CentralConflict, choice: "local" | "remote" | "copy_remote", copyAlias?: string) =>
   tauriInvoke<CentralStatus>("central_conflict_resolve", { id: row.id, token: row.token, choice, copyAlias: copyAlias ?? null });

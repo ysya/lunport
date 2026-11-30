@@ -24,6 +24,8 @@ pub struct View {
     token: String,
     kind: String,
     name: String,
+    /// A saved database's password, as against a host's: its name already says which database.
+    database: bool,
     local: Option<serde_json::Value>,
     remote: Option<serde_json::Value>,
     local_deleted: bool,
@@ -131,7 +133,8 @@ fn views(state: &SyncStateV3, generation: u64, keys: &VaultKeys) -> Result<Vec<V
             .and_then(|v| v.as_str())
             .unwrap_or(&kind)
             .to_owned();
-        let name = if kind=="password" && local.identity.scope.is_none() {
+        let database = kind=="password" && local.identity.scope.is_none();
+        let name = if database {
             crate::sync::databases::library_database(state,&local.identity.id)
                 .map_or_else(||"Saved database password".into(),|db|format!("Saved database password · {}",db.name))
         } else if kind=="password" {
@@ -150,6 +153,7 @@ fn views(state: &SyncStateV3, generation: u64, keys: &VaultKeys) -> Result<Vec<V
             token: token(state, generation, id)?,
             kind: kind.clone(),
             name,
+            database,
             local: local_value,
             remote: remote_value,
             local_deleted: matches!(local.data, Data::Deleted),
@@ -508,7 +512,7 @@ mod tests {
         super::super::append_library_for_test(&mut state,&keys,id.clone(),value("remote synthetic password"));
         let opaque=id.opaque(&keys).unwrap();
         let rows=views(&state,1,&keys).unwrap();let row=rows.iter().find(|r|r.id==opaque).unwrap();
-        assert_eq!(row.name,"password-host");assert!(row.can_remote&&row.can_resolve&&!row.can_copy);assert!(row.local.is_none()&&row.remote.is_none());
+        assert_eq!(row.name,"password-host");assert!(!row.database);assert!(row.can_remote&&row.can_resolve&&!row.can_copy);assert!(row.local.is_none()&&row.remote.is_none());
         let view=serde_json::to_string(&rows).unwrap();assert!(!view.contains("synthetic password"));
         for choice in [Choice::Remote,Choice::Local] {
             let chosen=candidate(&state,&keys,&signer,&opaque,choice,None,200).unwrap();
@@ -537,10 +541,12 @@ mod tests {
             state
         };
         let opaque = id.opaque(&keys).unwrap();
-        let name = |state: &SyncStateV3| views(state, 1, &keys).unwrap().into_iter().find(|row| row.id == opaque).unwrap().name;
+        let row = |state: &SyncStateV3| views(state, 1, &keys).unwrap().into_iter().find(|row| row.id == opaque).unwrap();
+        let name = |state: &SyncStateV3| row(state).name;
         let held = crate::sync::databases::set(&state, DB, None, Some(crate::sync::databases::tests::postgres(DB)), 100).unwrap();
         assert_eq!(name(&conflicted(&held)), "Saved database password · Orders");
         assert_eq!(name(&conflicted(&state)), "Saved database password", "the library holds no database under the id");
+        assert!(row(&conflicted(&held)).database && row(&conflicted(&state)).database);
     }
     /// Either choice on a database password's conflict leaves the library answering the version chosen.
     #[cfg(any(unix, windows))]

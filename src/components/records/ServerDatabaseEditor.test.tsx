@@ -68,7 +68,7 @@ const PARSED: ParsedDatabaseUrl = {
   notes: ["application_name is accepted but has no effect."],
 };
 
-type Options = { passwordState?: PasswordState | null; error?: string | null; busy?: boolean; state?: Partial<ServerEditorState> };
+type Options = { passwordState?: PasswordState | null; syncs?: boolean; error?: string | null; busy?: boolean; state?: Partial<ServerEditorState> };
 
 function editor(initial: DatabaseDraft, options: Options = {}) {
   const kept = { state: { ...openingState(initial), ...options.state } };
@@ -84,6 +84,7 @@ function editor(initial: DatabaseDraft, options: Options = {}) {
     busy: options.busy ?? false,
     error: options.error ?? null,
     overview: LIBRARY,
+    syncs: options.syncs ?? false,
     onState: (update) => { kept.state = update(kept.state); },
     onReadUrl: (value) => {
       kept.state = { ...kept.state, urlRead: { state: "reading" } };
@@ -262,7 +263,7 @@ describe("the PostgreSQL connection editor", () => {
       ["none", "No password is saved.", false],
       ["stale", "The saved password belongs to earlier settings of this database. Enter it again.", true],
       ["refused", "The saved password was refused. Enter the current one.", true],
-      ["conflict", "This password was changed on two devices. Choose which to keep in Sync.", false],
+      ["conflict", "This password was changed on two devices. Choose which to keep in Sync.", true],
       ["locked", "Unlock your library to use the saved password.", false],
     ];
     for (const [state, line, forget] of lines) {
@@ -280,12 +281,43 @@ describe("the PostgreSQL connection editor", () => {
     expect(text(editor(newServerDatabase("postgres")).markup())).not.toContain("No password is saved.");
   });
 
+  it("says where a saved password goes", () => {
+    const note = (options: Options) => text(editor(SAVED, options).markup());
+    expect(note({})).toContain("Save password");
+    expect(note({})).not.toContain("Save in keychain");
+    // A password to save, under Save password.
+    const typed = (syncs: boolean) => text(editor(SAVED, { syncs, state: { password: "typed", keep: "save" } }).markup());
+    expect(typed(true)).toContain("Saved passwords sync to your devices, end-to-end encrypted.");
+    expect(typed(true)).not.toContain("Kept in this computer's keychain.");
+    expect(typed(false)).toContain("Kept in this computer's keychain.");
+    expect(typed(false)).not.toContain("Saved passwords sync");
+    // The line for a saved password.
+    expect(note({ passwordState: "saved", syncs: true })).toContain("A password is saved. It syncs to your devices.");
+    expect(note({ passwordState: "saved", syncs: false })).toContain("A password is saved in the keychain.");
+    expect(note({ passwordState: "conflict", syncs: true })).toContain("This password was changed on two devices. Choose which to keep in Sync.");
+    expect(note({ passwordState: "locked", syncs: true })).toContain("Unlock your library to use the saved password.");
+    // Ask when connecting with a saved password removes it everywhere.
+    const removes = "This removes the saved password on all your devices.";
+    for (const state of ["saved", "stale", "refused", "conflict"] as const) {
+      expect(note({ passwordState: state, syncs: true, state: { keep: "ask", password: "typed" } }), state).toContain(removes);
+      expect(note({ passwordState: state, syncs: false, state: { keep: "ask", password: "typed" } }), state).not.toContain(removes);
+    }
+    for (const state of ["remembered", "none", "locked"] as const) expect(note({ passwordState: state, syncs: true, state: { keep: "ask", password: "typed" } }), state).not.toContain(removes);
+    expect(note({ passwordState: "saved", syncs: true, state: { keep: "save", password: "typed" } })).not.toContain(removes);
+    // Nothing is typed, so the choice waits and nothing is removed.
+    expect(note({ passwordState: "saved", syncs: true })).not.toContain(removes);
+    // Forget password is offered for a conflict, not for a locked library.
+    const forgets = (state: PasswordState) => buttonsIn(editor(SAVED, { passwordState: state }).tree()).some((button) => textIn(button) === "Forget password");
+    expect(forgets("conflict")).toBe(true);
+    expect(forgets("locked")).toBe(false);
+  });
+
   it("forgetting the password reads the sign-in state again where the details read it too", async () => {
     invoke.mockImplementation(async (command: string) => (command === "databases_login_state" ? "saved" : undefined));
     const client = new QueryClient();
     const invalidated = vi.spyOn(client, "invalidateQueries");
     const view = renderHook(client, () => ServerDatabaseEditor({
-      initial: SAVED, existing: [SAVED], overview: LIBRARY, busy: false, error: null, onSave: vi.fn(), onCancel: vi.fn(), createIapHost: vi.fn(),
+      initial: SAVED, existing: [SAVED], overview: LIBRARY, syncs: false, busy: false, error: null, onSave: vi.fn(), onCancel: vi.fn(), createIapHost: vi.fn(),
     })) as ReactElement<ServerDatabaseEditorViewProps>;
     view.props.onForget();
     await vi.waitFor(() => expect(invalidated).toHaveBeenCalledWith({ queryKey: loginStateKey(SAVED.id) }));

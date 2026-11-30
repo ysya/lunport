@@ -35,6 +35,7 @@ import {
   FIELDS,
   fieldProblem,
   hasPassword,
+  savedPassword,
   keepOf,
   loginFor,
   openingState,
@@ -96,6 +97,8 @@ export type ServerDatabaseEditorViewProps = {
   error: string | null;
   /** The library, whose hosts the connection can go through. */
   overview: RecordOverview;
+  /** Whether a password saved for this database syncs to the person's other devices (`passwordSyncs`). */
+  syncs: boolean;
   /** Every change to the state, as a function of the state it is made to, so that two changes from one event both land. */
   onState: (update: (current: ServerEditorState) => ServerEditorState) => void;
   /** Reads the Connection URL's text into the fields. */
@@ -115,7 +118,7 @@ export type ServerDatabaseEditorViewProps = {
  * through no host it says to choose one.
  */
 export function ServerDatabaseEditorView(props: ServerDatabaseEditorViewProps) {
-  const { state, passwordState, forget, busy, error, overview, onState, onReadUrl, onTest, onCancelTest, onForget, onSave, onCancel, createIapHost } = props;
+  const { state, passwordState, forget, busy, error, overview, syncs, onState, onReadUrl, onTest, onCancelTest, onForget, onSave, onCancel, createIapHost } = props;
   const { draft, portText, url, urlRead, password, shown, test } = state;
   const server = serverOf(draft);
   const saved = draft.id !== "";
@@ -261,11 +264,12 @@ export function ServerDatabaseEditorView(props: ServerDatabaseEditorViewProps) {
               </div>
               {/* A saved database's empty field changes nothing: the line under it says what is kept, and the choice waits for a password. */}
               <RadioGroup.Root aria-label="Keep the password" value={keep} disabled={keepIdle} aria-disabled={keepIdle || undefined} onValueChange={(next) => onState((current) => ({ ...current, keep: next as Keep }))} className={segmented}>
-                <RadioGroup.Item value="save" className={choice}>Save in keychain</RadioGroup.Item>
+                <RadioGroup.Item value="save" className={choice}>Save password</RadioGroup.Item>
                 <RadioGroup.Item value="ask" className={choice}>Ask when connecting</RadioGroup.Item>
               </RadioGroup.Root>
               <div id={`${ID}-password-note`} className="space-y-1 text-xs text-muted-foreground">
-                {saved && passwordState && <p>{passwordLines[passwordState]}</p>}
+                {saved && passwordState && <p>{passwordLines(passwordState, syncs)}</p>}
+                {keep === "save" && !keepIdle && <p>{syncs ? "Saved passwords sync to your devices, end-to-end encrypted." : "Kept in this computer's keychain."}</p>}
                 {keep === "ask" && password !== "" && <p>Lunport keeps this password until it quits, then asks again.</p>}
                 {forget.error && <p role="alert" className="text-destructive">{forget.error}</p>}
               </div>
@@ -275,6 +279,7 @@ export function ServerDatabaseEditorView(props: ServerDatabaseEditorViewProps) {
                   Forget password
                 </Button>
               )}
+              {saved && syncs && !keepIdle && keep === "ask" && savedPassword(passwordState) && <p className="text-xs text-muted-foreground">This removes the saved password on all your devices.</p>}
             </div>
             <div className="space-y-2">
               <p className="text-sm font-medium">Environment</p>
@@ -389,6 +394,8 @@ export type ServerDatabaseEditorProps = {
   existing: SavedDatabase[];
   /** The library, whose hosts a connection can go through. */
   overview: RecordOverview;
+  /** Whether a password saved for this database syncs (`passwordSyncs`). */
+  syncs: boolean;
   busy: boolean;
   /** The sentence the last save failed with, if it did. */
   error: string | null;
@@ -406,7 +413,7 @@ export type ServerDatabaseEditorProps = {
  * state is read when the dialog opens. A connection test runs under an id of its own; one still running when the dialog closes is
  * cancelled, and a result that comes back for a test that is no longer the latest is dropped.
  */
-export function ServerDatabaseEditor({ initial, overview, busy, error, onSave, onCancel, createIapHost, onDirty }: ServerDatabaseEditorProps) {
+export function ServerDatabaseEditor({ initial, overview, syncs, busy, error, onSave, onCancel, createIapHost, onDirty }: ServerDatabaseEditorProps) {
   const [opened] = useState(initial);
   const [state, setState] = useState(() => openingState(initial));
   const [forget, setForget] = useState<{ busy: boolean; error: string | null }>({ busy: false, error: null });
@@ -479,6 +486,7 @@ export function ServerDatabaseEditor({ initial, overview, busy, error, onSave, o
       busy={busy}
       error={error}
       overview={overview}
+      syncs={syncs}
       onState={setState}
       onReadUrl={read}
       onTest={runTest}

@@ -1090,10 +1090,11 @@ describe("PostgreSQL servers and other kinds on the page", () => {
   beforeEach(() => useTerminalStore.getState().reset());
   afterEach(() => useTerminalStore.getState().reset());
 
-  it("the line beside the search says passwords stay on each device once the list holds a PostgreSQL connection", () => {
+  it("the line beside the search says saved passwords sync once the list holds a PostgreSQL connection", () => {
     const synced = recordOverview({ hosts: library.hosts, account: { chain_id: "c".repeat(32), device_name: "laptop" } });
-    expect(text(render([row({}, SERVER), row({}, { pam: null })], synced))).toContain("Databases sync · Passwords stay on each device");
+    expect(text(render([row({}, SERVER), row({}, { pam: null })], synced))).toContain("Databases and saved passwords sync");
     expect(text(render([row({}, SERVER)], synced))).not.toContain("Start separately on each device");
+    expect(text(render([row({}, SERVER)], synced))).not.toContain("Passwords stay on each device");
     // Every database Cloud SQL: the line reads as before.
     expect(text(render([row({}, { pam: null })], synced))).toContain("Databases sync · Start separately on each device");
     // Without an account nothing syncs, whatever the list holds.

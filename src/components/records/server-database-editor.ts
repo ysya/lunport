@@ -141,18 +141,22 @@ export const testFailureLine = (sentence: string) =>
   sentence === PASSWORD_MISSING ? "Sign-in failed: The server asks for a password. Enter it above." : sentence;
 
 /** What the Password field says of the password this device holds for a saved database. */
-export const passwordLines: Record<PasswordState, string> = {
-  saved: "A password is saved in the keychain.",
+export const passwordLines = (state: PasswordState, syncs: boolean): string => ({
+  saved: syncs ? "A password is saved. It syncs to your devices." : "A password is saved in the keychain.",
   remembered: "Remembered until Lunport quits.",
   none: "No password is saved.",
   stale: "The saved password belongs to earlier settings of this database. Enter it again.",
   refused: "The saved password was refused. Enter the current one.",
   conflict: "This password was changed on two devices. Choose which to keep in Sync.",
   locked: "Unlock your library to use the saved password.",
-};
+})[state];
 
 /** Whether this device holds a password for the saved database that Forget password can let go of. */
-export const hasPassword = (state: PasswordState | null) => state === "saved" || state === "remembered" || state === "stale" || state === "refused";
+export const hasPassword = (state: PasswordState | null) =>
+  state === "saved" || state === "remembered" || state === "stale" || state === "refused" || state === "conflict";
+
+/** Whether a password is saved for the database, so that choosing Ask when connecting removes it. */
+export const savedPassword = (state: PasswordState | null) => state === "saved" || state === "stale" || state === "refused" || state === "conflict";
 
 /** Where a typed password is kept: in the keychain, or in memory until Lunport quits (Ask when connecting). */
 export type Keep = "save" | "ask";
