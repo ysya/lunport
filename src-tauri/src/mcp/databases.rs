@@ -204,13 +204,22 @@ fn grant_label(pam: Option<&PamCheck>) -> String {
 }
 
 /// How a database is reached, as the window names it: the host by its alias and its id.
-fn route_row(state: &SyncStateV3, database: &SavedDatabase) -> String {
+pub(super) fn route_row(state: &SyncStateV3, database: &SavedDatabase) -> String {
     match database.route_host() {
         None => "Public IP".into(),
         Some(id) => {
             let alias = repo::get_host(state, id).map(|host| host.effective_payload.alias).unwrap_or_else(|_| "a host no longer in the library".into());
             format!("Through {alias} ({id})")
         }
+    }
+}
+
+/// A server's address as the windows name it: `host:port`, an IPv6 literal in brackets.
+pub(super) fn server_address(server: &crate::sync::databases::ServerTarget) -> String {
+    if server.host.contains(':') {
+        format!("[{}]:{}", server.host, server.port)
+    } else {
+        format!("{}:{}", server.host, server.port)
     }
 }
 
@@ -280,6 +289,7 @@ impl UpdateInput {
         if input.get("kind").is_some() {
             return Err(TYPE_IS_FIXED.into());
         }
+        kinds::check_tls(input)?;
         let p: UpdateInput = serde_json::from_value(input.clone()).map_err(|_| SETTINGS_ONLY.to_string())?;
         if p.name.is_none()
             && p.connection_name.is_none()
@@ -345,6 +355,8 @@ const CREATE_WORDS: Words = Words {
     saved: "database_created",
     not_saved: "database_not_created",
 };
+/// `CREATE_WORDS` for a server, which has no local port to start: AI SQL is how a client uses it.
+const SERVER_CREATE_WORDS: Words = Words { done: "Database saved. Run SQL on it with query_database once AI SQL access is on for it.", ..CREATE_WORDS };
 const UPDATE_WORDS: Words = Words {
     timed_out: "Database change approval timed out.",
     canceled: "Database change was canceled.",
@@ -515,7 +527,8 @@ pub(super) fn create(
     settings.push(("Storage".into(), storage(&state)));
     let proposal = McpHostProposal { kind: proposal_kinds::CREATE_DATABASE.into(), settings };
     let id = database.id.clone();
-    save(env, runtime, ports, policy, context, cancel, approve, &state, None, Some(database), proposal, &CREATE_WORDS, &|record| ports.edit(&id, record))
+    let words = if kind == DatabaseKind::Postgres { &SERVER_CREATE_WORDS } else { &CREATE_WORDS };
+    save(env, runtime, ports, policy, context, cancel, approve, &state, None, Some(database), proposal, words, &|record| ports.edit(&id, record))
 }
 
 /// A new Cloud SQL instance as `create_database` reads it, with the library it is checked against.
@@ -598,7 +611,9 @@ pub(super) fn delete(
     let state = snapshot(env)?;
     let before = find_saved(&Usable::of(&policy, &state)?, &state, &key)?.database;
     ports.edit(&before.id, || Ok(()))?;
-    let proposal = McpHostProposal { kind: proposal_kinds::DELETE_DATABASE.into(), settings: rows(fields(&state, &before)) };
+    // A server has no local port: its window speaks of the saved connection and its sign-in password instead.
+    let kind = if before.server.is_some() { proposal_kinds::DELETE_SERVER_DATABASE } else { proposal_kinds::DELETE_DATABASE };
+    let proposal = McpHostProposal { kind: kind.into(), settings: rows(fields(&state, &before)) };
     let id = before.id.clone();
     save(env, runtime, ports, policy, context, cancel, approve, &state, Some(before), None, proposal, &DELETE_WORDS, &|record| delete_database(ports, keychain, secrets, &id, record))
 }

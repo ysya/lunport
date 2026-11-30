@@ -92,6 +92,12 @@ const PROPOSAL_WORDS: Record<string, ProposalWords> = {
     button: "Delete database", targetLine: databaseLine,
     note: "Devices that run this database keep it running until it is stopped there. Requests expire after 120 seconds.",
   },
+  delete_server_database: {
+    title: "Delete this database?",
+    description: "The saved connection is removed from this library, with its sign-in password on this computer. The MCP client cannot approve this request.",
+    button: "Delete database", targetLine: databaseLine,
+    note: "Requests expire after 120 seconds.",
+  },
   start_database: {
     title: "Start this database?",
     description: "Lunport will open this database's local port, requesting the grants it needs and connecting through its host. Apps still need the port password, which the MCP client never gets. The MCP client cannot approve this request.",

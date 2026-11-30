@@ -218,7 +218,8 @@ fn route_alias(records: &SyncStateV3, db: &databases::SavedDatabase) -> Option<S
 
 /// The rows the approval window shows for a statement on `db`: its saved id and environment, and where it is. A Cloud SQL instance is
 /// named by its connection name and reached on its public IP or through a host by id; a server by its address, the database and user
-/// it signs in to and its TLS mode, and the host it is reached through, by alias, when there is one.
+/// it signs in to and its TLS mode, and the host it is reached through, when there is one, by alias and id as the create and update
+/// windows name it.
 fn approval_rows(records: &SyncStateV3, db: &databases::SavedDatabase) -> Vec<(String, String)> {
     let id = ("Saved database ID".to_string(), db.id.clone());
     let environment = ("Environment".to_string(), format!("{:?}", db.environment));
@@ -238,15 +239,14 @@ fn approval_rows(records: &SyncStateV3, db: &databases::SavedDatabase) -> Vec<(S
         (_, Some(server)) => {
             let mut rows = vec![
                 id,
-                ("Server".into(), format!("{}:{}", server.host, server.port)),
+                ("Server".into(), super::databases::server_address(server)),
                 ("Database".into(), db.default_database.clone()),
                 ("User".into(), server.user.clone()),
                 ("Encryption".into(), tls_words(server.tls).into()),
                 environment,
             ];
             if db.route_host().is_some() {
-                let alias = route_alias(records, db).unwrap_or_else(|| "a host no longer in the library".into());
-                rows.push(("Route".into(), format!("via {alias}")));
+                rows.push(("Route".into(), super::databases::route_row(records, db)));
             }
             rows
         }
@@ -331,7 +331,7 @@ fn record_outcome(
 pub(super) fn tool_definitions() -> Vec<Value> {
     let input = json!({"type":"object","properties":{"database":{"type":"string","description":"Saved database ID or exact unambiguous name."},"sql":{"type":"string","maxLength":16384,"description":"One PostgreSQL statement; SQL text appears in local review and audit."}},"required":["database","sql"],"additionalProperties":false});
     vec![
-        json!({"name":"query_database","title":"Query a database","description":"Run one SQL statement on a short-lived connection to a saved database. On Cloud SQL the server locks the session read-only; on a PostgreSQL server it runs in a read-only transaction, which a privileged database user can get around, so that server's database user should be one that can only read. Ask mode requires local approval; Auto-log records it without per-query approval. Results are limited to 100 rows and 256 KiB. Never opens or uses the local database port.","inputSchema":input.clone(),"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":false,"openWorldHint":true}}),
+        json!({"name":"query_database","title":"Query a database","description":"Run one SQL statement on a short-lived connection to a saved database. On Cloud SQL the server locks the session read-only; on a PostgreSQL server it runs in a read-only transaction, which stops the statement's own writes but not everything a statement can do (such as a function that opens its own connection), so that server's database user should be one that can only read. Ask mode requires local approval; Auto-log records it without per-query approval. Results are limited to 100 rows and 256 KiB. Never opens or uses the local database port.","inputSchema":input.clone(),"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":false,"openWorldHint":true}}),
         json!({"name":"execute_database","title":"Write to a database","description":"Run one SQL statement on a short-lived connection to a saved database. Always requires local approval, including Auto-log; production additionally requests system authorization where available. If the reply is lost, the outcome is uncertain and the write is never retried automatically.","inputSchema":input,"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":false,"openWorldHint":true}}),
     ]
 }
@@ -421,9 +421,13 @@ mod tests {
                 ("User", "app"),
                 ("Encryption", "Verify full"),
                 ("Environment", "Dev"),
-                ("Route", "via web-1"),
+                ("Route", &format!("Through web-1 ({web_1})")),
             ])
         );
+        // An IPv6 literal is written in brackets.
+        let mut ipv6 = server_database(Some(&web_1), databases::TlsMode::VerifyFull);
+        ipv6.server.as_mut().unwrap().host = "2001:db8::1".into();
+        assert_eq!(approval_rows(&records, &ipv6)[1], ("Server".to_string(), "[2001:db8::1]:5432".to_string()));
         // A server reached directly has no route row.
         for (tls, words) in [
             (databases::TlsMode::Disable, "Off"),
@@ -454,6 +458,18 @@ mod tests {
                 ("Route", "Public IP"),
             ])
         );
+    }
+
+    #[test]
+    fn the_query_tool_says_what_a_read_only_transaction_stops() {
+        let tools = tool_definitions();
+        let query = tools.iter().find(|tool| tool["name"] == "query_database").unwrap();
+        let description = query["description"].as_str().unwrap();
+        assert!(
+            description.contains("on a PostgreSQL server it runs in a read-only transaction, which stops the statement's own writes but not everything a statement can do (such as a function that opens its own connection), so that server's database user should be one that can only read."),
+            "{description}"
+        );
+        assert!(!description.contains("privileged"), "{description}");
     }
 
     #[test]

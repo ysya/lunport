@@ -1432,3 +1432,87 @@ fn a_route_between_hosts_of_one_alias_is_shown() {
     assert_eq!(saved_one(&d, SERVER).via_host.as_deref(), Some(second.as_str()));
 }
 
+
+#[test]
+fn a_new_postgres_connection_is_used_with_query_database() {
+    let d = device();
+    let r = runtime(ApprovalMode::Ask);
+    let (ports, _) = ports();
+    let input = json!({"kind": "postgres", "name": "orders-pg", "environment": "dev", "host": "db.example.com", "user": "app"});
+    let value = create(&d.env(), &r, &ports, &input, RequestContext::default(), &CancelToken::default(), &allow).unwrap();
+    assert_eq!(value["message"], "Database saved. Run SQL on it with query_database once AI SQL access is on for it.");
+    // Cloud SQL's sentence stays.
+    let input = json!({"name": "orders-qa", "connection_name": "acme-dev-654321:asia-east1:orders-qa", "environment": "dev"});
+    let value = create(&d.env(), &r, &ports, &input, RequestContext::default(), &CancelToken::default(), &allow).unwrap();
+    assert_eq!(value["message"], "Database saved. Start it with start_database.");
+}
+
+#[test]
+fn a_postgres_create_takes_default_database_for_database_and_trims_the_user() {
+    let d = device();
+    let r = runtime(ApprovalMode::Ask);
+    let (ports, _) = ports();
+    let base = json!({"kind": "postgres", "environment": "dev", "host": " db.example.com ", "user": " app "});
+    let with = |name: &str, extra: Value| {
+        let mut input = base.clone();
+        input["name"] = json!(name);
+        input.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        input
+    };
+    for (name, extra) in [
+        ("orders-1", json!({"default_database": "orders"})),
+        ("orders-2", json!({"database": "orders", "default_database": " orders "})),
+    ] {
+        create(&d.env(), &r, &ports, &with(name, extra), RequestContext::default(), &CancelToken::default(), &allow).unwrap();
+    }
+    for database in saved(&d) {
+        assert_eq!(database.default_database, "orders", "{}", database.name);
+        let server = database.server.as_ref().unwrap();
+        assert_eq!((server.host.as_str(), server.user.as_str()), ("db.example.com", "app"), "the user is trimmed like the host");
+    }
+    let both = with("orders-3", json!({"database": "orders", "default_database": "billing"}));
+    assert_eq!(
+        create(&d.env(), &r, &ports, &both, RequestContext::default(), &CancelToken::default(), &never).unwrap_err(),
+        "Give database or default_database, not both."
+    );
+    let beside_url = json!({"kind": "postgres", "name": "orders-4", "environment": "dev", "url": "postgresql://app@db.example.com/orders", "default_database": "orders"});
+    assert_eq!(
+        create(&d.env(), &r, &ports, &beside_url, RequestContext::default(), &CancelToken::default(), &never).unwrap_err(),
+        "Give either url or the server's fields, not both."
+    );
+    // An update trims the user too.
+    save_directly(&d, &server(SERVER, "orders-pg", None));
+    update(&d.env(), &r, &ports, &json!({"database": "orders-pg", "user": " readonly "}), RequestContext::default(), &CancelToken::default(), &allow).unwrap();
+    assert_eq!(saved_one(&d, SERVER).server.unwrap().user, "readonly");
+}
+
+#[test]
+fn a_tls_mode_written_with_a_hyphen_says_what_to_write() {
+    let d = device();
+    let r = runtime(ApprovalMode::Ask);
+    let (ports, _) = ports();
+    save_directly(&d, &server(SERVER, "orders-pg", None));
+    let sentence = "tls is one of disable, prefer, require, verify_ca, verify_full.";
+    for tls in ["verify-full", "verify-ca"] {
+        let new = json!({"kind": "postgres", "name": "orders-qa", "environment": "dev", "host": "db.example.com", "user": "app", "tls": tls});
+        assert_eq!(create(&d.env(), &r, &ports, &new, RequestContext::default(), &CancelToken::default(), &never).unwrap_err(), sentence, "{tls}");
+        let change = json!({"database": "orders-pg", "tls": tls});
+        assert_eq!(update(&d.env(), &r, &ports, &change, RequestContext::default(), &CancelToken::default(), &never).unwrap_err(), sentence, "{tls}");
+    }
+    assert_eq!(audited(&r), 0, "no window opened");
+}
+
+#[test]
+fn deleting_a_postgres_connection_does_not_speak_of_a_port() {
+    let d = device();
+    let r = runtime(ApprovalMode::Ask);
+    let (ports, _) = ports();
+    save_directly(&d, &server(SERVER, "orders-pg", None));
+    let value = delete(&d.env(), &r, &ports, &d.keychain, &DatabaseSecrets::new(), &json!({"database": "orders-pg"}), RequestContext::default(), &CancelToken::default(), &|q| {
+        assert_eq!(kind_of(q), proposal_kinds::DELETE_SERVER_DATABASE, "the window words a connection without a port");
+        ApprovalDecision::Allow
+    })
+    .unwrap();
+    assert_eq!(value["message"], "Database deleted.");
+    assert!(saved(&d).is_empty());
+}

@@ -11,8 +11,10 @@ const URL_OR_FIELDS: &str = "Give either url or the server's fields, not both.";
 const CANNOT_CREATE: &str = "Lunport cannot create this kind of database yet.";
 pub(super) const CANNOT_CHANGE: &str = "Lunport cannot change this kind of database yet.";
 const HOST_AND_USER: &str = "Give the server's url, or its host and user.";
+const DATABASE_OR_DEFAULT: &str = "Give database or default_database, not both.";
+const TLS_MODES: &str = "tls is one of disable, prefer, require, verify_ca, verify_full.";
 const SERVER_SETTINGS_ONLY: &str =
-    "Provide the PostgreSQL connection's settings only: kind, name, environment, via_host, and either url or host, port, user, database, tls, ca_pem and options.";
+    "Provide the PostgreSQL connection's settings only: kind, name, environment, via_host, and either url or host, port, user, database (or default_database), tls, ca_pem and options.";
 /// What the window says in place of a password, so that the person knows why there is none.
 const PASSWORD_ROW: &str = "asked in Lunport when you connect";
 
@@ -123,11 +125,24 @@ fn url_or_fields(input: &Value, fields: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
-/// Refuses what a `create_database` request of `kind` may not carry: the other kind's fields, or a url beside the fields it stands for.
+/// Refuses a `tls` that is not one of the modes as the tools write them, with the sentence that lists them: a client may write a mode as
+/// libpq's `sslmode` does, `verify-full`.
+pub(super) fn check_tls(input: &Value) -> Result<(), String> {
+    match input.get("tls") {
+        Some(Value::String(tls)) if !matches!(tls.as_str(), "disable" | "prefer" | "require" | "verify_ca" | "verify_full") => Err(TLS_MODES.into()),
+        _ => Ok(()),
+    }
+}
+
+/// Refuses what a `create_database` request of `kind` may not carry: the other kind's fields, a url beside the fields it stands for
+/// (`default_database`, which a server also takes for `database`, among them), or a mode of encryption written otherwise than the tools
+/// write it.
 pub(super) fn check_create(input: &Value, kind: DatabaseKind) -> Result<(), String> {
     if kind == DatabaseKind::Postgres {
         refuse_foreign(input, &CLOUD_SQL_FIELDS, kind)?;
-        url_or_fields(input, &SERVER_CREATE_FIELDS[1..])
+        url_or_fields(input, &SERVER_CREATE_FIELDS[1..])?;
+        url_or_fields(input, &["default_database"])?;
+        check_tls(input)
     } else {
         refuse_foreign(input, &SERVER_CREATE_FIELDS, kind)
     }
@@ -178,6 +193,9 @@ pub(super) struct ServerCreate {
     user: Option<String>,
     #[serde(default)]
     database: Option<String>,
+    /// Another name for `database`, the one `update_database` uses.
+    #[serde(default)]
+    default_database: Option<String>,
     #[serde(default)]
     tls: Option<TlsMode>,
     #[serde(default)]
@@ -196,11 +214,22 @@ impl ServerCreate {
     /// The new saved database: no Google Cloud field, no grant check and no local port, reached directly or through a host the client may
     /// use.
     pub(super) fn database(self, policy: &McpPolicy, state: &SyncStateV3) -> Result<SavedDatabase, String> {
+        let name = match (self.database, self.default_database) {
+            (Some(database), Some(default_database)) if database.trim() != default_database.trim() => return Err(DATABASE_OR_DEFAULT.into()),
+            (database, default_database) => database.or(default_database),
+        };
         let (server, default_database) = match (&self.url, self.host, self.user) {
             (Some(url), _, _) => from_url(url, CANNOT_CREATE)?,
             (None, Some(host), Some(user)) => {
-                let target = ServerTarget { host: host.trim().to_string(), port: self.port.unwrap_or(5432), user, tls: self.tls.unwrap_or(TlsMode::Prefer), ca_pem: self.ca_pem, options: self.options };
-                let database = self.database.map_or_else(|| target.user.clone(), |name| name.trim().to_string());
+                let target = ServerTarget {
+                    host: host.trim().to_string(),
+                    port: self.port.unwrap_or(5432),
+                    user: user.trim().to_string(),
+                    tls: self.tls.unwrap_or(TlsMode::Prefer),
+                    ca_pem: self.ca_pem,
+                    options: self.options,
+                };
+                let database = name.map_or_else(|| target.user.clone(), |name| name.trim().to_string());
                 (target, database)
             }
             _ => return Err(HOST_AND_USER.into()),
@@ -256,7 +285,7 @@ pub(super) fn apply_server(changes: &UpdateInput, database: &mut SavedDatabase) 
         server.port = port;
     }
     if let Some(user) = &changes.user {
-        server.user = user.clone();
+        server.user = user.trim().to_string();
     }
     if let Some(tls) = changes.tls {
         server.tls = tls;
@@ -300,11 +329,10 @@ fn ca_label(ca_pem: Option<&str>) -> String {
 /// them: a fixed row says where it is asked.
 pub(super) fn server_rows(state: &SyncStateV3, database: &SavedDatabase, every: bool) -> Vec<(&'static str, String)> {
     let Some(server) = &database.server else { return other_rows(state, database) };
-    let address = if server.host.contains(':') { format!("[{}]:{}", server.host, server.port) } else { format!("{}:{}", server.host, server.port) };
     let mut rows = vec![
         ("Name", database.name.clone()),
         ("Type", kind_label(database.kind()).to_string()),
-        ("Server", address),
+        ("Server", server_address(server)),
         ("Database", database.default_database.clone()),
         ("User", server.user.clone()),
         ("Encryption", tls_label(server.tls).to_string()),

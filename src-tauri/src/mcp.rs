@@ -187,6 +187,8 @@ pub mod proposal_kinds {
     pub const CREATE_DATABASE: &str = "create_database";
     pub const UPDATE_DATABASE: &str = "update_database";
     pub const DELETE_DATABASE: &str = "delete_database";
+    /// Deleting a database without a local port, such as a PostgreSQL connection.
+    pub const DELETE_SERVER_DATABASE: &str = "delete_server_database";
     pub const START_DATABASE: &str = "start_database";
 }
 
