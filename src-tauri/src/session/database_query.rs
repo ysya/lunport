@@ -6,12 +6,13 @@ use futures_util::TryStreamExt;
 use serde::Serialize;
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tauri::AppHandle;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio_postgres::error::SqlState;
+use tokio_postgres::error::{Severity, SqlState};
 use tokio_postgres::{Client, Config, NoTls, SimpleQueryMessage};
 use zeroize::Zeroizing;
 
@@ -54,6 +55,8 @@ struct InboundCap {
     remaining: usize,
     /// What the read limit's sentence names the database as (`source_name`).
     source: &'static str,
+    /// Set once the limit stopped a read.
+    exceeded: Arc<AtomicBool>,
 }
 impl InboundCap {
     fn new(inner: BoxStream, source: &'static str) -> Self {
@@ -61,7 +64,12 @@ impl InboundCap {
             inner,
             remaining: MAX_INBOUND_BYTES,
             source,
+            exceeded: Arc::default(),
         }
+    }
+    /// The sentence a person reads when the limit stopped the connection.
+    fn sentence(source: &str) -> String {
+        format!("{source} response exceeds the 512 KiB read limit.")
     }
 }
 impl AsyncRead for InboundCap {
@@ -74,9 +82,10 @@ impl AsyncRead for InboundCap {
             return Poll::Ready(Ok(()));
         }
         if self.remaining == 0 {
+            self.exceeded.store(true, Ordering::SeqCst);
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::Other,
-                format!("{} response exceeds the 512 KiB read limit.", self.source),
+                InboundCap::sentence(self.source),
             )));
         }
         let mut scratch = [0u8; 8192];
@@ -322,13 +331,14 @@ async fn run_on_stream_checked(
     .map_err(|_| SqlError::Failed("Cloud SQL sign-in timed out.".into()))?
     .map_err(|error| SqlError::Failed(error.to_string()))?;
     let driver = tokio::spawn(async move { connection.await });
-    let result = run_statement(&client, sql, mode, cancel, recheck, |error| error.to_string()).await;
+    let result = run_statement(&client, sql, mode, cancel, recheck, |error| error.to_string(), |error| error.code().is_some()).await;
     driver.abort();
     result
 }
 
 /// Prepares `sql` and runs it on `client`: a write's affected rows, or a read's rows, cut short at the row and byte limits. A failure is
-/// told in `words`' sentence of its error. The prepared statement is dropped by the time it answers.
+/// told in `words`' sentence of its error. A write whose answer `refused` is a refusal did not happen; any other failure of its answer
+/// leaves its outcome uncertain. The prepared statement is dropped by the time it answers.
 async fn run_statement(
     client: &Client,
     sql: &str,
@@ -336,6 +346,7 @@ async fn run_statement(
     cancel: Option<&CancelToken>,
     recheck: Option<&dyn Fn() -> Result<(), String>>,
     words: fn(&tokio_postgres::Error) -> String,
+    refused: fn(&tokio_postgres::Error) -> bool,
 ) -> Result<SqlResult, SqlError> {
     // Preparing through the extended protocol rejects a second statement before execution.
     let statement = tokio::time::timeout(NETWORK_TIMEOUT, client.prepare(sql)).await
@@ -351,7 +362,7 @@ async fn run_statement(
         }
             .map_err(|_| SqlError::Uncertain("The database did not answer before the timeout.".into()))?
             .map_err(|error| {
-            if error.code().is_some() { SqlError::Rejected(words(&error)) } else { SqlError::Uncertain(words(&error)) }
+            if refused(&error) { SqlError::Rejected(words(&error)) } else { SqlError::Uncertain(words(&error)) }
         })?;
         return Ok(SqlResult { columns: vec![], column_types: vec![], rows: vec![], truncated: false, affected_rows: Some(affected) });
     }
@@ -431,9 +442,11 @@ async fn run_in_transaction(
     wrong_password: &dyn Fn() -> String,
 ) -> Result<SqlResult, SqlError> {
     valid_sql(sql)?;
+    let capped = InboundCap::new(stream, "The database");
+    let exceeded = Arc::clone(&capped.exceeded);
     let (client, connection) = tokio::time::timeout(
         NETWORK_TIMEOUT,
-        server_config(&login).connect_raw(InboundCap::new(stream, "The database"), NoTls),
+        server_config(&login).connect_raw(capped, NoTls),
     )
     .await
     .map_err(|_| SqlError::Failed("The database sign-in timed out.".into()))?
@@ -450,7 +463,7 @@ async fn run_in_transaction(
             roll_back(&client, cancel).await;
             return Err(SqlError::Failed(error));
         }
-        let ran = run_statement(&client, sql, mode, cancel, recheck, server_message).await;
+        let ran = run_statement(&client, sql, mode, cancel, recheck, server_message, is_refusal).await;
         if mode == SqlMode::Read {
             // A read keeps the rows it collected even when the rollback goes unanswered (a result cut short may still be streaming
             // past the read limit): the connection closes after it, which ends the transaction.
@@ -466,9 +479,13 @@ async fn run_in_transaction(
         };
         match tokio::time::timeout(NETWORK_TIMEOUT, client.batch_execute("COMMIT")).await {
             Ok(Ok(())) => Ok(ran),
-            Ok(Err(error)) if error.code().is_some() => {
+            Ok(Err(error)) if is_refusal(&error) => {
                 roll_back(&client, cancel).await;
                 Err(SqlError::Rejected(server_message(&error)))
+            }
+            // A server that ends the connection may have committed first, as one shut down while it waits for a synchronous standby.
+            Ok(Err(error)) if error.as_db_error().is_some() => {
+                Err(SqlError::Uncertain(format!("The database ended the connection as it answered the commit: {}", server_message(&error))))
             }
             Ok(Err(_)) => Err(SqlError::Uncertain("The database connection ended before it answered the commit.".into())),
             Err(_) => Err(SqlError::Uncertain("The database did not answer the commit before the timeout.".into())),
@@ -476,7 +493,11 @@ async fn run_in_transaction(
     }
     .await;
     driver.abort();
-    result
+    match result {
+        // The client library tells a connection the read limit ended only as a connection that closed.
+        Err(SqlError::Failed(_)) if exceeded.load(Ordering::SeqCst) => Err(SqlError::Failed(InboundCap::sentence("The database"))),
+        result => result,
+    }
 }
 
 /// Sends `command` as a simple query, bounded by the network timeout; the error is the sentence of why it failed.
@@ -488,12 +509,25 @@ async fn simple(client: &Client, command: &str) -> Result<(), String> {
     }
 }
 
-/// The sentence of a PostgreSQL server's error: the server's own message when it answered with one, else what went wrong on the way.
+/// The sentence of a PostgreSQL server's error: the server's own message when it answered with one, else what went wrong on the way,
+/// such as the read limit or the refusal of a password in clear text, rather than the client library's general words around it.
 fn server_message(error: &tokio_postgres::Error) -> String {
-    match error.as_db_error() {
-        Some(db) => db.message().to_string(),
-        None => error.to_string(),
+    match (error.as_db_error(), std::error::Error::source(error)) {
+        (Some(db), _) => db.message().to_string(),
+        (None, Some(cause)) => cause.to_string(),
+        (None, None) => error.to_string(),
     }
+}
+
+/// Whether the server refused a statement on a connection that is still open: an answer of severity `ERROR` whose SQLSTATE is not of
+/// class `57` (operator intervention, such as a shutdown) or `08` (connection exception). Anything else (`FATAL`, `PANIC`, those classes,
+/// no answer at all) may have come after the statement took effect.
+fn is_refusal(error: &tokio_postgres::Error) -> bool {
+    error.as_db_error().is_some_and(|db| {
+        let severity = db.parsed_severity().map_or(db.severity() == "ERROR", |severity| severity == Severity::Error);
+        let code = db.code().code();
+        severity && !code.starts_with("57") && !code.starts_with("08")
+    })
 }
 
 /// Ends the transaction with `ROLLBACK`, bounded by the network timeout. A canceled request sends none: its statement may still be
@@ -841,8 +875,11 @@ mod tests {
         assert!(matches!(error, SqlError::Uncertain(_)), "{error:?}");
         assert_eq!(upstream.released.load(Ordering::SeqCst), 1);
         server.await.unwrap();
+    }
 
-        // A commit the server answers with an error did not happen, and says why.
+    #[tokio::test]
+    async fn an_error_answer_to_commit_is_rejected() {
+        // A commit the server refuses on a connection that stays open did not happen, and says why.
         let (client, mut peer) = tokio::io::duplex(64 * 1024);
         let upstream = TestUpstream::new(Some(client), None);
         let server = tokio::spawn(async move {
@@ -856,14 +893,134 @@ mod tests {
             peer
         });
         let error = run_server(&upstream, server_database(None), "UPDATE items SET checked = true", SqlMode::Write).await.unwrap_err();
-        assert!(matches!(&error, SqlError::Rejected(message) if message.contains("could not serialize access")), "{error:?}");
+        assert!(matches!(&error, SqlError::Rejected(message) if message == "could not serialize access due to concurrent update"), "{error:?}");
+        assert_eq!(upstream.released.load(Ordering::SeqCst), 1);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_fatal_answer_to_commit_is_uncertain() {
+        // A server shut down while it waits for a synchronous standby has committed locally, and ends the connection.
+        let (client, mut peer) = tokio::io::duplex(64 * 1024);
+        let upstream = TestUpstream::new(Some(client), None);
+        let server = tokio::spawn(async move {
+            accept_startup(&mut peer).await;
+            answer_transaction_start(&mut peer, "BEGIN").await;
+            answer_prepare(&mut peer, &[]).await;
+            answer_execute(&mut peer, "UPDATE 3").await;
+            assert_eq!(expect_query_next(&mut peer).await, "COMMIT");
+            let fatal = fatal_response("57P01", "terminating connection due to administrator command");
+            peer.write_all(&frame(b'E', &fatal)).await.unwrap();
+        });
+        let error = run_server(&upstream, server_database(None), "UPDATE items SET checked = true", SqlMode::Write).await.unwrap_err();
+        assert!(matches!(&error, SqlError::Uncertain(message) if message.contains("terminating connection")), "{error:?}");
+        assert_eq!(upstream.released.load(Ordering::SeqCst), 1);
+        server.await.unwrap();
+
+        // An ERROR of class 57 or 08 is not taken for a refusal either.
+        let (client, mut peer) = tokio::io::duplex(64 * 1024);
+        let upstream = TestUpstream::new(Some(client), None);
+        let server = tokio::spawn(async move {
+            accept_startup(&mut peer).await;
+            answer_transaction_start(&mut peer, "BEGIN").await;
+            answer_prepare(&mut peer, &[]).await;
+            answer_execute(&mut peer, "UPDATE 3").await;
+            assert_eq!(expect_query_next(&mut peer).await, "COMMIT");
+            answer_failure(&mut peer, "57014", "canceling statement due to user request").await;
+            peer
+        });
+        let error = run_server(&upstream, server_database(None), "UPDATE items SET checked = true", SqlMode::Write).await.unwrap_err();
+        assert!(matches!(error, SqlError::Uncertain(_)), "{error:?}");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_fatal_answer_to_a_write_is_uncertain() {
+        let (client, mut peer) = tokio::io::duplex(64 * 1024);
+        let upstream = TestUpstream::new(Some(client), None);
+        let server = tokio::spawn(async move {
+            accept_startup(&mut peer).await;
+            answer_transaction_start(&mut peer, "BEGIN").await;
+            answer_prepare(&mut peer, &[]).await;
+            loop {
+                if read_frame(&mut peer).await.0 == b'S' {
+                    break;
+                }
+            }
+            let fatal = fatal_response("57P01", "terminating connection due to administrator command");
+            peer.write_all(&frame(b'E', &fatal)).await.unwrap();
+        });
+        let error = run_server(&upstream, server_database(None), "UPDATE items SET checked = true", SqlMode::Write).await.unwrap_err();
+        assert!(matches!(error, SqlError::Uncertain(_)), "{error:?}");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_refused_begin_sends_nothing_more() {
+        for (mode, begin) in [(SqlMode::Read, "BEGIN READ ONLY"), (SqlMode::Write, "BEGIN")] {
+            let (client, mut peer) = tokio::io::duplex(64 * 1024);
+            let upstream = TestUpstream::new(Some(client), None);
+            let server = tokio::spawn(async move {
+                accept_startup(&mut peer).await;
+                assert_eq!(expect_query_next(&mut peer).await, begin);
+                answer_failure(&mut peer, "57P03", "the database system is starting up").await;
+                // Nothing follows a refused BEGIN: no statement timeout, no Parse, no Query, no end of a transaction.
+                let mut rest = Vec::new();
+                peer.read_to_end(&mut rest).await.unwrap();
+                let kinds: Vec<u8> = frames(&rest).into_iter().filter(|kind| *kind != b'X').collect();
+                assert!(kinds.is_empty(), "sent after a refused BEGIN: {kinds:?}");
+            });
+            let error = run_server(&upstream, server_database(None), "SELECT id FROM orders", mode).await.unwrap_err();
+            assert!(matches!(&error, SqlError::Failed(message) if message == "the database system is starting up"), "{error:?}");
+            assert_eq!(upstream.released.load(Ordering::SeqCst), 1);
+            server.await.unwrap();
+        }
+    }
+
+    /// The type bytes of the client messages in `bytes`.
+    fn frames(mut bytes: &[u8]) -> Vec<u8> {
+        let mut kinds = Vec::new();
+        while bytes.len() >= 5 {
+            let size = u32::from_be_bytes(bytes[1..5].try_into().unwrap()) as usize;
+            kinds.push(bytes[0]);
+            bytes = &bytes[(1 + size).min(bytes.len())..];
+        }
+        kinds
+    }
+
+    #[tokio::test]
+    async fn the_read_limit_is_named_plainly() {
+        let (client, mut peer) = tokio::io::duplex(64 * 1024);
+        let upstream = TestUpstream::new(Some(client), None);
+        let server = tokio::spawn(async move {
+            accept_startup(&mut peer).await;
+            answer_transaction_start(&mut peer, "BEGIN READ ONLY").await;
+            answer_prepare(&mut peer, &[("blob", 25)]).await;
+            assert_eq!(expect_query_next(&mut peer).await, "SELECT blob FROM files");
+            let _ = peer.write_all(&frame(b'T', &row_description(&[("blob", 25)]))).await;
+            // One row larger than the connection may read in all.
+            let value = "x".repeat(600 * 1024);
+            let _ = peer.write_all(&frame(b'D', &data_row(&[Some(&value)]))).await;
+        });
+        let error = run_server(&upstream, server_database(None), "SELECT blob FROM files", SqlMode::Read).await.unwrap_err();
+        assert!(matches!(&error, SqlError::Failed(message) if message == "The database response exceeds the 512 KiB read limit."), "{error:?}");
+        assert_eq!(upstream.released.load(Ordering::SeqCst), 1);
         server.await.unwrap();
     }
 
     #[tokio::test]
     async fn transaction_command_is_rejected() {
         for mode in [SqlMode::Read, SqlMode::Write] {
-            for sql in ["BEGIN", "commit", "SET TRANSACTION READ WRITE", "rollback"] {
+            for sql in [
+                "BEGIN",
+                "commit",
+                "SET TRANSACTION READ WRITE",
+                "rollback",
+                ";commit",
+                "; prepare transaction 'x'",
+                "set local transaction read write",
+                "set transaction_read_only = off",
+            ] {
                 let upstream = TestUpstream::new(None, None);
                 let error = run_server(&upstream, server_database(None), sql, mode).await.unwrap_err();
                 assert!(

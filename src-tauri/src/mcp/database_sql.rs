@@ -82,6 +82,7 @@ pub(super) fn run(
         .map_err(|_| "Provide database and one SQL statement only.".to_string())?;
     let db = chosen(records, &input.database)?;
     permitted(policy, records, &db)?;
+    supported(&db)?;
     database_query::validate_sql(&input.sql).map_err(|e| e.to_string())?;
     let runtime = &app.state::<AppState>().mcp;
     let at_ms = unix_ms();
@@ -197,40 +198,61 @@ pub(super) fn run(
         .map_err(|error| error.to_string())
 }
 
-/// The rows the approval window shows for a statement on `db`. A Cloud SQL instance is named by its connection name and reached on its
-/// public IP or through a host by id; a server by its address, the database and user it signs in to, its TLS mode, and the host it is
-/// reached through, by alias, when there is one.
-fn approval_rows(records: &SyncStateV3, db: &databases::SavedDatabase) -> Vec<(String, String)> {
-    let server = match (db.kind(), &db.server) {
-        (databases::DatabaseKind::CloudSql, _) | (_, None) => {
-            return vec![
-                ("Saved database ID".into(), db.id.clone()),
-                ("Instance".into(), db.connection_name()),
-                ("PostgreSQL database".into(), db.default_database.clone()),
-                ("Environment".into(), format!("{:?}", db.environment)),
-                (
-                    "Route".into(),
-                    db.route_host()
-                        .map(|id| format!("Host {id}"))
-                        .unwrap_or_else(|| "Public IP".into()),
-                ),
-            ]
-        }
-        (_, Some(server)) => server,
-    };
-    let mut rows = vec![
-        ("Server".into(), format!("{}:{}", server.host, server.port)),
-        ("Database".into(), db.default_database.clone()),
-        ("User".into(), server.user.clone()),
-        ("Encryption".into(), tls_words(server.tls).into()),
-    ];
-    if let Some(id) = db.route_host() {
-        let alias = crate::sync::record_repository::get_host(records, id)
-            .map(|host| host.effective_payload.alias)
-            .unwrap_or_else(|_| "a host no longer in the library".into());
-        rows.push(("Route".into(), format!("via {alias}")));
+/// What a database of a kind AI SQL cannot run on yet is refused with, before any window.
+const NOT_YET: &str = "Lunport cannot open this kind of database yet.";
+
+/// Refuses a database of a kind Lunport cannot run AI SQL on yet (MySQL, SQLite), before the person is asked to approve anything.
+fn supported(db: &databases::SavedDatabase) -> Result<(), String> {
+    match db.kind() {
+        databases::DatabaseKind::CloudSql | databases::DatabaseKind::Postgres => Ok(()),
+        databases::DatabaseKind::Mysql | databases::DatabaseKind::Sqlite => Err(NOT_YET.into()),
     }
-    rows
+}
+
+/// The alias of the host `db` is reached through, as the library shows it; `None` for a database reached directly or a host the
+/// library no longer holds.
+fn route_alias(records: &SyncStateV3, db: &databases::SavedDatabase) -> Option<String> {
+    let id = db.route_host()?;
+    crate::sync::record_repository::get_host(records, id).ok().map(|host| host.effective_payload.alias)
+}
+
+/// The rows the approval window shows for a statement on `db`: its saved id and environment, and where it is. A Cloud SQL instance is
+/// named by its connection name and reached on its public IP or through a host by id; a server by its address, the database and user
+/// it signs in to and its TLS mode, and the host it is reached through, by alias, when there is one.
+fn approval_rows(records: &SyncStateV3, db: &databases::SavedDatabase) -> Vec<(String, String)> {
+    let id = ("Saved database ID".to_string(), db.id.clone());
+    let environment = ("Environment".to_string(), format!("{:?}", db.environment));
+    match (db.kind(), &db.server) {
+        (databases::DatabaseKind::CloudSql, _) => vec![
+            id,
+            ("Instance".into(), db.connection_name()),
+            ("PostgreSQL database".into(), db.default_database.clone()),
+            environment,
+            (
+                "Route".into(),
+                db.route_host()
+                    .map(|id| format!("Host {id}"))
+                    .unwrap_or_else(|| "Public IP".into()),
+            ),
+        ],
+        (_, Some(server)) => {
+            let mut rows = vec![
+                id,
+                ("Server".into(), format!("{}:{}", server.host, server.port)),
+                ("Database".into(), db.default_database.clone()),
+                ("User".into(), server.user.clone()),
+                ("Encryption".into(), tls_words(server.tls).into()),
+                environment,
+            ];
+            if db.route_host().is_some() {
+                let alias = route_alias(records, db).unwrap_or_else(|| "a host no longer in the library".into());
+                rows.push(("Route".into(), format!("via {alias}")));
+            }
+            rows
+        }
+        // A kind `supported` refuses before any window.
+        (_, None) => vec![id, environment],
+    }
 }
 
 /// A server's TLS mode as the approval window words it.
@@ -260,14 +282,7 @@ fn activity_entry(
         client: "mcp".into(),
         database: Some(db.name.clone()),
         host_id: db.route_host().map(str::to_owned),
-        alias: db
-            .route_host()
-            .and_then(|id| {
-                crate::sync::record_repository::get_host(records, id)
-                    .ok()
-                    .map(|host| host.host.payload.alias)
-            })
-            .unwrap_or_default(),
+        alias: route_alias(records, db).unwrap_or_default(),
         command: sql,
         mode: approval_mode,
         requested_by: context.requested_by,
@@ -400,10 +415,12 @@ mod tests {
         assert_eq!(
             approval_rows(&records, &server_database(Some(&web_1), databases::TlsMode::VerifyFull)),
             rows(&[
+                ("Saved database ID", "00000000000000b1"),
                 ("Server", "db.example.com:5432"),
                 ("Database", "orders"),
                 ("User", "app"),
                 ("Encryption", "Verify full"),
+                ("Environment", "Dev"),
                 ("Route", "via web-1"),
             ])
         );
@@ -416,7 +433,14 @@ mod tests {
         ] {
             assert_eq!(
                 approval_rows(&records, &server_database(None, tls)),
-                rows(&[("Server", "db.example.com:5432"), ("Database", "orders"), ("User", "app"), ("Encryption", words)])
+                rows(&[
+                    ("Saved database ID", "00000000000000b1"),
+                    ("Server", "db.example.com:5432"),
+                    ("Database", "orders"),
+                    ("User", "app"),
+                    ("Encryption", words),
+                    ("Environment", "Dev"),
+                ])
             );
         }
         // Cloud SQL's rows stay as they were.
@@ -430,6 +454,26 @@ mod tests {
                 ("Route", "Public IP"),
             ])
         );
+    }
+
+    #[test]
+    fn an_unsupported_kind_is_refused_before_any_window() {
+        let mysql = databases::SavedDatabase { engine: DatabaseEngine::Mysql, ..server_database(None, databases::TlsMode::Require) };
+        let sqlite = databases::SavedDatabase {
+            engine: DatabaseEngine::Sqlite,
+            server: None,
+            file: Some(databases::FileTarget { path: "/data/orders.db".into() }),
+            ..server_database(None, databases::TlsMode::Require)
+        };
+        for db in [&mysql, &sqlite] {
+            assert_eq!(supported(db), Err("Lunport cannot open this kind of database yet.".to_string()));
+        }
+        assert_eq!(supported(&database()), Ok(()));
+        assert_eq!(supported(&server_database(None, databases::TlsMode::Require)), Ok(()));
+        // Nothing in the window of such a record reads as a Cloud SQL instance.
+        let (_device, records, _) = library_with_web_1();
+        let shown = approval_rows(&records, &sqlite);
+        assert!(shown.iter().all(|(label, value)| label != "Instance" && value != "::"), "{shown:?}");
     }
 
     #[test]

@@ -94,14 +94,23 @@ pub(crate) fn data_row(values: &[Option<&str>]) -> Vec<u8> {
 
 /// An ErrorResponse body with severity, SQLSTATE, message and, when given, the error position.
 pub(crate) fn error_response(sqlstate: &str, message: &str, position: Option<u32>) -> Vec<u8> {
+    error_response_of("ERROR", sqlstate, message, position)
+}
+
+/// An ErrorResponse body of severity `FATAL`, which the server sends as it ends the connection.
+pub(crate) fn fatal_response(sqlstate: &str, message: &str) -> Vec<u8> {
+    error_response_of("FATAL", sqlstate, message, None)
+}
+
+fn error_response_of(severity: &str, sqlstate: &str, message: &str, position: Option<u32>) -> Vec<u8> {
     let mut body = Vec::new();
     let mut field = |code: u8, text: &str| {
         body.push(code);
         body.extend_from_slice(text.as_bytes());
         body.push(0);
     };
-    field(b'S', "ERROR");
-    field(b'V', "ERROR");
+    field(b'S', severity);
+    field(b'V', severity);
     field(b'C', sqlstate);
     field(b'M', message);
     if let Some(position) = position {
