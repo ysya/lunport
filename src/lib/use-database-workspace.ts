@@ -67,10 +67,11 @@ export function registerSource(update: Update<Map<string, ConsoleSession>>, id: 
   });
 }
 
-/** The table tabs of the workspace's database consoles. */
+/** The table tabs of the workspace's database consoles, and whether the database explorer beside them is folded away (`collapsed`). */
 export function useDatabaseWorkspace(tabs: SessionTab[]) {
   const [documents, setDocuments] = useState<WorkspaceDocuments>({ relations: [], selected: {} });
   const [sources, setSources] = useState(new Map<string, ConsoleSession>());
+  const [collapsed, setCollapsed] = useState(false);
 
   const register = useCallback((id: string, session: ConsoleSession) => registerSource(setSources, id, session), []);
 
@@ -107,5 +108,5 @@ export function useDatabaseWorkspace(tabs: SessionTab[]) {
     closeRelationView(doc, setDocuments, sources);
   }
 
-  return { ...documents, sources, register, openQuery, browse, findView, activateView, closeView };
+  return { ...documents, sources, register, collapsed, setCollapsed, openQuery, browse, findView, activateView, closeView };
 }

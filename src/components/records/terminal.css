@@ -5,6 +5,10 @@
 .terminal-workspace-body[data-dock-open="true"] { grid-template-rows: minmax(0, 1fr) min(clamp(11rem, 32vh, 20rem), 45%); }
 .terminal-workspace-body > * { grid-area: 1 / 1; }
 .terminal-workspace-body > [data-terminal-dock="docked"] { grid-row: 2; border-top: 1px solid var(--border); }
+.terminal-workspace-body[data-database-explorer="true"] { grid-template-columns: clamp(11rem, 24vw, 15.5rem) minmax(0, 1fr); }
+.terminal-workspace-body > #database-workspace-explorer { grid-row: 1 / -1; }
+.terminal-workspace-body[data-database-explorer="true"] > :is([data-database-pane], [data-terminal-dock]) { grid-column: 2; }
+.database-explorer-toggle { align-self: center; margin-inline-end: 0.25rem; }
 .embedded-terminal-slot { display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: hidden; }
 .terminal-library[hidden], .embedded-pane[hidden], .embedded-terminal-slot[hidden] { display: none; }
 .terminal-dock-header { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; min-height: 2.25rem; flex-shrink: 0; padding: 0 0.65rem; border-bottom: 1px solid var(--border); background: var(--card); }

@@ -136,19 +136,21 @@ function DatabaseAiAccess({ row, overview }: { row: DatabaseView; overview: Reco
 /**
  * Opens a read-only console tab for the database in the workspace; a refusal (too many tabs) is shown as a toast. The console connects on
  * its own, so the local port is not involved. A Cloud SQL console holds Cloud SQL's read-only lock and is named by its instance; a server's
- * runs each statement in a read-only transaction and is named by the server's address.
+ * runs each statement in a read-only transaction and is named by the server's address. It returns the id of the tab it opened, none when
+ * the workspace refused it.
  */
-export function openDatabaseConsole(row: DatabaseView) {
+export function openDatabaseConsole(row: DatabaseView): string | undefined {
   const { database } = row;
   const server = databaseKind(database) === "postgres";
   try {
-    useTerminalStore.getState().open({
+    return useTerminalStore.getState().open({
       kind: "database", databaseId: database.id, name: database.name,
       address: server ? serverAddress(database) : `${database.instance} · ${database.project}`,
       environment: row.environment, readOnly: server ? "transaction" : "locked",
     });
   } catch (error) {
     toast.error(errorMessage(error));
+    return undefined;
   }
 }
 

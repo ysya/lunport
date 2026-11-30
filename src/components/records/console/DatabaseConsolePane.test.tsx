@@ -4,7 +4,7 @@ import type { ConsoleState } from "@/lib/database-console-session";
 import { DISABLED, buttonTag, text } from "@/components/keychain/test-markup";
 import type { ReadOnlyMode } from "@/bindings/ReadOnlyMode";
 import type { SavedDatabase } from "@/lib/databases";
-import { ConsoleView, escapeCancelsRun, firstRowsToRead, placeFailedStatements, statusRecord, treeBrowse, type ConsoleActions } from "./DatabaseConsolePane";
+import { ConsoleView, escapeCancelsRun, firstRowsToRead, placeFailedStatements, statusRecord, type ConsoleActions } from "./DatabaseConsolePane";
 import { ConnectionDetails, ConsoleStatusBar } from "./ConsoleStatusBar";
 
 const state = (patch: Partial<ConsoleState> = {}): ConsoleState => ({
@@ -163,7 +163,7 @@ describe("ConsoleView", () => {
 
 describe("a table tab of the workspace", () => {
   const table = { id: "view-1", sessionId: "d1", schema: "public", relation: "orders" };
-  const workspace = (runningHere = true) => ({ document: table, openQuery: vi.fn(), browse: vi.fn(), runningHere });
+  const workspace = (runningHere = true) => ({ document: table, openQuery: vi.fn(), runningHere });
 
   it("shows the table's preview with a refresh, and opens the SQL editor in the console's own tab", () => {
     const html = render(state({ preview: { schema: "public", relation: "orders" } }), { workspace: workspace() });
@@ -171,8 +171,22 @@ describe("a table tab of the workspace", () => {
     expect(buttonTag(html, "Refresh data")).not.toContain(DISABLED);
     expect(buttonTag(html, "SQL editor")).not.toMatch(/ aria-expanded="/);
     expect(html).toMatch(/class="console-editor" hidden=""/);
-    // The schema stays beside the table, so another table opens in a tab of its own.
-    expect(html).toContain('aria-label="Schema"');
+  });
+
+  it("leaves the schema to the workspace's database explorer, so a table opens only from there", () => {
+    const schema = { schemas: [{ name: "public", relations: [{ name: "orders", kind: "table" as const, columns: [] }], functions: [] }], truncated: false };
+    for (const html of [
+      render(state({ schema, preview: { schema: "public", relation: "orders" } }), { workspace: workspace() }),
+      render(state({ schema }), { workspace: { openQuery: vi.fn() } }),
+    ]) {
+      expect(html).not.toContain('aria-label="Schema"');
+      expect(html).not.toContain("Browse data in public.orders");
+      expect(html).not.toMatch(/aria-label="(Hide|Show) schema"/);
+    }
+    // Outside the workspace the console keeps its own schema, and its table's Browse data.
+    const alone = render(state({ schema }));
+    expect(alone).toContain('aria-label="Schema"');
+    expect(alone).toContain('aria-label="Browse data in public.orders"');
   });
 
   it("offers no Cancel for a run that belongs to another tab of the same console", () => {
@@ -209,18 +223,6 @@ describe("Escape while a table loads", () => {
     for (const change of [{ key: "Enter" }, { repeat: true }, { isComposing: true }, { defaultPrevented: true }]) {
       expect(escapeCancelsRun({ ...press, ...change, target }, editor(target), true), JSON.stringify(change)).toBe(false);
     }
-  });
-});
-
-describe("a table opened from the console's schema", () => {
-  it("opens in a tab of its own in the workspace, and in place elsewhere", () => {
-    const here = vi.fn();
-    const workspace = { browse: vi.fn() };
-    treeBrowse(workspace, here)("public", "orders");
-    expect(workspace.browse).toHaveBeenCalledExactlyOnceWith("public", "orders");
-    expect(here).not.toHaveBeenCalled();
-    treeBrowse(undefined, here)("public", "orders");
-    expect(here).toHaveBeenCalledExactlyOnceWith("public", "orders");
   });
 });
 

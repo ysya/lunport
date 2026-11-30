@@ -4,6 +4,7 @@ import ReactDOM from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Toaster } from "@/components/ui/sonner";
 import { RecordsWorkspace } from "@/components/records/RecordsWorkspace";
+import { openDatabaseConsole } from "@/components/records/DatabasesPanel";
 import { HostKeyCard } from "@/components/HostKeyWindow";
 import { AuthenticationCardView } from "@/components/AuthenticationWindow";
 import { groupView, hostPayload, hostTransport, hostView, importPreview, recordOverview } from "@/components/records/fixtures";
@@ -511,7 +512,8 @@ else {
     const [answer, setAnswer] = useState("");
     useEffect(() => {
       if (scenario !== "database-console") return;
-      useTerminalStore.getState().open({ kind: "database", databaseId: consoleDatabase.database.id, name: "orders", address: "orders-pg · acme-prod-123456", environment: "prod", readOnly: "locked" });
+      // Opened as the Databases page opens it; the explorer beside it lists the two servers too.
+      openDatabaseConsole(consoleDatabase);
       return () => useTerminalStore.getState().reset();
     }, []);
     useEffect(() => {

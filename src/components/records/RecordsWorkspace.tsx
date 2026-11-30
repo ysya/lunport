@@ -113,8 +113,6 @@ export function RecordsWorkspace({
   const [tunnelDraft, setTunnelDraft] = useState<TunnelRule | null>(null);
   const activeTerminal = useTerminalStore((state) => state.activeId);
   const databaseActive = useTerminalStore((state) => state.tabs.some((tab) => tab.id === state.activeId && tab.kind === "database"));
-  // While a database tab is active, the Library keeps to its compact rail.
-  const sidebarCollapsed = databaseActive || librarySidebarCollapsed;
   const openSshCount = useTerminalStore((state) => state.tabs.filter((tab) => tab.kind === "terminal" && (tab.state === "open" || tab.state === "connecting")).length);
   const setActiveTerminal = useTerminalStore((state) => state.activate);
   const [filter, setFilter] = useState<LibraryFilter>({ kind: "all" });
@@ -350,8 +348,9 @@ export function RecordsWorkspace({
   const shortcut = platform.data === "macos" ? "⌘ K" : activeTerminal ? "Ctrl Shift K" : "Ctrl K";
   return (
     <div className={cn("app-shell library-shell flex h-screen overflow-hidden", platform.data === "macos" && "is-macos")}
-      data-sidebar-collapsed={sidebarCollapsed}>
-      <div className="library-sidebar" inert={settingsOpen} aria-hidden={settingsOpen || undefined}>
+      data-sidebar-collapsed={librarySidebarCollapsed} data-database-workspace={databaseActive}>
+      {/* A database tab gives the room to its explorer; the tab strip's Library tab and the Hosts button lead back. */}
+      <div className="library-sidebar" hidden={databaseActive} inert={settingsOpen} aria-hidden={settingsOpen || undefined}>
         <header className="library-sidebar-header" data-tauri-drag-region>
           <span className="library-app-name">
             <BrandMark className="size-5" />
@@ -360,14 +359,14 @@ export function RecordsWorkspace({
         </header>
         <LibraryNavigation
           overview={overview}
-          panel={databaseActive ? null : panel}
-          collapsed={sidebarCollapsed}
+          panel={panel}
+          collapsed={librarySidebarCollapsed}
           navigate={(next) => { setActiveTerminal(null); setPanel(next); }}
           changeFilter={(next) => { setActiveTerminal(null); changeFilter(next); }}
         />
       </div>
       <div className="library-workspace-column flex min-h-0 min-w-0 flex-1 flex-col" inert={settingsOpen} aria-hidden={settingsOpen || undefined}>
-        <TerminalWorkspace openKeys={() => {
+        <TerminalWorkspace overview={overview} openKeys={() => {
           setActiveTerminal(null);
           setPanel("keys");
           requestAnimationFrame(() => document.getElementById(KEYS_SEARCH_INPUT_ID)?.focus());

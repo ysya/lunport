@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
-import { CircleAlert, Database, Library, LoaderCircle, Maximize2, Minus, PanelBottom, Plus, SquareTerminal, Table2, Terminal, Unplug, X } from "lucide-react";
+import { CircleAlert, Database, Library, LoaderCircle, Maximize2, Minus, PanelBottom, PanelLeftClose, PanelLeftOpen, Plus, Search, SquareTerminal, Table2, Terminal, Unplug, X } from "lucide-react";
 import { useTerminalStore, type SessionTab } from "@/stores/terminals";
 import { useSettingsStore } from "@/stores/settings";
 import { useUiStore } from "@/stores/ui";
@@ -8,7 +8,9 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogTitle, DialogDescription, DialogFooter } from "@/components/ui/dialog";
 import { isImeKey } from "@/lib/ime";
 import { revealHidden } from "@/lib/reveal-hidden";
+import type { RecordOverview } from "@/lib/records";
 import { useDatabaseWorkspace, type RelationDocument } from "@/lib/use-database-workspace";
+import { DATABASE_EXPLORER_ID, DatabaseWorkspaceExplorer } from "./console/DatabaseWorkspaceExplorer";
 import "./terminal.css";
 const TerminalPane = lazy(() => import("./TerminalPane").then((module) => ({ default: module.TerminalPane })));
 const TmuxWorkspace = lazy(() => import("./TmuxWorkspace").then((module) => ({ default: module.TmuxWorkspace })));
@@ -81,7 +83,13 @@ export function SessionTabBar({ tabs, activeId, activate, requestClose, strip, l
   </div>;
 }
 
-export function TerminalWorkspace({ children, renderHeader, openKeys }: { children: ReactNode; renderHeader?: (tabs: ReactNode) => ReactNode; openKeys?: () => void }) {
+export function TerminalWorkspace({ children, overview, renderHeader, openKeys }: {
+  children: ReactNode;
+  /** The library, which the database explorer reads its databases' routes from. */
+  overview: RecordOverview;
+  renderHeader?: (tabs: ReactNode) => ReactNode;
+  openKeys?: () => void;
+}) {
   const tabs = useTerminalStore((state) => state.tabs);
   const activeId = useTerminalStore((state) => state.activeId);
   const dockedId = useTerminalStore((state) => state.dockedId);
@@ -95,6 +103,8 @@ export function TerminalWorkspace({ children, renderHeader, openKeys }: { childr
   const database = useDatabaseWorkspace(tabs);
   // The tab shown: a database session's table tab when it shows one, or the session itself.
   const viewId = activeId ? database.selected[activeId] ?? activeId : null;
+  // The explorer stands beside a database tab, unless it is folded away or the docked terminal covers the database.
+  const explorerVisible = databaseActive && !database.collapsed && !(dockVisible && dockMaximized);
   const workTabs = tabs.flatMap<WorkspaceTab>((tab) => tab.kind === "database"
     ? [tab, ...database.relations.filter((doc) => doc.sessionId === tab.id).map((doc) => ({
         ...tab, id: doc.id, document: doc, sourceName: revealHidden(tab.name),
@@ -126,8 +136,14 @@ export function TerminalWorkspace({ children, renderHeader, openKeys }: { childr
       requestAnimationFrame(() => document.getElementById(`terminal-tab-${doc.sessionId}`)?.focus());
     }
   };
-  const shortcuts = useRef({ viewId, workTabs, activate: database.activateView, closeView });
-  shortcuts.current = { viewId, workTabs, activate: database.activateView, closeView };
+  // Find database objects shows the explorer and puts the focus in its filter.
+  const findDatabaseObject = () => {
+    setDockMaximized(false);
+    database.setCollapsed(false);
+    requestAnimationFrame(() => document.getElementById(DATABASE_EXPLORER_ID)?.querySelector("input")?.focus());
+  };
+  const shortcuts = useRef({ viewId, workTabs, activate: database.activateView, closeView, databaseActive, findDatabaseObject });
+  shortcuts.current = { viewId, workTabs, activate: database.activateView, closeView, databaseActive, findDatabaseObject };
   useEffect(() => () => useTerminalStore.getState().reset(), []);
   useEffect(() => { strip.current?.querySelector<HTMLElement>('[data-active="true"]')?.scrollIntoView({ block: "nearest", inline: "nearest" }); }, [viewId, workTabs.length]);
   useEffect(() => {
@@ -137,7 +153,12 @@ export function TerminalWorkspace({ children, renderHeader, openKeys }: { childr
       const views = shortcuts.current;
       if (!current.tabs.length) return;
       const mac = /Mac/.test(navigator.platform);
-      if (current.activeId && (mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && event.shiftKey) && event.key.toLowerCase() === "w") {
+      // ⌘P (Ctrl+P elsewhere) finds a database object, except in a docked terminal, which keeps its keys.
+      if (views.databaseActive && (mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey) &&
+          !event.altKey && !event.shiftKey && event.key.toLowerCase() === "p" &&
+          !(event.target instanceof Element && event.target.closest("[data-terminal-dock]"))) {
+        event.preventDefault(); event.stopPropagation(); views.findDatabaseObject();
+      } else if (current.activeId && (mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && event.shiftKey) && event.key.toLowerCase() === "w") {
         // In the dock, or with the dock maximized, the shortcut closes the docked terminal.
         const dockFocused = event.target instanceof Element && event.target.closest("[data-terminal-dock]");
         const closeId = (current.dockMaximized || dockFocused) && current.dockedId ? current.dockedId : views.viewId ?? current.activeId;
@@ -152,21 +173,38 @@ export function TerminalWorkspace({ children, renderHeader, openKeys }: { childr
     window.addEventListener("keydown", keydown, true);
     return () => window.removeEventListener("keydown", keydown, true);
   }, []);
-  const tabBar = tabs.length > 0 ? <SessionTabBar tabs={workTabs} activeId={viewId} activate={database.activateView} requestClose={closeView} strip={strip} /> : null;
+  const toggleExplorer = databaseActive && <>
+    <Button type="button" variant="ghost" size="icon" className="database-explorer-toggle shrink-0"
+      aria-label={explorerVisible ? "Hide database explorer" : "Show database explorer"}
+      aria-expanded={explorerVisible} aria-controls={DATABASE_EXPLORER_ID}
+      onClick={() => {
+        if (dockMaximized) { setDockMaximized(false); database.setCollapsed(false); }
+        else database.setCollapsed((collapsed) => !collapsed);
+      }}>
+      {explorerVisible ? <PanelLeftClose className="size-4" /> : <PanelLeftOpen className="size-4" />}
+    </Button>
+    <Button type="button" variant="ghost" size="icon-sm" className="database-explorer-toggle shrink-0"
+      aria-label="Find database objects" title={/Mac/.test(navigator.platform) ? "Find database objects · ⌘P" : "Find database objects · Ctrl+P"}
+      aria-controls={DATABASE_EXPLORER_ID} onClick={findDatabaseObject}>
+      <Search className="size-4" />
+    </Button>
+  </>;
+  const tabBar = tabs.length > 0 ? <SessionTabBar tabs={workTabs} activeId={viewId} activate={database.activateView} requestClose={closeView} strip={strip} leading={toggleExplorer} /> : null;
   return <div className="terminal-workspace">
     {renderHeader ? renderHeader(tabBar) : tabBar}
-    <div className="terminal-workspace-body" data-dock-open={dockVisible && !dockMaximized}>
+    <div className="terminal-workspace-body" data-dock-open={dockVisible && !dockMaximized} data-database-explorer={explorerVisible}>
+      {tabs.some((tab) => tab.kind === "database") && <DatabaseWorkspaceExplorer activeId={activeId} overview={overview} sources={database.sources}
+        hidden={!explorerVisible} onBrowse={database.browse} onOpenQuery={database.openQuery} />}
       <div id="terminal-library" className="terminal-library" role={tabs.length ? "tabpanel" : undefined} aria-labelledby={tabs.length ? "terminal-tab-library" : undefined} hidden={!!activeId}>{children}</div>
       {tabs.map((tab) => {
         const docked = dockVisible && dockedId === tab.id;
         // A maximized dock covers the database; a docked terminal is active beside it.
         const active = !settingsOpen && (docked || (activeId === tab.id && !(dockVisible && dockMaximized)));
-        if (tab.kind === "database") return <div key={tab.id} id={`terminal-panel-${tab.id}`} className="embedded-pane" role="tabpanel" aria-labelledby={`terminal-tab-${database.selected[tab.id] ?? tab.id}`} hidden={!active}>
+        if (tab.kind === "database") return <div key={tab.id} id={`terminal-panel-${tab.id}`} className="embedded-pane" data-database-pane role="tabpanel" aria-labelledby={`terminal-tab-${database.selected[tab.id] ?? tab.id}`} hidden={!active}>
           <Suspense fallback={<div className="flex flex-1 items-center justify-center text-muted-foreground">Loading console…</div>}>
             <DatabaseConsolePane tab={tab} active={active} workspace={{
               document: database.findView(database.selected[tab.id] ?? null),
               openQuery: () => database.openQuery(tab.id),
-              browse: (schema, relation) => database.browse(tab.id, schema, relation),
               register: database.register,
             }} />
           </Suspense>

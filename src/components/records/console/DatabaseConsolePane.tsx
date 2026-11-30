@@ -90,14 +90,15 @@ function TableColumns({ tree, preview }: { tree: ConsoleState["schema"]; preview
   </div>;
 }
 
-/** What a console in the workspace is told: the table tab it shows, if any, and how to reach its other tabs. */
+/**
+ * What a console in the workspace is told: the table tab it shows, if any, and how to reach its SQL editor. The workspace's database
+ * explorer holds its schema and opens its tables in tabs of their own.
+ */
 export type ConsoleWorkspace = {
   /** The table tab shown; none shows the SQL editor. */
   document?: RelationDocument;
   /** Shows the console's SQL editor tab. */
   openQuery: () => void;
-  /** Opens a table of the console in a tab of its own. */
-  browse: (schema: string, relation: string) => void;
 };
 
 /**
@@ -115,11 +116,6 @@ export function escapeCancelsRun(
   if (typeof target?.closest !== "function") return false;
   if (target.closest('[role="dialog"], [role="alertdialog"], [role="menu"]')) return false;
   return editor.dom.closest(".console-pane")?.contains(target as never) ?? false;
-}
-
-/** What the console's schema does with a table: in the workspace it opens in a tab of its own, elsewhere `browseHere` shows it in place. */
-export function treeBrowse(workspace: Pick<ConsoleWorkspace, "browse"> | undefined, browseHere: (schema: string, relation: string) => void) {
-  return workspace ? workspace.browse : browseHere;
 }
 
 /** The table a shown table tab still has to read its first rows from, once the session is open and idle; none otherwise. */
@@ -182,11 +178,11 @@ export function ConsoleView({ readOnly, state, mac, notice, viewRef, connectionS
     if (showSqlEditor) viewRef.current?.focus();
   }, [editorVisible, showSqlEditor, viewRef]);
 
-  const browse = treeBrowse(workspace, (schema, relation) => {
+  function browse(schema: string, relation: string) {
     setShowSqlEditor(false);
     setPreviewView({ id: undefined, pane: "data" });
     actions.browse(schema, relation);
-  });
+  }
 
   const cancel = runningHere && <Button size="sm" variant="outline" onClick={actions.cancel}>
     <Square className="size-3" aria-hidden="true" />Cancel
@@ -203,7 +199,8 @@ export function ConsoleView({ readOnly, state, mac, notice, viewRef, connectionS
 
   return <div className="console-pane">
     <div className="console-body">
-      <SchemaTree
+      {/* In the workspace the database explorer beside the console holds its schema. */}
+      {!workspace && <SchemaTree
         id={schemaId}
         hidden={schemaHidden}
         tree={state.schema}
@@ -213,10 +210,10 @@ export function ConsoleView({ readOnly, state, mac, notice, viewRef, connectionS
         canBrowse={canRun}
         onBrowse={browse}
         preview={preview}
-      />
+      />}
       <section className="console-main" aria-label="Query">
         <div className="console-toolbar">
-          <button
+          {!workspace && <button
             type="button"
             className="console-icon-button"
             aria-label={schemaHidden ? "Show schema" : "Hide schema"}
@@ -226,7 +223,7 @@ export function ConsoleView({ readOnly, state, mac, notice, viewRef, connectionS
             onClick={() => setSchemaHidden(!schemaHidden)}
           >
             {schemaHidden ? <PanelLeftOpen className="size-4" aria-hidden="true" /> : <PanelLeftClose className="size-4" aria-hidden="true" />}
-          </button>
+          </button>}
           {previewName !== null ? <>
             <h2 className="console-preview-title" title={previewName}>{previewName}</h2>
             <div className="console-preview-views" role="group" aria-label="Table view">
