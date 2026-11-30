@@ -1,9 +1,9 @@
 import "./database-console.css";
-import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, type MutableRefObject, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type MutableRefObject, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { save } from "@tauri-apps/plugin-dialog";
 import type { EditorView } from "@codemirror/view";
-import { Code, LoaderCircle, PanelLeftClose, PanelLeftOpen, Play, Square } from "lucide-react";
+import { Code, LoaderCircle, PanelLeftClose, PanelLeftOpen, Play, RotateCw, Square } from "lucide-react";
 import type { DatabaseEnvironment } from "@/bindings/DatabaseEnvironment";
 import type { ExportFormat } from "@/bindings/ExportFormat";
 import type { ReadOnlyMode } from "@/bindings/ReadOnlyMode";
@@ -15,6 +15,7 @@ import { useRecordsStatus } from "@/lib/records";
 import { revealHidden } from "@/lib/reveal-hidden";
 import { statementsToRun } from "@/lib/sql-statements";
 import { useNow } from "@/lib/use-now";
+import { shownDocument, SQL_DOCUMENT, type RelationDocument } from "@/lib/use-database-workspace";
 import { errorMessage } from "@/lib/utils";
 import { useTerminalStore, type DatabaseTab, type TerminalState } from "@/stores/terminals";
 import { ConsoleStatusBar, settingsChanged } from "./ConsoleStatusBar";
@@ -89,8 +90,31 @@ function TableColumns({ tree, preview }: { tree: ConsoleState["schema"]; preview
   </div>;
 }
 
+/** What a console in the workspace is told: the table tab it shows, if any, and how to reach its other tabs. */
+export type ConsoleWorkspace = {
+  /** The table tab shown; none shows the SQL editor. */
+  document?: RelationDocument;
+  /** Shows the console's SQL editor tab. */
+  openQuery: () => void;
+  /** Opens a table of the console in a tab of its own. */
+  browse: (schema: string, relation: string) => void;
+};
+
+/**
+ * Whether Escape cancels the run under way while a table loads: only the shown document's run, and only when pressed in this console's
+ * own pane, outside the editor and any dialog or menu.
+ */
+export function escapeCancelsRun(
+  press: Pick<KeyboardEvent, "key" | "defaultPrevented" | "repeat" | "isComposing">,
+  where: { editorFocused: boolean; inDialog: boolean; inThisPane: boolean },
+  runningHere: boolean,
+): boolean {
+  if (press.key !== "Escape" || press.defaultPrevented || press.repeat || press.isComposing) return false;
+  return !where.editorFocused && !where.inDialog && where.inThisPane && runningHere;
+}
+
 /** The console keeps the editor mounted when browsing data or reconnecting. */
-export function ConsoleView({ readOnly, state, mac, notice, viewRef, connectionStatus, actions }: {
+export function ConsoleView({ readOnly, state, mac, notice, viewRef, connectionStatus, actions, workspace }: {
   /** The read-only mode the tab asked for, which tells the banner whether it may offer to open without the lock. */
   readOnly: ReadOnlyMode;
   state: ConsoleState;
@@ -101,15 +125,20 @@ export function ConsoleView({ readOnly, state, mac, notice, viewRef, connectionS
   viewRef: MutableRefObject<EditorView | null>;
   connectionStatus: ReactNode;
   actions: ConsoleActions;
+  /** The workspace the console is in; `runningHere` says whether the run under way belongs to the shown tab. */
+  workspace?: ConsoleWorkspace & { runningHere?: boolean };
 }) {
   const [showSqlEditor, setShowSqlEditor] = useState(false);
   const [schemaHidden, setSchemaHidden] = useState(false);
   const schemaId = useId();
-  const [previewPane, setPreviewPane] = useState<"data" | "columns">("data");
+  // Data or Columns, as chosen for the table tab shown; another tab starts on Data.
+  const [previewView, setPreviewView] = useState<{ id: string | undefined; pane: "data" | "columns" }>({ id: undefined, pane: "data" });
+  const previewPane = previewView.id === workspace?.document?.id ? previewView.pane : "data";
   const open = state.status === "open";
   const canRun = open && !state.running;
+  const runningHere = state.running && (workspace?.runningHere ?? true);
   const preview = state.preview;
-  const editorVisible = !preview || showSqlEditor;
+  const editorVisible = !preview || (!workspace && showSqlEditor);
   const previewName = preview ? revealHidden(preview.schema + "." + preview.relation) : null;
 
   useEffect(() => {
@@ -119,12 +148,16 @@ export function ConsoleView({ readOnly, state, mac, notice, viewRef, connectionS
   }, [editorVisible, showSqlEditor, viewRef]);
 
   function browse(schema: string, relation: string) {
+    if (workspace) {
+      workspace.browse(schema, relation);
+      return;
+    }
     setShowSqlEditor(false);
-    setPreviewPane("data");
+    setPreviewView({ id: undefined, pane: "data" });
     actions.browse(schema, relation);
   }
 
-  const cancel = state.running && <Button size="sm" variant="outline" onClick={actions.cancel}>
+  const cancel = runningHere && <Button size="sm" variant="outline" onClick={actions.cancel}>
     <Square className="size-3" aria-hidden="true" />Cancel
   </Button>;
   const runControls = <>
@@ -166,22 +199,27 @@ export function ConsoleView({ readOnly, state, mac, notice, viewRef, connectionS
           {previewName !== null ? <>
             <h2 className="console-preview-title" title={previewName}>{previewName}</h2>
             <div className="console-preview-views" role="group" aria-label="Table view">
-              <Button size="sm" variant={previewPane === "data" ? "secondary" : "ghost"} aria-pressed={previewPane === "data"} onClick={() => setPreviewPane("data")}>Data</Button>
-              <Button size="sm" variant={previewPane === "columns" ? "secondary" : "ghost"} aria-pressed={previewPane === "columns"} onClick={() => setPreviewPane("columns")}>Columns</Button>
+              <Button size="sm" variant={previewPane === "data" ? "secondary" : "ghost"} aria-pressed={previewPane === "data"} onClick={() => setPreviewView({ id: workspace?.document?.id, pane: "data" })}>Data</Button>
+              <Button size="sm" variant={previewPane === "columns" ? "secondary" : "ghost"} aria-pressed={previewPane === "columns"} onClick={() => setPreviewView({ id: workspace?.document?.id, pane: "columns" })}>Columns</Button>
             </div>
-            <Button size="sm" variant="outline" aria-expanded={editorVisible} onClick={() => setShowSqlEditor(!editorVisible)}>
+            {workspace && preview && <Button size="sm" variant="ghost" disabled={!canRun} onClick={() => actions.browse(preview.schema, preview.relation)}>
+              <RotateCw className="size-3.5" aria-hidden="true" />Refresh data
+            </Button>}
+            <Button size="sm" variant="outline" aria-expanded={workspace ? undefined : editorVisible} onClick={() => workspace ? workspace.openQuery() : setShowSqlEditor(!editorVisible)}>
               <Code className="size-3.5" aria-hidden="true" />SQL editor
             </Button>
             {!editorVisible && cancel}
           </> : runControls}
-          {(state.status === "opening" || state.running) && <LoaderCircle className="size-4 text-muted-foreground motion-safe:animate-spin" aria-label={state.running ? "Running" : "Connecting"} />}
+          {(state.status === "opening" || state.running) && <LoaderCircle className="size-4 text-muted-foreground motion-safe:animate-spin"
+            aria-label={state.running ? runningHere ? "Running" : "Running in another tab" : "Connecting"} />}
           {connectionStatus}
         </div>
         {notice && <p className="console-notice" role="status">{revealHidden(notice)}</p>}
         <Banner readOnly={readOnly} state={state} actions={actions} />
         {preview && editorVisible && <div className="console-run-toolbar">{runControls}</div>}
-        <SqlEditor viewRef={viewRef} schema={state.schema} hidden={!editorVisible} running={state.running} onRun={actions.run} onCancel={actions.cancel} />
+        <SqlEditor viewRef={viewRef} schema={state.schema} hidden={!editorVisible} running={runningHere} onRun={actions.run} onCancel={actions.cancel} />
         {preview && previewPane === "columns" ? <TableColumns tree={state.schema} preview={preview} /> : <ResultTabs
+          key={workspace?.document?.id ?? SQL_DOCUMENT}
           results={state.results}
           messages={state.messages}
           activeResult={state.activeResult}
@@ -233,7 +271,10 @@ function ConsoleConnection({ environment, openedWith, current, iamUser, readOnly
  * The console of a database tab. It holds one session for the tab, opened when the pane mounts and closed when it unmounts, and keeps
  * the tab's state in the workspace in step with the session's.
  */
-export function DatabaseConsolePane({ tab, active }: { tab: DatabaseTab; active: boolean }) {
+export function DatabaseConsolePane({ tab, active, workspace }: { tab: DatabaseTab; active: boolean; workspace?: ConsoleWorkspace & {
+  /** Tells the workspace which session holds the tab's documents, until the returned function is called. */
+  register: (id: string, session: ConsoleSession) => () => void;
+} }) {
   const [session] = useState(() => new ConsoleSession(tab.id, tab.databaseId));
   const subscribe = useCallback((listener: () => void) => session.subscribe(listener), [session]);
   const state = useSyncExternalStore(subscribe, () => session.state);
@@ -253,6 +294,26 @@ export function DatabaseConsolePane({ tab, active }: { tab: DatabaseTab; active:
     taking.current = false;
     setOpenedWith(database);
   }, [database]);
+
+  const register = workspace?.register;
+  const documentView = workspace?.document;
+  const workspaceMode = !!workspace;
+
+  // In the workspace every run goes under a named document, the SQL editor's included, and the pane shows its document before the
+  // session opens, so nothing can run under the unnamed one.
+  useLayoutEffect(() => {
+    if (!workspaceMode) return;
+    const { id, preview } = shownDocument(documentView);
+    session.showDocument(id, preview);
+  }, [session, workspaceMode, documentView]);
+  useEffect(() => register?.(tab.id, session), [register, tab.id, session]);
+
+  // A table tab shown with nothing in it yet reads its first rows.
+  useEffect(() => {
+    if (!active || !documentView || state.status !== "open" || state.running || state.results.length || state.messages.length) return;
+    if (state.preview?.schema !== documentView.schema || state.preview.relation !== documentView.relation) return;
+    void session.browse(documentView.schema, documentView.relation);
+  }, [active, documentView, session, state]);
 
   // The close waits a turn: StrictMode unmounts and mounts a pane again at once, and that mount keeps the session it already opened
   // rather than closing it and opening the same tab id a second time.
@@ -278,16 +339,21 @@ export function DatabaseConsolePane({ tab, active }: { tab: DatabaseTab; active:
   }, [tab.id, state.status]);
 
   useEffect(() => {
-    if (!active) return;
+    if (!active || documentView) return;
     viewRef.current?.requestMeasure();
     viewRef.current?.focus();
-  }, [active]);
+  }, [active, documentView]);
 
   useEffect(() => {
     if (!active || !state.preview || !state.running) return;
     const cancelPreview = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.defaultPrevented || event.repeat || event.isComposing || viewRef.current?.hasFocus) return;
-      if (event.target instanceof Element && event.target.closest('[role="dialog"], [role="alertdialog"], [role="menu"]')) return;
+      const target = event.target;
+      const where = {
+        editorFocused: viewRef.current?.hasFocus ?? false,
+        inDialog: target instanceof Element && target.closest('[role="dialog"], [role="alertdialog"], [role="menu"]') !== null,
+        inThisPane: target instanceof Node && !!viewRef.current?.dom.closest(".console-pane")?.contains(target),
+      };
+      if (!escapeCancelsRun(event, where, session.runningHere)) return;
       event.preventDefault();
       void session.cancel();
     };
@@ -305,7 +371,6 @@ export function DatabaseConsolePane({ tab, active }: { tab: DatabaseTab; active:
       placed.current.add(result.key);
       const at = Math.min(Math.max(0, result.statement.from + result.run.position - 1), view.state.doc.length);
       view.dispatch({ selection: { anchor: at }, scrollIntoView: true });
-      view.focus();
     }
   }, [state.preview, state.results]);
 
@@ -341,7 +406,8 @@ export function DatabaseConsolePane({ tab, active }: { tab: DatabaseTab; active:
       setNotice(null);
       void session.browse(schema, relation);
     },
-    cancel: () => void session.cancel(),
+    // Cancel stops only a run of the shown document; another tab's run is canceled from that tab.
+    cancel: () => { if (session.runningHere) void session.cancel(); },
     reconnect: () => {
       setNotice(null);
       takeRecord();
@@ -367,6 +433,7 @@ export function DatabaseConsolePane({ tab, active }: { tab: DatabaseTab; active:
     notice={notice}
     viewRef={viewRef}
     actions={actions}
+    workspace={workspace && { ...workspace, runningHere: session.runningHere }}
     connectionStatus={<ConsoleConnection environment={tab.environment} openedWith={openedWith} current={database} iamUser={state.opened?.user ?? null} readOnly={mode} requested={tab.readOnly} tls={state.opened?.tls ?? null} />}
   />;
 }

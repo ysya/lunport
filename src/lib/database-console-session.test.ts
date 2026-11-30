@@ -16,6 +16,7 @@ vi.mock("@tauri-apps/api/core", () => ({
   },
 }));
 import { ConsoleSession, type ConsoleState } from "./database-console-session";
+import { shownDocument, SQL_DOCUMENT, type RelationDocument } from "./use-database-workspace";
 
 const opened: ConsoleOpen = { kind: "opened", read_only: "locked", user: "frank@example.com", server_version: "16.3", tls: null };
 const tree: SchemaTree = { schemas: [], truncated: false };
@@ -88,6 +89,35 @@ describe("ConsoleSession", () => {
     expect(session.state.running).toBe(false);
     expect(session.state.results[0].run).toMatchObject({ result_id: 1 });
     expect(calls("database_console_discard_document")).toEqual([["database_console_discard_document", { id: "tab-1", document: "order-table" }]]);
+  });
+
+  it("runs the workspace's SQL editor under its own document, so a table tab opened mid-run keeps none of its result", async () => {
+    let finish!: (result: ConsoleRun) => void;
+    route({
+      database_console_open: () => opened, database_console_schema: () => tree,
+      database_console_run: ({ document }) => document === SQL_DOCUMENT ? new Promise<ConsoleRun>((resolve) => { finish = resolve; }) : rows(2),
+    });
+    const session = new ConsoleSession("tab-1", "db-1");
+    // The pane shows its document before it opens the session, so nothing ever runs under the unnamed one.
+    const show = (doc?: RelationDocument) => {
+      const { id, preview } = shownDocument(doc);
+      session.showDocument(id, preview);
+    };
+    show();
+    await session.open("locked");
+    const running = session.run([statement("SELECT 1;")]);
+    await vi.waitFor(() => expect(finish).toBeTypeOf("function"));
+    const table: RelationDocument = { id: "view-1", sessionId: "tab-1", schema: "public", relation: "orders" };
+    show(table);
+    expect(session.state.preview).toEqual(table);
+    expect(session.state.results).toEqual([]);
+    finish(rows(1));
+    await running;
+    expect(session.state.results).toEqual([]);
+
+    show();
+    expect(session.state.results[0].run).toMatchObject({ result_id: 1 });
+    expect(calls("database_console_run").map(([, args]) => args.document)).toEqual([SQL_DOCUMENT]);
   });
 
   it("releases a closed document that is not running at once", async () => {

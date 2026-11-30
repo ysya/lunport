@@ -4,7 +4,7 @@ import type { ConsoleRun } from "@/bindings/ConsoleRun";
 import type { ResultTab } from "@/lib/database-console-session";
 import { DISABLED, buttonTag, text } from "@/components/keychain/test-markup";
 import { cellText } from "./RecordDetails";
-import { ResultTabs } from "./ResultTabs";
+import { ResultTabs, rowClickAction } from "./ResultTabs";
 
 type Rows = Extract<ConsoleRun, { kind: "rows" }>;
 const statement = { from: 0, to: 21, text: "SELECT * FROM orders;" };
@@ -135,5 +135,34 @@ describe("ResultTabs", () => {
     const html = render([result(1, rows())], { live: false });
     expect(buttonTag(html, "Next")).toContain(DISABLED);
     expect(buttonTag(html, "Export")).toContain(DISABLED);
+  });
+});
+
+describe("a click on a result row", () => {
+  it("selects the row, and with Shift opens its details", () => {
+    expect(rowClickAction({ shiftKey: false, detail: 1, textSelectedInRow: false })).toBe("select");
+    expect(rowClickAction({ shiftKey: true, detail: 1, textSelectedInRow: false })).toBe("details");
+  });
+
+  it("leaves the grid alone after a drag selected text in the row, unless Shift is held", () => {
+    expect(rowClickAction({ shiftKey: false, detail: 1, textSelectedInRow: true })).toBe("ignore");
+    expect(rowClickAction({ shiftKey: true, detail: 1, textSelectedInRow: true })).toBe("details");
+    // A click from the keyboard selects whatever text is selected.
+    expect(rowClickAction({ shiftKey: false, detail: 0, textSelectedInRow: true })).toBe("select");
+  });
+});
+
+describe("a table preview cut by the memory limit", () => {
+  it("says why it holds no rows rather than showing an empty table", () => {
+    const html = renderToStaticMarkup(<ResultTabs results={[{ ...result(1, rows({ row_count: 0, truncated: "bytes", first_page: [] })), title: "Preview" }]}
+      messages={[]} activeResult="run-1-1" live preview onSelect={vi.fn()} onPage={vi.fn()} onExport={vi.fn()} />);
+    expect(text(html)).toContain("Lunport kept no rows: this result does not fit in its memory limit.");
+    expect(text(html)).toContain("0 rows in preview");
+  });
+
+  it("says how many rows it kept", () => {
+    const html = renderToStaticMarkup(<ResultTabs results={[{ ...result(1, rows({ row_count: 12, truncated: "bytes", first_page: page(12) })), title: "Preview" }]}
+      messages={[]} activeResult="run-1-1" live preview onSelect={vi.fn()} onPage={vi.fn()} onExport={vi.fn()} />);
+    expect(text(html)).toContain("Lunport kept the first 12 rows, as many as fit in its memory limit.");
   });
 });

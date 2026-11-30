@@ -4,7 +4,7 @@ import type { ConsoleState } from "@/lib/database-console-session";
 import { DISABLED, buttonTag, text } from "@/components/keychain/test-markup";
 import type { ReadOnlyMode } from "@/bindings/ReadOnlyMode";
 import type { SavedDatabase } from "@/lib/databases";
-import { ConsoleView, statusRecord, type ConsoleActions } from "./DatabaseConsolePane";
+import { ConsoleView, escapeCancelsRun, statusRecord, type ConsoleActions } from "./DatabaseConsolePane";
 import { ConnectionDetails, ConsoleStatusBar } from "./ConsoleStatusBar";
 
 const state = (patch: Partial<ConsoleState> = {}): ConsoleState => ({
@@ -33,9 +33,9 @@ const actions = (): ConsoleActions => ({
   exportResult: vi.fn(),
 });
 
-function render(current: ConsoleState, { mac = true, notice = null as string | null, readOnly = "locked" as ReadOnlyMode } = {}) {
+function render(current: ConsoleState, { mac = true, notice = null as string | null, readOnly = "locked" as ReadOnlyMode, workspace = undefined as Parameters<typeof ConsoleView>[0]["workspace"] } = {}) {
   return renderToStaticMarkup(
-    <ConsoleView readOnly={readOnly} state={current} mac={mac} notice={notice} viewRef={{ current: null }} actions={actions()}
+    <ConsoleView readOnly={readOnly} state={current} mac={mac} notice={notice} viewRef={{ current: null }} actions={actions()} workspace={workspace}
       connectionStatus={<ConsoleStatusBar environment="prod" database={null} route={{ alias: null, iap: false }}
         iamUser={current.opened?.user ?? null} readOnly={current.opened?.read_only ?? null} grant={null} tls={current.opened?.tls ?? null} />} />,
   );
@@ -158,6 +158,51 @@ describe("ConsoleView", () => {
     const refused = render(state({ preview, status: "lock_unsupported", opened: null, message: "The server refused the session." }), { readOnly: "transaction" });
     expect(text(refused)).not.toContain("default_transaction_read_only");
     expect(refused).not.toContain("Open read-only (not locked)");
+  });
+});
+
+describe("a table tab of the workspace", () => {
+  const table = { id: "view-1", sessionId: "d1", schema: "public", relation: "orders" };
+  const workspace = (runningHere = true) => ({ document: table, openQuery: vi.fn(), browse: vi.fn(), runningHere });
+
+  it("shows the table's preview with a refresh, and opens the SQL editor in the console's own tab", () => {
+    const html = render(state({ preview: { schema: "public", relation: "orders" } }), { workspace: workspace() });
+    expect(text(html)).toContain("public.orders");
+    expect(buttonTag(html, "Refresh data")).not.toContain(DISABLED);
+    expect(buttonTag(html, "SQL editor")).not.toMatch(/ aria-expanded="/);
+    expect(html).toMatch(/class="console-editor" hidden=""/);
+    // The schema stays beside the table, so another table opens in a tab of its own.
+    expect(html).toContain('aria-label="Schema"');
+  });
+
+  it("offers no Cancel for a run that belongs to another tab of the same console", () => {
+    const preview = { schema: "public", relation: "orders" };
+    const elsewhere = render(state({ preview, running: true }), { workspace: workspace(false) });
+    expect(text(elsewhere)).not.toContain("Cancel");
+    expect(elsewhere).toContain('aria-label="Running in another tab"');
+    const here = render(state({ preview, running: true }), { workspace: workspace(true) });
+    expect(buttonTag(here, "Cancel")).not.toContain(DISABLED);
+    expect(here).toContain('aria-label="Running"');
+  });
+});
+
+describe("Escape while a table loads", () => {
+  const press = { key: "Escape", defaultPrevented: false, repeat: false, isComposing: false };
+  const where = { editorFocused: false, inDialog: false, inThisPane: true };
+
+  it("cancels only a run of the shown document, pressed inside its own pane", () => {
+    expect(escapeCancelsRun(press, where, true)).toBe(true);
+    expect(escapeCancelsRun(press, where, false)).toBe(false);
+    expect(escapeCancelsRun(press, { ...where, inThisPane: false }, true)).toBe(false);
+  });
+
+  it("leaves Escape to the editor, a dialog, and other keys", () => {
+    expect(escapeCancelsRun(press, { ...where, editorFocused: true }, true)).toBe(false);
+    expect(escapeCancelsRun(press, { ...where, inDialog: true }, true)).toBe(false);
+    expect(escapeCancelsRun({ ...press, key: "Enter" }, where, true)).toBe(false);
+    expect(escapeCancelsRun({ ...press, repeat: true }, where, true)).toBe(false);
+    expect(escapeCancelsRun({ ...press, isComposing: true }, where, true)).toBe(false);
+    expect(escapeCancelsRun({ ...press, defaultPrevented: true }, where, true)).toBe(false);
   });
 });
 
