@@ -44,8 +44,19 @@ pub(crate) enum SqlError {
     Rejected(String),
     #[error("{0}")]
     Failed(String),
-    #[error("The write outcome is uncertain because the database connection ended before it answered. Check the database before retrying. {0}")]
+    /// The whole sentence of a write whose outcome is uncertain (`SqlError::uncertain` for the common one).
+    #[error("{0}")]
     Uncertain(String),
+}
+
+impl SqlError {
+    /// A write whose outcome is uncertain because the connection ended, or the request stopped, before the database answered, for
+    /// `reason`.
+    fn uncertain(reason: &str) -> SqlError {
+        SqlError::Uncertain(format!(
+            "The write outcome is uncertain because the database connection ended before it answered. Check the database before retrying. {reason}"
+        ))
+    }
 }
 
 /// Bound decoded PostgreSQL traffic before the client can buffer a large result row.
@@ -231,9 +242,7 @@ pub(super) async fn run_with_upstream(
         run_in_transaction(stream, login, &sql, mode, Some(&cancel), Some(&recheck), &wrong_password).await
     };
     if cancel.is_cancelled() && mode == SqlMode::Write {
-        return Err(SqlError::Uncertain(
-            "The request was canceled while the write was running.".into(),
-        ));
+        return Err(SqlError::uncertain("The request was canceled while the write was running."));
     }
     if cancel.is_cancelled() {
         return Err(SqlError::Rejected("Request canceled.".into()));
@@ -357,11 +366,11 @@ async fn run_statement(
         if cancel.is_some_and(CancelToken::is_cancelled) { return Err(SqlError::Rejected("Request canceled before execution.".into())); }
         let affected = tokio::select! {
             result = tokio::time::timeout(NETWORK_TIMEOUT, client.execute(&statement, &[])) => result,
-            () = wait_cancel(cancel) => return Err(SqlError::Uncertain("The request was canceled while the write was running.".into())),
+            () = wait_cancel(cancel) => return Err(SqlError::uncertain("The request was canceled while the write was running.")),
         }
-            .map_err(|_| SqlError::Uncertain("The database did not answer before the timeout.".into()))?
+            .map_err(|_| SqlError::uncertain("The database did not answer before the timeout."))?
             .map_err(|error| {
-            if refused(&error) { SqlError::Rejected(words(&error)) } else { SqlError::Uncertain(words(&error)) }
+            if refused(&error) { SqlError::Rejected(words(&error)) } else { SqlError::uncertain(&words(&error)) }
         })?;
         return Ok(SqlResult { columns: vec![], column_types: vec![], rows: vec![], truncated: false, affected_rows: Some(affected) });
     }
@@ -429,8 +438,9 @@ fn server_config(login: &ServerLogin<'_>) -> Config {
 /// write, then the statement timeout for this transaction alone, then the statement. A read always rolls back, even one that succeeded:
 /// the connection is used once, so nothing is lost, and through a connection pooler in transaction mode a session setting the statement
 /// made would otherwise stay on a server connection the pooler's other clients get next. A write commits when it ran and rolls back
-/// when it did not; a commit whose answer is lost leaves its outcome uncertain. A sign-in refused for a wrong password is answered with
-/// `wrong_password`'s sentence.
+/// when it did not: any answer of the database to the statement itself is a refusal, since nothing commits before `COMMIT`. A cancel, a
+/// time-out or a connection that ends with no answer while the statement runs leaves its outcome uncertain, as does a commit the
+/// database did not confirm. A sign-in refused for a wrong password is answered with `wrong_password`'s sentence.
 async fn run_in_transaction(
     stream: BoxStream,
     login: ServerLogin<'_>,
@@ -462,7 +472,8 @@ async fn run_in_transaction(
             roll_back(&client, cancel).await;
             return Err(SqlError::Failed(error));
         }
-        let ran = run_statement(&client, sql, mode, cancel, recheck, server_message, is_refusal).await;
+        // Before `COMMIT` is sent nothing can have committed: any answer of the database to the statement is a refusal.
+        let ran = run_statement(&client, sql, mode, cancel, recheck, server_message, |error| error.as_db_error().is_some()).await;
         if mode == SqlMode::Read {
             // A read keeps the rows it collected even when the rollback goes unanswered (a result cut short may still be streaming
             // past the read limit): the connection closes after it, which ends the transaction.
@@ -482,12 +493,14 @@ async fn run_in_transaction(
                 roll_back(&client, cancel).await;
                 Err(SqlError::Rejected(server_message(&error)))
             }
-            // A server that ends the connection may have committed first, as one shut down while it waits for a synchronous standby.
-            Ok(Err(error)) if error.as_db_error().is_some() => {
-                Err(SqlError::Uncertain(format!("The database ended the connection as it answered the commit: {}", server_message(&error))))
-            }
-            Ok(Err(_)) => Err(SqlError::Uncertain("The database connection ended before it answered the commit.".into())),
-            Err(_) => Err(SqlError::Uncertain("The database did not answer the commit before the timeout.".into())),
+            // Any other answer may have come after the commit took effect, as from a server shut down while it waits for a synchronous
+            // standby, and the connection may or may not have ended with it.
+            Ok(Err(error)) if error.as_db_error().is_some() => Err(SqlError::Uncertain(format!(
+                "The database did not confirm the commit: {}. Check the database before retrying.",
+                server_message(&error)
+            ))),
+            Ok(Err(_)) => Err(SqlError::uncertain("The database connection ended before it answered the commit.")),
+            Err(_) => Err(SqlError::uncertain("The database did not answer the commit before the timeout.")),
         }
     }
     .await;
@@ -518,9 +531,9 @@ fn server_message(error: &tokio_postgres::Error) -> String {
     }
 }
 
-/// Whether the server refused a statement on a connection that is still open: an answer of severity `ERROR` whose SQLSTATE is not of
+/// Whether the server refused a `COMMIT` on a connection that is still open: an answer of severity `ERROR` whose SQLSTATE is not of
 /// class `57` (operator intervention, such as a shutdown) or `08` (connection exception). Anything else (`FATAL`, `PANIC`, those classes,
-/// no answer at all) may have come after the statement took effect.
+/// no answer at all) may have come after the commit took effect.
 fn is_refusal(error: &tokio_postgres::Error) -> bool {
     error.as_db_error().is_some_and(|db| {
         let severity = db.parsed_severity().map_or(db.severity() == "ERROR", |severity| severity == Severity::Error);
@@ -624,6 +637,11 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(error, SqlError::Uncertain(_)), "{error:?}");
+        // Cloud SQL's sentence is as it was.
+        assert!(
+            error.to_string().starts_with("The write outcome is uncertain because the database connection ended before it answered. Check the database before retrying. "),
+            "{error}"
+        );
         server.await.unwrap();
     }
 
@@ -913,7 +931,12 @@ mod tests {
             peer.write_all(&frame(b'E', &fatal)).await.unwrap();
         });
         let error = run_server(&upstream, server_database(None), "UPDATE items SET checked = true", SqlMode::Write).await.unwrap_err();
-        assert!(matches!(&error, SqlError::Uncertain(message) if message.contains("terminating connection")), "{error:?}");
+        assert!(matches!(&error, SqlError::Uncertain(_)), "{error:?}");
+        // The connection may still be open: the sentence does not say it ended.
+        assert_eq!(
+            error.to_string(),
+            "The database did not confirm the commit: terminating connection due to administrator command. Check the database before retrying."
+        );
         assert_eq!(upstream.released.load(Ordering::SeqCst), 1);
         server.await.unwrap();
 
@@ -934,24 +957,69 @@ mod tests {
         server.await.unwrap();
     }
 
+    /// Expects the write's Bind, Execute and Sync after its prepare.
+    async fn take_execute(peer: &mut tokio::io::DuplexStream) {
+        loop {
+            if read_frame(peer).await.0 == b'S' {
+                break;
+            }
+        }
+    }
+
     #[tokio::test]
-    async fn a_fatal_answer_to_a_write_is_uncertain() {
+    async fn an_error_answer_to_a_write_is_refused() {
+        // Before COMMIT nothing can have committed: the statement timeout Lunport sets ends the statement, and the write did not happen.
         let (client, mut peer) = tokio::io::duplex(64 * 1024);
         let upstream = TestUpstream::new(Some(client), None);
         let server = tokio::spawn(async move {
             accept_startup(&mut peer).await;
             answer_transaction_start(&mut peer, "BEGIN").await;
             answer_prepare(&mut peer, &[]).await;
-            loop {
-                if read_frame(&mut peer).await.0 == b'S' {
-                    break;
-                }
-            }
+            take_execute(&mut peer).await;
+            answer_failure(&mut peer, "57014", "canceling statement due to statement timeout").await;
+            answer_end(&mut peer, "ROLLBACK").await;
+            peer
+        });
+        let error = run_server(&upstream, server_database(None), "UPDATE items SET checked = true", SqlMode::Write).await.unwrap_err();
+        assert!(matches!(&error, SqlError::Rejected(message) if message == "canceling statement due to statement timeout"), "{error:?}");
+        assert_eq!(upstream.released.load(Ordering::SeqCst), 1);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_fatal_answer_to_a_write_is_refused() {
+        let (client, mut peer) = tokio::io::duplex(64 * 1024);
+        let upstream = TestUpstream::new(Some(client), None);
+        let server = tokio::spawn(async move {
+            accept_startup(&mut peer).await;
+            answer_transaction_start(&mut peer, "BEGIN").await;
+            answer_prepare(&mut peer, &[]).await;
+            take_execute(&mut peer).await;
             let fatal = fatal_response("57P01", "terminating connection due to administrator command");
             peer.write_all(&frame(b'E', &fatal)).await.unwrap();
         });
         let error = run_server(&upstream, server_database(None), "UPDATE items SET checked = true", SqlMode::Write).await.unwrap_err();
+        assert!(matches!(&error, SqlError::Rejected(message) if message == "terminating connection due to administrator command"), "{error:?}");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_ends_without_an_answer_to_a_write_is_uncertain() {
+        let (client, mut peer) = tokio::io::duplex(64 * 1024);
+        let upstream = TestUpstream::new(Some(client), None);
+        let server = tokio::spawn(async move {
+            accept_startup(&mut peer).await;
+            answer_transaction_start(&mut peer, "BEGIN").await;
+            answer_prepare(&mut peer, &[]).await;
+            take_execute(&mut peer).await;
+            // The connection ends with no answer from the database.
+        });
+        let error = run_server(&upstream, server_database(None), "UPDATE items SET checked = true", SqlMode::Write).await.unwrap_err();
         assert!(matches!(error, SqlError::Uncertain(_)), "{error:?}");
+        assert!(
+            error.to_string().starts_with("The write outcome is uncertain because the database connection ended before it answered. Check the database before retrying. "),
+            "{error}"
+        );
         server.await.unwrap();
     }
 
