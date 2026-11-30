@@ -187,15 +187,21 @@ impl Drop for Driver {
 
 /// What a test runs with: the hosts a server may be reached through, the library, this device's passwords and the person's questions.
 pub(crate) struct Tester {
-    pub(crate) link: Arc<dyn HostLink>,
-    pub(crate) library: Library,
-    pub(crate) secrets: Arc<DatabaseSecrets>,
-    pub(crate) keychain: Arc<dyn Keychain>,
-    pub(crate) make_owner: MakeOwner,
-    pub(crate) limit: Duration,
+    link: Arc<dyn HostLink>,
+    library: Library,
+    secrets: Arc<DatabaseSecrets>,
+    keychain: Arc<dyn Keychain>,
+    make_owner: MakeOwner,
+    limit: Duration,
 }
 
 impl Tester {
+    /// A tester built from its parts, for the tests against a real server, which reach it directly and ask no person anything.
+    #[cfg(test)]
+    pub(super) fn new(link: Arc<dyn HostLink>, library: Library, secrets: Arc<DatabaseSecrets>, keychain: Arc<dyn Keychain>, make_owner: MakeOwner, limit: Duration) -> Tester {
+        Tester { link, library, secrets, keychain, make_owner, limit }
+    }
+
     /// The tester of the app: the broker's connector for the hosts, the library as this device holds it, this device's passwords in
     /// the session's memory and the system keychain, and a host's questions in Lunport's windows, in the person's name.
     pub(crate) fn for_app(app: &tauri::AppHandle) -> Tester {

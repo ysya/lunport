@@ -100,19 +100,30 @@ Validation without Google: `cargo test --locked --lib -- gcp::cloudsql sync::dat
 
 ## PostgreSQL live tests
 
-`session::postgres_live_tests` runs the PostgreSQL connection code against a real server: the sign-in, each TLS mode, the console's read-only transactions and the statements that try to get around them, Cancel, the AI client's reads and writes, and the editor's connection test. The tests are opt-in. With `LUNPORT_TEST_POSTGRES` unset, each one returns at once and passes, so the normal suite runs them as no-ops.
+`session::postgres_live_tests` runs the PostgreSQL connection code against a real server: the sign-in, each TLS mode, the console's read-only transactions and the statements that try to get around them, Cancel, the AI client's reads and writes, and the editor's connection test. They reach the server directly, through a stand-in for the app's PostgreSQL upstream, so the password lookup, the password window, the clear-text password guard and a route through a host are not run. The tests are opt-in. With `LUNPORT_TEST_POSTGRES` unset, each one returns at once and passes, so the normal suite runs them as no-ops.
 
-To run them, start a disposable server whose user may create tables, and set:
+To run them, start a disposable server, PostgreSQL 16 or later (the tests use `system_user`), whose user may create schemas, and set:
 
-- `LUNPORT_TEST_POSTGRES`: the server's connection URL, for example `postgresql://app:secret@127.0.0.1:5432/orders`. Use the address rather than `localhost`, which can resolve to `::1` first.
-- `LUNPORT_TEST_POSTGRES_CA` (for `each_tls_mode`): the path of the CA certificate that signed the server's certificate. That certificate must be made out to `localhost` and to no IP address, the server must have `ssl = on` and its `pg_hba.conf` must take connections with and without TLS (`host` lines, not `hostssl`).
+- `LUNPORT_TEST_POSTGRES`: the server's connection URL, for example `postgresql://app:secret@127.0.0.1:5432/orders`. Use the address rather than `localhost`: the TLS tests need a name the certificate does not hold.
+- `LUNPORT_TEST_POSTGRES_CA`: the path of the CA certificate that signed the server's certificate. That certificate must be made out to `localhost` and to no IP address, the server must have `ssl = on` and its `pg_hba.conf` must take connections with and without TLS (`host` lines, not `hostssl`).
+
+Some tests need more than that:
+
+| Test | Needs |
+| --- | --- |
+| `each_tls_mode`, `connection_test_reports_an_encryption_failure` | `LUNPORT_TEST_POSTGRES_CA` |
+| `a_function_that_opens_its_own_connection_writes_past_the_read_only_transaction`, `an_ordinary_user_writes_past_the_read_only_transaction_through_dblink` | a superuser, and the `dblink` extension available on the server |
+| `an_ordinary_user_can_end_its_own_other_session`, `copy_to_a_server_file_is_refused_to_an_ordinary_user` | a user that may create roles (a superuser, or one with `CREATEROLE`) |
+| `localhost_reaches_a_server_that_listens_on_one_family` | a server on a loopback address |
+
+A test that lacks what it needs writes one line to standard error, such as `each_tls_mode skipped: LUNPORT_TEST_POSTGRES_CA is not set`, and passes. With `LUNPORT_TEST_POSTGRES` unset, nothing is written.
 
 ```bash
 cd src-tauri
-cargo test --locked --profile ci --lib session::postgres_live_tests -- --test-threads=1
+cargo test --locked --profile ci --lib session::postgres_live_tests
 ```
 
-Each test works in a schema of its own, `lunport_live_…`, and drops it when it ends. The tests that show what a read-only transaction does not stop end another session of the same user, and, for a user that may, write `/dev/null` on the server with `COPY … TO` and install `dblink` in the test's schema.
+The tests do not depend on running one at a time. Each works in a schema of its own, `lunport_live_…`, and drops it when it ends. A test that needs a second user makes a login role named after its schema and drops it at the end. The tests that show what a read-only transaction does not stop end other sessions, write `/dev/null` on the server with `COPY … TO` when the user may, and install `dblink` in the test's schema.
 
 ## Embedded SSH terminal
 

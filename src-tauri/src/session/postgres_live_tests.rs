@@ -1,21 +1,28 @@
 //! Tests against a real PostgreSQL server, opted into with two environment variables. Each test returns at once, passing, unless
 //! `LUNPORT_TEST_POSTGRES` holds the URL of a disposable server whose user may create tables, for example
-//! `postgresql://app:secret@127.0.0.1:5432/orders`. The TLS test also needs `LUNPORT_TEST_POSTGRES_CA`, the path of the CA certificate
-//! that signed the server's certificate, which must be made out to `localhost` and to no IP address. Each test works in a schema of its
-//! own, made for it and dropped afterwards, and checks what was written through an ordinary connection of its own.
+//! `postgresql://app:secret@127.0.0.1:5432/orders`. The TLS tests also need `LUNPORT_TEST_POSTGRES_CA`, the path of the CA certificate
+//! that signed the server's certificate, which must be made out to `localhost` and to no IP address. Some tests need more of the server's
+//! user (a superuser, or one that may create roles) or of the server (the dblink extension). A test that cannot show its subject writes
+//! one line to standard error naming what is missing, and passes. Each test works in a schema of its own, made for it and dropped
+//! afterwards, and checks what was written through an ordinary connection of its own.
 //!
-//! They drive the code the app runs: the connection and TLS of `postgres_tls`, the console's session in transaction mode, the AI's
-//! statements through `database_query`, and the editor's connection test.
+//! What they run of the app's code: `Reach`'s direct route and the connection and TLS of `postgres_tls`; the console's session, opened
+//! in transaction mode by passing that mode in, with its refusals, cancel and statements; the AI's statements through
+//! `run_with_upstream`, its refusals and transactions included; and the editor's connection test from `Tester::run` on. The console and
+//! the AI's statements reach the server through a stand-in for the PostgreSQL upstream that dials it with `postgres_tls` and signs in with
+//! the password it is given, so the password lookup in the keychain and in memory, the password window and the guard against a password
+//! asked for in clear text are not run here. No route through a host is run either.
 
 use std::future::Future;
+use std::io::Write;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use futures_util::FutureExt;
-use tokio_postgres::{Client, Config, NoTls, SimpleQueryMessage};
+use futures_util::{FutureExt, StreamExt};
+use tokio_postgres::{AsyncMessage, Client, Config, NoTls, SimpleQueryMessage};
 use zeroize::Zeroizing;
 
 use super::auth::Owner;
@@ -50,6 +57,13 @@ const AI_TRANSACTION_COMMANDS: &str = "Transaction commands are not available he
 const READ_ONLY_SQL_TRANSACTION: &str = "25006";
 /// How long a cancelled `pg_sleep(30)` may take to stop.
 const CANCEL_STOPS_WITHIN: Duration = Duration::from_secs(5);
+
+/// Says on standard error that `test` could not show its subject, and what it lacks. Only a test that found a server calls it, so a
+/// run without `LUNPORT_TEST_POSTGRES` prints nothing. It writes to the process's standard error itself, which the test harness does not
+/// capture, so the line shows in a run that passes.
+fn skipped(test: &str, missing: &str) {
+    let _ = writeln!(std::io::stderr(), "{test} skipped: {missing}");
+}
 
 // ---- The server ----
 
@@ -176,6 +190,38 @@ impl Ctx {
     }
 }
 
+/// Runs `body` with the server as a login role made for it, which may use the test's schema and do what `grants` (given the role's
+/// name) allows, and nothing else; the role is dropped afterwards, however `body` ends. Without a server user that may create roles it
+/// runs nothing and answers `false`.
+async fn as_ordinary_user<G, F, Fut>(ctx: &Ctx, grants: G, body: F) -> bool
+where
+    G: FnOnce(&str) -> String,
+    F: FnOnce(Server) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let plain = Plain::connect(&ctx.server).await;
+    let may = plain.value("select (rolsuper or rolcreaterole)::text from pg_roles where rolname = current_user").await;
+    if may.as_deref() != Some("true") {
+        return false;
+    }
+    let role = format!("{}_user", ctx.schema);
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).expect("random bytes");
+    let password: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    let extra = grants(&role);
+    plain.batch(&format!("create role {role} login password '{password}'; grant usage on schema {} to {role}; {extra}", ctx.schema)).await;
+    let ordinary = Server { user: role.clone(), password: Some(password), ..ctx.server.clone() };
+    let outcome = AssertUnwindSafe(body(ordinary)).catch_unwind().await;
+    let plain = Plain::connect(&ctx.server).await;
+    plain
+        .batch(&format!("select pg_terminate_backend(pid) from pg_stat_activity where usename = '{role}'; drop owned by {role}; drop role {role}"))
+        .await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    true
+}
+
 /// Runs `body` in a schema of its own on the server, when there is one, and drops the schema afterwards, however `body` ends.
 async fn in_schema<F, Fut>(body: F)
 where
@@ -297,14 +343,14 @@ async fn ai(upstream: &Arc<LiveUpstream>, server: &Server, sql: &str, mode: SqlM
 
 /// The editor's connection test, as the app builds it, with no host to reach and no saved password.
 fn tester() -> Tester {
-    Tester {
-        link: Arc::new(FakeLink::new()) as Arc<dyn HostLink>,
-        library: Arc::new(|| Ok(library())),
-        secrets: Arc::new(DatabaseSecrets::new()),
-        keychain: Arc::new(MemKeychain::default()) as Arc<dyn Keychain>,
-        make_owner: Arc::new(|_: &CancelToken| -> Box<dyn Owner + Send> { Box::new(FakeOwner::default()) }),
-        limit: Duration::from_secs(30),
-    }
+    Tester::new(
+        Arc::new(FakeLink::new()) as Arc<dyn HostLink>,
+        Arc::new(|| Ok(library())),
+        Arc::new(DatabaseSecrets::new()),
+        Arc::new(MemKeychain::default()) as Arc<dyn Keychain>,
+        Arc::new(|_: &CancelToken| -> Box<dyn Owner + Send> { Box::new(FakeOwner::default()) }),
+        Duration::from_secs(30),
+    )
 }
 
 async fn connection_test(db: SavedDatabase, password: Option<&str>) -> Result<ConnectionTest, String> {
@@ -363,6 +409,29 @@ async fn read_only_transaction_refuses_insert() {
         let message = refused_as_a_write(&console, &format!("insert into {} values (1)", ctx.table())).await;
         assert_eq!(message, "cannot execute INSERT in a read-only transaction");
         assert_eq!(ctx.rows().await, 0);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_only_transaction_refuses_update_delete_and_ddl() {
+    in_schema(|ctx| async move {
+        let plain = Plain::connect(&ctx.server).await;
+        plain.batch(&format!("insert into {} values (1)", ctx.table())).await;
+        let console = console(&ctx.server).await;
+        let table = ctx.table();
+        let cases = [
+            (format!("update {table} set n = 2"), "UPDATE"),
+            (format!("delete from {table}"), "DELETE"),
+            (format!("create table {}.u (n int)", ctx.schema), "CREATE TABLE"),
+        ];
+        for (sql, command) in cases {
+            let message = refused_as_a_write(&console, &sql).await;
+            assert_eq!(message, format!("cannot execute {command} in a read-only transaction"));
+        }
+        assert_eq!(plain.value(&format!("select string_agg(n::text, ',') from {table}")).await.as_deref(), Some("1"));
+        let created = plain.value(&format!("select count(*) from pg_tables where schemaname = '{}' and tablename = 'u'", ctx.schema)).await;
+        assert_eq!(created.as_deref(), Some("0"));
     })
     .await;
 }
@@ -535,6 +604,10 @@ async fn escape_select_of_a_function_that_inserts_writes_nothing() {
 
 // ---- What a read-only transaction does not stop ----
 
+/// Held by a test that installs dblink, from before its schema is made until after it is dropped: an extension is installed once in a
+/// database, and dropping the test's schema drops it with it.
+static DBLINK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_advisory_lock_stays_after_its_statement() {
     in_schema(|ctx| async move {
@@ -549,6 +622,7 @@ async fn a_session_advisory_lock_stays_after_its_statement() {
     .await;
 }
 
+/// The server's user ends another session of its own from a console statement.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_read_only_transaction_can_end_another_session() {
     in_schema(|ctx| async move {
@@ -561,6 +635,50 @@ async fn a_read_only_transaction_can_end_another_session() {
     .await;
 }
 
+/// A role with no privileges of its own ends another session of the same role from a console statement, and is refused, for its
+/// privileges and not for the read-only transaction, when it tries to end a session of another role.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ordinary_user_can_end_its_own_other_session() {
+    in_schema(|ctx| async move {
+        let owner_pid = Plain::connect(&ctx.server).await;
+        let owner_pid_value = owner_pid.value("select pg_backend_pid()").await.unwrap();
+        let ran = as_ordinary_user(&ctx, |_| String::new(), |ordinary| async move {
+            let other = Plain::connect(&ordinary).await;
+            let pid = other.value("select pg_backend_pid()").await.unwrap();
+            let console = console(&ordinary).await;
+            assert_eq!(first_value(&console, &format!("select pg_terminate_backend({pid})")).await.as_deref(), Some("t"));
+            assert!(other.client.simple_query("select 1").await.is_err(), "the other session was ended");
+            let (message, sqlstate) = refused(&console, &format!("select pg_terminate_backend({owner_pid_value})")).await;
+            assert_eq!(sqlstate.as_deref(), Some("42501"), "{message}");
+        })
+        .await;
+        if !ran {
+            skipped("an_ordinary_user_can_end_its_own_other_session", "the server's user may not create roles");
+        }
+        assert!(owner_pid.client.simple_query("select 1").await.is_ok(), "the session of another role goes on");
+    })
+    .await;
+}
+
+/// A role with no privileges of its own is refused COPY to a file on the server, for its privileges and not for the read-only
+/// transaction.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copy_to_a_server_file_is_refused_to_an_ordinary_user() {
+    in_schema(|ctx| async move {
+        let ran = as_ordinary_user(&ctx, |_| String::new(), |ordinary| async move {
+            let console = console(&ordinary).await;
+            let (message, sqlstate) = refused(&console, "copy (select 1) to '/dev/null'").await;
+            assert_eq!(sqlstate.as_deref(), Some("42501"), "{message}");
+        })
+        .await;
+        if !ran {
+            skipped("copy_to_a_server_file_is_refused_to_an_ordinary_user", "the server's user may not create roles");
+        }
+    })
+    .await;
+}
+
+/// The server's user, when it may write the server's files, copies to one from a console statement.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_read_only_transaction_does_not_stop_copy_to_a_server_file() {
     in_schema(|ctx| async move {
@@ -580,8 +698,11 @@ async fn a_read_only_transaction_does_not_stop_copy_to_a_server_file() {
     .await;
 }
 
+/// The server's user, a superuser, writes into the test's table through dblink from a console statement: the connection dblink opens
+/// has a transaction of its own, which is not read-only.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_function_that_opens_its_own_connection_writes_past_the_read_only_transaction() {
+    let _one_at_a_time = DBLINK.lock().await;
     in_schema(|ctx| async move {
         let plain = Plain::connect(&ctx.server).await;
         // Only a superuser may install dblink, and only where the server has it; elsewhere there is nothing to show.
@@ -589,6 +710,7 @@ async fn a_function_that_opens_its_own_connection_writes_past_the_read_only_tran
             .value("select (rolsuper and exists (select 1 from pg_available_extensions where name = 'dblink'))::text from pg_roles where rolname = current_user")
             .await;
         if installable.as_deref() != Some("true") {
+            skipped("a_function_that_opens_its_own_connection_writes_past_the_read_only_transaction", "the server's user is not a superuser, or the server has no dblink extension");
             return;
         }
         plain.batch(&format!("create extension dblink schema {}", ctx.schema)).await;
@@ -600,6 +722,36 @@ async fn a_function_that_opens_its_own_connection_writes_past_the_read_only_tran
         let console = console(server).await;
         let sql = format!("select {}.dblink_exec('{target}', 'insert into {} values (1)')", ctx.schema, ctx.table());
         assert_eq!(first_value(&console, &sql).await.as_deref(), Some("INSERT 0 1"));
+        assert_eq!(ctx.rows().await, 1);
+    })
+    .await;
+}
+
+/// A role with no privileges beyond inserting into the test's table writes into it through dblink from a console statement, signing in
+/// again as itself with its password: the connection dblink opens has a transaction of its own, which is not read-only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ordinary_user_writes_past_the_read_only_transaction_through_dblink() {
+    let _one_at_a_time = DBLINK.lock().await;
+    in_schema(|ctx| async move {
+        let plain = Plain::connect(&ctx.server).await;
+        let installable = plain
+            .value("select (rolsuper and exists (select 1 from pg_available_extensions where name = 'dblink'))::text from pg_roles where rolname = current_user")
+            .await;
+        if installable.as_deref() != Some("true") {
+            skipped("an_ordinary_user_writes_past_the_read_only_transaction_through_dblink", "the server's user is not a superuser, or the server has no dblink extension");
+            return;
+        }
+        plain.batch(&format!("create extension dblink schema {}", ctx.schema)).await;
+        let (schema, table) = (ctx.schema.clone(), ctx.table());
+        let grant_table = table.clone();
+        as_ordinary_user(&ctx, move |role| format!("grant insert on {grant_table} to {role}"), |ordinary| async move {
+            let password = ordinary.password.clone().unwrap();
+            let target = format!("host={} port={} user={} dbname={} password={password}", ordinary.addr.ip(), ordinary.port, ordinary.user, ordinary.database);
+            let console = console(&ordinary).await;
+            let sql = format!("select {schema}.dblink_exec('{target}', 'insert into {table} values (1)')");
+            assert_eq!(first_value(&console, &sql).await.as_deref(), Some("INSERT 0 1"));
+        })
+        .await;
         assert_eq!(ctx.rows().await, 1);
     })
     .await;
@@ -647,26 +799,57 @@ async fn set_survives_between_statements() {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ai_read_rolls_back_a_set() {
-    in_schema(|ctx| async move {
-        let plain = Plain::connect(&ctx.server).await;
-        let rollbacks = format!("select xact_rollback from pg_stat_database where datname = '{}'", ctx.server.database.replace('\'', "''"));
-        let count = |text: Option<String>| text.unwrap().parse::<i64>().unwrap();
-        plain.batch("select pg_stat_clear_snapshot()").await;
-        let before = count(plain.value(&rollbacks).await);
-        let upstream = LiveUpstream::new(&ctx.server, ctx.server.password.as_deref());
-        let read = ai(&upstream, &ctx.server, &format!("set search_path to {}", ctx.schema), SqlMode::Read).await.expect("the read ran");
-        assert!(read.rows.is_empty() && read.affected_rows.is_none());
-        // The statistics of the AI's connection reach the server when the connection has gone, so they are looked for a few seconds.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut after = before;
-        while after == before && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            plain.batch("select pg_stat_clear_snapshot()").await;
-            after = count(plain.value(&rollbacks).await);
+/// A connection that listens on `channel` and hands on the payload of each notification, in the order the server sends them.
+struct Listener {
+    _client: Client,
+    notes: tokio::sync::mpsc::UnboundedReceiver<String>,
+    driver: tokio::task::JoinHandle<()>,
+}
+
+impl Listener {
+    async fn on(server: &Server, channel: &str) -> Listener {
+        let stream = server.dial().await;
+        let mut config = Config::new();
+        config.user(&server.user).dbname(&server.database);
+        if let Some(password) = &server.password {
+            config.password(password.as_bytes());
         }
-        assert!(after > before, "the read's transaction ended in a rollback");
+        let (client, mut connection) = config.connect_raw(stream, NoTls).await.expect("a listening connection");
+        let (sender, notes) = tokio::sync::mpsc::unbounded_channel();
+        let driver = tokio::spawn(async move {
+            let mut messages = futures_util::stream::poll_fn(move |cx| connection.poll_message(cx));
+            while let Some(Ok(message)) = messages.next().await {
+                if let AsyncMessage::Notification(note) = message {
+                    let _ = sender.send(note.payload().to_string());
+                }
+            }
+        });
+        client.batch_execute(&format!("listen {channel}")).await.expect("listening");
+        Listener { _client: client, notes, driver }
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        self.driver.abort();
+    }
+}
+
+/// An AI client's read ends its transaction in a rollback, and its write in a commit. A notification is delivered only when the
+/// transaction that sent it commits, so a read and then a write each send one on a channel of the test's own, and the only one that
+/// arrives must be the write's. This holds for the transaction the statement ran in, whatever else the server is doing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ai_read_rolls_back_and_ai_write_commits() {
+    in_schema(|ctx| async move {
+        let channel = ctx.schema.clone();
+        let mut listener = Listener::on(&ctx.server, &channel).await;
+        let upstream = LiveUpstream::new(&ctx.server, ctx.server.password.as_deref());
+        ai(&upstream, &ctx.server, &format!("notify {channel}, 'read'"), SqlMode::Read).await.expect("the read ran");
+        ai(&upstream, &ctx.server, &format!("notify {channel}, 'write'"), SqlMode::Write).await.expect("the write ran");
+        let first = tokio::time::timeout(Duration::from_secs(5), listener.notes.recv()).await.expect("a notification arrived");
+        assert_eq!(first.as_deref(), Some("write"), "the read's notification arrived, so its transaction committed");
+        let more = tokio::time::timeout(Duration::from_millis(500), listener.notes.recv()).await;
+        assert!(more.is_err(), "no other notification arrived: {more:?}");
     })
     .await;
 }
@@ -715,6 +898,7 @@ async fn each_tls_mode() {
     in_schema(|ctx| async move {
         let server = &ctx.server;
         let Some(ca_pem) = server.ca_pem.as_deref() else {
+            skipped("each_tls_mode", "LUNPORT_TEST_POSTGRES_CA is not set");
             return;
         };
         let by_address = server.endpoint_named(&server.addr.ip().to_string());
@@ -794,6 +978,30 @@ async fn connection_test_reports_each_step() {
     .await;
 }
 
+/// The connection test names the encryption step when the server's certificate does not pass: under Verify full to the server's IP
+/// address, which the certificate, made out to `localhost` only, does not name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connection_test_reports_an_encryption_failure() {
+    in_schema(|ctx| async move {
+        let server = &ctx.server;
+        let Some(ca_pem) = server.ca_pem.clone() else {
+            skipped("connection_test_reports_an_encryption_failure", "LUNPORT_TEST_POSTGRES_CA is not set");
+            return;
+        };
+        let address = server.addr.ip().to_string();
+        let mut draft = server.saved();
+        draft.id = String::new();
+        let saved = draft.server.as_mut().unwrap();
+        (saved.host, saved.tls, saved.ca_pem) = (address.clone(), TlsMode::VerifyFull, Some(ca_pem));
+        let failed = connection_test(draft, server.password.as_deref()).await.unwrap_err();
+        assert_eq!(
+            failed,
+            format!("Encryption failed: The server's certificate is not made out to {address}. If this server uses its own CA, add its certificate under Advanced.")
+        );
+    })
+    .await;
+}
+
 /// A server on a loopback address is reached by the name `localhost`, whichever loopback address it listens on: `localhost` may resolve
 /// to `::1` before `127.0.0.1`, and each address is tried in turn. A server elsewhere is passed over.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -801,6 +1009,7 @@ async fn localhost_reaches_a_server_that_listens_on_one_family() {
     in_schema(|ctx| async move {
         let server = &ctx.server;
         if !server.addr.ip().is_loopback() {
+            skipped("localhost_reaches_a_server_that_listens_on_one_family", "the server is not on a loopback address");
             return;
         }
         let mut draft = server.saved();
