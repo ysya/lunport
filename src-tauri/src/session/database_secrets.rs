@@ -10,7 +10,7 @@ use crate::{
         env::{Keychain, NonInteractiveKeychain, OsKeychain},
     },
 };
-use super::database_library_logins::LibraryLogins;
+use super::database_library_logins::{LibraryLogins, UnreadLibrary};
 use super::database_ports::DatabasePorts;
 use crate::sync::records_v3::SyncStateV3;
 use serde::{Deserialize, Serialize};
@@ -109,11 +109,12 @@ pub(crate) fn logins_for(app: &tauri::AppHandle, state: &SyncStateV3, db: &Saved
     }
 }
 
-/// `logins_for` the library as this device holds it now; the keychain when the library cannot be read at all.
+/// `logins_for` the library as this device holds it now; a store that is locked and keeps nothing (`UnreadLibrary`) when the library
+/// cannot be read at all, so that no keychain copy is taken away meanwhile.
 pub(crate) fn logins_now(app: &tauri::AppHandle, db: &SavedDatabase) -> Box<dyn SavedLogins> {
     match snapshot(app) {
         Ok(state) => logins_for(app, &state, db),
-        Err(_) => Box::new(KeychainLogins(&OsKeychain)),
+        Err(_) => Box::new(UnreadLibrary),
     }
 }
 
@@ -478,9 +479,14 @@ fn saved_entry(keychain: &dyn Keychain, id: &str) -> Result<Option<Remembered>, 
     }))
 }
 
+/// The keychain's entry for the database `id`: (binding key, TLS mode, password).
+pub(crate) fn keychain_entry(keychain: &dyn Keychain, id: &str) -> Result<Option<(String, TlsMode, Zeroizing<String>)>, String> {
+    Ok(saved_entry(keychain, id)?.map(|entry| (entry.binding, entry.tls, entry.password)))
+}
+
 /// The keychain's entry for the database `id`, read without interaction: (binding key, TLS mode, password).
 pub(crate) fn keychain_login_noninteractive(keychain: &dyn Keychain, id: &str) -> Result<Option<(String, TlsMode, Zeroizing<String>)>, String> {
-    Ok(saved_entry(&NonInteractiveKeychain(keychain), id)?.map(|entry| (entry.binding, entry.tls, entry.password)))
+    keychain_entry(&NonInteractiveKeychain(keychain), id)
 }
 
 /// Runs `run` on the saved database `id` as `library` holds it now, under the edit lock that a delete and a start hold: a password is

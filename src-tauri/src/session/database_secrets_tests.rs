@@ -699,3 +699,15 @@ fn an_unreadable_store_is_an_error_not_a_missing_password() {
         assert_eq!(secrets.state(&logins, &db), PasswordState::None, "refused: {refused}");
     }
 }
+
+#[test]
+fn a_keychain_copy_the_library_answers_is_not_cleaned_up() {
+    // The library answers this device's keychain copy as an unsettled password with an empty token until it holds a record.
+    let (secrets, logins) = (DatabaseSecrets::new(), FakeLogins::answering(Answer::Unsettled("")));
+    let db = postgres(ORDERS);
+    assert_eq!(secrets.state(&logins, &db), PasswordState::Saved);
+    let login = secrets.login(&logins, &db).unwrap().unwrap();
+    assert_eq!((login.password.as_str(), login.saved, login.token.as_str()), (PASSWORD, true, ""));
+    secrets.login_noninteractive(&logins, &db).unwrap();
+    assert!(logins.calls().is_empty(), "{:?}", logins.calls());
+}

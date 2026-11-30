@@ -143,3 +143,107 @@ fn the_clean_up_empties_the_keychain_entry() {
     keychain.fail_reads.store(false, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(keychain.entry(&account).as_deref(), Some("again"));
 }
+
+/// `MemKeychain`, counting the reads of its entries.
+#[derive(Default)]
+struct CountsReads {
+    inner: MemKeychain,
+    reads: std::sync::atomic::AtomicUsize,
+}
+
+impl Keychain for CountsReads {
+    fn get(&self, account: &str) -> Result<Option<String>, AppError> {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.get(account)
+    }
+    fn get_noninteractive(&self, account: &str) -> Result<Option<String>, AppError> {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.get_noninteractive(account)
+    }
+    fn set(&self, account: &str, secret: &str) -> Result<(), AppError> {
+        self.inner.set(account, secret)
+    }
+    fn delete(&self, account: &str) -> Result<(), AppError> {
+        self.inner.delete(account)
+    }
+}
+
+/// The library holding `holds`, over a keychain that holds `older` for `postgres(ORDERS)` as `KeychainLogins` saves it.
+fn with_keychain_copy(holds: Holds) -> (LibraryLogins, Arc<CountsReads>) {
+    let keychain = Arc::new(CountsReads::default());
+    crate::session::database_secrets::KeychainLogins(&keychain.inner).set(&postgres(ORDERS), "older").unwrap();
+    let (mut logins, _) = holding(holds);
+    logins.keychain = Arc::clone(&keychain) as Arc<dyn Keychain>;
+    (logins, keychain)
+}
+
+#[test]
+fn a_keychain_copy_is_used_until_the_library_holds_a_password() {
+    let db = postgres(ORDERS);
+    let (logins, _) = with_keychain_copy(Holds::Absent);
+    for answer in [logins.get(&db), logins.get_noninteractive(&db)] {
+        let Ok(SavedLogin::Password { binding, tls, password, token, settled }) = answer else {
+            panic!("the keychain copy is answered");
+        };
+        assert_eq!(binding, DatabaseBinding::of(&db).unwrap().key());
+        assert_eq!((tls, password.as_str(), token.as_str(), settled), (TlsMode::VerifyFull, "older", "", false));
+    }
+    // A keychain that cannot be read: the person's own read says why, a read without interaction holds none.
+    let (logins, keychain) = with_keychain_copy(Holds::Absent);
+    keychain.inner.fail_reads.store(true, std::sync::atomic::Ordering::SeqCst);
+    let Err(LoginError::Unreadable(reason)) = logins.get(&db) else {
+        panic!("an unreadable keychain is an error");
+    };
+    assert!(reason.starts_with("The database's sign-in password could not be read from the keychain"), "{reason}");
+    assert!(matches!(logins.get_noninteractive(&db), Ok(SavedLogin::None)));
+}
+
+#[test]
+fn a_library_record_wins_over_the_keychain_copy() {
+    let db = postgres(ORDERS);
+    for holds in [Holds::Saved { settled: false }, Holds::Removed, Holds::Conflict] {
+        let (logins, keychain) = with_keychain_copy(holds);
+        let answers = [logins.get(&db), logins.get_noninteractive(&db)];
+        assert!(answers.iter().all(|answer| !matches!(answer, Ok(SavedLogin::Password { token, .. }) if token.is_empty())));
+        assert_eq!(keychain.reads.load(std::sync::atomic::Ordering::SeqCst), 0, "the keychain was not read");
+    }
+}
+
+#[test]
+fn an_emptied_keychain_copy_is_none() {
+    let db = postgres(ORDERS);
+    let (logins, keychain) = with_keychain_copy(Holds::Absent);
+    keychain.inner.set(&login_account(ORDERS), "").unwrap();
+    assert!(matches!(logins.get(&db), Ok(SavedLogin::None)));
+    assert!(matches!(logins.get_noninteractive(&db), Ok(SavedLogin::None)));
+    keychain.inner.delete(&login_account(ORDERS)).unwrap();
+    assert!(matches!(logins.get(&db), Ok(SavedLogin::None)));
+}
+
+#[test]
+fn an_empty_password_is_not_saved_in_the_library() {
+    let (logins, seen) = holding(Holds::Absent);
+    assert_eq!(
+        logins.set(&postgres(ORDERS), ""),
+        Err("An empty password cannot be saved for a database in the library. Choose Ask when connecting.".to_string())
+    );
+    assert!(seen.lock().unwrap().changes.is_empty(), "the library was not asked");
+}
+
+#[test]
+fn a_save_for_settings_changed_meanwhile_says_so() {
+    let (mut logins, _) = holding(Holds::Absent);
+    logins.change = Box::new(|_: &str, _: Option<(&DatabaseBinding, &str)>| Err(crate::sync::runtime::superseded()));
+    assert_eq!(logins.set(&postgres(ORDERS), PASSWORD), Err("The database's settings changed. Check them, then save the password again.".to_string()));
+}
+
+#[test]
+fn a_library_that_could_not_be_read_answers_locked_and_keeps_nothing() {
+    let db = postgres(ORDERS);
+    let logins = UnreadLibrary;
+    assert!(matches!(logins.get(&db), Err(LoginError::Locked)));
+    assert!(matches!(logins.get_noninteractive(&db), Err(LoginError::Locked)));
+    assert_eq!(logins.set(&db, PASSWORD), Err("The library could not be read. Try again.".to_string()));
+    assert_eq!(logins.remove(ORDERS), Err("The library could not be read. Try again.".to_string()));
+    assert!(logins.syncs(), "an answer is never written through it");
+}

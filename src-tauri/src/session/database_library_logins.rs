@@ -1,15 +1,20 @@
 //! The library as the store of a database's saved password (`SavedLogins`): a `password` record that belongs to the database, which syncs
-//! to the person's other devices. The keychain entry this device kept for the database before is emptied once the library holds the
-//! password as the other devices have it (`clean_up`).
+//! to the person's other devices. Until the library holds a record for the database, the keychain entry this device kept for it before
+//! is answered in its place; that entry is emptied once the library holds the password as the other devices have it (`clean_up`).
 use std::sync::Arc;
 
 use zeroize::Zeroizing;
 
-use super::database_secrets::{login_account, LoginError, SavedLogin, SavedLogins, NO_LOGIN};
+use super::database_secrets::{keychain_entry, keychain_login_noninteractive, login_account, LoginError, SavedLogin, SavedLogins, NO_LOGIN};
 use crate::error::AppError;
 use crate::sync::central::passwords::{self, DatabaseBinding, DatabaseLogin};
 use crate::sync::databases::SavedDatabase;
 use crate::sync::env::{Keychain, OsKeychain, SyncEnv};
+
+/// What a password the library cannot keep is refused with.
+const EMPTY: &str = "An empty password cannot be saved for a database in the library. Choose Ask when connecting.";
+/// What a save is refused with when the library's record of the database is not the one it was made for.
+const CHANGED: &str = "The database's settings changed. Check them, then save the password again.";
 
 /// Reads what the library holds as the password of the database of an id.
 type Read = Box<dyn Fn(&str) -> Result<DatabaseLogin, AppError> + Send + Sync>;
@@ -23,7 +28,8 @@ pub(crate) struct LibraryLogins {
     /// `read`, without anything that could unlock or ask.
     read_background: Read,
     change: Change,
-    /// The keychain whose entry for the database is emptied once the library holds its password.
+    /// The keychain whose entry for the database is answered until the library holds a record for it, and emptied once the library holds
+    /// its password.
     keychain: Arc<dyn Keychain>,
 }
 
@@ -63,20 +69,45 @@ impl LibraryLogins {
             DatabaseLogin::Saved { binding, nonce, value, settled } => SavedLogin::Password { binding: binding.key(), tls: binding.tls, password: value, token: nonce, settled },
         })
     }
+
+    /// `answer`, with the keychain's entry for the database `id` in place of a library that holds no record for it (`SavedLogin::None`):
+    /// a password with an empty token, not settled, so that it is not cleaned up. `copy` reads the entry.
+    fn or_copy(
+        answer: Result<SavedLogin, LoginError>,
+        copy: impl FnOnce() -> Result<Option<(String, crate::sync::databases::TlsMode, Zeroizing<String>)>, LoginError>,
+    ) -> Result<SavedLogin, LoginError> {
+        match answer? {
+            SavedLogin::None => Ok(match copy()? {
+                Some((binding, tls, password)) => SavedLogin::Password { binding, tls, password, token: String::new(), settled: false },
+                None => SavedLogin::None,
+            }),
+            held => Ok(held),
+        }
+    }
 }
 
 impl SavedLogins for LibraryLogins {
     fn get(&self, db: &SavedDatabase) -> Result<SavedLogin, LoginError> {
-        Self::answer((self.read)(&db.id))
+        Self::or_copy(Self::answer((self.read)(&db.id)), || keychain_entry(self.keychain.as_ref(), &db.id).map_err(LoginError::Unreadable))
     }
 
+    /// `get`, without interaction: a keychain copy that cannot be read so is none, so that a request is not failed or asked for by it.
     fn get_noninteractive(&self, db: &SavedDatabase) -> Result<SavedLogin, LoginError> {
-        Self::answer((self.read_background)(&db.id))
+        Self::or_copy(Self::answer((self.read_background)(&db.id)), || Ok(keychain_login_noninteractive(self.keychain.as_ref(), &db.id).ok().flatten()))
     }
 
     fn set(&self, db: &SavedDatabase, password: &str) -> Result<(), String> {
         let binding = DatabaseBinding::of(db).ok_or_else(|| NO_LOGIN.to_string())?;
-        (self.change)(&db.id, Some((&binding, password))).map_err(|error| format!("The database's sign-in password could not be saved in the library: {error}"))
+        if password.is_empty() {
+            return Err(EMPTY.to_string());
+        }
+        (self.change)(&db.id, Some((&binding, password))).map_err(|error| {
+            if crate::sync::runtime::is_superseded(&error) {
+                CHANGED.to_string()
+            } else {
+                format!("The database's sign-in password could not be saved in the library: {error}")
+            }
+        })
     }
 
     fn remove(&self, id: &str) -> Result<(), String> {
@@ -95,6 +126,35 @@ impl SavedLogins for LibraryLogins {
         if held.is_some_and(|text| !text.is_empty()) {
             let _ = self.keychain.set_noninteractive(&account, "");
         }
+    }
+}
+
+/// What a library that could not be read answers when a store was asked for.
+const UNREAD: &str = "The library could not be read. Try again.";
+
+/// The store of a database while the library could not be read at all: it is locked to every read and keeps nothing, and it syncs, so
+/// that an answer to the password question is never written through it nor takes away a keychain copy.
+pub(crate) struct UnreadLibrary;
+
+impl SavedLogins for UnreadLibrary {
+    fn get(&self, _: &SavedDatabase) -> Result<SavedLogin, LoginError> {
+        Err(LoginError::Locked)
+    }
+
+    fn get_noninteractive(&self, _: &SavedDatabase) -> Result<SavedLogin, LoginError> {
+        Err(LoginError::Locked)
+    }
+
+    fn set(&self, _: &SavedDatabase, _: &str) -> Result<(), String> {
+        Err(UNREAD.to_string())
+    }
+
+    fn remove(&self, _: &str) -> Result<(), String> {
+        Err(UNREAD.to_string())
+    }
+
+    fn syncs(&self) -> bool {
+        true
     }
 }
 
