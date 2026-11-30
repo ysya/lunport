@@ -3,4 +3,4 @@
 /**
  * Whether this device has a password to sign in to a database with.
  */
-export type PasswordState = "saved" | "remembered" | "none" | "stale";
+export type PasswordState = "saved" | "remembered" | "none" | "stale" | "refused";

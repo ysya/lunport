@@ -27,6 +27,8 @@ pub enum PasswordState {
     Remembered,
     None,
     Stale,
+    /// The server refused the saved password since Lunport started: it is not sent again, and the person is asked instead.
+    Refused,
 }
 
 /// What a password is refused with when it cannot be one: the sentence never repeats it.
@@ -96,10 +98,21 @@ struct EntryIn {
     password: String,
 }
 
+/// A password to sign in with, and whether it is the saved one: read from the keychain, or kept in memory when it was stored with `save`.
+/// It has no `Debug`, so that it is never printed.
+pub(crate) struct Login {
+    pub password: Zeroizing<String>,
+    pub saved: bool,
+}
+
 /// The sign-in passwords this device holds in memory, by database id, until Lunport quits; the saved ones are in the keychain.
 #[derive(Default)]
 pub(crate) struct DatabaseSecrets {
     remembered: Mutex<HashMap<String, Remembered>>,
+    /// The databases whose saved password the server refused, by id, with the binding (`binding_of`) it was refused for. While a mark
+    /// stands for the binding the record names, the saved password is not handed out. The marks live in memory only and the keychain
+    /// entry is left as it was, so after a restart a saved password still in the keychain is tried once more.
+    refused: Mutex<HashMap<String, String>>,
 }
 
 impl DatabaseSecrets {
@@ -107,27 +120,66 @@ impl DatabaseSecrets {
         Self::default()
     }
 
-    /// The password to sign in with now: the remembered one, else the keychain's. `None` when there is none or it is stale.
+    /// The password to sign in with now: the remembered one, else the keychain's. `None` when there is none, it is stale, or it is the
+    /// saved one and the server refused it (`refuse`).
     pub(crate) fn password(&self, keychain: &dyn Keychain, db: &SavedDatabase) -> Result<Option<Zeroizing<String>>, String> {
-        let Some(binding) = binding_of(db) else {
-            return Ok(None);
-        };
-        if let Some(remembered) = self.remembered.lock().unwrap().get(&db.id).filter(|remembered| remembered.fresh(&binding)) {
-            return Ok(Some(remembered.password.clone()));
-        }
-        let saved = saved_entry(keychain, &db.id)?;
-        Ok(saved.filter(|saved| saved.fresh(&binding)).map(|saved| saved.password))
+        Ok(self.login(keychain, db)?.map(|login| login.password))
     }
 
     /// `password`, read from the keychain without interaction: a keychain that would have to unlock or ask first is not read, and the
-    /// sentence of why is answered. For a request that the person did not make themselves, such as an AI client's.
+    /// sentence of why is answered. For a request that the person did not make themselves, such as an AI client's; the upstreams read
+    /// it with `login_noninteractive`.
+    #[cfg(test)]
     pub(crate) fn password_noninteractive(&self, keychain: &dyn Keychain, db: &SavedDatabase) -> Result<Option<Zeroizing<String>>, String> {
         self.password(&NonInteractiveKeychain(keychain), db)
     }
 
+    /// `password`, with whether it is the saved one.
+    pub(crate) fn login(&self, keychain: &dyn Keychain, db: &SavedDatabase) -> Result<Option<Login>, String> {
+        let Some(binding) = binding_of(db) else {
+            return Ok(None);
+        };
+        let refused = self.is_refused(&db.id, &binding.0);
+        if let Some(remembered) =
+            self.remembered.lock().unwrap().get(&db.id).filter(|remembered| remembered.fresh(&binding) && !(refused && remembered.saved))
+        {
+            return Ok(Some(Login { password: remembered.password.clone(), saved: remembered.saved }));
+        }
+        if refused {
+            return Ok(None);
+        }
+        let saved = saved_entry(keychain, &db.id)?;
+        Ok(saved.filter(|saved| saved.fresh(&binding)).map(|saved| Login { password: saved.password, saved: true }))
+    }
+
+    /// `login`, read from the keychain without interaction, as `password_noninteractive` reads it.
+    pub(crate) fn login_noninteractive(&self, keychain: &dyn Keychain, db: &SavedDatabase) -> Result<Option<Login>, String> {
+        self.login(&NonInteractiveKeychain(keychain), db)
+    }
+
+    /// The server refused the saved password of `db`: it is not handed out again for the settings the record names now, and the person
+    /// is asked instead, until a password is saved for it anew or the saved one is forgotten. The copy kept in memory with it goes; the
+    /// keychain entry stays.
+    pub(crate) fn refuse(&self, db: &SavedDatabase) {
+        let Some((binding, _)) = binding_of(db) else {
+            return;
+        };
+        let mut remembered = self.remembered.lock().unwrap();
+        if remembered.get(&db.id).is_some_and(|remembered| remembered.saved) {
+            remembered.remove(&db.id);
+        }
+        self.refused.lock().unwrap().insert(db.id.clone(), binding);
+    }
+
+    /// Whether the saved password of the database `id` was refused for `binding`.
+    fn is_refused(&self, id: &str, binding: &str) -> bool {
+        self.refused.lock().unwrap().get(id).is_some_and(|refused| refused == binding)
+    }
+
     /// Keeps `password` for `db`: with `save`, in the keychain first and then in memory; else in memory only, until Lunport quits, after
-    /// the keychain lets go of a password saved for it before, since the person chose not to keep one on disk. When the keychain cannot be
-    /// written or emptied, nothing is remembered. A database that is not a PostgreSQL or MySQL server is refused.
+    /// the keychain lets go of a password saved for it before, since the person chose not to keep one on disk. Either way the keychain no
+    /// longer holds a password the server refused, and the mark of it goes. When the keychain cannot be written or emptied, nothing is
+    /// remembered. A database that is not a PostgreSQL or MySQL server is refused.
     pub(crate) fn store(&self, keychain: &dyn Keychain, db: &SavedDatabase, password: Zeroizing<String>, save: bool) -> Result<(), String> {
         let (binding, tls) = binding_of(db).ok_or_else(|| NO_LOGIN.to_string())?;
         if save {
@@ -139,6 +191,7 @@ impl DatabaseSecrets {
         } else {
             remove_saved(keychain, &db.id)?;
         }
+        self.refused.lock().unwrap().remove(&db.id);
         self.remembered.lock().unwrap().insert(db.id.clone(), Remembered { binding, tls, password, saved: save });
         Ok(())
     }
@@ -152,10 +205,11 @@ impl DatabaseSecrets {
         Ok(())
     }
 
-    /// Drops what is remembered; with `saved`, the keychain entry too.
+    /// Drops what is remembered; with `saved`, the keychain entry too, and the mark of a saved password the server refused.
     pub(crate) fn forget(&self, keychain: &dyn Keychain, id: &str, saved: bool) -> Result<(), String> {
         self.remembered.lock().unwrap().remove(id);
         if saved {
+            self.refused.lock().unwrap().remove(id);
             remove_saved(keychain, id)?;
         }
         Ok(())
@@ -163,7 +217,8 @@ impl DatabaseSecrets {
 
     /// Whether there is a password to sign in to `db` with, as `password` would answer it: one in the keychain (`Saved`), one in memory
     /// only (`Remembered`: kept for now, or saved once and gone from the keychain or stale there since), none, or only one stored for
-    /// what the record named before (`Stale`). A keychain that cannot be read holds none here; `password` says why.
+    /// what the record named before (`Stale`), or a saved one the server refused (`Refused`), unless an answer is kept in memory since. A
+    /// keychain that cannot be read holds none here; `password` says why.
     pub(crate) fn state(&self, keychain: &dyn Keychain, db: &SavedDatabase) -> PasswordState {
         let Some(binding) = binding_of(db) else {
             return PasswordState::None;
@@ -171,6 +226,9 @@ impl DatabaseSecrets {
         let remembered = self.remembered.lock().unwrap().get(&db.id).map(|remembered| (remembered.fresh(&binding), remembered.saved));
         if remembered == Some((true, false)) {
             return PasswordState::Remembered;
+        }
+        if self.is_refused(&db.id, &binding.0) {
+            return PasswordState::Refused;
         }
         let saved = saved_entry(keychain, &db.id).ok().flatten().map(|saved| saved.fresh(&binding));
         match (saved, remembered) {

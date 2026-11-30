@@ -21,7 +21,7 @@ use super::connect::CancelToken;
 use super::database_path::{host_alias, BrokerLink, HostLink};
 use super::database_ports::{locked, BoxStream, Dialling, NotReady, Prepared, Upstream};
 use super::database_reach::{Endpoint, Reach};
-use super::database_secrets::{checked_password, DatabaseSecrets};
+use super::database_secrets::{checked_password, DatabaseSecrets, Login};
 use super::database_upstream::CloudSqlUpstream;
 use super::postgres_tls::{self, TlsState};
 use super::protocol::{AiAsker, QuestionKind};
@@ -78,6 +78,8 @@ struct Target {
     endpoint: Endpoint,
     tls: TlsMode,
     ca_pem: Option<String>,
+    /// Whether the sign-in's password is the one saved on this device (`Login::saved`).
+    saved_password: bool,
 }
 
 /// How the console and the AI requests reach saved PostgreSQL servers. Each database has a way of its own (`Reach`), kept from `prepare`
@@ -100,6 +102,9 @@ pub(crate) struct PostgresUpstream {
     tls: Arc<Mutex<HashMap<String, TlsState>>>,
     /// The number of the next connection got ready, counted from 1: a server has no material, and the number only tells them apart.
     prepared: AtomicU64,
+    /// Held, by database id, by the sign-in that asks the person for the database's password, so that sign-ins got ready together ask
+    /// once: the next one waits, then looks again.
+    asking: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl PostgresUpstream {
@@ -132,6 +137,7 @@ impl PostgresUpstream {
             targets: Mutex::default(),
             tls: Arc::default(),
             prepared: AtomicU64::new(1),
+            asking: Mutex::default(),
         }
     }
 
@@ -144,25 +150,23 @@ impl PostgresUpstream {
 
     /// Gets a connection to `db` ready, as `prepare` answers it: the way to the server opened, and the password to sign in with, asked of
     /// the person when this device has none or the keychain cannot be read. The questions name `ai`, the AI client whose request it is
-    /// (`None`: the person's), and the keychain is read for an AI client's request without interaction. The sign-in's material number
-    /// names the server it was got ready for, which its connections dial. A database released meanwhile keeps nothing, and the sign-in is
-    /// refused.
+    /// (`None`: the person's), and the keychain is read for an AI client's request without interaction. Sign-ins to one database that
+    /// find no password ask the person once (`login`). A way through a host is opened again once the password is known, since the session
+    /// to the host may have ended while the person was asked, and its forward's port with it. The sign-in's material number names the
+    /// server it was got ready for, which its connections dial. A database released meanwhile keeps nothing, and the sign-in is refused.
     fn ready(&self, db: &SavedDatabase, cancel: &CancelToken, ai: Option<&AiAsker>) -> Result<Prepared, NotReady> {
         let server = db.server.as_ref().filter(|_| db.kind() == DatabaseKind::Postgres).ok_or_else(|| NotReady::Failed(NOT_POSTGRES.to_string()))?;
         let reach = self.reach(&db.id);
         let host_owner = (self.make_owner)(cancel, ai, None);
-        let endpoint = reach.open(db, host_owner.as_ref(), cancel, ai, &|_| {})?;
-        let read = match ai {
-            None => self.secrets.password(self.keychain.as_ref(), db),
-            Some(_) => self.secrets.password_noninteractive(self.keychain.as_ref(), db),
-        };
-        let password = match read {
-            Ok(Some(password)) => password,
-            // The person's own sign-in may write the keychain; any other, or one whose keychain could not be read, keeps the answer in
-            // memory only, so that a saved password the keychain could not give is not taken away.
-            Ok(None) => self.ask_password(db, cancel, ai, ai.is_none())?,
-            Err(_) => self.ask_password(db, cancel, ai, false)?,
-        };
+        let mut endpoint = reach.open(db, host_owner.as_ref(), cancel, ai, &|_| {})?;
+        let Login { password, saved } = self.login(db, cancel, ai)?;
+        if db.route_host().is_some() {
+            // A way released while the person was asked is not opened again.
+            if !self.keeps(&db.id, &reach) {
+                return Err(NotReady::Failed(RELEASED.to_string()));
+            }
+            endpoint = reach.open(db, host_owner.as_ref(), cancel, ai, &|_| {})?;
+        }
         let material = self.prepared.fetch_add(1, Ordering::Relaxed);
         {
             // Under the lock `release` takes the way away with: a way closed while the person was asked keeps no target.
@@ -172,13 +176,40 @@ impl PostgresUpstream {
             }
             let mut targets = locked(&self.targets);
             let kept = targets.entry(db.id.clone()).or_default();
-            kept.push((material, Target { endpoint, tls: server.tls, ca_pem: server.ca_pem.clone() }));
+            kept.push((material, Target { endpoint, tls: server.tls, ca_pem: server.ca_pem.clone(), saved_password: saved }));
             if kept.len() > KEPT_TARGETS {
                 kept.remove(0);
             }
         }
         // An empty answer signs in without a password.
         Ok(Prepared { user: server.user.clone(), material, password: Some(password).filter(|password| !password.is_empty()) })
+    }
+
+    /// Whether `reach` is still the way kept for the database `id`, not released since.
+    fn keeps(&self, id: &str, reach: &Arc<Reach>) -> bool {
+        locked(&self.reaches).get(id).is_some_and(|kept| Arc::ptr_eq(kept, reach))
+    }
+
+    /// The password to sign in to `db` with: this device's, else the person's answer. Only one sign-in to a database asks at a time; the
+    /// next waits for it, then looks again, and asks in its turn when the question went unanswered.
+    fn login(&self, db: &SavedDatabase, cancel: &CancelToken, ai: Option<&AiAsker>) -> Result<Login, NotReady> {
+        let read = || match ai {
+            None => self.secrets.login(self.keychain.as_ref(), db),
+            Some(_) => self.secrets.login_noninteractive(self.keychain.as_ref(), db),
+        };
+        if let Ok(Some(login)) = read() {
+            return Ok(login);
+        }
+        let turn = Arc::clone(locked(&self.asking).entry(db.id.clone()).or_default());
+        let _turn = locked(&turn);
+        let password = match read() {
+            Ok(Some(login)) => return Ok(login),
+            // The person's own sign-in may write the keychain; any other, or one whose keychain could not be read, keeps the answer in
+            // memory only, so that a saved password the keychain could not give is not taken away.
+            Ok(None) => self.ask_password(db, cancel, ai, ai.is_none())?,
+            Err(_) => self.ask_password(db, cancel, ai, false)?,
+        };
+        Ok(Login { password, saved: false })
     }
 
     /// Asks the person for the password `db` is signed in to with, in the name of `ai`, and remembers the answer until Lunport quits: with
@@ -252,12 +283,20 @@ impl Upstream for PostgresUpstream {
         locked(&self.tls).get(db_id).copied()
     }
 
-    /// The password remembered in memory goes, and the person is asked next time; the one saved in the keychain stays, and the person
-    /// replaces it in the database's settings.
-    fn wrong_password(&self, db: &SavedDatabase) {
-        if let Err(error) = self.secrets.forget(self.keychain.as_ref(), &db.id, false) {
+    /// A refused password saved on this device is marked as refused (`DatabaseSecrets::refuse`): it stays in the keychain, is not sent
+    /// again, and the person is asked next time until they replace it. Any other refused password, remembered in memory or just typed,
+    /// goes from memory, and the person is asked next time. A sign-in whose server is no longer kept is taken for one of the latter.
+    fn wrong_password(&self, db: &SavedDatabase, material: u64) -> bool {
+        let saved = locked(&self.targets)
+            .get(&db.id)
+            .and_then(|kept| kept.iter().find(|(number, _)| *number == material).map(|(_, target)| target.saved_password))
+            .unwrap_or(false);
+        if saved {
+            self.secrets.refuse(db);
+        } else if let Err(error) = self.secrets.forget(self.keychain.as_ref(), &db.id, false) {
             eprintln!("[databases] the sign-in password of {} could not be forgotten: {error}", db.id);
         }
+        saved
     }
 }
 

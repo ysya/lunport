@@ -1922,18 +1922,25 @@ fn the_mode_follows_the_kind() {
 }
 
 /// An upstream of one scripted server: its connection is the client end of a duplex the test answers, and it records the databases
-/// whose password was refused.
+/// whose password was refused, with the sign-in that was refused. With `saved_refused` it answers that the refused password was the saved
+/// one.
 struct OneServer {
     client: Mutex<Option<DuplexStream>>,
     tls: Option<TlsState>,
-    refused: Mutex<Vec<String>>,
+    refused: Mutex<Vec<(String, u64)>>,
     dialled: Mutex<Vec<Option<u64>>>,
+    saved_refused: bool,
 }
 
 impl OneServer {
     fn new(tls: Option<TlsState>) -> (Arc<OneServer>, DuplexStream) {
+        OneServer::refusing_saved(tls, false)
+    }
+
+    fn refusing_saved(tls: Option<TlsState>, saved_refused: bool) -> (Arc<OneServer>, DuplexStream) {
         let (client, server) = tokio::io::duplex(64 * 1024);
-        (Arc::new(OneServer { client: Mutex::new(Some(client)), tls, refused: Mutex::default(), dialled: Mutex::default() }), server)
+        let one = OneServer { client: Mutex::new(Some(client)), tls, refused: Mutex::default(), dialled: Mutex::default(), saved_refused };
+        (Arc::new(one), server)
     }
 }
 
@@ -1959,8 +1966,9 @@ impl Upstream for OneServer {
         self.tls
     }
 
-    fn wrong_password(&self, db: &crate::sync::databases::SavedDatabase) {
-        self.refused.lock().unwrap().push(db.id.clone());
+    fn wrong_password(&self, db: &crate::sync::databases::SavedDatabase, material: u64) -> bool {
+        self.refused.lock().unwrap().push((db.id.clone(), material));
+        self.saved_refused
     }
 }
 
@@ -1976,14 +1984,12 @@ async fn ask_password(peer: &mut DuplexStream) -> String {
     String::from_utf8_lossy(body.strip_suffix(&[0]).unwrap_or(&body)).into_owned()
 }
 
-#[tokio::test]
-async fn wrong_password_drops_what_was_remembered() {
-    let db = crate::sync::databases::tests::postgres("00000000000000d1");
-    let (server, mut peer) = OneServer::new(Some(TlsState::Verified));
+/// Signs in to `db` over `server` with `PASSWORD`, refuses it as a wrong password, and answers the sentence the sign-in failed with.
+async fn refused_sign_in(server: &Arc<OneServer>, mut peer: DuplexStream, db: &SavedDatabase) -> String {
     let upstream: Arc<dyn Upstream> = server.clone();
     let cancel = CancelToken::default();
     let (signed_in, sent) = tokio::join!(
-        sign_in(&upstream, &db, prepared(Some(PASSWORD)), ReadOnlyMode::Transaction, &cancel),
+        sign_in(&upstream, db, prepared(Some(PASSWORD)), ReadOnlyMode::Transaction, &cancel),
         async {
             read_startup(&mut peer).await;
             let sent = ask_password(&mut peer).await;
@@ -1995,12 +2001,39 @@ async fn wrong_password_drops_what_was_remembered() {
     assert_eq!(sent, PASSWORD, "the password goes in the sign-in");
     match signed_in {
         Err(OpenError::Failed(message)) => {
-            assert_eq!(message, "Wrong password for app on Orders.");
             assert!(!message.contains(PASSWORD));
+            message
         }
         other => panic!("{:?}", other.map(|(_, opened, _)| opened)),
     }
-    assert_eq!(*server.refused.lock().unwrap(), vec!["00000000000000d1".to_string()]);
+}
+
+#[tokio::test]
+async fn wrong_password_drops_what_was_remembered() {
+    let db = crate::sync::databases::tests::postgres("00000000000000d1");
+    let (server, peer) = OneServer::new(Some(TlsState::Verified));
+    assert_eq!(refused_sign_in(&server, peer, &db).await, "Wrong password for app on Orders.");
+    assert_eq!(*server.refused.lock().unwrap(), vec![("00000000000000d1".to_string(), 3)], "the refused sign-in is named");
+}
+
+#[tokio::test]
+async fn a_refused_saved_password_says_it_is_asked_for_next_time() {
+    let db = crate::sync::databases::tests::postgres("00000000000000d1");
+    let (server, peer) = OneServer::refusing_saved(Some(TlsState::Verified), true);
+    assert_eq!(
+        refused_sign_in(&server, peer, &db).await,
+        "Wrong password for app on Orders. The saved password was refused; Lunport asks for it the next time you connect."
+    );
+}
+
+#[test]
+fn both_wrong_password_sentences() {
+    let db = crate::sync::databases::tests::postgres("00000000000000d1");
+    assert_eq!(wrong_password_sentence("app", &db, false), "Wrong password for app on Orders.");
+    assert_eq!(
+        wrong_password_sentence("app", &db, true),
+        "Wrong password for app on Orders. The saved password was refused; Lunport asks for it the next time you connect."
+    );
 }
 
 #[tokio::test]

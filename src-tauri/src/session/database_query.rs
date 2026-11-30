@@ -16,9 +16,8 @@ use tokio_postgres::error::{Severity, SqlState};
 use tokio_postgres::{Client, Config, NoTls, SimpleQueryMessage};
 use zeroize::Zeroizing;
 
-use super::auth::label;
 use super::connect::CancelToken;
-use super::database_console::is_transaction_command;
+use super::database_console::{is_transaction_command, wrong_password_sentence};
 use super::database_ports::{BoxStream, Upstream};
 use super::postgres_upstream::upstream_for;
 use super::protocol::AiAsker;
@@ -226,8 +225,8 @@ pub(super) async fn run_with_upstream(
             options: database.server.as_ref().and_then(|server| server.options.as_deref()),
         };
         let wrong_password = || {
-            upstream.wrong_password(&database);
-            format!("Wrong password for {} on {}.", label(&prepared.user), label(&database.name))
+            let saved_refused = upstream.wrong_password(&database, prepared.material);
+            wrong_password_sentence(&prepared.user, &database, saved_refused)
         };
         run_in_transaction(stream, login, &sql, mode, Some(&cancel), Some(&recheck), &wrong_password).await
     };
@@ -667,8 +666,9 @@ mod tests {
         fn release(&self, _: &str) {
             self.released.fetch_add(1, Ordering::SeqCst);
         }
-        fn wrong_password(&self, _: &SavedDatabase) {
+        fn wrong_password(&self, _: &SavedDatabase, _: u64) -> bool {
             self.wrong_passwords.fetch_add(1, Ordering::SeqCst);
+            false
         }
     }
 

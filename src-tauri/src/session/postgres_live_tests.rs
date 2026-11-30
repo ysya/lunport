@@ -281,8 +281,9 @@ impl Upstream for LiveUpstream {
         *self.tls.lock().unwrap()
     }
 
-    fn wrong_password(&self, _: &SavedDatabase) {
+    fn wrong_password(&self, _: &SavedDatabase, _: u64) -> bool {
         self.wrong_passwords.fetch_add(1, Ordering::SeqCst);
+        false
     }
 }
 

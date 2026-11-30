@@ -296,6 +296,8 @@ pub(crate) struct FakeLink {
     refusal: Mutex<Option<SessionError>>,
     /// The far ends of the sessions it opened, in order.
     ends: Mutex<Vec<Arc<HostEnd>>>,
+    /// The port the forwards of the next sessions report.
+    port: Mutex<u16>,
 }
 
 impl FakeLink {
@@ -309,7 +311,13 @@ impl FakeLink {
             asks: Mutex::default(),
             refusal: Mutex::default(),
             ends: Mutex::default(),
+            port: Mutex::new(FORWARD_PORT),
         }
+    }
+
+    /// Has the forwards of the next sessions report `port` instead of `FORWARD_PORT`.
+    pub(crate) fn forwarding_from(&self, port: u16) {
+        *self.port.lock().unwrap() = port;
     }
 
     /// The hosts it opened a session to, by their ids, in order.
@@ -358,7 +366,7 @@ impl HostLink for FakeLink {
             running: AtomicBool::new(true),
             stopped: AtomicBool::new(false),
             forward_error: Mutex::default(),
-            port: Mutex::new(FORWARD_PORT),
+            port: Mutex::new(*self.port.lock().unwrap()),
             refusal: Mutex::new(self.refusal.lock().unwrap().clone()),
         });
         self.ends.lock().unwrap().push(Arc::clone(&end));

@@ -1456,9 +1456,15 @@ fn server_unreachable(db: &SavedDatabase, error: &io::Error) -> String {
     cut(&format!("Lunport could not reach {}: {reason}{end}", label(&db.name)))
 }
 
-/// What an open fails with when the server refused `user`'s password for `db`.
-fn wrong_password_sentence(user: &str, db: &SavedDatabase) -> String {
-    format!("Wrong password for {} on {}.", label(user), label(&db.name))
+/// What a sign-in fails with when the server refused `user`'s password for `db`, the console's and an AI client's alike. With
+/// `saved_refused`, the refused password was the one saved on this device, which is not sent again.
+pub(crate) fn wrong_password_sentence(user: &str, db: &SavedDatabase, saved_refused: bool) -> String {
+    let sentence = format!("Wrong password for {} on {}.", label(user), label(&db.name));
+    if saved_refused {
+        format!("{sentence} The saved password was refused; Lunport asks for it the next time you connect.")
+    } else {
+        sentence
+    }
 }
 
 /// The mode a console on `db` opens in when `asked` is asked for: a Cloud SQL console opens as asked, with Cloud SQL's lock or without
@@ -1473,7 +1479,7 @@ fn console_mode(db: &SavedDatabase, asked: ReadOnlyMode) -> Result<ReadOnlyMode,
 
 /// Signs in to `db` over `upstream`, with the material and the password `prepared` got, for the tab whose open `cancel` cancels. A dial
 /// or sign-in that fails takes that material back (`Upstream::forget`): a certificate Cloud SQL refused shows only then. A password the
-/// server refused is dropped from what the upstream remembers (`Upstream::wrong_password`). The cancel dial is never given the password.
+/// server refused is not sent again (`Upstream::wrong_password`). The cancel dial is never given the password.
 async fn sign_in(
     upstream: &Arc<dyn Upstream>,
     db: &SavedDatabase,
@@ -1509,7 +1515,7 @@ async fn sign_in(
         ReadOnlyMode::Transaction => db.server.as_ref().and_then(|server| server.options.clone()),
         ReadOnlyMode::Locked | ReadOnlyMode::NotLocked => None,
     };
-    let user = prepared.user.clone();
+    let (user, prepared_material) = (prepared.user.clone(), prepared.material);
     let login = ConsoleLogin { user: prepared.user, password: prepared.password, database: db.default_database.clone(), read_only, options };
     let (connecting, refreshing, id, saved) = (upstream.clone(), upstream.clone(), db.id.clone(), db.clone());
     // The cancel dial refreshes with the database as it was opened: one saved anew would take the route, and the host session the
@@ -1529,8 +1535,8 @@ async fn sign_in(
             Ok((connection, opened, ended))
         }
         Err(OpenError::WrongPassword) => {
-            upstream.wrong_password(db);
-            Err(OpenError::Failed(wrong_password_sentence(&user, db)))
+            let saved_refused = upstream.wrong_password(db, prepared_material);
+            Err(OpenError::Failed(wrong_password_sentence(&user, db, saved_refused)))
         }
         Err(error) => {
             if let OpenError::Failed(_) = &error {
@@ -1595,7 +1601,7 @@ pub async fn database_console_open(
                 OpenError::LockUnsupported(message) => Ok(ConsoleOpen::LockUnsupported { message }),
                 OpenError::Failed(message) => Err(message),
                 // `sign_in` answers a refused password with this sentence already.
-                OpenError::WrongPassword => Err(wrong_password_sentence(&user, &db)),
+                OpenError::WrongPassword => Err(wrong_password_sentence(&user, &db, false)),
             };
         }
     };

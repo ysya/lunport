@@ -114,6 +114,7 @@ impl World {
             targets: Mutex::default(),
             tls: Arc::default(),
             prepared: AtomicU64::new(1),
+            asking: Mutex::default(),
         }
     }
 
@@ -167,7 +168,8 @@ fn asks_once_and_remembers() {
     assert_eq!(world.secrets.state(&world.keys.inner, &db), crate::session::database_secrets::PasswordState::Remembered);
 
     // Refused as a wrong password, it is dropped: the person is asked again.
-    upstream.wrong_password(&db);
+    let material = locked(&upstream.targets).get(ID).unwrap().last().unwrap().0;
+    assert!(!upstream.wrong_password(&db, material), "the refused password was not the saved one");
     assert!(upstream.prepare(&db, &CancelToken::default()).is_err(), "nobody answers this time");
     assert_eq!(world.owner.asked().len(), 2);
 }
@@ -345,9 +347,14 @@ async fn clear_text_server() -> (u16, tokio::task::JoinHandle<TcpStream>) {
 
 /// Signs in over `stream` as `app` with `PASSWORD`, as the console does.
 async fn sign_in(stream: BoxStream) -> Result<(), tokio_postgres::Error> {
+    sign_in_with(stream, PASSWORD).await
+}
+
+/// Signs in over `stream` as `app` with `password`.
+async fn sign_in_with(stream: BoxStream, password: &str) -> Result<(), tokio_postgres::Error> {
     let config = {
         let mut config = tokio_postgres::Config::new();
-        config.user("app").password(PASSWORD).dbname("orders");
+        config.user("app").password(password).dbname("orders");
         config
     };
     let (_client, connection) = config.connect_raw(stream, tokio_postgres::NoTls).await?;
@@ -628,4 +635,115 @@ async fn the_guard_ends_looking_at_a_malformed_length() {
             assert_eq!(read, messages, "passed unchanged");
         }
     }
+}
+
+/// Takes the next connection on `listener`, asks for its password in clear text, refuses it as a wrong password, and answers the password
+/// it was sent.
+async fn refuse_password(listener: &TcpListener) -> String {
+    let (mut peer, _) = tokio::time::timeout(WITHIN, listener.accept()).await.expect("the client connects").unwrap();
+    read_startup(&mut peer).await;
+    peer.write_all(&frame(b'R', &CLEAR_TEXT_PASSWORD.to_be_bytes())).await.unwrap();
+    let (kind, body) = read_message(&mut peer).await;
+    assert_eq!(kind, b'p');
+    let refusal = crate::session::pg_fake::fatal_response("28P01", "password authentication failed for user \"app\"");
+    peer.write_all(&frame(b'E', &refusal)).await.unwrap();
+    String::from_utf8(body.strip_suffix(&[0]).unwrap_or(&body).to_vec()).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_saved_password_is_not_sent_again() {
+    for ai in [None, Some(claude())] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let world = World::new(FakeOwner::typing(&["the current one"]));
+        let db = on_loopback(port);
+        world.save(&db, PASSWORD);
+        let upstream = world.upstream();
+        let server = tokio::spawn(async move { [refuse_password(&listener).await, refuse_password(&listener).await] });
+        for saved in [true, false] {
+            let prepared = match &ai {
+                None => upstream.prepare(&db, &CancelToken::default()),
+                Some(ai) => upstream.prepare_for_ai(&db, &CancelToken::default(), ai),
+            }
+            .unwrap();
+            let stream = upstream.connect(ID, Some(prepared.material)).stream.await.unwrap();
+            let error = tokio::time::timeout(WITHIN, sign_in_with(stream, &password_of(&prepared).unwrap())).await.expect("the sign-in ends").unwrap_err();
+            assert_eq!(error.code(), Some(&tokio_postgres::error::SqlState::INVALID_PASSWORD), "{error}");
+            assert_eq!(upstream.wrong_password(&db, prepared.material), saved, "the refused password was the saved one: {saved}");
+            if saved {
+                assert_eq!(world.secrets.state(&world.keys.inner, &db), crate::session::database_secrets::PasswordState::Refused);
+            }
+        }
+        // The saved password went to the server once; the next sign-in asked the person instead of sending it again.
+        assert_eq!(server.await.unwrap(), [PASSWORD.to_string(), "the current one".to_string()], "AI client: {ai:?}");
+        assert_eq!(world.owner.questions(), ["Password for app on Orders (127.0.0.1:5432)".replace("5432", &port.to_string())]);
+    }
+}
+
+#[test]
+fn sign_ins_got_ready_together_ask_once() {
+    let world = World::new(FakeOwner::typing(&[PASSWORD]));
+    let mut upstream = world.upstream();
+    let (gate, asked, owner) = (Gate::closed(), Gate::closed(), Arc::clone(&world.owner));
+    let (for_owner, asked_for_owner) = (Arc::clone(&gate), Arc::clone(&asked));
+    upstream.make_owner = Arc::new(move |_: &CancelToken, _: Option<&AiAsker>, _: Option<AuthDatabase>| -> Box<dyn Owner + Send> {
+        Box::new(Waiting { inner: Arc::clone(&owner), gate: Arc::clone(&for_owner), asked: Arc::clone(&asked_for_owner) })
+    });
+    let db = on_loopback(5432);
+    let (first, second) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| upstream.prepare(&db, &CancelToken::default()));
+        // The first sign-in's question is open when the second finds no password either.
+        asked.pass();
+        let second = scope.spawn(|| upstream.prepare_for_ai(&db, &CancelToken::default(), &claude()));
+        std::thread::sleep(Duration::from_millis(200));
+        gate.release();
+        (first.join().unwrap(), second.join().unwrap())
+    });
+    assert_eq!(password_of(&first.unwrap()).as_deref(), Some(PASSWORD));
+    assert_eq!(password_of(&second.unwrap()).as_deref(), Some(PASSWORD), "the second has the first one's answer");
+    assert_eq!(world.owner.asked().len(), 1, "asked once");
+}
+
+#[test]
+fn a_question_that_went_unanswered_does_not_answer_for_the_next_sign_in() {
+    let world = World::new(FakeOwner::answering(vec![Reply::Cancelled, Reply::Answer(Zeroizing::new(PASSWORD.into()))]));
+    let upstream = world.upstream();
+    let db = on_loopback(5432);
+    let answers = std::thread::scope(|scope| {
+        let first = scope.spawn(|| upstream.prepare(&db, &CancelToken::default()));
+        let second = scope.spawn(|| upstream.prepare(&db, &CancelToken::default()));
+        [first.join().unwrap(), second.join().unwrap()]
+    });
+    let mut answered: Vec<_> = answers.iter().map(|answer| answer.as_ref().map(password_of).map_err(Clone::clone)).collect();
+    answered.sort_by_key(|answer| answer.is_ok());
+    assert_eq!(answered, [Err(NotReady::Refused("No password was given for Orders.".into())), Ok(Some(PASSWORD.to_string()))]);
+    assert_eq!(world.owner.asked().len(), 2, "the one that waited asked in its turn");
+}
+
+#[test]
+fn a_way_through_a_host_is_opened_again_once_the_password_is_known() {
+    let world = World::new(FakeOwner::typing(&[PASSWORD]));
+    let mut upstream = world.upstream();
+    let (gate, asked, owner) = (Gate::closed(), Gate::closed(), Arc::clone(&world.owner));
+    let (for_owner, asked_for_owner) = (Arc::clone(&gate), Arc::clone(&asked));
+    upstream.make_owner = Arc::new(move |_: &CancelToken, _: Option<&AiAsker>, _: Option<AuthDatabase>| -> Box<dyn Owner + Send> {
+        Box::new(Waiting { inner: Arc::clone(&owner), gate: Arc::clone(&for_owner), asked: Arc::clone(&asked_for_owner) })
+    });
+    let mut db = SavedDatabase { network: DatabaseNetwork::Private, via_host: Some(ROUTE_HOST.into()), ..on_loopback(5432) };
+    db.server.as_mut().unwrap().host = "db.example.com".into();
+    let prepared = std::thread::scope(|scope| {
+        let preparing = scope.spawn(|| upstream.prepare(&db, &CancelToken::default()));
+        // The session to the host ends while the person is asked; the next one forwards from another port.
+        asked.pass();
+        world.link.end(0).lose();
+        world.link.forwarding_from(40124);
+        gate.release();
+        preparing.join().unwrap()
+    });
+    let prepared = prepared.expect("the sign-in is got ready");
+    assert_eq!(world.link.opened(), vec![ROUTE_HOST.to_string(), ROUTE_HOST.to_string()], "the session to the host was opened again");
+    let targets = locked(&upstream.targets);
+    let (material, target) = targets.get(ID).unwrap().last().unwrap();
+    assert_eq!(*material, prepared.material);
+    assert_eq!(target.endpoint.addrs, vec![std::net::SocketAddr::from(([127, 0, 0, 1], 40124))], "the port of the forward that lives");
 }

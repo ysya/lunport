@@ -204,9 +204,11 @@ pub(crate) trait Upstream: Send + Sync {
         let _ = db_id;
         None
     }
-    /// The sign-in was refused as a wrong password: what was remembered for it is dropped.
-    fn wrong_password(&self, db: &SavedDatabase) {
-        let _ = db;
+    /// The sign-in got ready as `material` was refused as a wrong password: the password it used is not sent again. Answers whether that
+    /// was the password saved on this device, which the person then replaces; an upstream without passwords answers `false`.
+    fn wrong_password(&self, db: &SavedDatabase, material: u64) -> bool {
+        let _ = (db, material);
+        false
     }
 }
 
