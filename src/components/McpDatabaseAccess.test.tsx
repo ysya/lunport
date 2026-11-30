@@ -27,6 +27,7 @@ const THROUGH: SavedDatabase = { ...SERVER, id: "00000000000000c2", name: "Shop 
 const MYSQL: SavedDatabase = { ...SERVER, id: "00000000000000c4", name: "Legacy shop", engine: "mysql", server: { ...SERVER.server!, port: 3306 } };
 const SQLITE: SavedDatabase = { ...SERVER, id: "00000000000000c3", name: "Local cache", engine: "sqlite", server: undefined, file: { path: "/data/cache.db" } };
 const SENTENCE = "Read queries run in read-only transactions. That stops a statement's own writes, but not everything a statement can do, so use a database user that can only read.";
+const SHARED = "SQL runs over Lunport's own connection to the server; no password is shared.";
 
 const library = recordOverview({ hosts: [hostView({ id: WEB, payload: hostPayload({ alias: "web-1" }) })] });
 const view = (database: SavedDatabase): DatabaseView => ({
@@ -89,6 +90,12 @@ describe("database access in Settings", () => {
     expect(rowText(render([view(SERVER)], ai([SERVER.id])), "Shop")).toContain(SENTENCE);
     expect(rowText(render([view(SERVER)], ai([])), "Shop")).not.toContain(SENTENCE);
     expect(rowText(render([view(CLOUD)], ai([CLOUD.id])), "Orders")).not.toContain(SENTENCE);
+  });
+
+  it("tells a PostgreSQL connection's row that no password is shared, whether or not the grant is on", () => {
+    expect(rowText(render([view(SERVER)], ai([])), "Shop")).toContain(SHARED);
+    expect(rowText(render([view(SERVER)], ai([SERVER.id])), "Shop")).toContain(SHARED);
+    expect(rowText(render([view(CLOUD)], ai([CLOUD.id])), "Orders")).not.toContain(SHARED);
   });
 
   it("leaves out the kinds AI tools cannot run SQL on", () => {

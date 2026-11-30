@@ -15,6 +15,9 @@ import { settingsSectionId } from "@/lib/settings-navigation";
 /** What a read-only query on a PostgreSQL connection promises, said once AI tools may run SQL on it. */
 const READ_ONLY_SENTENCE = "Read queries run in read-only transactions. That stops a statement's own writes, but not everything a statement can do, so use a database user that can only read.";
 
+/** What a PostgreSQL connection's row says about its password, whether or not AI tools may run SQL on it. */
+const NO_PASSWORD_SENTENCE = "SQL runs over Lunport's own connection to the server; no password is shared.";
+
 /** Whether AI tools can be granted direct SQL on the database: a Cloud SQL database or a PostgreSQL connection, not a MySQL server or a SQLite file. */
 const grantable = (database: SavedDatabase) => {
   const kind = databaseKind(database);
@@ -62,6 +65,7 @@ export function McpDatabaseAccessSummary({ row, overview, status }: {
       {cloudSql && <div><dt className="text-muted-foreground">Local port</dt><dd className="font-medium">{port}</dd></div>}
     </dl>
     {route && <p className="break-words text-muted-foreground">{route}</p>}
+    {kind === "postgres" && <p className="text-muted-foreground">{NO_PASSWORD_SENTENCE}</p>}
     {kind === "postgres" && sqlGrant && <p className="text-muted-foreground">{READ_ONLY_SENTENCE}</p>}
   </div>;
 }
