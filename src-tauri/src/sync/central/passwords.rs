@@ -312,13 +312,17 @@ pub(super) fn adopt_saved(
     Ok(next)
 }
 /// Uploads the keychain password of each library database that has no password record yet, a removal included, when the entry's
-/// binding key equals the record's and its TLS mode is no stricter than the record's. At most 32 a round.
+/// binding key equals the record's and its TLS mode is no stricter than the record's. At most 32 a round. Nothing while the Catalog this
+/// device pulled is not settled (`projection_capture::catalog_settled`): its rows may still hold a database that Catalog deleted.
 pub(super) fn adopt_saved_databases(
     env: &SyncEnv,
     state: &SyncStateV3,
     keys: &VaultKeys,
     signer: &DeviceKeys,
 ) -> Result<SyncStateV3, AppError> {
+    if !super::projection_capture::catalog_settled(state, keys)? {
+        return Ok(state.clone());
+    }
     let mut next = state.clone();
     let mut captured = 0;
     // A database this device keeps for itself is not the library's: `view` answers the library's databases only while it syncs.

@@ -613,6 +613,29 @@ fn a_keychain_password_follows_its_database_into_the_library() {
     assert!(!adopt(&d), "a database with a password record is not adopted again");
 }
 #[test]
+fn a_keychain_password_waits_while_a_pulled_catalog_is_not_yet_read() {
+    let d = device_with_database();
+    save_in_keychain(&d, &databases::tests::postgres(DB), "keychain database password");
+    let (settled, _) = device_state(&d);
+    let library = device_library(&d);
+    let keys = library.keys();
+    // Another device deleted the database: the Catalog this device pulled no longer holds it, and its rows are rebuilt only later.
+    let mut staged = settled.clone();
+    let mut catalog = staged.local.central_projection.as_ref().unwrap().catalog.clone();
+    catalog.databases.retain(|db| db.id != DB);
+    catalog.collections.reverse();
+    let catalog_id = Identity { kind: "meta".into(), id: "catalog".into(), scope: None };
+    append_library_for_test(&mut staged, keys, catalog_id, Data::Catalog(catalog));
+    assert!(!projection_capture::catalog_settled(&staged, keys).unwrap());
+    assert!(databases::view(&staged).iter().any(|row| row.database.id == DB), "the rows still hold the database");
+    let signer = DeviceKeys::decode_secret(&B64.encode([1u8; 64])).unwrap();
+    assert!(adopt_saved_databases(&d.env(), &staged, keys, &signer).unwrap() == staged, "nothing is adopted while the Catalog is not settled");
+    // With the Catalog read and the database still there, it is adopted.
+    assert!(projection_capture::catalog_settled(&settled, keys).unwrap());
+    let adopted = adopt_saved_databases(&d.env(), &settled, keys, &signer).unwrap();
+    assert!(has_row(&adopted, keys, &identity_of(DB)).unwrap());
+}
+#[test]
 fn a_keychain_password_saved_under_a_weaker_tls_mode_is_adopted_with_the_records_mode() {
     let d = device_with_database();
     save_in_keychain(&d, &with_tls(databases::tests::postgres(DB), TlsMode::Require), "keychain database password");
