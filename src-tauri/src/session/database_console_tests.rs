@@ -327,6 +327,58 @@ async fn fresh_drops_earlier_results() {
     fake.await.unwrap();
 }
 
+#[tokio::test]
+async fn refreshing_or_discarding_a_document_only_releases_its_results() {
+    let (console, _ended, mut peer) = opened(unreachable_dial()).await;
+    let fake = tokio::spawn(async move {
+        for _ in 0..5 {
+            answer_statement(&mut peer, "SELECT 1", &[("?column?", 23)], &one_row()).await;
+        }
+        peer
+    });
+    let mut ids = Vec::new();
+    for (document, fresh) in [(Some("query"), true), (Some("query"), false), (Some("table"), true), (None, true), (Some("query"), true)] {
+        let ConsoleRun::Rows { result_id, .. } = console.run_for_document("SELECT 1", fresh, document).await.unwrap() else {
+            panic!("not rows");
+        };
+        ids.push(result_id);
+        if ids.len() == 3 {
+            assert_eq!(console.page(ids[0], 0).unwrap(), one_row());
+            assert_eq!(console.page(ids[1], 0).unwrap(), one_row());
+        }
+    }
+
+    let [first, second, table, default, latest] = ids[..] else {
+        panic!("expected five results");
+    };
+    assert_eq!(console.page(first, 0).unwrap_err(), RESULT_GONE);
+    assert_eq!(console.page(second, 0).unwrap_err(), RESULT_GONE);
+    assert_eq!(console.page(table, 0).unwrap(), one_row());
+    assert_eq!(console.page(default, 0).unwrap(), one_row());
+    assert_eq!(console.page(latest, 0).unwrap(), one_row());
+    let row_bytes = CELL_OVERHEAD + 1;
+    assert_eq!(console.inner.results.lock().unwrap().bytes, 3 * row_bytes);
+
+    // A document nothing was kept for releases nothing.
+    console.discard_document(Some("unknown"));
+    assert_eq!(console.inner.results.lock().unwrap().bytes, 3 * row_bytes);
+
+    console.discard_document(Some("table"));
+    console.discard_document(Some("table"));
+    assert_eq!(console.page(table, 0).unwrap_err(), RESULT_GONE);
+    assert_eq!(console.kept(latest).unwrap().1, one_row());
+    assert_eq!(console.page(default, 0).unwrap(), one_row());
+    assert_eq!(console.inner.results.lock().unwrap().bytes, 2 * row_bytes);
+
+    // The default document is a document of its own: discarding it leaves the named ones.
+    console.discard_document(None);
+    console.discard_document(None);
+    assert_eq!(console.page(default, 0).unwrap_err(), RESULT_GONE);
+    assert_eq!(console.page(latest, 0).unwrap(), one_row());
+    assert_eq!(console.inner.results.lock().unwrap().bytes, row_bytes);
+    fake.await.unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_late_cancel_never_reaches_the_next_statement() {
     let (dial, mut dials) = cancel_line();
@@ -1370,6 +1422,43 @@ async fn a_later_result_gets_what_is_left_of_the_session_room() {
     fake.await.unwrap();
 }
 
+#[tokio::test]
+async fn documents_share_the_session_result_room() {
+    let (console, _ended, mut peer) = opened(unreachable_dial()).await;
+    let row = WIDE + CELL_OVERHEAD;
+    // Each document keeps one result that keeps all its rows; together they leave less than one result's room.
+    let each = MAX_RESULT_BYTES / row;
+    let earlier = MAX_KEPT_BYTES / (each * row);
+    let left = MAX_KEPT_BYTES - earlier * each * row;
+    let fits = left.min(MAX_RESULT_BYTES) / row;
+    assert!(fits < each, "the session room must cut the last result shorter than one result's room does");
+    let fake = tokio::spawn(async move {
+        for _ in 0..earlier {
+            answer_wide(&mut peer, "SELECT payload FROM events", each, WIDE).await;
+        }
+        answer_wide(&mut peer, "SELECT payload FROM archive", each, WIDE).await;
+        peer
+    });
+    for index in 0..earlier {
+        let document = format!("events-{index}");
+        match console.run_for_document("SELECT payload FROM events", true, Some(&document)).await.unwrap() {
+            ConsoleRun::Rows { row_count, truncated, .. } => {
+                assert_eq!(row_count as usize, each);
+                assert_eq!(truncated, None);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    match console.run_for_document("SELECT payload FROM archive", true, Some("archive")).await.unwrap() {
+        ConsoleRun::Rows { row_count, truncated, .. } => {
+            assert_eq!(row_count as usize, fits);
+            assert_eq!(truncated, Some(Truncation::Bytes));
+        }
+        other => panic!("{other:?}"),
+    }
+    fake.await.unwrap();
+}
+
 // ---- COPY through the client ----
 
 const NO_COPY: &str = "The console cannot run COPY with STDIN or STDOUT. Use the local port and psql for that.";
@@ -2280,6 +2369,113 @@ async fn a_dropped_run_ends_the_session() {
     }
     assert_eq!(console.run("SELECT 1", true).await.unwrap_err(), ENDED);
     assert_eq!(console.read_rows("SELECT 1").await.unwrap_err(), ENDED);
+    drop(console);
+    assert!(!fake.await.unwrap().contains(&b'Q'), "nothing more was sent");
+}
+
+// ---- Documents in transaction mode ----
+
+#[tokio::test]
+async fn each_document_runs_in_its_own_transaction_and_keeps_the_others_results() {
+    let (console, _, mut peer, _) = opened_in_transaction_mode(unreachable_dial(), server_login(None, None)).await;
+    let fake = tokio::spawn(async move {
+        for _ in 0..2 {
+            answer_begin(&mut peer).await;
+            answer_prepare(&mut peer, &[("id", 23)]).await;
+            assert_eq!(expect_query_next(&mut peer).await, "SELECT id FROM orders");
+            peer.write_all(&rows_answer(&[("id", 23)], &one_row(), "SELECT 1")).await.unwrap();
+            answer_end(&mut peer, "COMMIT").await;
+        }
+        // The refused transaction command is not sent; the failed statement is rolled back.
+        answer_begin(&mut peer).await;
+        answer_prepare(&mut peer, &[("id", 23)]).await;
+        assert_eq!(expect_query_next(&mut peer).await, "SELECT id FROM orders");
+        let failure = error_response("22012", "division by zero", None);
+        peer.write_all(&frame(b'E', &failure)).await.unwrap();
+        peer.write_all(&frame(b'Z', b"E")).await.unwrap();
+        answer_end(&mut peer, "ROLLBACK").await;
+        peer
+    });
+    let ConsoleRun::Rows { result_id: table, .. } = console.run_for_document("SELECT id FROM orders", true, Some("table")).await.unwrap()
+    else {
+        panic!("not rows");
+    };
+    let ConsoleRun::Rows { result_id: query, .. } = console.run_for_document("SELECT id FROM orders", true, Some("query")).await.unwrap()
+    else {
+        panic!("not rows");
+    };
+    match console.run_for_document("COMMIT", true, Some("query")).await.unwrap() {
+        ConsoleRun::Failed { message, .. } => assert_eq!(message, TRANSACTION_COMMANDS),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(console.page(query, 0).unwrap_err(), RESULT_GONE);
+    assert_eq!(console.page(table, 0).unwrap(), one_row());
+    match console.run_for_document("SELECT id FROM orders", true, None).await.unwrap() {
+        ConsoleRun::Failed { message, sqlstate, .. } => {
+            assert_eq!(message, "division by zero");
+            assert_eq!(sqlstate.as_deref(), Some("22012"));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(console.page(table, 0).unwrap(), one_row());
+    fake.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_cancelled_statement_of_a_document_rolls_back() {
+    let (dial, mut dials) = cancel_line();
+    let (console, _, mut peer, _) = opened_in_transaction_mode(dial, server_login(None, None)).await;
+    let (running_tx, running_rx) = oneshot::channel();
+    let fake = tokio::spawn(async move {
+        answer_begin(&mut peer).await;
+        answer_prepare(&mut peer, &[("id", 23)]).await;
+        assert_eq!(expect_query_next(&mut peer).await, "SELECT id FROM events");
+        let mut answer = frame(b'T', &row_description(&[("id", 23)]));
+        answer.extend(frame(b'D', &data_row(&[Some("1")])));
+        peer.write_all(&answer).await.unwrap();
+        running_tx.send(()).unwrap();
+        let mut cancel = dials.recv().await.unwrap();
+        assert_eq!(read_cancel_request(&mut cancel).await, (7, 11));
+        drop(cancel);
+        let canceled = error_response("57014", "canceling statement due to user request", None);
+        peer.write_all(&frame(b'E', &canceled)).await.unwrap();
+        peer.write_all(&frame(b'Z', b"E")).await.unwrap();
+        answer_end(&mut peer, "ROLLBACK").await;
+        peer
+    });
+    let running = tokio::spawn({
+        let console = console.clone();
+        async move { console.run_for_document("SELECT id FROM events", true, Some("events")).await }
+    });
+    running_rx.await.unwrap();
+    console.cancel().await.unwrap();
+    assert!(matches!(running.await.unwrap().unwrap(), ConsoleRun::Canceled { .. }));
+    fake.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_dropped_run_of_a_document_ends_the_session() {
+    let (console, _, mut peer, _) = opened_in_transaction_mode(unreachable_dial(), server_login(None, None)).await;
+    let (running_tx, running_rx) = oneshot::channel();
+    let fake = tokio::spawn(async move {
+        answer_begin(&mut peer).await;
+        answer_prepare(&mut peer, &[("id", 23)]).await;
+        assert_eq!(expect_query_next(&mut peer).await, "SELECT id FROM orders");
+        running_tx.send(()).unwrap();
+        // The answer is withheld.
+        kinds_until_closed(&mut peer).await
+    });
+    {
+        let run = console.run_for_document("SELECT id FROM orders", true, Some("orders"));
+        tokio::pin!(run);
+        tokio::select! {
+            _ = &mut run => panic!("the statement was answered"),
+            _ = running_rx => {}
+        }
+        // The run is dropped here, inside its transaction.
+    }
+    assert_eq!(console.run_for_document("SELECT 1", true, Some("query")).await.unwrap_err(), ENDED);
+    console.discard_document(Some("orders"));
     drop(console);
     assert!(!fake.await.unwrap().contains(&b'Q'), "nothing more was sent");
 }

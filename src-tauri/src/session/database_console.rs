@@ -375,8 +375,11 @@ struct RunState {
 }
 
 struct KeptResult {
+    /// The document the result was run for; `None` is the default document.
+    document: Option<String>,
     columns: Vec<ConsoleColumn>,
     rows: Vec<Vec<Option<String>>>,
+    bytes: usize,
 }
 
 #[derive(Default)]
@@ -384,6 +387,20 @@ struct Results {
     next_id: u32,
     kept: BTreeMap<u32, KeptResult>,
     bytes: usize,
+}
+
+impl Results {
+    /// Drops the results kept for `document` and nothing of any other document's; `None` is the default document.
+    fn discard(&mut self, document: Option<&str>) {
+        let bytes = &mut self.bytes;
+        self.kept.retain(|_, result| {
+            if result.document.as_deref() != document {
+                return true;
+            }
+            *bytes -= result.bytes;
+            false
+        });
+    }
 }
 
 struct Inner {
@@ -402,13 +419,6 @@ struct Inner {
 }
 
 impl Inner {
-    /// Drops every kept result, as a statement that starts a run does.
-    fn drop_results(&self) {
-        let mut results = self.results.lock().unwrap();
-        results.kept.clear();
-        results.bytes = 0;
-    }
-
     /// Ends the session with `sentence`, unless it already ended with another.
     fn end(&self, sentence: &str) {
         self.ended.set(sentence);
@@ -1038,8 +1048,14 @@ impl ConsoleConnection {
         Ok((ConsoleConnection { inner }, opened, ended_future))
     }
 
-    /// Runs one statement of the person's. `fresh` drops the session's earlier results first.
+    #[cfg(test)]
     pub(crate) async fn run(&self, sql: &str, fresh: bool) -> Result<ConsoleRun, String> {
+        self.run_for_document(sql, fresh, None).await
+    }
+
+    /// Runs one statement of the person's for `document` (`None` is the default document). `fresh` drops that
+    /// document's earlier results first; the other documents' results stay.
+    pub(crate) async fn run_for_document(&self, sql: &str, fresh: bool, document: Option<&str>) -> Result<ConsoleRun, String> {
         let inner = &self.inner;
         if inner.ended.is_set() {
             return Err(ENDED.to_string());
@@ -1069,7 +1085,7 @@ impl ConsoleConnection {
         };
         if let Some(refusal) = refusal {
             if fresh {
-                inner.drop_results();
+                inner.results.lock().unwrap().discard(document);
             }
             return Ok(ConsoleRun::Failed { message: refusal.to_string(), sqlstate: None, position: None, elapsed_ms: 0 });
         }
@@ -1078,7 +1094,7 @@ impl ConsoleConnection {
         };
         let _statement = RunningStatement(inner);
         if fresh {
-            inner.drop_results();
+            inner.results.lock().unwrap().discard(document);
         }
         let started = Instant::now();
         let mut bound = Box::pin(cancel_bound(running.cancel_sent.subscribe()));
@@ -1097,7 +1113,12 @@ impl ConsoleConnection {
         let result_id = results.next_id;
         results.next_id = results.next_id.wrapping_add(1);
         results.bytes += streamed.bytes;
-        results.kept.insert(result_id, KeptResult { columns: columns.clone(), rows: streamed.rows });
+        results.kept.insert(result_id, KeptResult {
+            document: document.map(str::to_owned),
+            columns: columns.clone(),
+            rows: streamed.rows,
+            bytes: streamed.bytes,
+        });
         Ok(ConsoleRun::Rows {
             result_id,
             columns,
@@ -1106,6 +1127,11 @@ impl ConsoleConnection {
             elapsed_ms: elapsed_ms(started),
             first_page,
         })
+    }
+
+    /// Drops the results kept for `document` (`None` is the default document), as closing it does.
+    pub(crate) fn discard_document(&self, document: Option<&str>) {
+        self.inner.results.lock().unwrap().discard(document);
     }
 
     /// The `PAGE_ROWS` rows of `result_id` from `offset` on.
@@ -1624,10 +1650,29 @@ pub fn database_console_close(app: tauri::AppHandle, window: tauri::WebviewWindo
 }
 
 #[tauri::command]
-pub async fn database_console_run(app: tauri::AppHandle, window: tauri::WebviewWindow, id: String, sql: String, fresh: bool) -> Result<ConsoleRun, String> {
+pub async fn database_console_run(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    id: String,
+    sql: String,
+    fresh: bool,
+    document: Option<String>,
+) -> Result<ConsoleRun, String> {
     main_only(&window, "Database")?;
     let session = consoles(&app).get(&id)?;
-    session.connection.run(&sql, fresh).await
+    session.connection.run_for_document(&sql, fresh, document.as_deref()).await
+}
+
+#[tauri::command]
+pub fn database_console_discard_document(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    id: String,
+    document: Option<String>,
+) -> Result<(), String> {
+    main_only(&window, "Database")?;
+    consoles(&app).get(&id)?.connection.discard_document(document.as_deref());
+    Ok(())
 }
 
 #[tauri::command]

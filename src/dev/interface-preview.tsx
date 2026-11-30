@@ -288,7 +288,7 @@ else {
             ? { kind: "rows", result_id: 1, columns: consoleColumns, row_count: consoleRows.length, truncated: null, elapsed_ms: 12, first_page: consoleRows } satisfies ConsoleRun
             : { kind: "failed", message: "Only a SELECT is answered in this preview.", sqlstate: null, position: null, elapsed_ms: 1 } satisfies ConsoleRun;
           if (command === "database_console_page") return [];
-          if (["database_console_close", "database_console_cancel", "database_console_export", "plugin:clipboard-manager|write_text"].includes(command)) return;
+          if (["database_console_close", "database_console_cancel", "database_console_discard_document", "database_console_export", "plugin:clipboard-manager|write_text"].includes(command)) return;
         }
         if (command === failure) throw new Error("Disposable fixture read failure. Retry after changing the preview scenario.");
         if (command === "secrets_has") return passwords.has(String(args.alias));
