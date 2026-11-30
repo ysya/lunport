@@ -3,6 +3,8 @@
 
 use super::*;
 use crate::error::AppError;
+use crate::session::database_secrets::{KeychainLogins, OwnedKeychainLogins, SavedLogin, SavedLogins};
+use crate::sync::env::Keychain;
 use crate::session::database_upstream::tests::{library, soon, FakeLink};
 use crate::session::pg_fake::{data_row, fatal_response, frame, row_description};
 use crate::session::postgres_upstream::CLEAR_TEXT_REFUSED;
@@ -267,7 +269,10 @@ impl World {
                 Ok(library.lock().unwrap().clone())
             }),
             secrets: Arc::clone(&self.secrets),
-            keychain: Arc::clone(&self.keys) as Arc<dyn Keychain>,
+            logins: {
+                let keys = Arc::clone(&self.keys);
+                Arc::new(move |_: &SavedDatabase| -> Box<dyn SavedLogins> { Box::new(OwnedKeychainLogins(Arc::clone(&keys) as Arc<dyn Keychain>)) })
+            },
             make_owner,
             limit,
         }
@@ -494,4 +499,38 @@ fn a_test_id_runs_once_at_a_time_and_is_let_go_of_however_it_ends() {
 fn connection_test_serializes_for_the_page() {
     let tested = ConnectionTest { tls: TlsState::Verified, server_version: "16.4".into(), elapsed_ms: 42 };
     assert_eq!(serde_json::to_value(&tested).unwrap(), serde_json::json!({"tls": "verified", "server_version": "16.4", "elapsed_ms": 42}));
+}
+
+/// A library that is locked, as the store of saved passwords.
+struct LockedLibrary;
+
+impl SavedLogins for LockedLibrary {
+    fn get(&self, _: &SavedDatabase) -> Result<SavedLogin, LoginError> {
+        Err(LoginError::Locked)
+    }
+    fn get_noninteractive(&self, _: &SavedDatabase) -> Result<SavedLogin, LoginError> {
+        Err(LoginError::Locked)
+    }
+    fn set(&self, _: &SavedDatabase, _: &str) -> Result<(), String> {
+        panic!("the test saves no password");
+    }
+    fn remove(&self, _: &str) -> Result<(), String> {
+        panic!("the test removes no password");
+    }
+    fn syncs(&self) -> bool {
+        true
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_locked_library_fails_the_test_of_a_saved_database() {
+    let world = World::new();
+    let db = on_loopback(closed_port().await, TlsMode::Disable);
+    world.save(&db, PASSWORD);
+    let mut tester = world.tester();
+    tester.logins = Arc::new(|_: &SavedDatabase| -> Box<dyn SavedLogins> { Box::new(LockedLibrary) });
+    assert_eq!(run(&tester, db.clone(), None).await.unwrap_err(), "Unlock your library to use its saved password.");
+    // A password typed for the test needs no library.
+    let error = run(&tester, db, Some(PASSWORD)).await.unwrap_err();
+    assert!(error.starts_with("Could not reach the server: "), "{error}");
 }

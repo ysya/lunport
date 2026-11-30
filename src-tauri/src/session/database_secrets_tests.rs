@@ -447,48 +447,67 @@ fn remembering_leaves_the_keychain_alone() {
 /// What `FakeLogins` answers for a database.
 #[derive(Clone)]
 enum Answer {
+    None,
     Removed,
     Conflict,
     Locked,
-    /// `PASSWORD`, stored for what the record names now, with this token.
+    Unreadable,
+    /// `PASSWORD`, stored for what the record names now, with this token, as the other devices have it.
     Password(&'static str),
+    /// `PASSWORD` with this token, saved on this device and not yet as the other devices have it.
+    Unsettled(&'static str),
 }
 
-/// A store whose answer the test sets; what is written to it is not kept.
-struct FakeLogins(std::sync::Mutex<Answer>);
+/// A store that syncs, whose answer the test sets; what is written to it is not kept, and every write and clean-up is recorded.
+struct FakeLogins {
+    answer: std::sync::Mutex<Answer>,
+    calls: std::sync::Mutex<Vec<String>>,
+}
 
 impl FakeLogins {
     fn answering(answer: Answer) -> Self {
-        Self(std::sync::Mutex::new(answer))
+        Self { answer: std::sync::Mutex::new(answer), calls: std::sync::Mutex::default() }
     }
     fn answer(&self, answer: Answer) {
-        *self.0.lock().unwrap() = answer;
+        *self.answer.lock().unwrap() = answer;
+    }
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
     }
 }
 
 impl SavedLogins for FakeLogins {
     fn get(&self, db: &SavedDatabase) -> Result<SavedLogin, LoginError> {
-        Ok(match self.0.lock().unwrap().clone() {
+        let password = |token: &str, settled: bool| {
+            let (binding, tls) = binding_of(db).unwrap();
+            SavedLogin::Password { binding, tls, password: secret(PASSWORD), token: token.into(), settled }
+        };
+        Ok(match self.answer.lock().unwrap().clone() {
+            Answer::None => SavedLogin::None,
             Answer::Removed => SavedLogin::Removed,
             Answer::Conflict => SavedLogin::Conflict,
             Answer::Locked => return Err(LoginError::Locked),
-            Answer::Password(token) => {
-                let (binding, tls) = binding_of(db).unwrap();
-                SavedLogin::Password { binding, tls, password: secret(PASSWORD), token: token.into(), settled: true }
-            }
+            Answer::Unreadable => return Err(LoginError::Unreadable("The store could not be read.".into())),
+            Answer::Password(token) => password(token, true),
+            Answer::Unsettled(token) => password(token, false),
         })
     }
     fn get_noninteractive(&self, db: &SavedDatabase) -> Result<SavedLogin, LoginError> {
         self.get(db)
     }
-    fn set(&self, _: &SavedDatabase, _: &str) -> Result<(), String> {
+    fn set(&self, db: &SavedDatabase, _: &str) -> Result<(), String> {
+        self.calls.lock().unwrap().push(format!("set {}", db.id));
         Ok(())
     }
-    fn remove(&self, _: &str) -> Result<(), String> {
+    fn remove(&self, id: &str) -> Result<(), String> {
+        self.calls.lock().unwrap().push(format!("remove {id}"));
         Ok(())
     }
     fn syncs(&self) -> bool {
         true
+    }
+    fn clean_up(&self, id: &str) {
+        self.calls.lock().unwrap().push(format!("clean_up {id}"));
     }
 }
 
@@ -582,4 +601,101 @@ fn a_refused_keychain_password_is_not_read_again() {
     assert!(secrets.login_noninteractive(&KeychainLogins(&keychain), &db).unwrap().is_none());
     assert_eq!(secrets.state(&KeychainLogins(&keychain), &db), PasswordState::Refused);
     assert_eq!(keychain.reads.load(Ordering::SeqCst), 0, "the keychain is not read while its password is marked refused");
+}
+
+#[test]
+fn a_settled_library_password_empties_the_keychain_copy_once() {
+    let (secrets, logins) = (DatabaseSecrets::new(), FakeLogins::answering(Answer::Password("a")));
+    let db = postgres(ORDERS);
+    assert_eq!(secrets.state(&logins, &db), PasswordState::Saved);
+    assert_eq!(logged_in(&secrets, &logins, &db), Ok(Some(PASSWORD.to_string())));
+    secrets.login_noninteractive(&logins, &db).unwrap();
+    assert_eq!(logins.calls(), [format!("clean_up {ORDERS}")], "cleaned up once in a run");
+    // A removal cleans up too, once for each database.
+    let (secrets, logins) = (DatabaseSecrets::new(), FakeLogins::answering(Answer::Removed));
+    assert_eq!(secrets.state(&logins, &db), PasswordState::None);
+    assert_eq!(logged_in(&secrets, &logins, &db), Ok(None));
+    assert_eq!(secrets.state(&logins, &postgres(ANALYTICS)), PasswordState::None);
+    assert_eq!(logins.calls(), [format!("clean_up {ORDERS}"), format!("clean_up {ANALYTICS}")]);
+}
+
+#[test]
+fn an_unsettled_library_password_leaves_the_keychain_copy() {
+    let (secrets, logins) = (DatabaseSecrets::new(), FakeLogins::answering(Answer::Unsettled("a")));
+    let db = postgres(ORDERS);
+    assert_eq!(secrets.state(&logins, &db), PasswordState::Saved);
+    assert_eq!(logged_in(&secrets, &logins, &db), Ok(Some(PASSWORD.to_string())));
+    for answer in [Answer::None, Answer::Conflict, Answer::Locked] {
+        logins.answer(answer);
+        secrets.state(&logins, &db);
+        let _ = secrets.login(&logins, &db);
+    }
+    assert!(logins.calls().is_empty(), "{:?}", logins.calls());
+    // Nor does the keychain store clean anything up.
+    let keychain = MemKeychain::default();
+    secrets.store(&KeychainLogins(&keychain), &postgres(ANALYTICS), secret(PASSWORD), true).unwrap();
+    assert_eq!(DatabaseSecrets::new().state(&KeychainLogins(&keychain), &postgres(ANALYTICS)), PasswordState::Saved);
+    assert!(keychain.entry(&login_account(ANALYTICS)).is_some_and(|entry| entry.contains(PASSWORD)));
+}
+
+#[test]
+fn forgetting_through_the_library_removes_it_there() {
+    let (secrets, logins) = (DatabaseSecrets::new(), FakeLogins::answering(Answer::Password("a")));
+    secrets.forget(&logins, ORDERS, true).unwrap();
+    assert_eq!(logins.calls(), [format!("remove {ORDERS}")]);
+    // Forgetting what memory holds leaves the library alone.
+    secrets.forget(&logins, ORDERS, false).unwrap();
+    // Choosing to be asked when connecting removes it there too, and keeps the password in memory.
+    secrets.store(&logins, &postgres(ORDERS), secret("for-now"), false).unwrap();
+    assert_eq!(logins.calls(), [format!("remove {ORDERS}"), format!("remove {ORDERS}")]);
+    assert_eq!(logged_in(&secrets, &logins, &postgres(ORDERS)), Ok(Some("for-now".to_string())));
+}
+
+#[test]
+fn a_password_saved_in_the_library_is_read_from_it() {
+    let (secrets, logins) = (DatabaseSecrets::new(), FakeLogins::answering(Answer::Password("a")));
+    let db = postgres(ORDERS);
+    secrets.remember(&db, secret("typed before")).unwrap();
+    secrets.store(&logins, &db, secret("the new one"), true).unwrap();
+    assert_eq!(logins.calls(), [format!("set {ORDERS}")]);
+    // Nothing is kept in memory: the sign-in carries the library record's token, and a locked library is locked.
+    let login = secrets.login(&logins, &db).unwrap().unwrap();
+    assert_eq!((login.password.as_str(), login.saved, login.token.as_str()), (PASSWORD, true, "a"));
+    logins.answer(Answer::Locked);
+    assert_eq!(logged_in(&secrets, &logins, &db), Err(LoginError::Locked));
+    assert_eq!(secrets.state(&logins, &db), PasswordState::Locked);
+}
+
+#[test]
+fn a_refused_mark_does_not_outlive_the_password_it_was_for() {
+    let (secrets, logins) = (DatabaseSecrets::new(), FakeLogins::answering(Answer::Password("a")));
+    let db = postgres(ORDERS);
+    secrets.refuse(&db, "a");
+    assert_eq!(secrets.state(&logins, &db), PasswordState::Refused);
+    assert_eq!(logged_in(&secrets, &logins, &db), Ok(None));
+    for answer in [Answer::None, Answer::Removed] {
+        logins.answer(answer);
+        assert_eq!(secrets.state(&logins, &db), PasswordState::None);
+        assert_eq!(logged_in(&secrets, &logins, &db), Ok(None));
+    }
+    logins.answer(Answer::Conflict);
+    assert_eq!(secrets.state(&logins, &db), PasswordState::Conflict);
+    assert_eq!(logged_in(&secrets, &logins, &db), Ok(None));
+    logins.answer(Answer::Locked);
+    assert_eq!(secrets.state(&logins, &db), PasswordState::Locked);
+    assert_eq!(logged_in(&secrets, &logins, &db), Err(LoginError::Locked));
+}
+
+#[test]
+fn an_unreadable_store_is_an_error_not_a_missing_password() {
+    let db = postgres(ORDERS);
+    for refused in [false, true] {
+        let (secrets, logins) = (DatabaseSecrets::new(), FakeLogins::answering(Answer::Unreadable));
+        if refused {
+            secrets.refuse(&db, "a");
+        }
+        assert_eq!(logged_in(&secrets, &logins, &db), Err(LoginError::Unreadable("The store could not be read.".into())), "refused: {refused}");
+        // The state of a store that cannot be read is that it holds none; `login` says why.
+        assert_eq!(secrets.state(&logins, &db), PasswordState::None, "refused: {refused}");
+    }
 }

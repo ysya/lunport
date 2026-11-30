@@ -20,7 +20,7 @@ use super::connect::CancelToken;
 use super::database_path::{BrokerLink, HostLink};
 use super::database_ports::{locked, BoxStream};
 use super::database_reach::{Endpoint, Reach};
-use super::database_secrets::{checked_password, DatabaseSecrets, KeychainLogins};
+use super::database_secrets::{checked_password, logins_now, DatabaseSecrets, LoginError, LoginsFor};
 use super::databases::saved;
 use super::postgres_tls::{self, TlsState};
 use super::postgres_upstream::ClearTextGuard;
@@ -29,7 +29,6 @@ use super::tunnels::{main_only, snapshot};
 use crate::ssh::HopRef;
 use crate::state::AppState;
 use crate::sync::databases::{DatabaseKind, SavedDatabase, ServerTarget};
-use crate::sync::env::{Keychain, OsKeychain};
 use crate::sync::records_v3::SyncStateV3;
 
 /// What a test fails with when the person cancelled it.
@@ -190,7 +189,8 @@ pub(crate) struct Tester {
     link: Arc<dyn HostLink>,
     library: Library,
     secrets: Arc<DatabaseSecrets>,
-    keychain: Arc<dyn Keychain>,
+    /// The store of each database's saved password (`database_secrets::logins_for`), chosen at each use.
+    logins: LoginsFor,
     make_owner: MakeOwner,
     limit: Duration,
 }
@@ -198,22 +198,23 @@ pub(crate) struct Tester {
 impl Tester {
     /// A tester built from its parts, for the tests against a real server, which reach it directly and ask no person anything.
     #[cfg(test)]
-    pub(super) fn new(link: Arc<dyn HostLink>, library: Library, secrets: Arc<DatabaseSecrets>, keychain: Arc<dyn Keychain>, make_owner: MakeOwner, limit: Duration) -> Tester {
-        Tester { link, library, secrets, keychain, make_owner, limit }
+    pub(super) fn new(link: Arc<dyn HostLink>, library: Library, secrets: Arc<DatabaseSecrets>, logins: LoginsFor, make_owner: MakeOwner, limit: Duration) -> Tester {
+        Tester { link, library, secrets, logins, make_owner, limit }
     }
 
     /// The tester of the app: the broker's connector for the hosts, the library as this device holds it, this device's passwords in
-    /// the session's memory and the system keychain, and a host's questions in Lunport's windows, in the person's name.
+    /// the session's memory and in their stores (the library, or the system keychain), and a host's questions in Lunport's windows, in
+    /// the person's name.
     pub(crate) fn for_app(app: &tauri::AppHandle) -> Tester {
         static REQUESTS: AtomicU64 = AtomicU64::new(0);
         let state = app.state::<AppState>();
         let hub = Arc::clone(&state.session.auth_questions);
-        let (for_owner, for_library) = (app.clone(), app.clone());
+        let (for_owner, for_library, for_logins) = (app.clone(), app.clone(), app.clone());
         Tester {
             link: Arc::new(BrokerLink { app: app.clone() }),
             library: Arc::new(move || snapshot(&for_library)),
             secrets: Arc::clone(&state.session.database_secrets),
-            keychain: Arc::new(OsKeychain),
+            logins: Arc::new(move |db: &SavedDatabase| logins_now(&for_logins, db)),
             make_owner: Arc::new(move |cancel: &CancelToken| -> Box<dyn Owner + Send> {
                 Box::new(NativeOwner {
                     ai: None,
@@ -228,12 +229,13 @@ impl Tester {
     }
 
     /// Tests `draft` with `password`, or without one with the password this device holds for the saved database of its id, until
-    /// `cancel` is set. The sentence of a failure is led by the step that failed.
+    /// `cancel` is set. The sentence of a failure is led by the step that failed; a saved password in a locked library fails it with the
+    /// sentence of that.
     pub(crate) async fn run(&self, draft: SavedDatabase, password: Option<Zeroizing<String>>, cancel: &CancelToken) -> Result<ConnectionTest, String> {
         let (db, new) = checked_draft(draft)?;
         let password = match password {
             Some(given) => Some(checked_password(given)?),
-            None if !new => self.saved_password(&db).await,
+            None if !new => self.saved_password(&db).await?,
             None => None,
         };
         // An empty password signs in without one.
@@ -254,18 +256,21 @@ impl Tester {
         }
     }
 
-    /// The password this device holds for the saved database of `db`'s id, read for `db` as the draft names its server: none when no
-    /// database of that id is saved, and none when the one held is stale or cannot be read. Blocks on the library and the keychain, so it
-    /// runs on a blocking thread.
-    async fn saved_password(&self, db: &SavedDatabase) -> Option<Zeroizing<String>> {
-        let (library, secrets, keychain, db) = (Arc::clone(&self.library), Arc::clone(&self.secrets), Arc::clone(&self.keychain), db.clone());
-        tauri::async_runtime::spawn_blocking(move || {
-            saved(&library().ok()?, &db.id).ok()?;
-            secrets.password(&KeychainLogins(keychain.as_ref()), &db).ok().flatten()
-        })
-        .await
-        .ok()
-        .flatten()
+    /// The password this device holds for the saved database of `db`'s id, read for `db` as the draft names its server through its store:
+    /// none when no database of that id is saved, and none when the one held is stale or cannot be read. A locked library is the sentence
+    /// of that. Blocks on the library and the keychain, so it runs on a blocking thread.
+    async fn saved_password(&self, db: &SavedDatabase) -> Result<Option<Zeroizing<String>>, String> {
+        let (library, secrets, logins, db) = (Arc::clone(&self.library), Arc::clone(&self.secrets), Arc::clone(&self.logins), db.clone());
+        let read = tauri::async_runtime::spawn_blocking(move || {
+            if library().ok().and_then(|library| saved(&library, &db.id).ok()).is_none() {
+                return Ok(None);
+            }
+            match secrets.password(logins(&db).as_ref(), &db) {
+                Err(error @ LoginError::Locked) => Err(error.to_string()),
+                read => Ok(read.ok().flatten()),
+            }
+        });
+        read.await.unwrap_or(Ok(None))
     }
 
     /// The steps of a test: the way to the server, then TLS and the sign-in on it.

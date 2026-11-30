@@ -1,0 +1,145 @@
+//! The library as a store of saved passwords, with the library's reads and changes stood in for and a keychain of the test's own.
+
+use super::*;
+use crate::sync::databases::tests::{database, postgres};
+use crate::sync::databases::TlsMode;
+use crate::sync::testkit::MemKeychain;
+use std::sync::Mutex;
+
+const ORDERS: &str = "00000000000000a1";
+const PASSWORD: &str = "s3cr3t-Pw";
+
+/// What the stand-in for the library answers to a read.
+#[derive(Clone)]
+enum Holds {
+    Absent,
+    Removed,
+    Conflict,
+    /// `PASSWORD`, saved for `postgres(ORDERS)` with the token `n1`.
+    Saved { settled: bool },
+    /// The library cannot be opened.
+    Fails,
+}
+
+/// What the stand-in saw: the reads, each `true` when read in the background, and the changes, with the binding key and password of a
+/// save (`None`: a removal).
+#[derive(Default)]
+struct Seen {
+    reads: Vec<bool>,
+    changes: Vec<(String, Option<(String, String)>)>,
+}
+
+fn library(holds: Holds, keychain: Arc<MemKeychain>) -> (LibraryLogins, Arc<Mutex<Seen>>) {
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let reading = |background: bool| -> Read {
+        let (holds, seen) = (holds.clone(), Arc::clone(&seen));
+        Box::new(move |_: &str| {
+            seen.lock().unwrap().reads.push(background);
+            Ok(match holds.clone() {
+                Holds::Absent => DatabaseLogin::Absent,
+                Holds::Removed => DatabaseLogin::Removed,
+                Holds::Conflict => DatabaseLogin::Conflict,
+                Holds::Saved { settled } => DatabaseLogin::Saved {
+                    binding: DatabaseBinding::of(&postgres(ORDERS)).unwrap(),
+                    nonce: "n1".into(),
+                    value: Zeroizing::new(PASSWORD.into()),
+                    settled,
+                },
+                Holds::Fails => return Err(AppError::Other("The library is locked.".into())),
+            })
+        })
+    };
+    let changes = Arc::clone(&seen);
+    let logins = LibraryLogins {
+        read: reading(false),
+        read_background: reading(true),
+        change: Box::new(move |id: &str, value: Option<(&DatabaseBinding, &str)>| {
+            changes.lock().unwrap().changes.push((id.to_string(), value.map(|(binding, password)| (binding.key(), password.to_string()))));
+            Ok(())
+        }),
+        keychain,
+    };
+    (logins, seen)
+}
+
+fn holding(holds: Holds) -> (LibraryLogins, Arc<Mutex<Seen>>) {
+    library(holds, Arc::default())
+}
+
+#[test]
+fn what_the_library_holds_is_the_store_answer() {
+    let db = postgres(ORDERS);
+    assert!(matches!(holding(Holds::Absent).0.get(&db), Ok(SavedLogin::None)));
+    assert!(matches!(holding(Holds::Removed).0.get(&db), Ok(SavedLogin::Removed)));
+    assert!(matches!(holding(Holds::Conflict).0.get(&db), Ok(SavedLogin::Conflict)));
+    for settled in [true, false] {
+        let Ok(SavedLogin::Password { binding, tls, password, token, settled: answered }) = holding(Holds::Saved { settled }).0.get(&db) else {
+            panic!("a saved password is answered as one");
+        };
+        assert_eq!(binding, DatabaseBinding::of(&db).unwrap().key());
+        assert_eq!((tls, password.as_str(), token.as_str(), answered), (TlsMode::VerifyFull, PASSWORD, "n1", settled));
+    }
+    assert!(holding(Holds::Absent).0.syncs());
+}
+
+#[test]
+fn a_library_that_cannot_be_opened_is_locked() {
+    let db = postgres(ORDERS);
+    let (logins, _) = holding(Holds::Fails);
+    assert!(matches!(logins.get(&db), Err(LoginError::Locked)));
+    assert!(matches!(logins.get_noninteractive(&db), Err(LoginError::Locked)));
+}
+
+#[test]
+fn a_read_without_interaction_reads_in_the_background() {
+    let db = postgres(ORDERS);
+    let (logins, seen) = holding(Holds::Saved { settled: true });
+    logins.get_noninteractive(&db).unwrap();
+    logins.get(&db).unwrap();
+    assert_eq!(seen.lock().unwrap().reads, [true, false]);
+}
+
+#[test]
+fn saving_names_the_record_settings_and_removing_names_none() {
+    let db = postgres(ORDERS);
+    let (logins, seen) = holding(Holds::Absent);
+    logins.set(&db, PASSWORD).unwrap();
+    logins.remove(ORDERS).unwrap();
+    let changes = std::mem::take(&mut seen.lock().unwrap().changes);
+    assert_eq!(changes, [(ORDERS.to_string(), Some((DatabaseBinding::of(&db).unwrap().key(), PASSWORD.to_string()))), (ORDERS.to_string(), None)]);
+    // A database that is not signed in to with a password is refused, and the library is not changed.
+    assert_eq!(logins.set(&database(ORDERS), PASSWORD), Err(NO_LOGIN.to_string()));
+    assert!(seen.lock().unwrap().changes.is_empty());
+}
+
+#[test]
+fn a_change_the_library_refuses_is_reported_without_the_password() {
+    let (mut logins, _) = holding(Holds::Absent);
+    logins.change = Box::new(|_: &str, _: Option<(&DatabaseBinding, &str)>| Err(AppError::Other("The library changed meanwhile.".into())));
+    let error = logins.set(&postgres(ORDERS), PASSWORD).unwrap_err();
+    assert_eq!(error, "The database's sign-in password could not be saved in the library: The library changed meanwhile.");
+    assert!(!error.contains(PASSWORD));
+    let error = logins.remove(ORDERS).unwrap_err();
+    assert_eq!(error, "The database's sign-in password could not be removed from the library: The library changed meanwhile.");
+}
+
+#[test]
+fn the_clean_up_empties_the_keychain_entry() {
+    let keychain = Arc::new(MemKeychain::default());
+    let account = login_account(ORDERS);
+    keychain.set(&account, r#"{"binding":"b","tls":"verify_full","password":"older"}"#).unwrap();
+    keychain.set(&login_account("00000000000000a2"), "another").unwrap();
+    let (logins, _) = library(Holds::Absent, Arc::clone(&keychain));
+    logins.clean_up(ORDERS);
+    assert_eq!(keychain.entry(&account).as_deref(), Some(""), "the entry holds nothing");
+    assert_eq!(keychain.entry(&login_account("00000000000000a2")).as_deref(), Some("another"), "another database's entry stays");
+    // An entry that is not there stays away.
+    logins.clean_up("00000000000000a3");
+    assert_eq!(keychain.entry(&login_account("00000000000000a3")), None);
+    // A keychain that cannot be read is left as it is.
+    keychain.set(&account, "again").unwrap();
+    keychain.fail_reads.store(true, std::sync::atomic::Ordering::SeqCst);
+    logins.clean_up(ORDERS);
+    keychain.fail_reads.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(keychain.entry(&account).as_deref(), Some("again"));
+}

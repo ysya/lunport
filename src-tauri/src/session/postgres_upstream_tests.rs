@@ -5,6 +5,8 @@ use super::*;
 use crate::error::AppError;
 use crate::session::database_upstream::tests::{library, soon, FakeLink};
 use crate::session::pg_fake::frame;
+use crate::session::database_secrets::{KeychainLogins, OwnedKeychainLogins, PasswordState, SavedLogin, SavedLogins};
+use crate::sync::env::Keychain;
 use crate::session::testing::{FakeOwner, Gate};
 use crate::sync::databases::tests::{mysql, postgres, sqlite, ROUTE_HOST};
 use crate::sync::databases::DatabaseNetwork;
@@ -88,6 +90,8 @@ struct World {
     link: Arc<FakeLink>,
     /// The AI client and what it signs in to, of each owner made, in order.
     made: Arc<Mutex<Vec<(Option<AiAsker>, Option<AuthDatabase>)>>>,
+    /// The library as the store of saved passwords, when the database is the library's; else the keychain is.
+    library: Option<Arc<FakeLibrary>>,
 }
 
 impl World {
@@ -96,16 +100,22 @@ impl World {
     }
 
     fn with_keys(owner: FakeOwner, keys: Keys) -> World {
-        World { owner: Arc::new(owner), keys: Arc::new(keys), secrets: Arc::default(), link: Arc::new(FakeLink::new()), made: Arc::default() }
+        World { owner: Arc::new(owner), keys: Arc::new(keys), secrets: Arc::default(), link: Arc::new(FakeLink::new()), made: Arc::default(), library: None }
     }
 
     fn upstream(&self) -> PostgresUpstream {
         let (owner, made) = (Arc::clone(&self.owner), Arc::clone(&self.made));
+        let (keys, store) = (Arc::clone(&self.keys), self.library.clone());
         PostgresUpstream {
             link: Arc::clone(&self.link) as Arc<dyn HostLink>,
             library: Arc::new(|| -> Result<SyncStateV3, String> { Ok(library()) }),
             secrets: Arc::clone(&self.secrets),
-            keychain: Arc::clone(&self.keys) as Arc<dyn Keychain>,
+            logins: Arc::new(move |_: &SavedDatabase| -> Box<dyn SavedLogins> {
+                match &store {
+                    Some(library) => Box::new(Arc::clone(library)),
+                    None => Box::new(OwnedKeychainLogins(Arc::clone(&keys) as Arc<dyn Keychain>)),
+                }
+            }),
             make_owner: Arc::new(move |_: &CancelToken, ai: Option<&AiAsker>, database: Option<AuthDatabase>| -> Box<dyn Owner + Send> {
                 made.lock().unwrap().push((ai.cloned(), database));
                 Box::new(Shared(Arc::clone(&owner)))
@@ -746,4 +756,113 @@ fn a_way_through_a_host_is_opened_again_once_the_password_is_known() {
     let (material, target) = targets.get(ID).unwrap().last().unwrap();
     assert_eq!(*material, prepared.material);
     assert_eq!(target.endpoint.addrs, vec![std::net::SocketAddr::from(([127, 0, 0, 1], 40124))], "the port of the forward that lives");
+}
+
+// ---- The library as the store of saved passwords ----
+
+/// What `FakeLibrary` answers.
+#[derive(Clone, Copy)]
+enum Holds {
+    Locked,
+    /// `PASSWORD`, saved for what the record names now, with this token.
+    Saved(&'static str),
+}
+
+/// A store that syncs, as the library is, whose answer the test sets; its writes are recorded, not kept.
+struct FakeLibrary {
+    holds: Mutex<Holds>,
+    calls: Mutex<Vec<&'static str>>,
+}
+
+impl FakeLibrary {
+    fn holding(holds: Holds) -> Arc<FakeLibrary> {
+        Arc::new(FakeLibrary { holds: Mutex::new(holds), calls: Mutex::default() })
+    }
+}
+
+impl SavedLogins for Arc<FakeLibrary> {
+    fn get(&self, db: &SavedDatabase) -> Result<SavedLogin, LoginError> {
+        match *self.holds.lock().unwrap() {
+            Holds::Locked => Err(LoginError::Locked),
+            Holds::Saved(token) => {
+                let binding = crate::sync::central::passwords::DatabaseBinding::of(db).unwrap();
+                Ok(SavedLogin::Password { binding: binding.key(), tls: binding.tls, password: Zeroizing::new(PASSWORD.into()), token: token.into(), settled: true })
+            }
+        }
+    }
+    fn get_noninteractive(&self, db: &SavedDatabase) -> Result<SavedLogin, LoginError> {
+        self.get(db)
+    }
+    fn set(&self, _: &SavedDatabase, _: &str) -> Result<(), String> {
+        self.calls.lock().unwrap().push("set");
+        Ok(())
+    }
+    fn remove(&self, _: &str) -> Result<(), String> {
+        self.calls.lock().unwrap().push("remove");
+        Ok(())
+    }
+    fn syncs(&self) -> bool {
+        true
+    }
+    fn clean_up(&self, _: &str) {
+        self.calls.lock().unwrap().push("clean_up");
+    }
+}
+
+fn with_library(owner: FakeOwner, holds: Holds) -> World {
+    World { library: Some(FakeLibrary::holding(holds)), ..World::new(owner) }
+}
+
+#[test]
+fn a_locked_library_fails_the_sign_in_without_asking() {
+    for ai in [None, Some(claude())] {
+        let world = with_library(FakeOwner::typing(&[PASSWORD]), Holds::Locked);
+        let db = on_loopback(5432);
+        let upstream = world.upstream();
+        let refused = match &ai {
+            None => upstream.prepare(&db, &CancelToken::default()),
+            Some(ai) => upstream.prepare_for_ai(&db, &CancelToken::default(), ai),
+        }
+        .err();
+        assert_eq!(refused, Some(NotReady::Failed("Unlock your library to use its saved password.".into())), "AI client: {ai:?}");
+        assert!(world.owner.asked().is_empty(), "no question was opened (AI client: {ai:?})");
+        // A password kept in memory still works.
+        world.secrets.remember(&db, Zeroizing::new("typed".into())).unwrap();
+        let prepared = upstream.prepare(&db, &CancelToken::default()).unwrap();
+        assert_eq!(password_of(&prepared).as_deref(), Some("typed"));
+        assert!(world.owner.asked().is_empty());
+    }
+}
+
+#[test]
+fn an_answer_is_not_saved_over_a_synced_password() {
+    let world = with_library(FakeOwner::typing(&["the current one"]), Holds::Saved("a"));
+    let db = on_loopback(5432);
+    let upstream = world.upstream();
+    let prepared = upstream.prepare(&db, &CancelToken::default()).unwrap();
+    assert_eq!(password_of(&prepared).as_deref(), Some(PASSWORD));
+    assert!(upstream.wrong_password(&db, prepared.material), "the refused password was the library's");
+    // The refused library password is not sent again: the person is asked, and the answer is kept in memory only.
+    let prepared = upstream.prepare(&db, &CancelToken::default()).unwrap();
+    assert_eq!(password_of(&prepared).as_deref(), Some("the current one"));
+    assert_eq!(world.owner.asked().len(), 1);
+    let calls = world.library.as_ref().unwrap().calls.lock().unwrap().clone();
+    assert!(!calls.contains(&"set") && !calls.contains(&"remove"), "the library saw no write: {calls:?}");
+    let prepared = upstream.prepare(&db, &CancelToken::default()).unwrap();
+    assert_eq!(password_of(&prepared).as_deref(), Some("the current one"), "the answer is remembered");
+    assert_eq!(world.owner.asked().len(), 1);
+}
+
+#[test]
+fn an_answer_still_replaces_a_keychain_password() {
+    let world = World::new(FakeOwner::typing(&["the current one"]));
+    let db = on_loopback(5432);
+    world.save(&db, PASSWORD);
+    let upstream = world.upstream();
+    let prepared = upstream.prepare(&db, &CancelToken::default()).unwrap();
+    assert!(upstream.wrong_password(&db, prepared.material));
+    let prepared = upstream.prepare(&db, &CancelToken::default()).unwrap();
+    assert_eq!(password_of(&prepared).as_deref(), Some("the current one"));
+    assert_eq!(world.keys.inner.entry(&crate::session::database_secrets::login_account(ID)), None, "the keychain let go of the refused one");
+    assert_eq!(world.secrets.state(&KeychainLogins(&world.keys.inner), &db), PasswordState::Remembered);
 }

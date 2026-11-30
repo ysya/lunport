@@ -32,7 +32,7 @@ use super::database_path::HostLink;
 use super::database_ports::{BoxStream, Dialling, NotReady, Prepared, Upstream};
 use super::database_query::{run_with_upstream, SqlError, SqlMode, SqlResult};
 use super::database_reach::{Endpoint, Reach};
-use super::database_secrets::DatabaseSecrets;
+use super::database_secrets::{DatabaseSecrets, OwnedKeychainLogins, SavedLogins};
 use super::database_test::{ConnectionTest, Tester};
 use super::database_upstream::tests::{library, FakeLink};
 use super::database_url::{self, CaFiles};
@@ -41,7 +41,6 @@ use super::protocol::AiAsker;
 use super::testing::FakeOwner;
 use crate::sync::databases::tests::postgres;
 use crate::sync::databases::{DatabaseEnvironment, SavedDatabase, TlsMode};
-use crate::sync::env::Keychain;
 use crate::sync::testkit::MemKeychain;
 
 /// The id of the saved database the tests stand for.
@@ -348,7 +347,7 @@ fn tester() -> Tester {
         Arc::new(FakeLink::new()) as Arc<dyn HostLink>,
         Arc::new(|| Ok(library())),
         Arc::new(DatabaseSecrets::new()),
-        Arc::new(MemKeychain::default()) as Arc<dyn Keychain>,
+        Arc::new(|_: &SavedDatabase| -> Box<dyn SavedLogins> { Box::new(OwnedKeychainLogins(Arc::new(MemKeychain::default()))) }),
         Arc::new(|_: &CancelToken| -> Box<dyn Owner + Send> { Box::new(FakeOwner::default()) }),
         Duration::from_secs(30),
     )
