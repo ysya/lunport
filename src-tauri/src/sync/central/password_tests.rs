@@ -684,3 +684,47 @@ fn removing_a_password_in_conflict_leaves_the_conflict() {
     change_database(&d.env(), DB, None).unwrap();
     assert!(matches!(read_database(&d.env(), DB).unwrap(), DatabaseLogin::Conflict));
 }
+/// A keychain whose background read of one account fails, as a locked keychain's does; every other account reads as the device's.
+struct Unreadable<'a> {
+    keychain: &'a dyn Keychain,
+    account: String,
+}
+impl Keychain for Unreadable<'_> {
+    fn get(&self, account: &str) -> Result<Option<String>, AppError> {
+        self.get_noninteractive(account)
+    }
+    fn get_noninteractive(&self, account: &str) -> Result<Option<String>, AppError> {
+        if account == self.account {
+            return Err(AppError::Other("needs interaction: synthetic locked keychain".into()));
+        }
+        self.keychain.get_noninteractive(account)
+    }
+    fn set(&self, account: &str, secret: &str) -> Result<(), AppError> {
+        self.keychain.set(account, secret)
+    }
+    fn delete(&self, account: &str) -> Result<(), AppError> {
+        self.keychain.delete(account)
+    }
+}
+#[test]
+fn a_keychain_that_cannot_be_read_does_not_stop_the_round() {
+    const READABLE: &str = "00000000000000d3";
+    let d = device_with_database();
+    crate::sync::record_commands::edit_records(&d.env(), |s, _| Ok(with_database(s, READABLE))).unwrap();
+    save_in_keychain(&d, &databases::tests::postgres(DB), "unreadable database password");
+    save_in_keychain(&d, &databases::tests::postgres(READABLE), "readable database password");
+    let locked = Unreadable { keychain: &d.keychain, account: crate::session::database_secrets::login_account(DB) };
+    let env = SyncEnv { keychain: &locked, ..d.env() };
+    let (state, _) = device_state(&d);
+    let library = device_library(&d);
+    let signer = DeviceKeys::decode_secret(&B64.encode([1u8; 64])).unwrap();
+    let adopted = adopt_saved_databases(&env, &state, library.keys(), &signer).unwrap();
+    assert!(!has_row(&adopted, library.keys(), &identity_of(DB)).unwrap(), "an entry that cannot be read is tried again in a later round");
+    assert!(has_row(&adopted, library.keys(), &identity_of(READABLE)).unwrap());
+    install(&d, |_| adopted);
+    assert!(matches!(read_database(&d.env(), DB).unwrap(), DatabaseLogin::Absent));
+    assert_eq!(&*{
+        let DatabaseLogin::Saved { value, .. } = read_database(&d.env(), READABLE).unwrap() else { panic!("expected a saved password") };
+        value
+    }, "readable database password");
+}

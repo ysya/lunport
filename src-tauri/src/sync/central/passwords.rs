@@ -336,9 +336,10 @@ pub(super) fn adopt_saved_databases(
         if has_row(&next, keys, &id)? {
             continue;
         }
-        let saved = crate::session::database_secrets::keychain_login_noninteractive(env.keychain, &stored.database.id)
-            .map_err(AppError::Other)?;
-        let Some((key, tls, value)) = saved else {
+        // Adopting is opportunistic: an entry that cannot be read without interaction now is tried again in a later round.
+        let Ok(Some((key, tls, value))) =
+            crate::session::database_secrets::keychain_login_noninteractive(env.keychain, &stored.database.id)
+        else {
             continue;
         };
         // A password saved to be sent over a stricter TLS mode than the record's is not uploaded for the record to send it with less.
