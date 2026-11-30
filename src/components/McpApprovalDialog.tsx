@@ -94,7 +94,7 @@ const PROPOSAL_WORDS: Record<string, ProposalWords> = {
   },
   delete_server_database: {
     title: "Delete this database?",
-    description: "The saved connection is removed from this library, with its sign-in password on this computer. The MCP client cannot approve this request.",
+    description: "The saved connection is removed from this library, with its saved sign-in password. The MCP client cannot approve this request.",
     button: "Delete database", targetLine: databaseLine,
     note: "Requests expire after 120 seconds.",
   },

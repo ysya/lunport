@@ -228,7 +228,7 @@ describe("AI database proposals", () => {
     ["update_database", "Change this database?", "Review what would change before saving. Saving does not start the database or connect. The MCP client cannot approve this request.", "Save database", SAVE_NOTE],
     ["delete_database", "Delete this database?", "The saved database is removed from this library, with its port password on this computer. The MCP client cannot approve this request.", "Delete database",
       "Devices that run this database keep it running until it is stopped there. Requests expire after 120 seconds."],
-    ["delete_server_database", "Delete this database?", "The saved connection is removed from this library, with its sign-in password on this computer. The MCP client cannot approve this request.", "Delete database",
+    ["delete_server_database", "Delete this database?", "The saved connection is removed from this library, with its saved sign-in password. The MCP client cannot approve this request.", "Delete database",
       "Requests expire after 120 seconds."],
     ["start_database", "Start this database?", "Lunport will open this database's local port, requesting the grants it needs and connecting through its host. Apps still need the port password, which the MCP client never gets. The MCP client cannot approve this request.", "Start database",
       "Requests expire after 120 seconds; a changed database requires fresh approval."],
