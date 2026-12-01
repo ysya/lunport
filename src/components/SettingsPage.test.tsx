@@ -38,4 +38,14 @@ describe("Settings page", () => {
     expect(useUiStore.getState()).toMatchObject({ settingsOpen: false, settingsCategory: "appearance" });
     expect(renderHook(new QueryClient(), () => SettingsPage({ recordOverview: recordOverview() }))).toBeNull();
   });
+
+  it("renders standalone preferences with a close action and no workspace navigation", () => {
+    const close = vi.fn();
+    const page = renderHook(new QueryClient(), () => SettingsPage({ onCloseWindow: close }));
+    const closeButton = buttonsIn(page).find(button => (button.props as { "aria-label"?: string })["aria-label"] === "Close Settings");
+    expect(closeButton).toBeDefined();
+    expect(buttonsIn(page).some(button => (button.props as { "aria-label"?: string })["aria-label"] === "Back to workspace")).toBe(false);
+    closeButton!.props.onClick!();
+    expect(close).toHaveBeenCalledOnce();
+  });
 });

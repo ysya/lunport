@@ -13,6 +13,7 @@ import {
   CommandList,
 } from "@/components/ui/command";
 import { useUiStore } from "@/stores/ui";
+import { showSettings } from "@/lib/desktop-windows";
 import { revealHidden } from "@/lib/reveal-hidden";
 import type { RecordHostView, RecordOverview } from "@/lib/records";
 import { readTmuxWorkspace, type TmuxWorkspaceLocation } from "@/lib/tmux-workspace-state";
@@ -66,8 +67,6 @@ export function RecordsCommandPalette({
   const savedDatabases = workspaceOnly ? databases.filter((row) => !row.removed
     && ["postgres", "cloud_sql"].includes(databaseKind(row.database))
     && !consoles.some((tab) => tab.databaseId === row.database.id)) : [];
-  const setSettingsOpen = useUiStore((state) => state.setSettingsOpen);
-  const setSettingsCategory = useUiStore((state) => state.setSettingsCategory);
   const [busy, setBusy] = useState(false);
   const [search, setSearch] = useState("");
   const inFlight = useRef(false);
@@ -288,8 +287,7 @@ export function RecordsCommandPalette({
               <CommandItem
                 onSelect={() => {
                   changeOpen(false);
-                  setSettingsCategory("general");
-                  setSettingsOpen(true);
+                  showSettings();
                 }}
               >
                 Settings
@@ -297,8 +295,7 @@ export function RecordsCommandPalette({
               <CommandItem
                 onSelect={() => {
                   changeOpen(false);
-                  setSettingsCategory("ai");
-                  setSettingsOpen(true);
+                  showSettings("ai");
                 }}
               >
                 AI access (MCP)

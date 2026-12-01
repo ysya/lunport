@@ -409,7 +409,9 @@ pub(crate) fn start(app: &tauri::AppHandle, id: &str, expected: Option<&SavedDat
 
 #[tauri::command]
 pub async fn databases_list(app: tauri::AppHandle, window: tauri::WebviewWindow) -> Result<Vec<DatabaseView>, String> {
-    management_window(window.label(), "Database management")?;
+    if window.label() != crate::desktop_windows::SETTINGS {
+        management_window(window.label(), "Database management")?;
+    }
     tauri::async_runtime::spawn_blocking(move || Ok(views(&snapshot(&app)?, &app.state::<AppState>().session.databases)))
         .await
         .map_err(|e| e.to_string())?

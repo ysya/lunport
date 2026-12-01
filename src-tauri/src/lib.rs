@@ -345,6 +345,11 @@ fn run_app(host: bool, start_hidden: bool) {
                 sync::engine::window_focused(window.app_handle(), any_focused);
             }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == desktop_windows::SETTINGS {
+                    api.prevent_close();
+                    desktop_windows::close_settings(window);
+                    return;
+                }
                 let state = window.app_handle().state::<state::AppState>();
                 // Open sessions keep the app running too: quitting would end them.
                 let keep_running = session::app::hides_on_close(
@@ -366,6 +371,10 @@ fn run_app(host: bool, start_hidden: bool) {
             app_platform,
             desktop_windows::app_open_desktop_window,
             desktop_windows::app_take_desktop_actions,
+            desktop_windows::app_settings_updater_action,
+            desktop_windows::app_take_settings_updater_actions,
+            desktop_windows::app_publish_settings_updater_state,
+            desktop_windows::app_read_settings_updater_state,
             diagnostics::app_open_diagnostics,
             app_is_development,
             #[cfg(target_os = "macos")]

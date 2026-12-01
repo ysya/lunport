@@ -5,6 +5,7 @@ import { type DownloadEvent, STALL_AFTER_MS } from "@/lib/download-progress";
 import type { UpdateChannel } from "@/lib/settings-logic";
 import { useSettingsStore } from "@/stores/settings";
 import { useUiStore } from "@/stores/ui";
+import { runUpdateAction } from "./desktop-updater";
 import {
   PROGRESS_REFRESH_MS,
   checkForUpdates,
@@ -101,6 +102,29 @@ const withoutCleanup = (calls: string[]) =>
   calls.filter((command) => command !== "plugin:resources|close");
 
 describe("inline checks and channel isolation", () => {
+  it("keeps the candidate when a stale Settings version is requested for installation", async () => {
+    const calls = stubBackend({ updater_check_beta: BETA_FOUND });
+    useSettingsStore.setState({ updateChannel: "beta" });
+    await checkForUpdates({ silent: false });
+
+    runUpdateAction({ kind: "install", version: "0.16.1-0", channel: "beta" });
+
+    expect(withoutCleanup(calls)).toEqual(["updater_check_beta"]);
+    expect(state()).toMatchObject({ phase: "available", version: BETA_FOUND.version });
+  });
+
+  it("forwards the reviewed install target from Settings to the native dispatcher", () => {
+    const queue = vi.fn();
+    const calls = stubBackend({ app_settings_updater_action: queue });
+    Reflect.get(window, "__TAURI_INTERNALS__").metadata = { currentWindow: { label: "settings" } };
+    const action = { kind: "install", version: BETA_FOUND.version, channel: "beta" } as const;
+
+    runUpdateAction(action);
+
+    expect(calls).toEqual(["app_settings_updater_action"]);
+    expect(queue).toHaveBeenCalledWith({ action });
+  });
+
   it("defaults to Stable and stores a manual up-to-date result without a notification", async () => {
     expect(useSettingsStore.getState().updateChannel).toBe("stable");
     await checkForUpdates({ silent: false });

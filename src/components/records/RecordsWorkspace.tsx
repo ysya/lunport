@@ -20,7 +20,7 @@ import {
 import { toast } from "sonner";
 import { SettingsPage } from "@/components/SettingsPage";
 import { useUiStore } from "@/stores/ui";
-import { openDesktopWindow, showWorkspace, useDesktopActions } from "@/lib/desktop-windows";
+import { openDesktopWindow, showSettings, showWorkspace, useDesktopActions, useSettingsShortcut } from "@/lib/desktop-windows";
 import { useGlobalHotkey } from "@/lib/global-hotkey";
 import { isTypingContext, SEARCH_INPUT_ID } from "@/lib/app-shortcuts";
 import { RecordsCommandPalette } from "./CommandPalette";
@@ -104,25 +104,15 @@ export function RecordsWorkspace({
   const summary = syncSummary(central.data);
   const [transferOpen, setTransferOpen] = useState(false);
   useGlobalHotkey(!connectionsWindow);
+  useSettingsShortcut(connectionsWindow);
+  const settingsOpen = useUiStore((state) => !connectionsWindow && state.settingsOpen);
   const setSettingsOpen = useUiStore((state) => state.setSettingsOpen);
-  const settingsOpen = useUiStore((state) => state.settingsOpen);
-  useEffect(() => {
-    if (!connectionsWindow || !settingsOpen) return;
-    const { settingsCategory, settingsAiDatabaseId } = useUiStore.getState();
-    showWorkspace({ kind: "settings", ai: settingsCategory === "ai", database_id: settingsAiDatabaseId ?? undefined });
-    setSettingsOpen(false);
-  }, [connectionsWindow, settingsOpen, setSettingsOpen]);
-  const setSettingsCategory = useUiStore((state) => state.setSettingsCategory);
   const setPaletteOpen = useUiStore((state) => state.setPaletteOpen);
   // The palette opened by the Hosts button lists hosts and open SSH sessions only.
   const [hostPicker, setHostPicker] = useState(false);
   const closeHostPicker = useCallback(() => setHostPicker(false), []);
   const librarySidebarCollapsed = useUiStore((state) => state.librarySidebarCollapsed);
   const toggleLibrarySidebar = useUiStore((state) => state.toggleLibrarySidebar);
-  const openSettings = (category: "general" | "ai") => {
-    setSettingsCategory(category);
-    setSettingsOpen(true);
-  };
   const client = useQueryClient();
   const [panel, setPanel] = useState<WorkspacePanel>("hosts");
   // A new tunnel a database's Create tunnel… asks the Tunnels page to open in its editor, once.
@@ -310,9 +300,6 @@ export function RecordsWorkspace({
       if (connectionsWindow && event.key.toLowerCase() === "k") {
         event.preventDefault();
         showWorkspace({ kind: "quick_connect" });
-      } else if (connectionsWindow && event.key === ",") {
-        event.preventDefault();
-        openSettings("general");
       } else if (event.key.toLowerCase() === "n") {
         event.preventDefault();
         if (panel === "tunnels") document.getElementById("new-tunnel-button")?.click();
@@ -335,7 +322,7 @@ export function RecordsWorkspace({
     };
     window.addEventListener("keydown", keydown);
     return () => window.removeEventListener("keydown", keydown);
-  }, [requestSelection, panel, activeTerminal, connectionsWindow, openSettings]);
+  }, [requestSelection, panel, activeTerminal, connectionsWindow]);
   const onSaved = useCallback((id: string | null) => {
     setPanel("hosts");
     setSelection({ kind: "none" });
@@ -443,7 +430,7 @@ export function RecordsWorkspace({
               <span className="library-sync-label">Sync</span>
             </Button>
             <Button type="button" variant="ghost" size="icon-sm" title="Settings"
-              aria-label="Settings" onClick={() => openSettings("general")}>
+              aria-label="Settings" onClick={() => showSettings()}>
               <Settings className="size-4" />
             </Button>
             <DropdownMenu>
@@ -462,7 +449,7 @@ export function RecordsWorkspace({
                   Toggle theme
                 </DropdownMenuItem>
                 <DropdownMenuSeparator />
-                <DropdownMenuItem onSelect={() => openSettings("ai")}>
+                <DropdownMenuItem onSelect={() => showSettings("ai")}>
                   <Bot />
                   AI access (MCP)
                 </DropdownMenuItem>
@@ -585,7 +572,7 @@ export function RecordsWorkspace({
               {panel === "tunnels" && <TunnelsPanel overview={overview} openDraft={tunnelDraft} onDraftOpened={() => setTunnelDraft(null)} />}
               {panel === "databases" && <DatabasesPanel overview={overview} createIapHost={createIapHost} createTunnel={(draft) => { setTunnelDraft(draft); setPanel("tunnels"); }}
                 onOpenConsole={connectionsWindow ? (row) => showWorkspace({ kind: "database", id: row.database.id }) : undefined} />}
-              {panel === "activity" && <AiActivityPanel overview={overview} showHost={showHost} openAiSettings={() => openSettings("ai")} />}
+              {panel === "activity" && <AiActivityPanel overview={overview} showHost={showHost} openAiSettings={() => showSettings("ai")} />}
               {panel === "transports" && <GoogleCloudPanel overview={overview} accept={accept} createIapHost={createIapHost} editHost={editHost} />}
               {panel === "account" && (
                 <RecordsAccountPanel

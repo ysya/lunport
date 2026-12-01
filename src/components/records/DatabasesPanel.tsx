@@ -61,7 +61,7 @@ import {
 } from "@/lib/databases";
 import { DatabaseAccessCard, WritesOnMarker } from "./DatabaseAccessCard";
 import { useMcpStatus } from "@/lib/mcp";
-import { useUiStore } from "@/stores/ui";
+import { showSettings } from "@/lib/desktop-windows";
 import { McpDatabaseAccessSummary } from "@/components/McpDatabaseAccess";
 import { EnvironmentBadge, KindBadge } from "./DatabaseBadges";
 import { DatabaseEditor } from "./DatabaseEditor";
@@ -125,13 +125,12 @@ export function RouteGrant({ hostId, alias, pam, busy, request }: RouteGrantRequ
  */
 function DatabaseAiAccess({ row, overview }: { row: DatabaseView; overview: RecordOverview }) {
   const status = useMcpStatus();
-  const manage = useUiStore((state) => state.openDatabaseAiSettings);
   return <section className="space-y-2 rounded-lg border p-3" aria-label="AI access">
     <div className="flex flex-wrap items-center justify-between gap-2">
       <h3 className="text-sm font-medium">AI access</h3>
       <Button size="sm" variant="outline" onClick={(event) => {
         event.currentTarget.focus();
-        manage(row.database.id);
+        showSettings("ai", row.database.id);
       }}>Manage AI access</Button>
     </div>
     <McpDatabaseAccessSummary row={row} overview={overview} status={status.isError ? undefined : status.data} />

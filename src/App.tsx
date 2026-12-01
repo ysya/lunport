@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 
 import { CredentialsPendingNotice } from "@/components/IdentityMigration";
 import { InstallationRenameNotice } from "@/components/InstallationRename";
@@ -9,10 +9,10 @@ import { RecordsWorkspace } from "@/components/records/RecordsWorkspace";
 import { WorkspaceWindow } from "@/components/records/WorkspaceWindow";
 import { WorkspaceGate } from "@/components/records/WorkspaceGate";
 import { Toaster } from "@/components/ui/sonner";
-import { useSyncBackendSettings } from "@/lib/backend-settings";
+import { useSyncBackendSettings, useWindowSettingsSync } from "@/lib/backend-settings";
+import { usePublishUpdaterState } from "@/lib/desktop-updater";
 import { useRecordsStatus } from "@/lib/records";
 import { useApplyTheme } from "@/lib/theme";
-import { SETTINGS_STORAGE_KEY, useSettingsStore } from "@/stores/settings";
 
 export type AppSurface = "workspace" | "connections" | "preview";
 
@@ -23,13 +23,8 @@ export type AppSurface = "workspace" | "connections" | "preview";
  */
 function App({ surface = "preview" }: { surface?: AppSurface }) {
   useApplyTheme();
-  useEffect(() => {
-    const syncSettings = (event: StorageEvent) => {
-      if (event.key === SETTINGS_STORAGE_KEY) void useSettingsStore.persist?.rehydrate();
-    };
-    window.addEventListener("storage", syncSettings);
-    return () => window.removeEventListener("storage", syncSettings);
-  }, []);
+  useWindowSettingsSync();
+  usePublishUpdaterState(surface === "workspace");
   // Keep preferences and update checks alive even when the workspace cannot open.
   useSyncBackendSettings(surface !== "connections");
   const status = useRecordsStatus();

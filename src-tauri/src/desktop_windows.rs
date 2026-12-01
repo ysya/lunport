@@ -5,7 +5,10 @@ use tauri::{Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
 pub(crate) const CONNECTIONS: &str = "connections";
 pub(crate) const WORKSPACE: &str = "main";
+pub(crate) const SETTINGS: &str = "settings";
 const ACTIONS_READY: &str = "app://desktop-actions";
+const UPDATER_ACTIONS_READY: &str = "app://settings-updater-action";
+const UPDATER_STATE_CHANGED: &str = "app://settings-updater-state";
 const MAX_PENDING: usize = 16;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -13,6 +16,7 @@ const MAX_PENDING: usize = 16;
 pub(crate) enum DesktopWindow {
     Workspace,
     Connections,
+    Settings,
 }
 
 impl DesktopWindow {
@@ -20,6 +24,16 @@ impl DesktopWindow {
         match self {
             Self::Workspace => WORKSPACE,
             Self::Connections => CONNECTIONS,
+            Self::Settings => SETTINGS,
+        }
+    }
+
+    fn from_label(label: &str) -> Option<Self> {
+        match label {
+            WORKSPACE => Some(Self::Workspace),
+            CONNECTIONS => Some(Self::Connections),
+            SETTINGS => Some(Self::Settings),
+            _ => None,
         }
     }
 
@@ -27,10 +41,10 @@ impl DesktopWindow {
         match action {
             DesktopAction::Host { .. }
             | DesktopAction::Database { .. }
-            | DesktopAction::Settings { .. }
             | DesktopAction::QuickConnect => {
                 matches!(self, Self::Workspace)
             }
+            DesktopAction::Settings { .. } => matches!(self, Self::Settings),
             DesktopAction::Page { .. }
             | DesktopAction::EditHost { .. }
             | DesktopAction::NewHost => {
@@ -40,11 +54,15 @@ impl DesktopWindow {
     }
 
     fn check_sender(self, sender: &str, action: Option<&DesktopAction>) -> Result<(), String> {
-        let peer = match self {
-            Self::Workspace => CONNECTIONS,
-            Self::Connections => WORKSPACE,
+        let allowed = match self {
+            Self::Workspace => sender == CONNECTIONS,
+            Self::Connections => {
+                sender == WORKSPACE
+                    || (sender == SETTINGS && matches!(action, Some(DesktopAction::Page { .. })))
+            }
+            Self::Settings => matches!(sender, WORKSPACE | CONNECTIONS),
         };
-        if sender == peer && action.is_none_or(|item| self.accepts(item)) {
+        if allowed && action.is_none_or(|item| self.accepts(item)) {
             Ok(())
         } else {
             Err("This action is unavailable in this window.".into())
@@ -62,6 +80,20 @@ pub(crate) enum LibraryPage {
     Transfer,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SettingsCategory {
+    General,
+    Updates,
+    About,
+    Appearance,
+    Connection,
+    Files,
+    Ai,
+    Sync,
+    Advanced,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum DesktopAction {
@@ -73,7 +105,7 @@ pub(crate) enum DesktopAction {
         id: String,
     },
     Settings {
-        ai: bool,
+        category: SettingsCategory,
         database_id: Option<String>,
     },
     Page {
@@ -96,8 +128,12 @@ struct WindowActions {
 pub(crate) struct DesktopWindows {
     workspace: Mutex<WindowActions>,
     connections: Mutex<WindowActions>,
+    settings: Mutex<WindowActions>,
+    settings_origin: Mutex<Option<DesktopWindow>>,
+    updater_actions: Mutex<VecDeque<SettingsUpdateAction>>,
+    updater_state: Mutex<Option<serde_json::Value>>,
     #[cfg(not(target_os = "macos"))]
-    opening_connections: tokio::sync::Mutex<()>,
+    opening: tokio::sync::Mutex<()>,
 }
 
 impl DesktopWindows {
@@ -105,6 +141,7 @@ impl DesktopWindows {
         match destination {
             DesktopWindow::Workspace => &self.workspace,
             DesktopWindow::Connections => &self.connections,
+            DesktopWindow::Settings => &self.settings,
         }
     }
 
@@ -142,14 +179,12 @@ impl DesktopWindows {
     pub(crate) fn discard_unpresented(&self) {
         self.discard_pending(DesktopWindow::Workspace);
         self.discard_pending(DesktopWindow::Connections);
+        self.discard_pending(DesktopWindow::Settings);
     }
 
     fn take(&self, label: &str) -> Result<VecDeque<DesktopAction>, String> {
-        let destination = match label {
-            WORKSPACE => DesktopWindow::Workspace,
-            CONNECTIONS => DesktopWindow::Connections,
-            _ => return Err("This window cannot receive workspace actions.".into()),
-        };
+        let destination = DesktopWindow::from_label(label)
+            .ok_or("This window cannot receive workspace actions.")?;
         let mut pending = self
             .queue(destination)
             .lock()
@@ -168,6 +203,13 @@ pub(crate) fn require_window(label: &str, owner: &str) -> Result<(), crate::erro
     }
 }
 
+pub(crate) fn require_settings_access(label: &str) -> Result<(), crate::error::AppError> {
+    if label == SETTINGS {
+        return Ok(());
+    }
+    require_window(label, WORKSPACE)
+}
+
 pub(crate) fn management_window(label: &str, subject: &str) -> Result<(), String> {
     if matches!(label, WORKSPACE | CONNECTIONS) {
         Ok(())
@@ -184,14 +226,19 @@ fn focus(window: &WebviewWindow) -> tauri::Result<()> {
     window.set_focus()
 }
 
-fn connections_window(app: &tauri::AppHandle) -> tauri::Result<WebviewWindow> {
-    if let Some(window) = app.get_webview_window(CONNECTIONS) {
+fn auxiliary_window(
+    app: &tauri::AppHandle,
+    label: &str,
+    name: &str,
+    width: f64,
+) -> tauri::Result<WebviewWindow> {
+    if let Some(window) = app.get_webview_window(label) {
         return Ok(window);
     }
     let title = app.config().product_name.as_deref().unwrap_or("Lunport");
-    let builder = WebviewWindowBuilder::new(app, CONNECTIONS, WebviewUrl::default())
-        .title(format!("{title} — Connections"))
-        .inner_size(920.0, 680.0)
+    let builder = WebviewWindowBuilder::new(app, label, WebviewUrl::default())
+        .title(format!("{title} — {name}"))
+        .inner_size(width, 680.0)
         .min_inner_size(640.0, 500.0)
         .visible(false);
     #[cfg(target_os = "macos")]
@@ -222,7 +269,7 @@ pub(crate) fn show_default_window(app: &tauri::AppHandle) {
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
             let state = app.state::<DesktopWindows>();
-            let _opening = state.opening_connections.lock().await;
+            let _opening = state.opening.lock().await;
             if let Err(error) = present(&app, destination) {
                 eprintln!("[window] cannot open Connections: {error}");
                 crate::show_main_window_now(&app);
@@ -232,6 +279,7 @@ pub(crate) fn show_default_window(app: &tauri::AppHandle) {
 }
 
 pub(crate) fn present(app: &tauri::AppHandle, destination: DesktopWindow) -> Result<(), String> {
+    let state = app.state::<DesktopWindows>();
     match destination {
         DesktopWindow::Workspace => {
             let workspace = crate::main_window(app).ok_or("Could not create Workspace.")?;
@@ -253,12 +301,29 @@ pub(crate) fn present(app: &tauri::AppHandle, destination: DesktopWindow) -> Res
             focus(&workspace).map_err(|error| error.to_string())?;
         }
         DesktopWindow::Connections => {
-            let connections = connections_window(app).map_err(|error| error.to_string())?;
+            let connections = auxiliary_window(app, CONNECTIONS, "Connections", 920.0)
+                .map_err(|error| error.to_string())?;
             focus(&connections).map_err(|error| error.to_string())?;
             let _ = crate::main_window(app);
         }
+        DesktopWindow::Settings => {
+            let settings = auxiliary_window(app, SETTINGS, "Settings", 900.0)
+                .map_err(|error| error.to_string())?;
+            let origin = *state
+                .settings_origin
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(source) = origin.and_then(|source| app.get_webview_window(source.label())) {
+                if let Err(error) =
+                    crate::window_placement::center_on_same_monitor(&settings, &source)
+                {
+                    eprintln!("[window] cannot position Settings: {error}");
+                }
+            }
+            focus(&settings).map_err(|error| error.to_string())?;
+        }
     }
-    if app.state::<DesktopWindows>().release(destination) {
+    if state.release(destination) {
         // The destination also drains once after subscribing, so an early wake-up can be lost safely.
         let _ = app.emit_to(destination.label(), ACTIONS_READY, ());
     }
@@ -275,9 +340,15 @@ pub(crate) async fn app_open_desktop_window(
     destination.check_sender(window.label(), action.as_ref())?;
     let state = app.state::<DesktopWindows>();
     #[cfg(not(target_os = "macos"))]
-    let _opening = state.opening_connections.lock().await;
+    let _opening = state.opening.lock().await;
     if let Some(action) = action {
         state.enqueue(destination, action)?;
+    }
+    if destination == DesktopWindow::Settings {
+        *state
+            .settings_origin
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = DesktopWindow::from_label(window.label());
     }
     #[cfg(target_os = "macos")]
     {
@@ -292,6 +363,79 @@ pub(crate) async fn app_open_desktop_window(
         }
         Ok(())
     }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum SettingsUpdateAction {
+    Check,
+    Install { version: String, channel: String },
+    Restart,
+}
+
+#[tauri::command]
+pub(crate) fn app_settings_updater_action(
+    window: WebviewWindow,
+    state: tauri::State<'_, DesktopWindows>,
+    action: SettingsUpdateAction,
+) -> Result<(), String> {
+    require_window(window.label(), SETTINGS).map_err(|error| error.to_string())?;
+    let mut pending = state
+        .updater_actions
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if pending.len() >= MAX_PENDING {
+        return Err("The update controls are still loading. Try again in a moment.".into());
+    }
+    pending.push_back(action);
+    drop(pending);
+    window
+        .app_handle()
+        .emit_to(WORKSPACE, UPDATER_ACTIONS_READY, ())
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub(crate) fn app_take_settings_updater_actions(
+    window: WebviewWindow,
+    state: tauri::State<'_, DesktopWindows>,
+) -> Result<VecDeque<SettingsUpdateAction>, crate::error::AppError> {
+    require_window(window.label(), WORKSPACE)?;
+    let mut actions = state
+        .updater_actions
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    Ok(std::mem::take(&mut *actions))
+}
+
+#[tauri::command]
+pub(crate) fn app_publish_settings_updater_state(
+    window: WebviewWindow,
+    state: tauri::State<'_, DesktopWindows>,
+    snapshot: serde_json::Value,
+) -> Result<(), String> {
+    require_window(window.label(), WORKSPACE).map_err(|error| error.to_string())?;
+    *state
+        .updater_state
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(snapshot);
+    window
+        .app_handle()
+        .emit_to(SETTINGS, UPDATER_STATE_CHANGED, ())
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub(crate) fn app_read_settings_updater_state(
+    window: WebviewWindow,
+    state: tauri::State<'_, DesktopWindows>,
+) -> Result<Option<serde_json::Value>, crate::error::AppError> {
+    require_window(window.label(), SETTINGS)?;
+    Ok(state
+        .updater_state
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone())
 }
 
 #[tauri::command]
@@ -310,12 +454,40 @@ pub(crate) fn other_window_visible(window: &tauri::Window) -> bool {
         CONNECTIONS => WORKSPACE,
         _ => return false,
     };
-    window
-        .app_handle()
-        .get_webview_window(other)
-        .is_some_and(|other| {
-            other.is_visible().unwrap_or(false) || other.is_minimized().unwrap_or(false)
-        })
+    [other, SETTINGS].into_iter().any(|label| {
+        window
+            .app_handle()
+            .get_webview_window(label)
+            .is_some_and(|other| {
+                other.is_visible().unwrap_or(false) || other.is_minimized().unwrap_or(false)
+            })
+    })
+}
+
+pub(crate) fn close_settings(window: &tauri::Window) {
+    if let Err(error) = window.hide() {
+        eprintln!("[window] cannot hide Settings: {error}");
+        return;
+    }
+    let app = window.app_handle();
+    let state = app.state::<DesktopWindows>();
+    let origin = state
+        .settings_origin
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    let return_to = origin
+        .into_iter()
+        .chain([DesktopWindow::Connections, DesktopWindow::Workspace])
+        .filter_map(|candidate| app.get_webview_window(candidate.label()))
+        .find(|candidate| {
+            matches!(candidate.is_visible(), Ok(true)) && !candidate.is_minimized().unwrap_or(false)
+        });
+    if let Some(return_to) = return_to {
+        let _ = return_to.set_focus();
+    } else {
+        show_default_window(app);
+    }
 }
 
 pub(crate) fn close_hidden_peer(window: &tauri::Window) {
@@ -324,8 +496,10 @@ pub(crate) fn close_hidden_peer(window: &tauri::Window) {
         CONNECTIONS => WORKSPACE,
         _ => return,
     };
-    if let Some(peer) = window.app_handle().get_webview_window(peer) {
-        let _ = peer.destroy();
+    for label in [peer, SETTINGS] {
+        if let Some(peer) = window.app_handle().get_webview_window(label) {
+            let _ = peer.destroy();
+        }
     }
 }
 
@@ -394,15 +568,48 @@ mod tests {
     }
 
     #[test]
+    fn settings_opens_from_both_app_windows_and_can_link_to_library_pages() {
+        let settings = DesktopAction::Settings {
+            category: SettingsCategory::Ai,
+            database_id: Some("db-1".into()),
+        };
+        for source in [WORKSPACE, CONNECTIONS] {
+            assert!(DesktopWindow::Settings
+                .check_sender(source, Some(&settings))
+                .is_ok());
+        }
+        assert!(DesktopWindow::Settings
+            .check_sender("authentication", Some(&settings))
+            .is_err());
+        assert!(DesktopWindow::Workspace
+            .check_sender(CONNECTIONS, Some(&settings))
+            .is_err());
+        assert!(DesktopWindow::Connections
+            .check_sender(
+                SETTINGS,
+                Some(&DesktopAction::Page {
+                    page: LibraryPage::Account
+                })
+            )
+            .is_ok());
+        assert!(DesktopWindow::Connections
+            .check_sender(SETTINGS, Some(&DesktopAction::NewHost))
+            .is_err());
+        assert!(require_settings_access(SETTINGS).is_ok());
+        assert!(require_settings_access(CONNECTIONS).is_err());
+        assert!(require_window(SETTINGS, WORKSPACE).is_err());
+    }
+
+    #[test]
     fn the_queue_counts_unpresented_actions_and_drops_a_cancelled_attempt() {
         let state = DesktopWindows::default();
-        let dest = DesktopWindow::Workspace;
+        let dest = DesktopWindow::Settings;
         for _ in 0..MAX_PENDING {
             state
                 .enqueue(
                     dest,
                     DesktopAction::Settings {
-                        ai: false,
+                        category: SettingsCategory::General,
                         database_id: None,
                     },
                 )
@@ -412,14 +619,14 @@ mod tests {
             .enqueue(
                 dest,
                 DesktopAction::Settings {
-                    ai: false,
+                    category: SettingsCategory::General,
                     database_id: None
                 }
             )
             .is_err());
         state.discard_pending(dest);
         assert!(!state.release(dest));
-        assert!(state.take(WORKSPACE).unwrap().is_empty());
+        assert!(state.take(SETTINGS).unwrap().is_empty());
     }
 
     #[test]

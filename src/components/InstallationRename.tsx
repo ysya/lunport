@@ -4,7 +4,7 @@ import { toast } from "sonner";
 import type { InstallStatus } from "@/bindings/InstallStatus";
 import { tauriInvoke } from "@/lib/ipc";
 import { usePlatform } from "@/lib/queries";
-import { useUiStore } from "@/stores/ui";
+import { showSettings } from "@/lib/desktop-windows";
 import { Button } from "@/components/ui/button";
 import { Section } from "@/components/settings-primitives";
 import { AlertDialog, AlertDialogContent, AlertDialogHeader, AlertDialogTitle, AlertDialogDescription, AlertDialogFooter, AlertDialogCancel } from "@/components/ui/alert-dialog";
@@ -22,10 +22,7 @@ export function InstallationRenameNotice() {
     shown.current = true;
     toast.info("Finish renaming Lunport", {
       description: "Your app remains usable. Review the installation repair in Settings → About.",
-      action: { label: "Review", onClick: () => {
-        useUiStore.getState().setSettingsCategory("about");
-        useUiStore.getState().setSettingsOpen(true);
-      } },
+      action: { label: "Review", onClick: () => showSettings("about") },
     });
   }, [status.data]);
   return null;

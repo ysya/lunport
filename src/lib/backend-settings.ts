@@ -3,7 +3,17 @@ import { useEffect, useRef } from "react";
 import { tauriInvoke } from "@/lib/ipc";
 import { useIsDevelopment } from "@/lib/queries";
 import { checkForUpdates } from "@/lib/updater";
-import { useSettingsStore } from "@/stores/settings";
+import { SETTINGS_STORAGE_KEY, useSettingsStore } from "@/stores/settings";
+
+export function useWindowSettingsSync(): void {
+  useEffect(() => {
+    const syncSettings = (event: StorageEvent) => {
+      if (event.key === SETTINGS_STORAGE_KEY) void useSettingsStore.persist?.rehydrate();
+    };
+    window.addEventListener("storage", syncSettings);
+    return () => window.removeEventListener("storage", syncSettings);
+  }, []);
+}
 
 /**
  * Sends the CURRENT backend-affecting preferences (tray visibility and

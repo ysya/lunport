@@ -15,6 +15,7 @@ import {
   Sun,
   SunMoon,
   TerminalSquare,
+  X,
 } from "lucide-react";
 
 import {
@@ -104,7 +105,7 @@ export function SettingsCategoryPane({
   category: SettingsCategory;
   initialAiSection?: string | null;
   aiDatabaseId?: string | null;
-  recordOverview: RecordOverview;
+  recordOverview?: RecordOverview;
   onOpenImport?: () => void;
   onOpenDataTools?: () => void;
   onOpenSync?: () => void;
@@ -125,7 +126,9 @@ export function SettingsCategoryPane({
     </Section>
     <PreferencesDataPane />
   </>;
-  if (category === "ai")
+  if (category === "ai" && !recordOverview)
+    return <p role="status" className="text-sm text-muted-foreground">The connection library is unavailable.</p>;
+  if (category === "ai" && recordOverview)
     return (
       <McpPane
         key={initialAiSection ?? aiDatabaseId ?? "ai"}
@@ -188,16 +191,18 @@ const CATEGORY_ICONS = { general: Settings2, appearance: SunMoon, connection: Te
  * `useSyncBackendSettings`. Open state lives in the UI store so the toolbar
  * gear, the ⌘K palette, and the ⌘, shortcut can all drive it.
  */
-export function SettingsPage({ recordOverview, onOpenImport, onOpenDataTools, onOpenSync, onOpenActivity }: {
-  recordOverview: RecordOverview;
+export function SettingsPage({ recordOverview, onOpenImport, onOpenDataTools, onOpenSync, onOpenActivity, onCloseWindow }: {
+  recordOverview?: RecordOverview;
   onOpenImport?: () => void;
   onOpenDataTools?: () => void;
   onOpenSync?: () => void;
   onOpenActivity?: () => void;
+  onCloseWindow?: () => void;
 }) {
   const contentRef = useRef<HTMLElement>(null);
   const returnFocusRef = useRef<HTMLElement | null>(null);
-  const open = useUiStore((s) => s.settingsOpen);
+  const inlineOpen = useUiStore((s) => s.settingsOpen);
+  const open = !!onCloseWindow || inlineOpen;
   const setOpen = useUiStore((s) => s.setSettingsOpen);
   const category = useUiStore((s) => s.settingsCategory);
   const aiDatabaseId = useUiStore((s) => s.settingsAiDatabaseId);
@@ -212,25 +217,29 @@ export function SettingsPage({ recordOverview, onOpenImport, onOpenDataTools, on
       : requestAnimationFrame(() => contentRef.current?.querySelector<HTMLButtonElement>('button[aria-current="page"]')?.focus());
     return () => {
       if (frame !== null) cancelAnimationFrame(frame);
+      if (onCloseWindow) return;
       requestAnimationFrame(() => {
         const previous = returnFocusRef.current;
         if (previous?.isConnected && !previous.closest("[inert]")) previous.focus();
         else document.querySelector<HTMLButtonElement>('button[aria-label="Settings"]')?.focus();
       });
     };
-  }, [open]);
+  }, [open, onCloseWindow]);
 
-  // Global ⌘, / Ctrl+, shortcut — the macOS-standard Preferences accelerator.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "," && (e.metaKey || e.ctrlKey)) {
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || !(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return;
+      if (onCloseWindow && e.key.toLowerCase() === "w") {
+        e.preventDefault();
+        onCloseWindow();
+      } else if (!onCloseWindow && e.key === ",") {
         e.preventDefault();
         setOpen(true);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [setOpen]);
+  }, [onCloseWindow, setOpen]);
 
   const updatePhase = useUpdaterState((state) => state.phase);
   const updateAttention = updatePhase === "available" || updateInProgress(updatePhase);
@@ -261,7 +270,7 @@ export function SettingsPage({ recordOverview, onOpenImport, onOpenDataTools, on
     });
     return () => cancelAnimationFrame(frame);
   }, [active.id, aiDatabaseId, open, searching, target]);
-  const close = (next: boolean) => setOpen(next);
+  const close = onCloseWindow ?? (() => setOpen(false));
   const navigate = (next: SettingsCategory) => { setSearch(""); setTarget(null); setCategory(next); };
   const jump = (next: SettingsCategory, anchor: string | null) => { navigate(next); setTarget(anchor ?? "settings-category-title"); };
 
@@ -271,12 +280,16 @@ export function SettingsPage({ recordOverview, onOpenImport, onOpenDataTools, on
         onKeyDown={(event) => {
           if (event.defaultPrevented || isImeKey(event) || !event.currentTarget.contains(event.target as Node)) return;
           if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "f") { event.preventDefault(); event.stopPropagation(); searchRef.current?.focus(); }
-          if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); close(false); }
+          if (event.key === "Escape") {
+            event.preventDefault(); event.stopPropagation(); close();
+          }
         }}>
         <header className="settings-page-header" data-tauri-drag-region>
-          <Button variant="ghost" size="sm" aria-label="Back to workspace" onClick={() => close(false)}><ArrowLeft className="size-4" />Back</Button>
+          {!onCloseWindow && <Button variant="ghost" size="sm" aria-label="Back to workspace" onClick={close}><ArrowLeft className="size-4" />Back</Button>}
           <h1 id="settings-page-title">Settings</h1>
-          <p>Records library</p>
+          {onCloseWindow
+            ? <Button className="ml-auto" variant="ghost" size="icon-sm" aria-label="Close Settings" title="Close Settings" onClick={close}><X className="size-4" /></Button>
+            : <p>Records library</p>}
         </header>
         <div className="settings-layout">
           <aside className="settings-navigation">
@@ -629,7 +642,7 @@ function AppearancePane() {
   );
 }
 
-function ConnectionPane({ recordOverview }: { recordOverview: RecordOverview }) {
+function ConnectionPane({ recordOverview }: { recordOverview?: RecordOverview }) {
   const terminalId = useSettingsStore((s) => s.terminalId);
   const setTerminalId = useSettingsStore((s) => s.setTerminalId);
   const newTabConnect = useSettingsStore((s) => s.newTabConnect);
@@ -703,9 +716,9 @@ function ConnectionPane({ recordOverview }: { recordOverview: RecordOverview }) 
       <p className="mt-3 text-xs leading-relaxed text-muted-foreground">Switching tabs keeps SSH connected. Closing a tab, reloading the workspace, quitting or installing an update ends its session. Reconnect starts a new shell.</p>
     </Section>
     <FileTransferSettings />
-    <Section title="Known hosts" description="Inspect trusted server fingerprints and manage local OpenSSH host keys.">
+    {recordOverview && <Section title="Known hosts" description="Inspect trusted server fingerprints and manage local OpenSSH host keys.">
       <SettingsGroup><SettingsRow label="Saved server identities" description="Review fingerprints, verify a server again, or forget an old identity."><KnownHostsManager overview={recordOverview} /></SettingsRow></SettingsGroup>
-    </Section></>
+    </Section>}</>
   );
 }
 

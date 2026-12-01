@@ -585,13 +585,13 @@ fn change_transfer_limit(policy: &Mutex<McpPolicy>, max_transfer_mib: u32, persi
 
 #[tauri::command]
 pub fn mcp_set_transfer_limit(window: tauri::WebviewWindow, state: tauri::State<AppState>, max_transfer_mib: u32) -> Result<McpStatus, AppError> {
-    crate::desktop_windows::require_window(window.label(), crate::desktop_windows::WORKSPACE)?;
+    crate::desktop_windows::require_settings_access(window.label())?;
     change_transfer_limit(&state.mcp.policy, max_transfer_mib, save_policy)?;
     Ok(status_for(&state))
 }
 #[tauri::command]
 pub fn mcp_set_approval_mode(window: tauri::WebviewWindow, state:tauri::State<AppState>,approval_mode:ApprovalMode,risk_acknowledged:bool)->Result<McpStatus,AppError>{
-    crate::desktop_windows::require_window(window.label(), crate::desktop_windows::WORKSPACE)?;
+    crate::desktop_windows::require_settings_access(window.label())?;
     change_approval_mode(&state.mcp.policy,approval_mode,risk_acknowledged,save_policy)?;
     state.mcp.cancel_records(None);state.mcp.deny_all_pending();Ok(status_for(&state))
 }
@@ -602,7 +602,7 @@ pub fn mcp_set_enabled(
     state: tauri::State<AppState>,
     enabled: bool,
 ) -> Result<McpStatus, AppError> {
-    crate::desktop_windows::require_window(window.label(), crate::desktop_windows::WORKSPACE)?;
+    crate::desktop_windows::require_settings_access(window.label())?;
     let snapshot = {
         let mut policy = state.mcp.policy.lock().unwrap();
         let mut next = policy.clone();
@@ -625,7 +625,7 @@ pub fn mcp_set_host_allowed(
     alias: String,
     allowed: bool,
 ) -> Result<McpStatus, AppError> {
-    crate::desktop_windows::require_window(window.label(), crate::desktop_windows::WORKSPACE)?;
+    crate::desktop_windows::require_settings_access(window.label())?;
     change_host_permission(&state.mcp.policy, &alias, allowed, || {
         let _lifecycle = state.sync.lifecycle.lock().unwrap();
         let records = state.sync.core.lock().unwrap().records.clone();
@@ -661,7 +661,7 @@ pub fn mcp_set_database_allowed(
     id: String,
     allowed: bool,
 ) -> Result<McpStatus, AppError> {
-    crate::desktop_windows::require_window(window.label(), crate::desktop_windows::WORKSPACE)?;
+    crate::desktop_windows::require_settings_access(window.label())?;
     let _lifecycle = state.sync.lifecycle.lock().unwrap();
     let core = state.sync.core.lock().unwrap();
     let records = crate::sync::record_runtime::active_state(&core)?;
@@ -687,7 +687,7 @@ pub fn mcp_set_group_allowed(
     generation: String,
     allowed: bool,
 ) -> Result<McpStatus, AppError> {
-    crate::desktop_windows::require_window(window.label(), crate::desktop_windows::WORKSPACE)?;
+    crate::desktop_windows::require_settings_access(window.label())?;
     // Bind grants to the selected library and scope; never authorize by a display name.
     let _lifecycle = state.sync.lifecycle.lock().unwrap();
     let core = state.sync.core.lock().unwrap();

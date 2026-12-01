@@ -7,7 +7,7 @@ import type { McpMigrationFailure } from "@/bindings/McpMigrationFailure";
 import type { SetupClient } from "@/bindings/SetupClient";
 import { tauriInvoke } from "@/lib/ipc";
 import { mcpSetupClients } from "@/lib/mcp-setup";
-import { useUiStore } from "@/stores/ui";
+import { showSettings } from "@/lib/desktop-windows";
 import { Button } from "@/components/ui/button";
 
 /** Names in a sentence: "A", "A and B", "A, B and C". */
@@ -77,9 +77,7 @@ export function shouldShowMcpNotice(moved: McpMigration | null | undefined, dism
 
 /** Settings → AI access, where the user adds Lunport to an AI tool again or sets it up by hand. */
 function openAiAccess() {
-  const ui = useUiStore.getState();
-  ui.setSettingsCategory("ai");
-  ui.setSettingsOpen(true);
+  showSettings("ai");
 }
 
 /**
