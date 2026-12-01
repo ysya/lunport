@@ -15,7 +15,6 @@ import {
   Sun,
   SunMoon,
   TerminalSquare,
-  X,
 } from "lucide-react";
 
 import {
@@ -270,7 +269,7 @@ export function SettingsPage({ recordOverview, onOpenImport, onOpenDataTools, on
     });
     return () => cancelAnimationFrame(frame);
   }, [active.id, aiDatabaseId, open, searching, target]);
-  const close = onCloseWindow ?? (() => setOpen(false));
+  const closeInline = () => setOpen(false);
   const navigate = (next: SettingsCategory) => { setSearch(""); setTarget(null); setCategory(next); };
   const jump = (next: SettingsCategory, anchor: string | null) => { navigate(next); setTarget(anchor ?? "settings-category-title"); };
 
@@ -280,17 +279,18 @@ export function SettingsPage({ recordOverview, onOpenImport, onOpenDataTools, on
         onKeyDown={(event) => {
           if (event.defaultPrevented || isImeKey(event) || !event.currentTarget.contains(event.target as Node)) return;
           if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "f") { event.preventDefault(); event.stopPropagation(); searchRef.current?.focus(); }
-          if (event.key === "Escape") {
-            event.preventDefault(); event.stopPropagation(); close();
+          if (!onCloseWindow && event.key === "Escape") {
+            event.preventDefault(); event.stopPropagation(); closeInline();
           }
         }}>
-        <header className="settings-page-header" data-tauri-drag-region>
-          {!onCloseWindow && <Button variant="ghost" size="sm" aria-label="Back to workspace" onClick={close}><ArrowLeft className="size-4" />Back</Button>}
+        {onCloseWindow ? <>
+          <h1 id="settings-page-title" className="sr-only">Settings</h1>
+          {platform.data === "macos" && <div className="settings-window-drag-region" data-tauri-drag-region aria-hidden="true" />}
+        </> : <header className="settings-page-header" data-tauri-drag-region>
+          <Button variant="ghost" size="sm" aria-label="Back to workspace" onClick={closeInline}><ArrowLeft className="size-4" />Back</Button>
           <h1 id="settings-page-title">Settings</h1>
-          {onCloseWindow
-            ? <Button className="ml-auto" variant="ghost" size="icon-sm" aria-label="Close Settings" title="Close Settings" onClick={close}><X className="size-4" /></Button>
-            : <p>Records library</p>}
-        </header>
+          <p>Records library</p>
+        </header>}
         <div className="settings-layout">
           <aside className="settings-navigation">
             <div className="settings-search"><Search className="size-3.5" aria-hidden="true" /><Input ref={searchRef} value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search settings…" aria-label="Search settings" onKeyDown={(event) => {
@@ -403,7 +403,7 @@ function GeneralPane() {
           </SettingsRow>
           <SettingsRow
             id="set-close-to-tray"
-            label="Keep running when the window closes"
+            label="Keep running after closing Connections and Workspace"
           >
             <Switch
               id="set-close-to-tray"

@@ -18,7 +18,7 @@ Select a ready host and choose **Files** in its details. Lunport uses the saved 
 
 The Files window transfers one regular file at a time. Links and other special files are shown but cannot be downloaded from this window. The remote server must support SFTP for browsing and its SCP program for transfers. The single-file limit is under **Settings → Connections → File transfers**; it also applies to transfers started from Files. This human-initiated window uses normal connection prompts and does not need AI access to be enabled.
 
-**Settings** opens in its own window on the same display as Connections or Workspace. Close it to return to the window you opened it from. Workspace sessions stay open, and Connections keeps its selection and scroll position. **⌘F / Ctrl+F** focuses Settings search.
+**Settings** opens in its own window on the same display as Connections or Workspace. Use the system close button or **⌘W / Ctrl+W** to return to the window you opened it from. Workspace sessions stay open, and Connections keeps its selection and scroll position. **⌘F / Ctrl+F** focuses Settings search. Press **Escape** in the search field to clear the query.
 
 In **Hosts**, the Browse pane keeps All hosts, Recent, Needs attention, nested Groups, Ungrouped, and Tags in one place. Search the Browse pane to find a Group or Tag, or search the selected Host list separately. Selecting a Group shows only Hosts directly in it; expand the Group to see its subgroups, and use **New subgroup** to add one. The breadcrumb shows the full Group path and lets you return to any ancestor. Host cards in cross-group lists show their full Group path. On a narrow window, use **Browse** to open the collection pane.
 

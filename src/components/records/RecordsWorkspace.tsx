@@ -424,8 +424,8 @@ export function RecordsWorkspace({
               {openSshCount > 0 && <span className="workspace-hosts-count" aria-hidden="true">{openSshCount}</span>}
             </Button>
             <UpdateIndicator /></>}
-            <Button type="button" variant="ghost" size="sm" title="Sync settings"
-              aria-label="Sync settings" aria-current={panel === "account" ? "page" : undefined} onClick={() => { setActiveTerminal(null); setPanel("account"); }}>
+            <Button type="button" variant="ghost" size="sm" title="Open Sync"
+              aria-label="Open Sync" aria-current={panel === "account" ? "page" : undefined} onClick={() => { setActiveTerminal(null); setPanel("account"); }}>
               <Cloud className="size-4" />
               <span className="library-sync-label">Sync</span>
             </Button>
@@ -435,7 +435,7 @@ export function RecordsWorkspace({
             </Button>
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
-                <Button variant="ghost" size="icon-sm" aria-label="Workspace menu">
+                <Button variant="ghost" size="icon-sm" aria-label={connectionsWindow ? "Connections menu" : "Workspace menu"}>
                   <MoreHorizontal className="size-4" />
                 </Button>
               </DropdownMenuTrigger>

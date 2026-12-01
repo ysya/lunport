@@ -137,8 +137,10 @@
   .app-page-actions { gap: 0.4rem; }
 }
 
-/* A full-window page; workspace components stay mounted behind it. */
+/* Shared by the native Settings window and the inline browser preview. */
 .settings-page { position: fixed; inset: 0; z-index: 30; display: flex; min-width: 0; flex-direction: column; overflow: hidden; background: var(--background); }
+/* Clear the macOS traffic lights in the overlay title bar. */
+.settings-window-drag-region { height: 28px; flex-shrink: 0; }
 .settings-page-header { display: flex; min-height: 3.5rem; flex-shrink: 0; align-items: center; gap: 1rem; padding: 0.6rem 1.25rem; border-bottom: 1px solid var(--border); }
 .settings-page.is-macos .settings-page-header { padding-left: 5rem; }
 .settings-page-header h1 { font-size: 1rem; font-weight: 600; }
