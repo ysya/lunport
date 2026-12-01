@@ -369,7 +369,7 @@ pub(crate) fn present(app: &tauri::AppHandle) {
         .visible(false)
         .build()
         {
-            Ok(window) => crate::prompt_window::show(&window),
+            Ok(window) => crate::window_placement::show_prompt(&window),
             Err(error) => eprintln!("[session] cannot open the authentication window: {error}"),
         }
     }

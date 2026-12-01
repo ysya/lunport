@@ -274,7 +274,7 @@ pub(crate) fn present(app: &tauri::AppHandle) {
     };
     if let Some(window) = window {
         if built || new_head {
-            crate::prompt_window::show(&window);
+            crate::window_placement::show_prompt(&window);
         }
     }
     let _ = app.emit_to(HOSTKEY_WINDOW, HOSTKEY_EVENT, &pending);

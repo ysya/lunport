@@ -235,6 +235,21 @@ pub(crate) fn present(app: &tauri::AppHandle, destination: DesktopWindow) -> Res
     match destination {
         DesktopWindow::Workspace => {
             let workspace = crate::main_window(app).ok_or("Could not create Workspace.")?;
+            // Connections starts Workspace in the background. Place it before revealing it,
+            // while keeping the position of windows the user is already working in.
+            if matches!(workspace.is_visible(), Ok(false))
+                && matches!(workspace.is_minimized(), Ok(false))
+                && matches!(workspace.is_maximized(), Ok(false))
+                && matches!(workspace.is_fullscreen(), Ok(false))
+            {
+                if let Some(connections) = app.get_webview_window(CONNECTIONS) {
+                    if let Err(error) =
+                        crate::window_placement::center_on_same_monitor(&workspace, &connections)
+                    {
+                        eprintln!("[window] cannot position Workspace: {error}");
+                    }
+                }
+            }
             focus(&workspace).map_err(|error| error.to_string())?;
         }
         DesktopWindow::Connections => {

@@ -27,7 +27,6 @@ pub mod mcp;
 mod mcp_setup;
 mod os_auth;
 mod process;
-mod prompt_window;
 mod quick_connect;
 mod secrets;
 mod session;
@@ -37,6 +36,7 @@ mod state;
 mod tray;
 mod updater_channel;
 pub mod vault;
+mod window_placement;
 
 use connect::connect_list_terminals;
 use known_hosts::{known_hosts_list, known_hosts_remove};
