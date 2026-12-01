@@ -220,7 +220,11 @@ fn listen_on(dir: &std::path::Path, handler: crate::ipc::server::Handler) -> Res
 
 /// Whether any session is open.
 pub fn has_sessions(app: &tauri::AppHandle) -> bool {
-    let broker = app.state::<AppState>().session.broker.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    let state = app.state::<AppState>();
+    if state.session.consoles.has_sessions() {
+        return true;
+    }
+    let broker = state.session.broker.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     broker.is_some_and(|broker| broker.has_sessions())
 }
 

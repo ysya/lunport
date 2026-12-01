@@ -377,15 +377,18 @@ pub(crate) fn present(app: &tauri::AppHandle) {
 }
 
 #[tauri::command]
-pub fn auth_pending(state: tauri::State<crate::state::AppState>) -> Vec<AuthRequest> {
-    state.session.auth_questions.pending()
+pub fn auth_pending(window: tauri::WebviewWindow, state: tauri::State<crate::state::AppState>) -> Result<Vec<AuthRequest>, AppError> {
+    crate::desktop_windows::require_window(window.label(), AUTH_WINDOW)?;
+    Ok(state.session.auth_questions.pending())
 }
 #[tauri::command]
 pub fn auth_resolve(
+    window: tauri::WebviewWindow,
     state: tauri::State<crate::state::AppState>,
     request_id: String,
     value: Option<String>,
 ) -> Result<(), AppError> {
+    crate::desktop_windows::require_window(window.label(), AUTH_WINDOW)?;
     state
         .session
         .auth_questions

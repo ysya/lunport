@@ -2479,3 +2479,14 @@ async fn a_dropped_run_of_a_document_ends_the_session() {
     drop(console);
     assert!(!fake.await.unwrap().contains(&b'Q'), "nothing more was sent");
 }
+
+#[test]
+fn an_opening_console_keeps_the_workspace_alive_until_it_is_closed() {
+    let consoles = Consoles::default();
+    assert!(!consoles.has_sessions());
+    let (_, cancel) = consoles.begin("console").unwrap();
+    assert!(consoles.has_sessions());
+    consoles.close("console");
+    assert!(cancel.is_cancelled());
+    assert!(!consoles.has_sessions());
+}

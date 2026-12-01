@@ -457,12 +457,8 @@ fn probe_target_of(app: &tauri::AppHandle, host_id: &str) -> Result<Probe, Strin
     probe_target(core.records.as_ref().ok_or("The saved records are unavailable.")?, host_id)
 }
 
-pub(crate) fn main_only(window: &tauri::WebviewWindow) -> Result<(), String> {
-    if window.label() == "main" {
-        Ok(())
-    } else {
-        Err("Google Cloud settings are available in the main window only.".into())
-    }
+pub(crate) fn management_only(window: &tauri::WebviewWindow) -> Result<(), String> {
+    crate::desktop_windows::management_window(window.label(), "Host transport management")
 }
 
 /// The vault key's OpenSSH public line, as the broker's key store reads it (Records workspace only).
@@ -492,7 +488,7 @@ pub async fn transports_oslogin_profile(
     project: String,
     key_id: Option<String>,
 ) -> Result<OsLoginProfileView, String> {
-    main_only(&window)?;
+    management_only(&window)?;
     if project.is_empty() || !project.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
         return Err("Enter the Google Cloud project id.".into());
     }
@@ -513,7 +509,7 @@ pub async fn transports_oslogin_profile(
 
 #[tauri::command]
 pub async fn transports_pam_status(app: tauri::AppHandle, window: tauri::WebviewWindow, host_id: String) -> Result<PamStatusView, String> {
-    main_only(&window)?;
+    management_only(&window)?;
     checked_host_id(&host_id)?;
     tauri::async_runtime::spawn_blocking(move || {
         let transport = transport_of(&app, &host_id)?;
@@ -528,7 +524,7 @@ pub async fn transports_pam_status(app: tauri::AppHandle, window: tauri::Webview
 /// none is named. The justification and length are remembered on this computer, never in the route.
 #[tauri::command]
 pub async fn transports_pam_request(app: tauri::AppHandle, window: tauri::WebviewWindow, host_id: String, justification: String, duration_secs: u32, entitlement: Option<String>) -> Result<PamStatusView, String> {
-    main_only(&window)?;
+    management_only(&window)?;
     checked_host_id(&host_id)?;
     let justification = checked_request(&justification, duration_secs)?;
     tauri::async_runtime::spawn_blocking(move || {
@@ -555,7 +551,7 @@ pub async fn transports_pam_request(app: tauri::AppHandle, window: tauri::Webvie
 /// calls that follow; bounded to `ACCOUNTS_BOUND` overall.
 #[tauri::command]
 pub async fn gcp_accounts(app: tauri::AppHandle, window: tauri::WebviewWindow) -> Result<GcloudAccountsView, String> {
-    main_only(&window)?;
+    management_only(&window)?;
     let tokens = app.state::<AppState>().gcp.tokens();
     gcloud_accounts(gcloud_config_dir(), tokens, ACCOUNTS_BOUND).await
 }
@@ -566,7 +562,7 @@ pub async fn gcp_accounts(app: tauri::AppHandle, window: tauri::WebviewWindow) -
 /// no SSH. A refusal by IAP on a route that requires a grant says to request one.
 #[tauri::command]
 pub async fn transports_iap_probe(app: tauri::AppHandle, window: tauri::WebviewWindow, host_id: String) -> Result<IapProbeView, String> {
-    main_only(&window)?;
+    management_only(&window)?;
     checked_host_id(&host_id)?;
     let tokens = app.state::<AppState>().gcp.tokens();
     let probe = tauri::async_runtime::spawn_blocking(move || probe_target_of(&app, &host_id)).await.map_err(|error| error.to_string())??;

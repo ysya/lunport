@@ -1280,6 +1280,10 @@ impl Slot {
 }
 
 impl Consoles {
+    pub(crate) fn has_sessions(&self) -> bool {
+        !self.entries.lock().unwrap().is_empty()
+    }
+
     /// Registers an opening session. Its ticket is unique per begin (the generation together with a serial), so a second open of the same
     /// id (Reconnect, React StrictMode) gets a ticket of its own, and only that ticket's `finish` is installed. The second open replaces
     /// the first: an open under way is cancelled, and an open session is dropped.

@@ -11,7 +11,7 @@ export async function connectSavedHost(
   terminalId: string | null,
   newTab: boolean,
   tmux?: { resume?: TmuxWorkspaceLocation },
-  placement?: "dock",
+  placement?: "dock" | "workspace",
 ): Promise<void> {
   const host = selectHost(overview.hosts, hostId);
   if (!host)
@@ -21,11 +21,12 @@ export async function connectSavedHost(
   if (host.readiness.kind !== "ready" || host.group_error)
     throw new Error("Resolve this host's key or settings before connecting.");
   const sessions = useTerminalStore.getState();
-  // A host docked under a database reuses its live shell, which is always in the app.
-  if (placement === "dock" && !tmux) {
+  // The native workspace and the dock reuse a live shell for the selected record.
+  if (placement && !tmux) {
     const existing = sessions.tabs.find((tab) => tab.kind === "terminal" && !tab.mode && "id" in tab.host && tab.host.id === hostId && (tab.state === "open" || tab.state === "connecting"));
     if (existing) {
-      sessions.showDock(existing.id);
+      if (placement === "dock") sessions.showDock(existing.id);
+      else sessions.activate(existing.id);
       return;
     }
   }
@@ -38,7 +39,7 @@ export async function connectSavedHost(
       address: `${payload.user}@${payload.hostname}:${payload.port}`,
       historyKey: recentHostKey(hostId),
       ...(tmux && { mode: "tmux", tmuxResume: tmux.resume }),
-    }, placement);
+    }, placement === "dock" ? placement : undefined);
     return;
   }
   await connectRecordHost(hostId, terminalId, newTab);

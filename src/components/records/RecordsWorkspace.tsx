@@ -1,7 +1,7 @@
 import "./library.css";
 import { UpdateIndicator } from "@/components/UpdatesPane";
 import { BrandMark } from "@/components/app/BrandMark";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ComponentProps } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   ArrowUpRight,
@@ -20,6 +20,7 @@ import {
 import { toast } from "sonner";
 import { SettingsPage } from "@/components/SettingsPage";
 import { useUiStore } from "@/stores/ui";
+import { openDesktopWindow, showWorkspace, useDesktopActions } from "@/lib/desktop-windows";
 import { useGlobalHotkey } from "@/lib/global-hotkey";
 import { isTypingContext, SEARCH_INPUT_ID } from "@/lib/app-shortcuts";
 import { RecordsCommandPalette } from "./CommandPalette";
@@ -83,19 +84,34 @@ import { DatabasesPanel } from "./DatabasesPanel";
 import { AiActivityPanel } from "./AiActivityPanel";
 import { GoogleCloudPanel } from "./GoogleCloudPanel";
 
+function LibraryOnly({ children, renderHeader }: Pick<ComponentProps<typeof TerminalWorkspace>, "children" | "renderHeader">) {
+  return <div className="terminal-workspace">
+    {renderHeader?.(null)}
+    <div className="terminal-library">{children}</div>
+  </div>;
+}
+
 export function RecordsWorkspace({
   overview,
   reload,
+  connectionsWindow = false,
 }: {
   overview: RecordOverview;
   reload: () => void;
+  connectionsWindow?: boolean;
 }) {
   const central = useCentralStatus();
   const summary = syncSummary(central.data);
   const [transferOpen, setTransferOpen] = useState(false);
-  useGlobalHotkey();
+  useGlobalHotkey(!connectionsWindow);
   const setSettingsOpen = useUiStore((state) => state.setSettingsOpen);
   const settingsOpen = useUiStore((state) => state.settingsOpen);
+  useEffect(() => {
+    if (!connectionsWindow || !settingsOpen) return;
+    const { settingsCategory, settingsAiDatabaseId } = useUiStore.getState();
+    showWorkspace({ kind: "settings", ai: settingsCategory === "ai", database_id: settingsAiDatabaseId ?? undefined });
+    setSettingsOpen(false);
+  }, [connectionsWindow, settingsOpen, setSettingsOpen]);
   const setSettingsCategory = useUiStore((state) => state.setSettingsCategory);
   const setPaletteOpen = useUiStore((state) => state.setPaletteOpen);
   // The palette opened by the Hosts button lists hosts and open SSH sessions only.
@@ -251,12 +267,26 @@ export function RecordsWorkspace({
     setInspectedId(null);
     requestSelection({ kind: "new", nonce: ++nonce.current, duplicateSource: structuredClone(source) });
   };
+  const openHost = (id: string, mode?: "tmux") => connectionsWindow
+    ? openDesktopWindow("workspace", { kind: "host", id, tmux: mode === "tmux" })
+    : connectSavedHost(overview, id, terminalId, newTab, mode === "tmux" ? {} : undefined);
+  useDesktopActions(connectionsWindow, (action) => {
+    if (action.kind === "edit_host") editHost(action.id);
+    if (action.kind === "new_host") createHost();
+    if (action.kind === "page") {
+      if (action.page === "transfer") { setTransferOpen(true); return; }
+      setPanel(action.page);
+      if (action.page === "keys") {
+        requestAnimationFrame(() => document.getElementById(KEYS_SEARCH_INPUT_ID)?.focus());
+      }
+    }
+  });
   const connect = async (id: string, mode?: "tmux") => {
     if (connectInFlight.current || editorBusy) return;
     connectInFlight.current = true;
     setConnectingId(id);
     try {
-      await connectSavedHost(overview, id, terminalId, newTab, mode === "tmux" ? {} : undefined);
+      await openHost(id, mode);
     } catch (error) {
       toast.error("Could not open connection", {
         description: revealHidden(String(error)),
@@ -277,7 +307,10 @@ export function RecordsWorkspace({
         ![SEARCH_INPUT_ID, KEYS_SEARCH_INPUT_ID, "tunnels-search", "databases-search", "activity-search"].includes((event.target as HTMLElement).id)
       )
         return;
-      if (event.key.toLowerCase() === "n") {
+      if (connectionsWindow && event.key === ",") {
+        event.preventDefault();
+        openSettings("general");
+      } else if (event.key.toLowerCase() === "n") {
         event.preventDefault();
         if (panel === "tunnels") document.getElementById("new-tunnel-button")?.click();
         else if (panel === "databases") document.getElementById("new-database-button")?.click();
@@ -299,7 +332,7 @@ export function RecordsWorkspace({
     };
     window.addEventListener("keydown", keydown);
     return () => window.removeEventListener("keydown", keydown);
-  }, [requestSelection, panel, activeTerminal]);
+  }, [requestSelection, panel, activeTerminal, connectionsWindow, openSettings]);
   const onSaved = useCallback((id: string | null) => {
     setPanel("hosts");
     setSelection({ kind: "none" });
@@ -345,6 +378,7 @@ export function RecordsWorkspace({
     : null;
   const terminalName = terminalId === IN_APP_TERMINAL ? "Lunport" :
     terminals.data?.find((terminal) => terminal.id === terminalId)?.label ?? "System default terminal";
+  const LibrarySurface = connectionsWindow ? LibraryOnly : TerminalWorkspace;
   const shortcut = platform.data === "macos" ? "⌘ K" : activeTerminal ? "Ctrl Shift K" : "Ctrl K";
   return (
     <div className={cn("app-shell library-shell flex h-screen overflow-hidden", platform.data === "macos" && "is-macos")}
@@ -354,7 +388,7 @@ export function RecordsWorkspace({
         <header className="library-sidebar-header" data-tauri-drag-region>
           <span className="library-app-name">
             <BrandMark className="size-5" />
-            <span>Lunport</span>
+            <span>{connectionsWindow ? "Connections" : "Lunport"}</span>
           </span>
         </header>
         <LibraryNavigation
@@ -366,7 +400,7 @@ export function RecordsWorkspace({
         />
       </div>
       <div className="library-workspace-column flex min-h-0 min-w-0 flex-1 flex-col" inert={settingsOpen} aria-hidden={settingsOpen || undefined}>
-        <TerminalWorkspace overview={overview} openKeys={() => {
+        <LibrarySurface overview={overview} openKeys={() => {
           setActiveTerminal(null);
           setPanel("keys");
           requestAnimationFrame(() => document.getElementById(KEYS_SEARCH_INPUT_ID)?.focus());
@@ -380,7 +414,7 @@ export function RecordsWorkspace({
             aria-expanded={!librarySidebarCollapsed} aria-controls={LIBRARY_NAVIGATION_ID} onClick={toggleLibrarySidebar}>
             {librarySidebarCollapsed ? <PanelLeftOpen className="size-4" /> : <PanelLeftClose className="size-4" />}
           </Button>}
-          {tabs ?? <button
+          {connectionsWindow ? <span className="mr-auto" data-tauri-drag-region /> : tabs ?? <button
             type="button"
             className="library-quick-connect"
             onClick={() => setPaletteOpen(true)}
@@ -390,14 +424,16 @@ export function RecordsWorkspace({
             <kbd>{shortcut}</kbd>
           </button>}
           <div className="library-titlebar-actions">
-            <Button type="button" variant="ghost" size="sm" className="workspace-hosts-button" aria-haspopup="dialog" aria-label="Hosts"
+            {connectionsWindow
+              ? <Button type="button" variant="outline" size="sm" onClick={() => showWorkspace()}>Workspace<ArrowUpRight /></Button>
+              : <><Button type="button" variant="ghost" size="sm" className="workspace-hosts-button" aria-haspopup="dialog" aria-label="Hosts"
               aria-description={openSshCount ? `${openSshCount} open SSH ${openSshCount === 1 ? "session" : "sessions"}` : undefined}
               onClick={() => { setHostPicker(true); setPaletteOpen(true); }}>
               <Terminal className="size-4" />
               Hosts
               {openSshCount > 0 && <span className="workspace-hosts-count" aria-hidden="true">{openSshCount}</span>}
             </Button>
-            <UpdateIndicator />
+            <UpdateIndicator /></>}
             <Button type="button" variant="ghost" size="sm" title="Sync settings"
               aria-label="Sync settings" aria-current={panel === "account" ? "page" : undefined} onClick={() => { setActiveTerminal(null); setPanel("account"); }}>
               <Cloud className="size-4" />
@@ -416,7 +452,7 @@ export function RecordsWorkspace({
               <DropdownMenuContent align="end">
                 <DropdownMenuItem onSelect={reload}>
                   <RotateCw />
-                  Refresh workspace
+                  {connectionsWindow ? "Refresh connections" : "Refresh workspace"}
                 </DropdownMenuItem>
                 <DropdownMenuItem onSelect={toggleTheme}>
                   <SunMoon />
@@ -544,7 +580,8 @@ export function RecordsWorkspace({
             >
               {panel === "keys" && <RecordsKeysPanel overview={overview} syncStatus={central.data} openSync={() => setPanel("account")} />}
               {panel === "tunnels" && <TunnelsPanel overview={overview} openDraft={tunnelDraft} onDraftOpened={() => setTunnelDraft(null)} />}
-              {panel === "databases" && <DatabasesPanel overview={overview} createIapHost={createIapHost} createTunnel={(draft) => { setTunnelDraft(draft); setPanel("tunnels"); }} />}
+              {panel === "databases" && <DatabasesPanel overview={overview} createIapHost={createIapHost} createTunnel={(draft) => { setTunnelDraft(draft); setPanel("tunnels"); }}
+                onOpenConsole={connectionsWindow ? (row) => showWorkspace({ kind: "database", id: row.database.id }) : undefined} />}
               {panel === "activity" && <AiActivityPanel overview={overview} showHost={showHost} openAiSettings={() => openSettings("ai")} />}
               {panel === "transports" && <GoogleCloudPanel overview={overview} accept={accept} createIapHost={createIapHost} editHost={editHost} />}
               {panel === "account" && (
@@ -623,7 +660,7 @@ export function RecordsWorkspace({
             </DropdownMenuContent>
           </DropdownMenu>
         </footer>
-        </TerminalWorkspace>
+        </LibrarySurface>
       </div>
       <Dialog
         open={selection.kind !== "none"}
@@ -701,7 +738,7 @@ export function RecordsWorkspace({
             ) : (
               selection.kind !== "none" && (
                 <RecordHostEditor
-              connectHost={async (id) => { await connectSavedHost(overview, id, terminalId, newTab); setSelection({ kind: "none" }); }}
+              connectHost={async (id) => { await openHost(id); setSelection({ kind: "none" }); }}
                   key={
                     selection.kind === "host"
                       ? selection.id
@@ -772,7 +809,7 @@ export function RecordsWorkspace({
           </DialogFooter>
         </DialogContent>
       </Dialog>
-      <RecordsCommandPalette
+      {!connectionsWindow && <RecordsCommandPalette
         overview={overview}
         terminalId={terminalId}
         newTab={newTab}
@@ -781,9 +818,9 @@ export function RecordsWorkspace({
         create={createHost}
         hostsOnly={hostPicker}
         onClose={closeHostPicker}
-      />
+      />}
       <WorkspaceTransfer open={transferOpen} onOpenChange={setTransferOpen} onImport={() => { setTransferOpen(false); setPanel("import"); }} />
-      <SettingsPage
+      {!connectionsWindow && <SettingsPage
         recordOverview={overview}
         onOpenDataTools={() => { setSettingsOpen(false); setTransferOpen(true); }}
         onOpenImport={() => {
@@ -801,7 +838,7 @@ export function RecordsWorkspace({
           setActiveTerminal(null);
           setPanel("activity");
         }}
-      />
+      />}
     </div>
   );
 }

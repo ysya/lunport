@@ -25,7 +25,8 @@ use super::databases::saved;
 use super::postgres_tls::{self, TlsState};
 use super::postgres_upstream::ClearTextGuard;
 use super::protocol::QuestionKind;
-use super::tunnels::{main_only, snapshot};
+use super::tunnels::snapshot;
+use crate::desktop_windows::management_window;
 use crate::ssh::HopRef;
 use crate::state::AppState;
 use crate::sync::databases::{DatabaseKind, SavedDatabase, ServerTarget};
@@ -383,7 +384,7 @@ pub async fn databases_test(
     password: Option<String>,
 ) -> Result<ConnectionTest, String> {
     let password = password.map(Zeroizing::new);
-    main_only(&window, "Database")?;
+    management_window(window.label(), "Database management")?;
     let tests = Arc::clone(&app.state::<AppState>().session.connection_tests);
     let running = tests.begin(&test_id)?;
     Tester::for_app(&app).run(database, password, &running.cancel).await
@@ -392,7 +393,7 @@ pub async fn databases_test(
 /// Cancels the connection test `test_id`; one that does not run is left alone.
 #[tauri::command]
 pub fn databases_cancel_test(app: tauri::AppHandle, window: tauri::WebviewWindow, test_id: String) -> Result<(), String> {
-    main_only(&window, "Database")?;
+    management_window(window.label(), "Database management")?;
     app.state::<AppState>().session.connection_tests.cancel(&test_id);
     Ok(())
 }

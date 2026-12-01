@@ -1,7 +1,8 @@
 //! The password a PostgreSQL or MySQL server is signed in to with: kept in memory until Lunport quits and, when the person chose to save
 //! it, in a store of saved passwords (`SavedLogins`), such as the system keychain (`KeychainLogins`).
 use super::databases::saved;
-use super::tunnels::{main_only, snapshot};
+use super::tunnels::snapshot;
+use crate::desktop_windows::management_window;
 use crate::{
     state::AppState,
     sync::{
@@ -533,7 +534,7 @@ fn with_login<T: Send + 'static>(
 /// Whether this device has a password to sign in to the saved server with, and whether it still belongs to the server the record names.
 #[tauri::command]
 pub async fn databases_login_state(app: tauri::AppHandle, window: tauri::WebviewWindow, id: String) -> Result<PasswordState, String> {
-    main_only(&window, "Database")?;
+    management_window(window.label(), "Database management")?;
     with_login(app, id, false, |secrets, db, logins| Ok(secrets.state(logins, db))).await.map_err(|e| e.to_string())?
 }
 
@@ -541,7 +542,7 @@ pub async fn databases_login_state(app: tauri::AppHandle, window: tauri::Webview
 #[tauri::command]
 pub async fn databases_set_login(app: tauri::AppHandle, window: tauri::WebviewWindow, id: String, password: String, save: bool) -> Result<(), String> {
     let password = Zeroizing::new(password);
-    main_only(&window, "Database")?;
+    management_window(window.label(), "Database management")?;
     let password = checked_password(password)?;
     with_login(app, id, true, move |secrets, db, logins| secrets.store(logins, db, password, save)).await.map_err(|e| e.to_string())?
 }
@@ -549,7 +550,7 @@ pub async fn databases_set_login(app: tauri::AppHandle, window: tauri::WebviewWi
 /// Lets go of the password the saved server is signed in to with: the remembered one and the saved one.
 #[tauri::command]
 pub async fn databases_forget_login(app: tauri::AppHandle, window: tauri::WebviewWindow, id: String) -> Result<(), String> {
-    main_only(&window, "Database")?;
+    management_window(window.label(), "Database management")?;
     with_login(app, id, true, |secrets, db, logins| secrets.forget(logins, &db.id, true)).await.map_err(|e| e.to_string())?
 }
 

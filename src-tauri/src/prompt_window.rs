@@ -44,7 +44,10 @@ fn coordinate_scale(backing_scale: f64) -> f64 {
 }
 
 fn place(window: &WebviewWindow) -> tauri::Result<()> {
-    let main = window.app_handle().get_webview_window("main");
+    let app = window.app_handle();
+    let main = app.get_webview_window(crate::desktop_windows::CONNECTIONS)
+        .filter(|candidate| candidate.is_focused().unwrap_or(false))
+        .or_else(|| app.get_webview_window("main"));
     let monitor = main
         .as_ref()
         .and_then(|main| main.current_monitor().ok().flatten())

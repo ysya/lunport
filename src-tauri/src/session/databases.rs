@@ -12,7 +12,8 @@ use super::auth_window::{NativeOwner, TauriAuthSurface};
 use super::pam::checked_account;
 use super::protocol::{AiAsker, HostQuery};
 use super::transports::{pam_status_for, PamStatusView};
-use super::tunnels::{main_only, snapshot};
+use super::tunnels::snapshot;
+use crate::desktop_windows::management_window;
 use crate::gcp::cloudsql::{InstanceSummary, SqlAdmin};
 use crate::gcp::rest::GcpClient;
 use crate::os_auth::{self, UnlockMethod};
@@ -408,7 +409,7 @@ pub(crate) fn start(app: &tauri::AppHandle, id: &str, expected: Option<&SavedDat
 
 #[tauri::command]
 pub async fn databases_list(app: tauri::AppHandle, window: tauri::WebviewWindow) -> Result<Vec<DatabaseView>, String> {
-    main_only(&window, "Database")?;
+    management_window(window.label(), "Database management")?;
     tauri::async_runtime::spawn_blocking(move || Ok(views(&snapshot(&app)?, &app.state::<AppState>().session.databases)))
         .await
         .map_err(|e| e.to_string())?
@@ -421,7 +422,7 @@ pub async fn databases_save(
     database: SavedDatabase,
     expected: Option<SavedDatabase>,
 ) -> Result<SavedDatabase, String> {
-    main_only(&window, "Database")?;
+    management_window(window.label(), "Database management")?;
     tauri::async_runtime::spawn_blocking(move || {
         let id = database.id.clone();
         unless_running(&app, &id, |env| save(env, database, expected))
@@ -432,7 +433,7 @@ pub async fn databases_save(
 
 #[tauri::command]
 pub async fn databases_delete(app: tauri::AppHandle, window: tauri::WebviewWindow, expected: SavedDatabase) -> Result<(), String> {
-    main_only(&window, "Database")?;
+    management_window(window.label(), "Database management")?;
     tauri::async_runtime::spawn_blocking(move || {
         let id = expected.id.clone();
         // Nothing that was had for a deleted database stays: its certificate and its passwords go with it.
@@ -445,13 +446,13 @@ pub async fn databases_delete(app: tauri::AppHandle, window: tauri::WebviewWindo
 
 #[tauri::command]
 pub async fn databases_start(app: tauri::AppHandle, window: tauri::WebviewWindow, id: String) -> Result<(), String> {
-    main_only(&window, "Database")?;
+    management_window(window.label(), "Database management")?;
     tauri::async_runtime::spawn_blocking(move || start(&app, &id, None, None)).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 pub fn databases_stop(app: tauri::AppHandle, window: tauri::WebviewWindow, id: String) -> Result<(), String> {
-    main_only(&window, "Database")?;
+    management_window(window.label(), "Database management")?;
     app.state::<AppState>().session.databases.stop(&id);
     Ok(())
 }
@@ -460,7 +461,7 @@ pub fn databases_stop(app: tauri::AppHandle, window: tauri::WebviewWindow, id: S
 /// so that it is there before the database has ever started.
 #[tauri::command]
 pub async fn databases_port_password(app: tauri::AppHandle, window: tauri::WebviewWindow, id: String) -> Result<String, String> {
-    main_only(&window, "Database")?;
+    management_window(window.label(), "Database management")?;
     tauri::async_runtime::spawn_blocking(move || port_password(&app.state::<AppState>().session.databases, &OsKeychain, &id, || snapshot(&app)))
         .await
         .map_err(|e| e.to_string())?
@@ -469,7 +470,7 @@ pub async fn databases_port_password(app: tauri::AppHandle, window: tauri::Webvi
 /// Replaces the password of the database's local port and answers the new one. Connections that are open go on; new ones need it.
 #[tauri::command]
 pub async fn databases_rotate_port_password(app: tauri::AppHandle, window: tauri::WebviewWindow, id: String) -> Result<String, String> {
-    main_only(&window, "Database")?;
+    management_window(window.label(), "Database management")?;
     tauri::async_runtime::spawn_blocking(move || rotate_port_password(&app.state::<AppState>().session.databases, &OsKeychain, &id, || snapshot(&app)))
         .await
         .map_err(|e| e.to_string())?
@@ -480,7 +481,7 @@ pub async fn databases_rotate_port_password(app: tauri::AppHandle, window: tauri
 /// in a dialog of its own, and says so with `confirmed_in_app`.
 #[tauri::command]
 pub async fn databases_unlock_writes(app: tauri::AppHandle, window: tauri::WebviewWindow, id: String, confirmed_in_app: bool) -> Result<u64, String> {
-    main_only(&window, "Database")?;
+    management_window(window.label(), "Database management")?;
     // The system's question waits for the person for up to two minutes: on a blocking thread, never on the main thread or the async
     // runtime.
     tauri::async_runtime::spawn_blocking(move || {
@@ -494,7 +495,7 @@ pub async fn databases_unlock_writes(app: tauri::AppHandle, window: tauri::Webvi
 /// Locks writes on the database's local port again before its fifteen minutes are up.
 #[tauri::command]
 pub fn databases_lock_writes(app: tauri::AppHandle, window: tauri::WebviewWindow, id: String) -> Result<(), String> {
-    main_only(&window, "Database")?;
+    management_window(window.label(), "Database management")?;
     // Locking never waits for the library: one that cannot be read leaves the lock to the port, which only a Cloud SQL database has.
     if let Ok(library) = snapshot(&app) {
         cloud_sql_only(&library, &id)?;
@@ -506,7 +507,7 @@ pub fn databases_lock_writes(app: tauri::AppHandle, window: tauri::WebviewWindow
 /// Closes the database's idle connections that carry the read-only lock, so that their apps connect again, and answers how many.
 #[tauri::command]
 pub fn databases_reconnect_locked(app: tauri::AppHandle, window: tauri::WebviewWindow, id: String) -> Result<u32, String> {
-    main_only(&window, "Database")?;
+    management_window(window.label(), "Database management")?;
     if let Ok(library) = snapshot(&app) {
         cloud_sql_only(&library, &id)?;
     }
@@ -517,7 +518,7 @@ pub fn databases_reconnect_locked(app: tauri::AppHandle, window: tauri::WebviewW
 /// and until when, one that is activating, none, or the API's sentence. Read the way a host's route is.
 #[tauri::command]
 pub async fn databases_pam_status(app: tauri::AppHandle, window: tauri::WebviewWindow, id: String) -> Result<PamStatusView, String> {
-    main_only(&window, "Database")?;
+    management_window(window.label(), "Database management")?;
     tauri::async_runtime::spawn_blocking(move || {
         let gcp = app.state::<AppState>().gcp.clone();
         grant_status(&*gcp, &snapshot(&app)?, &id)
@@ -531,7 +532,7 @@ pub async fn databases_pam_status(app: tauri::AppHandle, window: tauri::WebviewW
 /// answer, and then for the request, on a blocking thread.
 #[tauri::command]
 pub async fn databases_request_grant(app: tauri::AppHandle, window: tauri::WebviewWindow, id: String) -> Result<(), String> {
-    main_only(&window, "Database")?;
+    management_window(window.label(), "Database management")?;
     tauri::async_runtime::spawn_blocking(move || {
         let library = snapshot(&app)?;
         cloud_sql_only(&library, &id)?;
@@ -550,7 +551,7 @@ pub async fn databases_request_grant(app: tauri::AppHandle, window: tauri::Webvi
 /// then for the request, on a blocking thread.
 #[tauri::command]
 pub async fn databases_request_route_grant(app: tauri::AppHandle, window: tauri::WebviewWindow, id: String) -> Result<(), String> {
-    main_only(&window, "Database")?;
+    management_window(window.label(), "Database management")?;
     tauri::async_runtime::spawn_blocking(move || {
         let host = route_host(&snapshot(&app)?, &id)?;
         let broker = started_broker(&app)?;
@@ -572,7 +573,7 @@ pub async fn databases_request_route_grant(app: tauri::AppHandle, window: tauri:
 /// for text that is not a project id, or the sentence of why the list could not be had.
 #[tauri::command]
 pub async fn databases_list_instances(app: tauri::AppHandle, window: tauri::WebviewWindow, account: Option<String>, project: String) -> Result<Vec<InstanceSummary>, String> {
-    main_only(&window, "Database")?;
+    management_window(window.label(), "Database management")?;
     tauri::async_runtime::spawn_blocking(move || {
         let sql = app.state::<AppState>().sqladmin.clone();
         list_instances(&*sql, account.as_deref(), &project)
@@ -586,7 +587,7 @@ pub async fn databases_list_instances(app: tauri::AppHandle, window: tauri::Webv
 #[tauri::command]
 pub async fn databases_parse_url(window: tauri::WebviewWindow, text: String) -> Result<ParsedDatabaseUrl, String> {
     let text = Zeroizing::new(text);
-    main_only(&window, "Database")?;
+    management_window(window.label(), "Database management")?;
     tauri::async_runtime::spawn_blocking(move || database_url::parse(&text, CaFiles::Read).map(for_page))
         .await
         .map_err(|e| e.to_string())?

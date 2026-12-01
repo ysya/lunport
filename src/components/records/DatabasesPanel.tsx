@@ -144,11 +144,17 @@ function DatabaseAiAccess({ row, overview }: { row: DatabaseView; overview: Reco
  * runs each statement in a read-only transaction and is named by the server's address. It returns the id of the tab it opened, none when
  * the workspace refused it.
  */
-export function openDatabaseConsole(row: DatabaseView): string | undefined {
+export function openDatabaseConsole(row: DatabaseView, { reuse = false } = {}): string | undefined {
   const { database } = row;
   const server = databaseKind(database) === "postgres";
+  const sessions = useTerminalStore.getState();
+  const existing = reuse ? sessions.tabs.find((tab) => tab.kind === "database" && tab.databaseId === database.id && (tab.state === "open" || tab.state === "connecting")) : undefined;
+  if (existing) {
+    sessions.activate(existing.id);
+    return existing.id;
+  }
   try {
-    return useTerminalStore.getState().open({
+    return sessions.open({
       kind: "database", databaseId: database.id, name: database.name,
       address: server ? serverAddress(database) : `${database.instance} · ${database.project}`,
       environment: row.environment, readOnly: server ? "transaction" : "locked",
@@ -171,7 +177,7 @@ export function openDatabaseConsole(row: DatabaseView): string | undefined {
  * port is doing. The Connection column says what the port is doing beside its local address, or only "Not shared" for a database
  * that offers no port; while a database starts it says the step its start is at. No hooks: exported for the tests.
  */
-export function DatabaseRow({ row, hostAlias, busy, toggle, details }: { row: DatabaseView; hostAlias: string | null; busy: boolean; toggle: () => void; details?: RowDetails }) {
+export function DatabaseRow({ row, hostAlias, busy, toggle, details, openConsole = () => openDatabaseConsole(row) }: { row: DatabaseView; hostAlias: string | null; busy: boolean; toggle: () => void; details?: RowDetails; openConsole?: () => void }) {
   const { database, live } = row;
   const name = revealHidden(database.name);
   const route = revealHidden(databaseRoute(database, hostAlias));
@@ -187,7 +193,7 @@ export function DatabaseRow({ row, hostAlias, busy, toggle, details }: { row: Da
     : live.phase === "starting" && live.step ? revealHidden(stepSentence(live.step, hostAlias))
     : row.blocked && !row.removed ? "Sync review needed"
     : null;
-  return <tr className={rowClass(!!details)} data-selected={!!details?.open} onClick={onRow(details?.select)} onDoubleClick={onRowTwice(row.removed ? undefined : () => openDatabaseConsole(row))}>
+  return <tr className={rowClass(!!details)} data-selected={!!details?.open} onClick={onRow(details?.select)} onDoubleClick={onRowTwice(row.removed ? undefined : openConsole)}>
     <td className="max-w-72 px-4 py-3">
       <div className="flex min-w-0 items-center gap-2">
         {row.removed ? <span className="truncate font-medium" title={name}>{name}</span> : <button type="button" className="min-w-0 truncate text-left font-medium hover:text-primary" title={name} aria-pressed={!!details?.open} aria-controls={detailsPanelId(database.id)} onClick={details?.select}>{name}</button>}
@@ -214,7 +220,7 @@ export function DatabaseRow({ row, hostAlias, busy, toggle, details }: { row: Da
       <SyncedLine row={row} />
     </td>
     <td className="px-3 py-3" data-row-actions><div className="flex items-center justify-end gap-1">
-      {!row.removed && <Button size="sm" variant="outline" aria-label={`Open ${name}`} onClick={() => openDatabaseConsole(row)}><SquareTerminal className="size-3" />Open</Button>}
+      {!row.removed && <Button size="sm" variant="outline" aria-label={`Open ${name}`} onClick={openConsole}><SquareTerminal className="size-3" />Open</Button>}
       {controllable && <Button size="sm" variant={active ? "outline" : "secondary"} aria-label={`${verb} ${name}`} disabled={busy || live.phase === "stopping"} onClick={toggle}>{active ? <Square className="size-3" /> : <Play className="size-3" />}{verb}</Button>}
     </div></td>
   </tr>;
@@ -274,7 +280,7 @@ export function shownDatabase(selectable: DatabaseView[], selectedId: string | n
  * for; `createTunnel` opens the Tunnels page with the new-tunnel editor filled in with a draft, which a server's Create tunnel… asks for.
  * `initialDetailsId` is the database whose details are open when the page is first shown; none when it is left out.
  */
-export function DatabasesPanel({ overview, createIapHost, createTunnel, initialDetailsId = null }: { overview: RecordOverview; createIapHost: () => void; createTunnel?: (draft: TunnelRule) => void; initialDetailsId?: string | null }) {
+export function DatabasesPanel({ overview, createIapHost, createTunnel, initialDetailsId = null, onOpenConsole = openDatabaseConsole }: { overview: RecordOverview; createIapHost: () => void; createTunnel?: (draft: TunnelRule) => void; initialDetailsId?: string | null; onOpenConsole?: (row: DatabaseView) => void }) {
   const query = useQuery(databasesQuery);
   // What became of the connections an earlier version kept on this device; a read that fails says nothing.
   const earlier = earlierConnectionsNotice(useQuery(earlierConnectionsQuery).data);
@@ -464,9 +470,9 @@ export function DatabasesPanel({ overview, createIapHost, createTunnel, initialD
           const open = selected?.database.id === id;
           const route = routeSummary(overview, row.database);
           const kind = databaseKind(row.database);
-          if (!row.removed && kind === "postgres") return <ServerDatabaseRow key={id} row={row} hostAlias={route.alias} details={{ open, select: () => setSelectedId(id) }} openConsole={() => openDatabaseConsole(row)} />;
+          if (!row.removed && kind === "postgres") return <ServerDatabaseRow key={id} row={row} hostAlias={route.alias} details={{ open, select: () => setSelectedId(id) }} openConsole={() => onOpenConsole(row)} />;
           if (!row.removed && kind !== "cloud_sql") return <UnsupportedDatabaseRow key={id} row={row} details={{ open, select: () => setSelectedId(id) }} />;
-          return <DatabaseRow key={id} row={row} hostAlias={route.alias} busy={busy}
+          return <DatabaseRow key={id} row={row} hostAlias={route.alias} busy={busy} openConsole={() => onOpenConsole(row)}
               toggle={() => toggle(row)}
               details={!row.removed ? { open, select: () => setSelectedId(id) } : undefined} />;
         })}</tbody></table>

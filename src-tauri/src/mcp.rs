@@ -538,8 +538,12 @@ fn display_safe_command(command: &str) -> bool {
 }
 
 #[tauri::command]
-pub fn mcp_status(state: tauri::State<AppState>) -> McpStatus {
-    status_for(&state)
+pub fn mcp_status(window: tauri::WebviewWindow, state: tauri::State<AppState>) -> McpStatus {
+    let mut status = status_for(&state);
+    if window.label() != crate::desktop_windows::WORKSPACE {
+        status.pending.clear();
+    }
+    status
 }
 
 /// The AI activity page's read: the AI entries, newest first, unless the log is still at `since`.
@@ -580,21 +584,25 @@ fn change_transfer_limit(policy: &Mutex<McpPolicy>, max_transfer_mib: u32, persi
 }
 
 #[tauri::command]
-pub fn mcp_set_transfer_limit(state: tauri::State<AppState>, max_transfer_mib: u32) -> Result<McpStatus, AppError> {
+pub fn mcp_set_transfer_limit(window: tauri::WebviewWindow, state: tauri::State<AppState>, max_transfer_mib: u32) -> Result<McpStatus, AppError> {
+    crate::desktop_windows::require_window(window.label(), crate::desktop_windows::WORKSPACE)?;
     change_transfer_limit(&state.mcp.policy, max_transfer_mib, save_policy)?;
     Ok(status_for(&state))
 }
 #[tauri::command]
-pub fn mcp_set_approval_mode(state:tauri::State<AppState>,approval_mode:ApprovalMode,risk_acknowledged:bool)->Result<McpStatus,AppError>{
+pub fn mcp_set_approval_mode(window: tauri::WebviewWindow, state:tauri::State<AppState>,approval_mode:ApprovalMode,risk_acknowledged:bool)->Result<McpStatus,AppError>{
+    crate::desktop_windows::require_window(window.label(), crate::desktop_windows::WORKSPACE)?;
     change_approval_mode(&state.mcp.policy,approval_mode,risk_acknowledged,save_policy)?;
     state.mcp.cancel_records(None);state.mcp.deny_all_pending();Ok(status_for(&state))
 }
 
 #[tauri::command]
 pub fn mcp_set_enabled(
+    window: tauri::WebviewWindow,
     state: tauri::State<AppState>,
     enabled: bool,
 ) -> Result<McpStatus, AppError> {
+    crate::desktop_windows::require_window(window.label(), crate::desktop_windows::WORKSPACE)?;
     let snapshot = {
         let mut policy = state.mcp.policy.lock().unwrap();
         let mut next = policy.clone();
@@ -612,10 +620,12 @@ pub fn mcp_set_enabled(
 
 #[tauri::command]
 pub fn mcp_set_host_allowed(
+    window: tauri::WebviewWindow,
     state: tauri::State<AppState>,
     alias: String,
     allowed: bool,
 ) -> Result<McpStatus, AppError> {
+    crate::desktop_windows::require_window(window.label(), crate::desktop_windows::WORKSPACE)?;
     change_host_permission(&state.mcp.policy, &alias, allowed, || {
         let _lifecycle = state.sync.lifecycle.lock().unwrap();
         let records = state.sync.core.lock().unwrap().records.clone();
@@ -646,10 +656,12 @@ pub fn mcp_set_host_allowed(
 
 #[tauri::command]
 pub fn mcp_set_database_allowed(
+    window: tauri::WebviewWindow,
     state: tauri::State<AppState>,
     id: String,
     allowed: bool,
 ) -> Result<McpStatus, AppError> {
+    crate::desktop_windows::require_window(window.label(), crate::desktop_windows::WORKSPACE)?;
     let _lifecycle = state.sync.lifecycle.lock().unwrap();
     let core = state.sync.core.lock().unwrap();
     let records = crate::sync::record_runtime::active_state(&core)?;
@@ -668,12 +680,14 @@ pub fn mcp_set_database_allowed(
 
 #[tauri::command]
 pub fn mcp_set_group_allowed(
+    window: tauri::WebviewWindow,
     state: tauri::State<AppState>,
     group_id: String,
     scope: crate::sync::records_v3::HostScope,
     generation: String,
     allowed: bool,
 ) -> Result<McpStatus, AppError> {
+    crate::desktop_windows::require_window(window.label(), crate::desktop_windows::WORKSPACE)?;
     // Bind grants to the selected library and scope; never authorize by a display name.
     let _lifecycle = state.sync.lifecycle.lock().unwrap();
     let core = state.sync.core.lock().unwrap();
@@ -691,10 +705,12 @@ pub fn mcp_set_group_allowed(
 
 #[tauri::command]
 pub fn mcp_resolve_request(
+    window: tauri::WebviewWindow,
     state: tauri::State<AppState>,
     request_id: String,
     allow: bool,
 ) -> Result<(), AppError> {
+    crate::desktop_windows::require_window(window.label(), crate::desktop_windows::WORKSPACE)?;
     state.mcp.resolve_approval(&request_id,allow)
 }
 

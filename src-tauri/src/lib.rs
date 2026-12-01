@@ -10,6 +10,7 @@ pub use sync::central::controller::enabled as central_sync_available;
 mod config;
 mod connect;
 mod connection_probe;
+mod desktop_windows;
 mod diagnostics;
 mod error;
 mod fsutil;
@@ -254,6 +255,7 @@ fn run_app(host: bool, start_hidden: bool) {
         .manage(state::AppState::default())
         .manage(tray::TrayState::default())
         .manage(quick_connect::QuickConnect::default())
+        .manage(desktop_windows::DesktopWindows::default())
         .setup(move |app| {
             if blocked {
                 diagnostics::stage(diagnostics::Stage::Window);
@@ -322,25 +324,33 @@ fn run_app(host: bool, start_hidden: bool) {
             }
             // 視窗在前景時以一般間隔輪詢、回到前景立刻同步一輪(同步退避期間要等退避結束);不在前景時省 relay 的配額。
             if let tauri::WindowEvent::Focused(focused) = event {
-                sync::engine::window_focused(window.app_handle(), *focused);
+                let any_focused = *focused || window.app_handle().webview_windows().values().any(|candidate| {
+                    candidate.label() != window.label() && candidate.is_focused().unwrap_or(false)
+                });
+                sync::engine::window_focused(window.app_handle(), any_focused);
             }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let state = window.app_handle().state::<state::AppState>();
                 // Open sessions keep the app running too: quitting would end them.
-                if session::app::hides_on_close(
+                let keep_running = session::app::hides_on_close(
                     state.close_to_tray.load(std::sync::atomic::Ordering::Relaxed),
                     state.mcp.keep_alive.load(std::sync::atomic::Ordering::Relaxed),
                     session::app::has_sessions(window.app_handle()),
-                ) {
-                    // Hide to tray instead of quitting; the tray "Open Lunport" item
-                    // (show + set_focus) brings it back.
+                );
+                if keep_running || desktop_windows::other_window_visible(window) {
+                    // Keep the WebView alive for its sessions and unsaved work.
+                    // The other window or the tray can bring it back.
                     api.prevent_close();
                     let _ = window.hide();
+                } else {
+                    desktop_windows::close_hidden_peer(window);
                 }
             }
         })
         .invoke_handler(tauri::generate_handler![
             app_platform,
+            desktop_windows::app_open_desktop_window,
+            desktop_windows::app_take_desktop_actions,
             diagnostics::app_open_diagnostics,
             app_is_development,
             #[cfg(target_os = "macos")]

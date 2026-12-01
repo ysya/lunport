@@ -37,7 +37,7 @@ export type WorkspaceTab = SessionTab & { document?: RelationDocument; sourceNam
  * The session tabs the title bar shows. The strip, and the room between and around the tabs, drag the window: Tauri starts a drag
  * only from an element that carries `data-tauri-drag-region` itself, so the containers carry it and the tabs' buttons stay buttons.
  */
-export function SessionTabBar({ tabs, activeId, activate, requestClose, strip, leading }: {
+export function SessionTabBar({ tabs, activeId, activate, requestClose, strip, leading, sessionWindow = false }: {
   tabs: WorkspaceTab[];
   activeId: string | null;
   activate: (id: string | null) => void;
@@ -45,6 +45,7 @@ export function SessionTabBar({ tabs, activeId, activate, requestClose, strip, l
   strip: RefObject<HTMLElement | null>;
   /** Controls drawn before the tabs. */
   leading?: ReactNode;
+  sessionWindow?: boolean;
 }) {
   return <div className="embedded-tabbar" data-tauri-drag-region>
     {leading}
@@ -56,9 +57,9 @@ export function SessionTabBar({ tabs, activeId, activate, requestClose, strip, l
       if (next === null) return;
       event.preventDefault(); event.stopPropagation(); buttons[next]?.focus();
     }}>
-      <div className="embedded-tab" data-tauri-drag-region data-active={!activeId} role="presentation">
+      {!sessionWindow && <div className="embedded-tab" data-tauri-drag-region data-active={!activeId} role="presentation">
         <button type="button" id="terminal-tab-library" role="tab" aria-selected={!activeId} aria-controls="terminal-library" tabIndex={!activeId ? 0 : -1} onClick={() => activate(null)}><Library className="size-3.5" /><span>Library</span></button>
-      </div>
+      </div>}
       {tabs.map((tab) => {
         const database = tab.kind === "database";
         const tmux = !database && tab.mode === "tmux";
@@ -79,16 +80,17 @@ export function SessionTabBar({ tabs, activeId, activate, requestClose, strip, l
       </div>;
       })}
     </nav>
-    <button type="button" className="embedded-new-tab" aria-label="New connection" title="New connection · Quick connect" onClick={() => useUiStore.getState().setPaletteOpen(true)}><Plus className="size-4" /></button>
+    {!sessionWindow && <button type="button" className="embedded-new-tab" aria-label="New connection" title="New connection · Quick connect" onClick={() => useUiStore.getState().setPaletteOpen(true)}><Plus className="size-4" /></button>}
   </div>;
 }
 
-export function TerminalWorkspace({ children, overview, renderHeader, openKeys }: {
+export function TerminalWorkspace({ children, overview, renderHeader, openKeys, sessionWindow = false }: {
   children: ReactNode;
   /** The library, which the database explorer reads its databases' routes from. */
   overview: RecordOverview;
   renderHeader?: (tabs: ReactNode) => ReactNode;
   openKeys?: () => void;
+  sessionWindow?: boolean;
 }) {
   const tabs = useTerminalStore((state) => state.tabs);
   const activeId = useTerminalStore((state) => state.activeId);
@@ -105,11 +107,13 @@ export function TerminalWorkspace({ children, overview, renderHeader, openKeys }
   const viewId = activeId ? database.selected[activeId] ?? activeId : null;
   // The explorer stands beside a database tab, unless it is folded away or the docked terminal covers the database.
   const explorerVisible = databaseActive && !database.collapsed && !(dockVisible && dockMaximized);
-  const workTabs = tabs.flatMap<WorkspaceTab>((tab) => tab.kind === "database"
+  const workTabs = sessionWindow ? tabs : tabs.flatMap<WorkspaceTab>((tab) => tab.kind === "database"
     ? [tab, ...database.relations.filter((doc) => doc.sessionId === tab.id).map((doc) => ({
         ...tab, id: doc.id, document: doc, sourceName: revealHidden(tab.name),
       }))]
     : [tab]);
+  const tabId = sessionWindow ? activeId : viewId;
+  const activateTab = sessionWindow ? useTerminalStore.getState().activate : database.activateView;
   const [closing, setClosing] = useState<string | null>(null);
   const closingKind = useTerminalStore((state) => state.tabs.find((tab) => tab.id === closing)?.kind);
   const consoleClose = closingKind === "database";
@@ -133,7 +137,7 @@ export function TerminalWorkspace({ children, overview, renderHeader, openKeys }
     }
     database.closeView(doc);
     if (viewId === id || strip.current?.contains(document.activeElement)) {
-      requestAnimationFrame(() => document.getElementById(`terminal-tab-${doc.sessionId}`)?.focus());
+      requestAnimationFrame(() => document.getElementById(`${sessionWindow ? "terminal-document" : "terminal-tab"}-${doc.sessionId}`)?.focus());
     }
   };
   // Find database objects shows the explorer and puts the focus in its filter.
@@ -142,10 +146,10 @@ export function TerminalWorkspace({ children, overview, renderHeader, openKeys }
     database.setCollapsed(false);
     requestAnimationFrame(() => document.getElementById(DATABASE_EXPLORER_ID)?.querySelector("input")?.focus());
   };
-  const shortcuts = useRef({ viewId, workTabs, activate: database.activateView, closeView, databaseActive, findDatabaseObject });
-  shortcuts.current = { viewId, workTabs, activate: database.activateView, closeView, databaseActive, findDatabaseObject };
+  const shortcuts = useRef({ viewId, tabId, workTabs, activate: activateTab, closeView, databaseActive, findDatabaseObject, sessionWindow });
+  shortcuts.current = { viewId, tabId, workTabs, activate: activateTab, closeView, databaseActive, findDatabaseObject, sessionWindow };
   useEffect(() => () => useTerminalStore.getState().reset(), []);
-  useEffect(() => { strip.current?.querySelector<HTMLElement>('[data-active="true"]')?.scrollIntoView({ block: "nearest", inline: "nearest" }); }, [viewId, workTabs.length]);
+  useEffect(() => { strip.current?.querySelector<HTMLElement>('[data-active="true"]')?.scrollIntoView({ block: "nearest", inline: "nearest" }); }, [tabId, workTabs.length]);
   useEffect(() => {
     const keydown = (event: KeyboardEvent) => {
       if (useUiStore.getState().settingsOpen || event.isComposing || event.defaultPrevented || event.target instanceof Element && event.target.closest('[role="dialog"], [role="alertdialog"], [role="menu"]')) return;
@@ -165,8 +169,8 @@ export function TerminalWorkspace({ children, overview, renderHeader, openKeys }
         event.preventDefault(); event.stopPropagation(); views.closeView(closeId);
       } else if (event.ctrlKey && !event.metaKey && event.key === "Tab") {
         event.preventDefault(); event.stopPropagation();
-        const ids = [null, ...views.workTabs.map((tab) => tab.id)];
-        const index = ids.indexOf(views.viewId);
+        const ids = [...(views.sessionWindow ? [] : [null]), ...views.workTabs.map((tab) => tab.id)];
+        const index = ids.indexOf(views.tabId);
         views.activate(ids[(index + (event.shiftKey ? ids.length - 1 : 1)) % ids.length]);
       }
     };
@@ -189,18 +193,28 @@ export function TerminalWorkspace({ children, overview, renderHeader, openKeys }
       <Search className="size-4" />
     </Button>
   </>;
-  const tabBar = tabs.length > 0 ? <SessionTabBar tabs={workTabs} activeId={viewId} activate={database.activateView} requestClose={closeView} strip={strip} leading={toggleExplorer} /> : null;
+  const tabBar = tabs.length > 0 ? <SessionTabBar tabs={workTabs} activeId={tabId} activate={activateTab} requestClose={closeView} strip={strip} leading={toggleExplorer} sessionWindow={sessionWindow} /> : null;
   return <div className="terminal-workspace">
     {renderHeader ? renderHeader(tabBar) : tabBar}
     <div className="terminal-workspace-body" data-dock-open={dockVisible && !dockMaximized} data-database-explorer={explorerVisible}>
       {tabs.some((tab) => tab.kind === "database") && <DatabaseWorkspaceExplorer activeId={activeId} overview={overview} sources={database.sources}
         hidden={!explorerVisible} onBrowse={database.browse} onOpenQuery={database.openQuery} />}
-      <div id="terminal-library" className="terminal-library" role={tabs.length ? "tabpanel" : undefined} aria-labelledby={tabs.length ? "terminal-tab-library" : undefined} hidden={!!activeId}>{children}</div>
+      <div id="terminal-library" className="terminal-library" role={!sessionWindow && tabs.length ? "tabpanel" : undefined} aria-labelledby={!sessionWindow && tabs.length ? "terminal-tab-library" : undefined} hidden={!!activeId}>{children}</div>
       {tabs.map((tab) => {
         const docked = dockVisible && dockedId === tab.id;
         // A maximized dock covers the database; a docked terminal is active beside it.
         const active = !settingsOpen && (docked || (activeId === tab.id && !(dockVisible && dockMaximized)));
-        if (tab.kind === "database") return <div key={tab.id} id={`terminal-panel-${tab.id}`} className="embedded-pane" data-database-pane role="tabpanel" aria-labelledby={`terminal-tab-${database.selected[tab.id] ?? tab.id}`} hidden={!active}>
+        if (tab.kind === "database") return <div key={tab.id} id={`terminal-panel-${tab.id}`} className="embedded-pane" data-database-pane role="tabpanel" aria-labelledby={`terminal-tab-${sessionWindow ? tab.id : database.selected[tab.id] ?? tab.id}`} hidden={!active}>
+          {sessionWindow && <div className="workspace-documents" role="group" aria-label="Database documents">
+            <button type="button" id={`terminal-document-${tab.id}`} aria-pressed={!database.selected[tab.id]}
+              onClick={() => database.openQuery(tab.id)}><Database className="size-3.5" />SQL Console</button>
+            {database.relations.filter((item) => item.sessionId === tab.id).map((item) => <div className="workspace-document" key={item.id}>
+              <button type="button" id={`terminal-tab-${item.id}`} aria-pressed={database.selected[tab.id] === item.id}
+                title={`${revealHidden(item.schema)}.${revealHidden(item.relation)}`} onClick={() => database.activateView(item.id)}><Table2 className="size-3.5" />{revealHidden(item.relation)}</button>
+              <button type="button" className="workspace-document-close" aria-label={`Close table ${revealHidden(item.schema)}.${revealHidden(item.relation)}`}
+                onClick={() => closeView(item.id)}><X className="size-3" /></button>
+            </div>)}
+          </div>}
           <Suspense fallback={<div className="flex flex-1 items-center justify-center text-muted-foreground">Loading console…</div>}>
             <DatabaseConsolePane tab={tab} active={active} workspace={{
               document: database.findView(database.selected[tab.id] ?? null),
@@ -209,7 +223,8 @@ export function TerminalWorkspace({ children, overview, renderHeader, openKeys }
             }} />
           </Suspense>
         </div>;
-        return <div key={tab.id} className="embedded-terminal-slot" hidden={!active} data-terminal-dock={docked ? (dockMaximized ? "maximized" : "docked") : undefined}>
+        return <div key={tab.id} id={`terminal-panel-${tab.id}`} className="embedded-terminal-slot" role={docked ? undefined : "tabpanel"}
+          aria-labelledby={docked ? undefined : `terminal-tab-${tab.id}`} hidden={!active} data-terminal-dock={docked ? (dockMaximized ? "maximized" : "docked") : undefined}>
           {docked && <header className="terminal-dock-header">
             <div className="terminal-dock-title">
               {tab.mode === "tmux" ? <SquareTerminal aria-hidden="true" /> : <Terminal aria-hidden="true" />}
@@ -221,7 +236,7 @@ export function TerminalWorkspace({ children, overview, renderHeader, openKeys }
               </Button>
               <Button size="sm" variant="ghost" onClick={() => {
                 hideDock();
-                document.getElementById(`terminal-tab-${viewId}`)?.focus();
+                document.getElementById(`terminal-tab-${sessionWindow ? tabId : viewId}`)?.focus();
               }}><Minus />Hide</Button>
               <Button size="sm" variant="ghost" onClick={() => requestClose(tab.id)}>{tab.mode === "tmux" ? "Detach" : "Disconnect"}</Button>
             </div>

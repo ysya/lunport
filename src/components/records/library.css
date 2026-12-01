@@ -1091,3 +1091,7 @@
     transition: none;
   }
 }
+
+.is-macos .session-window-header {
+  padding-inline-start: calc(var(--navigation-rail-width) + 0.5rem);
+}

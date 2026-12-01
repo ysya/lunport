@@ -22,7 +22,7 @@ const windowLabel = (() => {
   try {
     return getCurrentWindow().label;
   } catch {
-    return "main";
+    return null;
   }
 })();
 
@@ -31,7 +31,7 @@ function Root() {
   if (windowLabel === "hostkey") return <HostKeyWindow />;
   return (
     <IdentityMigrationGate>
-      <App />
+      <App surface={windowLabel === "connections" ? "connections" : windowLabel === "main" ? "workspace" : "preview"} />
     </IdentityMigrationGate>
   );
 }

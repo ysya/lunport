@@ -554,7 +554,7 @@ pub(crate) fn start(app: &tauri::AppHandle) {
 /// that a run left some in their file.
 #[tauri::command]
 pub fn databases_earlier_connections(window: tauri::WebviewWindow) -> Result<EarlierConnectionsStatus, String> {
-    super::tunnels::main_only(&window, "Database")?;
+    crate::desktop_windows::management_window(window.label(), "Database management")?;
     Ok(RUNS.status())
 }
 
