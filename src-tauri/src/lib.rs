@@ -113,40 +113,55 @@ pub(crate) fn show_main_window(app: &tauri::AppHandle) {
 }
 
 pub(crate) fn show_main_window_now(app: &tauri::AppHandle) {
-    if app.get_webview_window("main").is_none() {
-        let Some(config) = app.config().app.windows.iter().find(|w| w.label == "main") else { return; };
-        let built = tauri::WebviewWindowBuilder::from_config(app, config).and_then(|window| {
-            // A blocked start must not create the data root, where the WebView keeps its data on Windows and Linux, nor the macOS
-            // WebKit store that has still to move: its window is private, and what WebView2 must keep goes elsewhere.
-            if identity_migration::blocks_startup() {
-                window.incognito(true).data_directory(identity_migration::blocked_webview_directory()).build()
-            } else {
-                window.build()
-            }
-        });
-        if let Err(error) = built {
-            diagnostics::tauri_error("main_window_create_failed", &error);
-            #[cfg(windows)]
-            diagnostics::show_startup_failure();
-            eprintln!("[window] cannot create main window: {error}");
-            return;
-        }
-    }
-    if let Some(window) = app.get_webview_window("main") {
+    if let Some(window) = main_window(app) {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
     }
 }
 
+/// Initialize the Workspace without making it visible. It owns backend preference sync and update checks.
+pub(crate) fn main_window(app: &tauri::AppHandle) -> Option<tauri::WebviewWindow> {
+    if let Some(window) = app.get_webview_window(desktop_windows::WORKSPACE) {
+        return Some(window);
+    }
+    let config = app.config().app.windows.iter().find(|w| w.label == desktop_windows::WORKSPACE)?;
+    let built = tauri::WebviewWindowBuilder::from_config(app, config).and_then(|window| {
+        let window = window.visible(false);
+        // The blocked startup view must remain private and leave the migrating data root alone.
+        if identity_migration::blocks_startup() {
+            window.incognito(true).data_directory(identity_migration::blocked_webview_directory()).build()
+        } else {
+            window.build()
+        }
+    });
+    match built {
+        Ok(window) => Some(window),
+        Err(error) => {
+            diagnostics::tauri_error("main_window_create_failed", &error);
+            #[cfg(windows)]
+            diagnostics::show_startup_failure();
+            eprintln!("[window] cannot create main window: {error}");
+            None
+        }
+    }
+}
+
 /// Only native user activation clears the hidden-host credential gate.
-pub(crate) fn show_main_window_by_user(app: &tauri::AppHandle) {
+fn show_window_by_user(app: &tauri::AppHandle, show: fn(&tauri::AppHandle)) {
     let hidden = app.state::<state::AppState>().background_credentials_only.swap(false, std::sync::atomic::Ordering::SeqCst);
-    show_main_window(app);
-    // The window is shown for the first time after a hidden start: the import's profiles that have a password may be imported now.
+    show(app);
     if hidden {
         session::legacy_postgres_profiles::window_shown();
     }
+}
+
+pub(crate) fn show_main_window_by_user(app: &tauri::AppHandle) {
+    show_window_by_user(app, show_main_window);
+}
+
+pub(crate) fn show_default_window_by_user(app: &tauri::AppHandle) {
+    show_window_by_user(app, desktop_windows::show_default_window);
 }
 
 /// What a second launch does in the running Lunport. `args` are the second process's
@@ -174,7 +189,7 @@ fn on_second_launch(app: &tauri::AppHandle, args: Vec<String>, _cwd: String) {
     }
     // A blocked start has no broker to start: whoever launched again sees why.
     if second_launch_shows_window(&args) || identity_migration::blocks_startup() {
-        show_main_window_by_user(app);
+        show_default_window_by_user(app);
     } else {
         session::app::start(app);
     }
@@ -294,7 +309,7 @@ fn run_app(host: bool, start_hidden: bool) {
                 }
                 #[cfg(windows)]
                 diagnostics::stage(diagnostics::Stage::Window);
-                show_main_window(app.handle());
+                desktop_windows::show_default_window(app.handle());
             }
             diagnostics::stage(diagnostics::Stage::Ready);
             Ok(())
@@ -523,10 +538,9 @@ fn run_app(host: bool, start_hidden: bool) {
         }
     };
     application.run(|app, event| match event {
-            // macOS: clicking Lunport in the Dock or opening it from Finder while it runs starts
-            // no second process; it sends Reopen. Bring back the window, even a hidden one.
+            // Let macOS activate an already visible window. When all windows are hidden, return to Connections.
             #[cfg(target_os = "macos")]
-            tauri::RunEvent::Reopen { .. } => show_main_window_by_user(app),
+            tauri::RunEvent::Reopen { has_visible_windows, .. } if !has_visible_windows => show_default_window_by_user(app),
             tauri::RunEvent::Exit => {
                 diagnostics::stage(diagnostics::Stage::Exit);
                 // Quitting ends every session; each terminal is told why.

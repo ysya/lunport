@@ -38,6 +38,7 @@ export function WorkspaceWindow({ overview }: { overview: RecordOverview }) {
     setSettingsOpen(true);
   };
   useDesktopActions(true, async (action) => {
+    if (action.kind === "quick_connect") setPaletteOpen(true);
     if (action.kind === "settings") {
       if (action.database_id) useUiStore.getState().openDatabaseAiSettings(action.database_id);
       else openSettings(action.ai);

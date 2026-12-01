@@ -12,6 +12,7 @@ export type ConnectionsAction =
 export type WorkspaceAction =
   | { kind: "host"; id: string; tmux: boolean }
   | { kind: "database"; id: string }
+  | { kind: "quick_connect" }
   | { kind: "settings"; ai: boolean; database_id?: string };
 type DesktopAction = WorkspaceAction | ConnectionsAction;
 

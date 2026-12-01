@@ -307,7 +307,10 @@ export function RecordsWorkspace({
         ![SEARCH_INPUT_ID, KEYS_SEARCH_INPUT_ID, "tunnels-search", "databases-search", "activity-search"].includes((event.target as HTMLElement).id)
       )
         return;
-      if (connectionsWindow && event.key === ",") {
+      if (connectionsWindow && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        showWorkspace({ kind: "quick_connect" });
+      } else if (connectionsWindow && event.key === ",") {
         event.preventDefault();
         openSettings("general");
       } else if (event.key.toLowerCase() === "n") {

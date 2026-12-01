@@ -388,7 +388,7 @@ fn on_menu_event(app: &tauri::AppHandle, event: tauri::menu::MenuEvent) {
     let id = event.id().as_ref();
     match id {
         "quit" => app.exit(0),
-        "open" => crate::show_main_window_by_user(app),
+        "open" => crate::show_default_window_by_user(app),
         #[cfg(target_os = "macos")]
         "window-diagnostics" => {
             crate::macos_health::request(app, crate::macos_health::Surface::Diagnostics)

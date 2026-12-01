@@ -4,7 +4,7 @@ Lunport is your SSH workspace for hosts, keys and Groups. Download the current S
 
 ## Connections and Workspace
 
-Lunport opens the **Workspace** for live SSH, tmux and database sessions. Choose **Connections** in its toolbar to open the saved connection library in a separate window. Use **Workspace** in that window to return to your work. You can move Connections to another display or close it while your work stays open. **Quick connect** in the Workspace searches saved hosts, supported databases and open sessions.
+Lunport opens **Connections**, where you browse saved hosts and databases. Opening a connection brings up **Workspace** for live SSH, tmux and database sessions. Use the **Workspace** and **Connections** toolbar buttons to switch between the two windows. You can move Connections to another display or close it while your work stays open. **Quick connect** in the Workspace searches saved hosts, supported databases and open sessions.
 
 A new installation needs no SSH config or existing data directory. The first save creates the local library. In **Connections**, add a host with its hostname, username and port, or use **Import** to review entries from OpenSSH files. Import copies the selected data and preserves the sources.
 

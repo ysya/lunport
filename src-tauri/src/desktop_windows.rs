@@ -27,7 +27,8 @@ impl DesktopWindow {
         match action {
             DesktopAction::Host { .. }
             | DesktopAction::Database { .. }
-            | DesktopAction::Settings { .. } => {
+            | DesktopAction::Settings { .. }
+            | DesktopAction::QuickConnect => {
                 matches!(self, Self::Workspace)
             }
             DesktopAction::Page { .. }
@@ -82,6 +83,7 @@ pub(crate) enum DesktopAction {
         id: String,
     },
     NewHost,
+    QuickConnect,
 }
 
 #[derive(Default)]
@@ -199,18 +201,46 @@ fn connections_window(app: &tauri::AppHandle) -> tauri::Result<WebviewWindow> {
     builder.build()
 }
 
+fn launch_window(blocked: bool) -> DesktopWindow {
+    if blocked {
+        DesktopWindow::Workspace
+    } else {
+        DesktopWindow::Connections
+    }
+}
+
+pub(crate) fn show_default_window(app: &tauri::AppHandle) {
+    let destination = launch_window(crate::identity_migration::blocks_startup());
+    if destination == DesktopWindow::Workspace {
+        crate::show_main_window(app);
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    crate::macos_health::request(app, crate::macos_health::Surface::Desktop(destination));
+    #[cfg(not(target_os = "macos"))]
+    {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let state = app.state::<DesktopWindows>();
+            let _opening = state.opening_connections.lock().await;
+            if let Err(error) = present(&app, destination) {
+                eprintln!("[window] cannot open Connections: {error}");
+                crate::show_main_window_now(&app);
+            }
+        });
+    }
+}
+
 pub(crate) fn present(app: &tauri::AppHandle, destination: DesktopWindow) -> Result<(), String> {
     match destination {
         DesktopWindow::Workspace => {
-            if let Some(workspace) = app.get_webview_window(WORKSPACE) {
-                focus(&workspace).map_err(|error| error.to_string())?;
-            } else {
-                crate::show_main_window_now(app);
-            }
+            let workspace = crate::main_window(app).ok_or("Could not create Workspace.")?;
+            focus(&workspace).map_err(|error| error.to_string())?;
         }
         DesktopWindow::Connections => {
             let connections = connections_window(app).map_err(|error| error.to_string())?;
             focus(&connections).map_err(|error| error.to_string())?;
+            let _ = crate::main_window(app);
         }
     }
     if app.state::<DesktopWindows>().release(destination) {
@@ -289,6 +319,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn launch_opens_connections_unless_identity_migration_needs_the_recovery_window() {
+        assert_eq!(launch_window(false), DesktopWindow::Connections);
+        assert_eq!(launch_window(true), DesktopWindow::Workspace);
+    }
+
+    #[test]
     fn only_the_other_app_window_can_send_an_action_for_the_destination() {
         let host = DesktopAction::Host {
             id: "host-1".into(),
@@ -303,6 +339,9 @@ mod tests {
         assert!(DesktopWindow::Workspace
             .check_sender(CONNECTIONS, Some(&keys))
             .is_err());
+        assert!(DesktopWindow::Workspace
+            .check_sender(CONNECTIONS, Some(&DesktopAction::QuickConnect))
+            .is_ok());
         assert!(DesktopWindow::Workspace
             .check_sender("authentication", Some(&host))
             .is_err());
