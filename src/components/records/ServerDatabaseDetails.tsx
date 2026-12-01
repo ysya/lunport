@@ -28,7 +28,7 @@ import { hasPassword, tlsDescriptions } from "./server-database-editor";
 import { UNSUPPORTED_KIND } from "./ServerDatabaseRow";
 
 /*
- * The details pane of a database on a PostgreSQL server, beside the list: the way to it, how it is encrypted, the grant of the host it is
+ * The details of a database on a PostgreSQL server, in the details pane: the way to it, how it is encrypted, the grant of the host it is
  * reached through, the address apps connect with, the password this device holds for it, its AI access, a tunnel to it and Edit and
  * Delete. It has no local port, no port password and no write lock: those are Cloud SQL's.
  *

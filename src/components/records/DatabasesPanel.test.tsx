@@ -7,6 +7,7 @@ import { useTerminalStore } from "@/stores/terminals";
 import { toast } from "sonner";
 import { EnvironmentBadge } from "./DatabaseBadges";
 import { ServerDatabaseDetails } from "./ServerDatabaseDetails";
+import { ServerDatabaseRow, UnsupportedDatabaseRow, onRow, onRowTwice } from "./ServerDatabaseRow";
 import { LibraryNavigation, type WorkspacePanel } from "./LibraryNavigation";
 import { hostPayload, hostTransport, hostView, recordOverview } from "./fixtures";
 import { DISABLED, buttonTag, buttonsIn, elementsOf, text, textIn } from "@/components/keychain/test-markup";
@@ -105,6 +106,9 @@ async function renderWithGrants(rows: DatabaseView[], answer: PamStatusView | Er
   return { client, html: draw() };
 }
 
+/** A pointer event whose target is inside an element that matches `inside`, or inside none of a row's own controls. */
+const clickOn = (inside: string | null) => ({ target: { closest: (selector: string) => inside !== null && selector.split(", ").includes(inside) ? {} : null } });
+
 /** The opening tag of the icon button labelled `label`. */
 function iconButton(html: string, label: string): string {
   const tag = html.match(new RegExp(`<button[^>]*aria-label="${label}"[^>]*>`));
@@ -138,7 +142,7 @@ describe("the Databases page", () => {
     const html = render([row({}, { pam: null })]);
     expect(html).toContain('aria-label="Database details"');
     expect(html).toContain('id="database-details-00000000000000a1-panel"');
-    expect(buttonTag(html, "Orders")).toContain('aria-expanded="true"');
+    expect(buttonTag(html, "Orders")).toContain('aria-pressed="true"');
     expect(buttonTag(html, "Orders")).toContain('aria-controls="database-details-00000000000000a1-panel"');
     expect(text(html)).toContain("Connection URL");
     expect(text(html)).toContain("Copy password");
@@ -155,13 +159,13 @@ describe("the Databases page", () => {
     // The page as it opens shows the list alone.
     const html = render([first, second], recordOverview(), undefined, null);
     expect(html).not.toContain('aria-label="Database details"');
-    expect(buttonTag(html, "Orders")).toContain('aria-expanded="false"');
-    expect(buttonTag(html, "Scratch")).toContain('aria-expanded="false"');
+    expect(buttonTag(html, "Orders")).toContain('aria-pressed="false"');
+    expect(buttonTag(html, "Scratch")).toContain('aria-pressed="false"');
     // A chosen one opens in the pane the Hosts and Keys pages use, after the page it stands over.
     const chosen = render([first, second], recordOverview(), undefined, second.database.id);
     expect(chosen.indexOf('class="library-host-preview')).toBeGreaterThan(chosen.indexOf("</table>"));
-    expect(buttonTag(chosen, "Orders")).toContain('aria-expanded="false"');
-    expect(buttonTag(chosen, "Scratch")).toContain('aria-expanded="true"');
+    expect(buttonTag(chosen, "Orders")).toContain('aria-pressed="false"');
+    expect(buttonTag(chosen, "Scratch")).toContain('aria-pressed="true"');
     expect(chosen).toContain('id="database-details-00000000000000a2-panel"');
   });
 
@@ -855,15 +859,14 @@ describe("stopping a database", () => {
 });
 
 describe("the connection details in the details pane", () => {
-  const labelOf = (button: { props: unknown }) => (button.props as { "aria-label"?: string })["aria-label"];
   const noDetails = { pam: null };
   const shared = (name: string, id: string, patch: Partial<DatabaseView> = {}, database: Partial<SavedDatabase> = {}) => row(patch, { id, name, ...noDetails, ...database });
 
   it("shows the chosen database's details and lets the person close them", () => {
     const html = render([row({}, noDetails)]);
-    const toggle = iconButton(html, "Connection details for Orders");
-    expect(toggle).toContain('aria-expanded="true"');
-    expect(toggle).not.toContain(DISABLED);
+    const name = buttonTag(html, "Orders");
+    expect(name).toContain('aria-pressed="true"');
+    expect(name).not.toContain(DISABLED);
     expect(html).toContain('aria-label="Database details"');
     expect(text(html)).toMatch(/Copy URL.*Copy password.*Rotate password/);
     // The pane has one Close of its own; the details hold none.
@@ -872,40 +875,61 @@ describe("the connection details in the details pane", () => {
     expect(invoke).not.toHaveBeenCalled();
   });
 
-  it("the_details_button_controls_the_selected_panel", () => {
-    const toggle = (open: boolean) => iconButton(renderToStaticMarkup(<table><tbody>{DatabaseRow({ row: row({}, noDetails), hostAlias: null, busy: false, toggle: vi.fn(), details: { open, toggle: vi.fn() } })}</tbody></table>), "Connection details for Orders");
+  it("the_row_name_controls_the_selected_panel", () => {
+    const name = (open: boolean) => buttonTag(renderToStaticMarkup(<table><tbody>{DatabaseRow({ row: row({}, noDetails), hostAlias: null, busy: false, toggle: vi.fn(), details: { open, select: vi.fn() } })}</tbody></table>), "Orders");
     // Closed or open, it names the entire selected panel with that id.
-    for (const open of [false, true]) expect(toggle(open), String(open)).toContain('aria-controls="database-details-00000000000000a1-panel"');
+    for (const open of [false, true]) expect(name(open), String(open)).toContain('aria-controls="database-details-00000000000000a1-panel"');
     const client = new QueryClient();
     const card = renderToStaticMarkup(<QueryClientProvider client={client}><DatabaseAccess row={row({ live: live("running") }, noDetails)} route={PUBLIC_ROUTE} /></QueryClientProvider>);
-    expect(render([row({}, noDetails)])).toContain(`id="${toggle(true).match(/aria-controls="([^"]*)"/)?.[1]}"`);
-    // The card is labelled for what it holds: not with the name of the button that opens it.
+    expect(render([row({}, noDetails)])).toContain(`id="${name(true).match(/aria-controls="([^"]*)"/)?.[1]}"`);
+    // The card is labelled for what it holds.
     expect(card).toContain('aria-label="Local connection to Orders"');
-    expect(card).not.toContain("Connection details for Orders");
-    // Each database's toggle controls its own card.
-    expect(iconButton(render([row({}, { id: "00000000000000a2", name: "Analytics", pam: null })]), "Connection details for Analytics")).toContain('aria-controls="database-details-00000000000000a2-panel"');
+    // Each database's name controls its own details.
+    expect(buttonTag(render([row({}, { id: "00000000000000a2", name: "Analytics", pam: null })]), "Analytics")).toContain('aria-controls="database-details-00000000000000a2-panel"');
   });
 
-  it("the_details_button_follows_whether_the_details_are_open_and_presses_through", () => {
-    const [toggle, details] = [vi.fn(), vi.fn()];
-    const drawn = (open: boolean) => DatabaseRow({ row: row({}, noDetails), hostAlias: null, busy: false, toggle, details: { open, toggle: details } });
+  it("the_row_follows_whether_its_details_are_open_and_a_click_anywhere_on_it_opens_them", () => {
+    const [toggle, select] = [vi.fn(), vi.fn()];
+    const drawn = (open: boolean) => DatabaseRow({ row: row({}, noDetails), hostAlias: null, busy: false, toggle, details: { open, select } });
     const html = (open: boolean) => renderToStaticMarkup(<table><tbody>{drawn(open)}</tbody></table>);
-    expect(iconButton(html(false), "Connection details for Orders")).toContain('aria-expanded="false"');
-    expect(iconButton(html(true), "Connection details for Orders")).toContain('aria-expanded="true"');
-    // Selection highlights the row while the details appear beside the list.
-    expect(html(false).match(/<tr class="([^"]*)"/)?.[1].split(/\s+/)).toContain("border-b");
-    expect(html(true).match(/<tr class="([^"]*)"/)?.[1].split(/\s+/)).toContain("bg-primary/5");
-    buttonsIn(drawn(false)).find((button) => labelOf(button) === "Connection details for Orders")!.props.onClick!();
-    expect(details).toHaveBeenCalledTimes(1);
+    expect(buttonTag(html(false), "Orders")).toContain('aria-pressed="false"');
+    expect(buttonTag(html(true), "Orders")).toContain('aria-pressed="true"');
+    // The row shows that it can be chosen, and the open one is marked as the selected key's row is.
+    expect(html(false)).toMatch(/<tr class="[^"]*\bis-selectable\b[^"]*" data-selected="false"/);
+    expect(html(true)).toMatch(/<tr class="[^"]*" data-selected="true"/);
+    // The row and its name open the details: no button of its own does, and nothing says the row unfolds.
+    expect(html(true)).not.toContain("Connection details for");
+    expect(html(true)).not.toContain('aria-expanded="');
+    buttonsIn(drawn(false)).find((button) => textIn(button) === "Orders")!.props.onClick!();
+    expect(select).toHaveBeenCalledTimes(1);
+    const tr = drawn(false).props as unknown as { onClick: (event: unknown) => void };
+    tr.onClick(clickOn(null));
+    expect(select).toHaveBeenCalledTimes(2);
+    // A click on one of the row's own buttons is that button's alone.
+    tr.onClick(clickOn("button"));
+    expect(select).toHaveBeenCalledTimes(2);
     // It starts, stops and asks for no grant.
     expect(toggle).not.toHaveBeenCalled();
   });
 
-  it("a_row_given_no_details_has_no_details_button", () => {
+  it("a_double_click_on_a_row_opens_the_database_but_not_among_its_buttons", () => {
+    const [select, open] = [vi.fn(), vi.fn()];
+    const tr = ServerDatabaseRow({ row: row({}, noDetails), hostAlias: null, details: { open: false, select }, openConsole: open }).props as unknown as { onDoubleClick: (event: unknown) => void };
+    tr.onDoubleClick(clickOn(null));
+    // The name is part of the row for a double click, as a host's card is.
+    tr.onDoubleClick(clickOn("button"));
+    expect(open).toHaveBeenCalledTimes(2);
+    tr.onDoubleClick(clickOn("[data-row-actions]"));
+    expect(open).toHaveBeenCalledTimes(2);
+    // A kind Lunport cannot open has nothing to open, and a row without something to run does nothing.
+    expect((UnsupportedDatabaseRow({ row: row({}, noDetails), details: { open: false, select } }).props as { onDoubleClick?: unknown }).onDoubleClick).toBeUndefined();
+    expect(() => { onRow()(clickOn(null) as never); onRowTwice()(clickOn(null) as never); }).not.toThrow();
+  });
+
+  it("a_row_given_no_details_cannot_be_chosen", () => {
     const html = renderToStaticMarkup(<table><tbody>{DatabaseRow({ row: row({}, noDetails), hostAlias: null, busy: false, toggle: vi.fn() })}</tbody></table>);
-    expect(html).not.toContain("Connection details");
-    // The shared Button's class names carry `aria-expanded:` variants, so only the attribute itself says a button opens something.
-    expect(html).not.toContain('aria-expanded="');
+    expect(html.match(/<tr class="([^"]*)"/)?.[1].split(/\s+/)).not.toContain("is-selectable");
+    expect(html).toContain('data-selected="false"');
   });
 
   it("every_saved_database_can_be_inspected_even_without_a_local_port", () => {
@@ -916,16 +940,15 @@ describe("the connection details in the details pane", () => {
       // Another device cleared its port while this one's went on running: the port that runs has details.
       shared("Moved", "00000000000000a4", { live: live("running") }, { local_port: null }),
     ]);
-    expect(html).toContain('aria-label="Connection details for Orders"');
-    expect(html).toContain('aria-label="Connection details for Scratch"');
-    expect(html).not.toContain('aria-label="Connection details for Old"');
-    expect(html).toContain('aria-label="Connection details for Moved"');
+    for (const name of ["Orders", "Scratch", "Moved"]) expect(buttonTag(html, name), name).toContain("aria-pressed=");
+    expect(() => buttonTag(html, "Old")).toThrow("no Old button");
   });
 
-  it("names_each_details_button_by_its_database_with_hidden_characters_as_codes", () => {
+  it("names_each_row_by_its_database_with_hidden_characters_as_codes", () => {
     const html = render([shared("Ord\u202eers", "00000000000000a1"), shared("Analytics", "00000000000000a2")]);
-    expect(html).toContain('aria-label="Connection details for Ord⟨U+202E⟩ers"');
-    expect(html).toContain('aria-label="Connection details for Analytics"');
+    expect(html).toContain(">Ord⟨U+202E⟩ers</button>");
+    expect(html).toContain('aria-label="Open Ord⟨U+202E⟩ers"');
+    expect(html).toContain(">Analytics</button>");
     expect(html).not.toContain("\u202e");
   });
 
@@ -968,7 +991,7 @@ describe("the connection details in the details pane", () => {
 describe("opening the editor from the page", () => {
   it("a row name selects its details and editing lives in those details", () => {
     const [toggle, details] = [vi.fn(), vi.fn(), vi.fn()];
-    const buttons = buttonsIn(DatabaseRow({ row: row({}, { pam: null }), hostAlias: null, busy: false, toggle, details: { open: false, toggle: details } }));
+    const buttons = buttonsIn(DatabaseRow({ row: row({}, { pam: null }), hostAlias: null, busy: false, toggle, details: { open: false, select: details } }));
     buttons.find((button) => textIn(button) === "Orders")!.props.onClick!();
     expect(details).toHaveBeenCalledTimes(1);
     expect(toggle).not.toHaveBeenCalled();
@@ -998,7 +1021,7 @@ describe("opening the editor from the page", () => {
     expect(buttonsIn(header.actions).find((button) => textIn(button) === "New database")?.props.onClick).toBeTypeOf("function");
     expect((elementsOf(tree, Dialog)[0].props as unknown as { open: boolean }).open).toBe(false);
     expect(elementsOf(tree, DatabaseRow)).toHaveLength(1);
-    expect(typeof (elementsOf(tree, DatabaseRow)[0].props as unknown as { details: { toggle: unknown } }).details.toggle).toBe("function");
+    expect(typeof (elementsOf(tree, DatabaseRow)[0].props as unknown as { details: { select: unknown } }).details.select).toBe("function");
   });
 
   it("closing_the_dialog_with_changes_asks_with_the_words_the_tunnels_page_uses", () => {
@@ -1178,7 +1201,7 @@ describe("PostgreSQL servers and other kinds on the page", () => {
     const html = drawRow(row({}, SERVER));
     expect(html).not.toMatch(/>(Start|Stop|Retry)<\/button>/);
     expect(buttonTag(html, "Open")).toContain('aria-label="Open Shop"');
-    expect(html).toContain('aria-label="Connection details for Shop"');
+    expect(html).not.toContain("Connection details for");
     // No local port and no status: nothing runs for it.
     expect(text(html)).not.toMatch(/Stopped|Not shared|127\.0\.0\.1/);
   });
@@ -1211,7 +1234,7 @@ describe("PostgreSQL servers and other kinds on the page", () => {
       expect(text(list), database.engine).toContain(database.engine === "sqlite" ? "SQLite" : "MySQL / MariaDB");
       expect(list, database.engine).not.toMatch(/>(Open|Start)<\/button>/);
       expect(text(list), database.engine).not.toContain("Encryption:");
-      expect(list, database.engine).toContain(`aria-label="Connection details for ${database.name}"`);
+      expect(buttonTag(list, database.name), database.engine).toContain("aria-pressed=");
       expect(buttonTag(details, "Delete"), database.engine).toContain(`aria-label="Delete ${database.name}"`);
       expect(details, database.engine).not.toMatch(/>(Edit|Copy URL|Open)<\/button>/);
       expect(details, database.engine).not.toContain("Manage AI access");

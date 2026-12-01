@@ -266,9 +266,6 @@ describe("the card", () => {
     const html = card().html();
     expect(html).toMatch(/<section id="database-details-00000000000000a1" aria-label="Local connection to Orders"/);
     expect(html).toContain(`id="${databaseDetailsId(ID)}"`);
-    // The toggle that opens it is named "Connection details for Orders": the region is not named the same, so that a screen reader
-    // does not read one name twice, once for the button and once for what it opened.
-    expect(html).not.toContain("Connection details for");
     // Each database's card has an id of its own.
     expect(databaseDetailsId("00000000000000a2")).not.toBe(databaseDetailsId(ID));
   });

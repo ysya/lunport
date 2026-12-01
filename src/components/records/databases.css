@@ -1,5 +1,10 @@
 .databases-panel { container-type: inline-size; min-width: 0; padding: 1.4rem var(--page-inset) 2rem; }
 .database-list { container-type: inline-size; min-width: 0; }
+/* A row is one target, as a key's row is: a click anywhere on it opens its details, and the open one is marked as the selected key is. */
+.database-row:hover { background: color-mix(in srgb, var(--muted) 20%, transparent); }
+.database-row.is-selectable { cursor: pointer; }
+.database-row[data-selected="true"] { background: var(--library-selected); }
+.database-row[data-selected="true"] > td:first-child { box-shadow: inset 2px 0 var(--primary); }
 @container (max-width: 720px) {
   .databases-panel td { padding-left: .65rem; padding-right: .65rem; }
 }

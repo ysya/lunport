@@ -1,7 +1,7 @@
 import "./databases.css";
 import { useRef, useState } from "react";
 import { useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
-import { ChevronDown, ChevronUp, Database, LoaderCircle, LockKeyhole, PencilLine, Play, Plus, Search, Square, SquareTerminal, Trash2 } from "lucide-react";
+import { Database, LoaderCircle, LockKeyhole, PencilLine, Play, Plus, Search, Square, SquareTerminal, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { PageHeader } from "@/components/app/PageHeader";
@@ -12,7 +12,7 @@ import { DetailPresence } from "@/components/app/DetailPresence";
 import { toast } from "sonner";
 import { useTerminalStore } from "@/stores/terminals";
 import { revealHidden } from "@/lib/reveal-hidden";
-import { cn, errorMessage } from "@/lib/utils";
+import { errorMessage } from "@/lib/utils";
 import type { RecordOverview } from "@/lib/records";
 import { useLastNonNull } from "@/lib/use-last-non-null";
 import { useNow } from "@/lib/use-now";
@@ -68,7 +68,7 @@ import { DatabaseEditor } from "./DatabaseEditor";
 import { DatabaseTypePicker, type NewDatabaseKind } from "./DatabaseTypePicker";
 import { ServerDatabaseEditor } from "./ServerDatabaseEditor";
 import type { Login } from "./server-database-editor";
-import { ServerDatabaseRow, SyncedLine, UnsupportedDatabaseRow, detailsPanelId } from "./ServerDatabaseRow";
+import { ServerDatabaseRow, SyncedLine, UnsupportedDatabaseRow, detailsPanelId, onRow, onRowTwice, rowClass, type RowDetails } from "./ServerDatabaseRow";
 import { ServerDatabaseDetails, UnsupportedDatabaseDetails } from "./ServerDatabaseDetails";
 import { DetailPane } from "./DetailPane";
 import type { TunnelRule } from "@/lib/tunnels";
@@ -160,9 +160,9 @@ export function openDatabaseConsole(row: DatabaseView): string | undefined {
 }
 
 /**
- * One saved database. Its name and detail button select its details. A database that runs here although its record is gone (deleted on
+ * One saved database. A click on its row, or its name, opens its details, and a double click opens it in the workspace. A database that runs here although its record is gone (deleted on
  * another device) is shown by its name and Stop alone: there is nothing to change in it, no grant to read for it, and stopping it is what
- * removes it from the list. A row given `details` can select or close the details beside the list. A prod database whose writable window is
+ * removes it from the list. A row given `details` can open them in the details pane. A prod database whose writable window is
  * open says so in its Connection column, with the time left, whether its details are open or not. A database that runs here as it was saved before
  * another device changed it says that its port applies the change once it is started again, and its badge and its lock follow the
  * environment its port locks by (`row.environment`), which stays prod until then. A database reached
@@ -171,7 +171,7 @@ export function openDatabaseConsole(row: DatabaseView): string | undefined {
  * port is doing. The Connection column says what the port is doing beside its local address, or only "Not shared" for a database
  * that offers no port; while a database starts it says the step its start is at. No hooks: exported for the tests.
  */
-export function DatabaseRow({ row, hostAlias, busy, toggle, details }: { row: DatabaseView; hostAlias: string | null; busy: boolean; toggle: () => void; details?: { open: boolean; toggle: () => void } }) {
+export function DatabaseRow({ row, hostAlias, busy, toggle, details }: { row: DatabaseView; hostAlias: string | null; busy: boolean; toggle: () => void; details?: RowDetails }) {
   const { database, live } = row;
   const name = revealHidden(database.name);
   const route = revealHidden(databaseRoute(database, hostAlias));
@@ -187,10 +187,10 @@ export function DatabaseRow({ row, hostAlias, busy, toggle, details }: { row: Da
     : live.phase === "starting" && live.step ? revealHidden(stepSentence(live.step, hostAlias))
     : row.blocked && !row.removed ? "Sync review needed"
     : null;
-  return <tr className={cn("border-b last:border-0 hover:bg-muted/20", details?.open && "bg-primary/5")}>
+  return <tr className={rowClass(!!details)} data-selected={!!details?.open} onClick={onRow(details?.select)} onDoubleClick={onRowTwice(row.removed ? undefined : () => openDatabaseConsole(row))}>
     <td className="max-w-72 px-4 py-3">
       <div className="flex min-w-0 items-center gap-2">
-        {row.removed ? <span className="truncate font-medium" title={name}>{name}</span> : <button type="button" className="min-w-0 truncate text-left font-medium hover:text-primary" title={name} aria-expanded={details?.open} aria-controls={detailsPanelId(database.id)} onClick={details?.toggle}>{name}</button>}
+        {row.removed ? <span className="truncate font-medium" title={name}>{name}</span> : <button type="button" className="min-w-0 truncate text-left font-medium hover:text-primary" title={name} aria-pressed={!!details?.open} aria-controls={detailsPanelId(database.id)} onClick={details?.select}>{name}</button>}
         {!row.removed && <EnvironmentBadge environment={row.environment} />}
         {!row.removed && <KindBadge kind="cloud_sql" />}
       </div>
@@ -213,8 +213,7 @@ export function DatabaseRow({ row, hostAlias, busy, toggle, details }: { row: Da
       {row.environment === "prod" && live.writable_until_ms !== null && <WritesOnMarker until={live.writable_until_ms} />}
       <SyncedLine row={row} />
     </td>
-    <td className="px-3 py-3"><div className="flex items-center justify-end gap-1">
-      {details && <Button size="icon-sm" variant="ghost" aria-label={`Connection details for ${name}`} aria-expanded={details.open} aria-controls={detailsPanelId(database.id)} onClick={details.toggle}>{details.open ? <ChevronUp className="size-3.5" /> : <ChevronDown className="size-3.5" />}</Button>}
+    <td className="px-3 py-3" data-row-actions><div className="flex items-center justify-end gap-1">
       {!row.removed && <Button size="sm" variant="outline" aria-label={`Open ${name}`} onClick={() => openDatabaseConsole(row)}><SquareTerminal className="size-3" />Open</Button>}
       {controllable && <Button size="sm" variant={active ? "outline" : "secondary"} aria-label={`${verb} ${name}`} disabled={busy || live.phase === "stopping"} onClick={toggle}>{active ? <Square className="size-3" /> : <Play className="size-3" />}{verb}</Button>}
     </div></td>
@@ -372,7 +371,6 @@ export function DatabasesPanel({ overview, createIapHost, createTunnel, initialD
     try { await requestRouteGrant(id); }
     finally { await client.invalidateQueries({ queryKey: pamStatusQuery(hostId).queryKey }); }
   });
-  const toggleDetails = (id: string) => setSelectedId(selected?.database.id === id ? null : id);
   // The pane's own Close and Escape: the focus goes back to the row the details were of, or to the search when that row is gone.
   const closeDetails = () => {
     const id = selected?.database.id ?? null;
@@ -466,11 +464,11 @@ export function DatabasesPanel({ overview, createIapHost, createTunnel, initialD
           const open = selected?.database.id === id;
           const route = routeSummary(overview, row.database);
           const kind = databaseKind(row.database);
-          if (!row.removed && kind === "postgres") return <ServerDatabaseRow key={id} row={row} hostAlias={route.alias} details={{ open, toggle: () => toggleDetails(id) }} openConsole={() => openDatabaseConsole(row)} />;
-          if (!row.removed && kind !== "cloud_sql") return <UnsupportedDatabaseRow key={id} row={row} details={{ open, toggle: () => toggleDetails(id) }} />;
+          if (!row.removed && kind === "postgres") return <ServerDatabaseRow key={id} row={row} hostAlias={route.alias} details={{ open, select: () => setSelectedId(id) }} openConsole={() => openDatabaseConsole(row)} />;
+          if (!row.removed && kind !== "cloud_sql") return <UnsupportedDatabaseRow key={id} row={row} details={{ open, select: () => setSelectedId(id) }} />;
           return <DatabaseRow key={id} row={row} hostAlias={route.alias} busy={busy}
               toggle={() => toggle(row)}
-              details={!row.removed ? { open, toggle: () => toggleDetails(id) } : undefined} />;
+              details={!row.removed ? { open, select: () => setSelectedId(id) } : undefined} />;
         })}</tbody></table>
       {!visible.length && <p className="p-8 text-center text-sm text-muted-foreground">No databases match this search.</p>}
       </div>}
