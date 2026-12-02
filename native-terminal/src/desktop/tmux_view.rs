@@ -1,7 +1,7 @@
 use crate::{
     backend::{Event, Session, TmuxSession},
     terminal::TerminalView,
-    tmux_control::{Control, Pane, Snapshot, Update, Window as TmuxWindow},
+    tmux_control::{Control, Pane, Snapshot, Split, Update, Window as TmuxWindow},
 };
 use gpui::{prelude::*, *};
 use std::{
@@ -65,6 +65,7 @@ pub struct TmuxView {
     opened: bool,
     focus_on_attach: bool,
     focus_window: Option<String>,
+    layout_from_pane: Option<String>,
     rendered_pane: Option<(String, Entity<TerminalView>)>,
     ended: bool,
     detach_warning: bool,
@@ -93,6 +94,7 @@ impl TmuxView {
             opened: false,
             focus_on_attach: false,
             focus_window: None,
+            layout_from_pane: None,
             rendered_pane: None,
             ended: false,
             detach_warning: false,
@@ -205,12 +207,15 @@ impl TmuxView {
             .find(|w| w.id == snapshot.active_window_id)
     }
 
+    pub fn active_terminal(&self) -> Option<&Entity<TerminalView>> {
+        self.panes
+            .get(&self.active()?.active_pane_id)
+            .map(|pane| &pane.terminal)
+    }
+
     pub fn focus(&self, window: &mut Window, cx: &App) {
-        if let Some(view) = self
-            .active()
-            .and_then(|w| self.panes.get(&w.active_pane_id))
-        {
-            view.terminal.read(cx).focus(window);
+        if let Some(terminal) = self.active_terminal() {
+            terminal.read(cx).focus(window);
         } else {
             self.focus.focus(window);
         }
@@ -309,7 +314,10 @@ impl TmuxView {
                     cx.notify();
                     break;
                 }
-                Update::Error(reason) => self.status = reason,
+                Update::Error(reason) => {
+                    self.layout_from_pane = None;
+                    self.status = reason;
+                }
                 Update::Exit(reason) => {
                     self.finish(reason);
                     cx.notify();
@@ -320,6 +328,7 @@ impl TmuxView {
         }
         let error = self.port.borrow_mut().error.take();
         if let Some(reason) = error.filter(|_| !self.ended) {
+            self.layout_from_pane = None;
             self.status = reason;
             cx.notify();
         }
@@ -499,6 +508,13 @@ impl Render for TmuxView {
         {
             let current = active.active_pane_id.clone();
             let requested_window = self.focus_window.as_deref() == Some(active.id.as_str());
+            let layout_changed = self
+                .layout_from_pane
+                .as_ref()
+                .is_some_and(|pane| pane != &current);
+            if layout_changed {
+                self.layout_from_pane = None;
+            }
             if requested_window {
                 self.focus_window = None;
             }
@@ -507,7 +523,8 @@ impl Render for TmuxView {
                 .rendered_pane
                 .as_ref()
                 .map(|(id, pane)| (id.as_str(), pane.read(cx).is_focused(window)));
-            let requested = std::mem::take(&mut self.focus_on_attach) || requested_window;
+            let requested =
+                std::mem::take(&mut self.focus_on_attach) || requested_window || layout_changed;
             if should_focus_pane(&current, previous, requested, owns_focus) {
                 self.focus(window, cx);
             }
@@ -597,6 +614,62 @@ impl Render for TmuxView {
         let Some(active) = self.active() else {
             return root.child(tabs);
         };
+        let mut actions = div().flex().gap_1().flex_shrink_0();
+        for (id, label, split) in [
+            ("new-window", "New window", None),
+            (
+                "split-horizontal",
+                "Split horizontally",
+                Some(Split::Horizontal),
+            ),
+            ("split-vertical", "Split vertically", Some(Split::Vertical)),
+        ] {
+            actions = actions.child(button(
+                colors,
+                id,
+                label.into(),
+                false,
+                cx.listener(move |this, _, window, cx| {
+                    if this.layout_from_pane.is_some() {
+                        return;
+                    }
+                    let Some(active) = this.active() else { return };
+                    if !this
+                        .snapshot
+                        .as_ref()
+                        .is_some_and(|s| s.can_extend_layout(active, split.is_some()))
+                    {
+                        this.status = "The tmux layout is at its supported capacity.".into();
+                        cx.notify();
+                        return;
+                    }
+                    let pane = active.active_pane_id.clone();
+                    let result = this.port.borrow_mut().command(|c| match split {
+                        Some(direction) => c.split_pane(&pane, direction),
+                        None => c.new_window(),
+                    });
+                    match result {
+                        Ok(()) => {
+                            this.layout_from_pane = Some(pane);
+                            this.focus.focus(window);
+                        }
+                        Err(reason) => this.status = reason,
+                    }
+                    cx.notify();
+                }),
+            ));
+        }
+        actions = actions.child(button(
+            colors,
+            "find-pane",
+            "Find in pane".into(),
+            false,
+            cx.listener(|this, _, window, cx| {
+                if let Some(terminal) = this.active_terminal() {
+                    terminal.update(cx, |view, cx| view.open_search(window, cx));
+                }
+            }),
+        ));
         let mut area = div()
             .relative()
             .flex_1()
@@ -680,7 +753,7 @@ impl Render for TmuxView {
                     .child(contents),
             );
         }
-        root.child(tabs).child(area)
+        root.child(actions).child(tabs).child(area)
     }
 }
 

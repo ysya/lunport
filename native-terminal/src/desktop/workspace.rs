@@ -118,6 +118,8 @@ impl TerminalPort {
 }
 
 struct Shell {
+    host_id: String,
+    attempt: u64,
     view: Entity<TerminalView>,
     port: Rc<TerminalPort>,
     status: String,
@@ -493,10 +495,52 @@ impl Workspace {
         if !self.has_terminal_space(cx) {
             return;
         }
+        let id = self.next_id;
+        let Some(shell) = self.start_shell(id, &host.id, 0, None, window, cx) else {
+            return;
+        };
+        self.next_id += 1;
+        self.tabs.push(Tab {
+            id,
+            name: host.name,
+            content: Content::Shell(shell),
+        });
+        self.select(id, window, cx);
+    }
+
+    fn reconnect_shell(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(shell) = self.shell(id).filter(|shell| shell.ended) else {
+            return;
+        };
+        let host = shell.host_id.clone();
+        let view = shell.view.clone();
+        let attempt = shell.attempt + 1;
+        if let Some(shell) = self.start_shell(id, &host, attempt, Some(view), window, cx) {
+            let tab = self.tabs.iter_mut().find(|tab| tab.id == id).unwrap();
+            tab.content = Content::Shell(shell);
+            self.focus_tab(id, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn start_shell(
+        &mut self,
+        id: usize,
+        host_id: &str,
+        attempt: u64,
+        existing: Option<Entity<TerminalView>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Shell> {
+        let (cols, rows) = self
+            .shell(id)
+            .map_or((80, 24), |shell| shell.port.dimensions.get());
         let opened = match &self.source {
             #[cfg(feature = "owned-core")]
-            Source::Owned { core, .. } => Some(Session::open_owned(core.clone(), &host.id, 80, 24)),
-            Source::Backend(path) => Some(Session::open(path, &host.id, 80, 24)),
+            Source::Owned { core, .. } => {
+                Some(Session::open_owned(core.clone(), host_id, cols, rows))
+            }
+            Source::Backend(path) => Some(Session::open(path, host_id, cols, rows)),
             Source::Smoke => None,
         };
         let (session, events) = match opened {
@@ -504,35 +548,45 @@ impl Workspace {
             Some(Err(error)) => {
                 self.notice = Some(error);
                 cx.notify();
-                return;
+                return None;
             }
             None => (ShellLink::Fixture(Vec::new()), None),
         };
         self.notice = None;
-        let id = self.next_id;
-        self.next_id += 1;
         let (errors, error_rx) = async_channel::bounded(1);
         let port = Rc::new(TerminalPort {
             session: RefCell::new(Some(session)),
             ready: Cell::new(false),
             #[cfg(feature = "owned-core")]
             awaiting_approval: Cell::new(false),
-            dimensions: Cell::new((80, 24)),
+            dimensions: Cell::new((cols, rows)),
             errors,
         });
         let input = port.clone();
         let resize = port.clone();
-        let terminal = cx.new(move |cx| {
-            TerminalView::new(
-                move |bytes| input.input(bytes),
-                move |cols, rows| resize.resize(cols, rows),
-                cx,
+        let input = move |bytes: &[u8]| input.input(bytes);
+        let resize = move |cols, rows| resize.resize(cols, rows);
+        let terminal = if let Some(terminal) = existing {
+            terminal.update(cx, |view, cx| view.reconnect(input, resize, cx));
+            terminal
+        } else {
+            let terminal = cx.new(|cx| TerminalView::new(input, resize, cx));
+            cx.subscribe_in(
+                &terminal,
+                window,
+                move |this, _, _: &crate::terminal::Reconnect, window, cx| {
+                    this.reconnect_shell(id, window, cx);
+                },
             )
-        });
+            .detach();
+            terminal
+        };
         let errors = cx.spawn(async move |view, cx| {
             while let Ok(error) = error_rx.recv().await {
                 if view
-                    .update(cx, |this, cx| this.receive(id, Event::Status(error), cx))
+                    .update(cx, |this, cx| {
+                        this.receive(id, attempt, Event::Status(error), cx)
+                    })
                     .is_err()
                 {
                     break;
@@ -549,7 +603,7 @@ impl Workspace {
                                 break;
                             };
                             let ended = matches!(next, Event::Ended(_));
-                            this.receive(id, next, cx);
+                            this.receive(id, attempt, next, cx);
                             if ended {
                                 return true;
                             }
@@ -567,11 +621,18 @@ impl Workspace {
                     }
                 }
                 let _ = view.update(cx, |this, cx| {
-                    this.receive(id, Event::Ended("Terminal transport closed.".into()), cx)
+                    this.receive(
+                        id,
+                        attempt,
+                        Event::Ended("Terminal transport closed.".into()),
+                        cx,
+                    )
                 });
             })
         });
-        let shell = Shell {
+        Some(Shell {
+            host_id: host_id.to_owned(),
+            attempt,
             view: terminal,
             port,
             status: "Connecting…".into(),
@@ -580,16 +641,10 @@ impl Workspace {
             approval: None,
             _events: events,
             _errors: errors,
-        };
-        self.tabs.push(Tab {
-            id,
-            name: host.name.clone(),
-            content: Content::Shell(shell),
-        });
-        self.select(id, window, cx);
+        })
     }
 
-    fn receive(&mut self, id: usize, event: Event, cx: &mut Context<Self>) {
+    fn receive(&mut self, id: usize, attempt: u64, event: Event, cx: &mut Context<Self>) {
         let Some(Tab {
             content: Content::Shell(shell),
             ..
@@ -597,6 +652,9 @@ impl Workspace {
         else {
             return;
         };
+        if shell.ended || shell.attempt != attempt {
+            return;
+        }
         match event {
             Event::Output(bytes) => {
                 shell.view.update(cx, |view, cx| view.output(&bytes, cx));
@@ -635,6 +693,7 @@ impl Workspace {
                     shell.approval = None;
                 }
                 shell.ended = true;
+                shell.view.update(cx, |view, cx| view.offer_reconnect(cx));
                 shell.port.ready.set(false);
                 shell.port.session.take();
                 shell.status = reason;

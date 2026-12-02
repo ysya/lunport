@@ -8,8 +8,8 @@ license = "LicenseRef-PolyForm-Noncommercial-1.0.0"
 
 [features]
 default = ["desktop"]
-desktop = ["dep:gpui", "dep:async-channel"]
-owned-core = ["desktop", "dep:lunport-service", "dep:gpui-component", "dep:tokio", "dep:tray-icon", "dep:global-hotkey", "dep:gtk", "dep:x11rb", "dep:ashpd", "dep:wayland-client", "dep:wayland-protocols", "dep:futures-util", "dep:raw-window-handle", "dep:objc2", "dep:windows-sys"]
+desktop = ["dep:gpui", "dep:async-channel", "dep:gpui-component"]
+owned-core = ["desktop", "dep:lunport-service", "dep:tokio", "dep:tray-icon", "dep:global-hotkey", "dep:gtk", "dep:x11rb", "dep:ashpd", "dep:wayland-client", "dep:wayland-protocols", "dep:futures-util", "dep:raw-window-handle", "dep:objc2", "dep:windows-sys"]
 development-profile = ["lunport-service?/development-profile"]
 bundled-maintenance = ["lunport-service/bundled-maintenance"]
 

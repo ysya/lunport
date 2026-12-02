@@ -1,3 +1,4 @@
+mod search;
 use crate::paint::{Grid, GridBounds, cell_advance, terminal_font};
 use gpui::{
     App, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, FocusHandle,
@@ -8,7 +9,12 @@ use gpui::{
 use lunport_terminal_replay::TerminalScreen;
 use std::{cell::Cell, num::NonZeroU16, ops::Range, rc::Rc};
 
-actions!(terminal, [CopySelection, PasteClipboard]);
+actions!(
+    terminal,
+    [CopySelection, PasteClipboard, FindTerminal, PreviousMatch]
+);
+pub struct Reconnect;
+impl gpui::EventEmitter<Reconnect> for TerminalView {}
 
 pub fn bind_keys(cx: &mut App) {
     let (copy, paste) = if cfg!(target_os = "macos") {
@@ -17,6 +23,16 @@ pub fn bind_keys(cx: &mut App) {
         ("ctrl-shift-c", "ctrl-shift-v")
     };
     cx.bind_keys([
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-f"
+            } else {
+                "ctrl-f"
+            },
+            FindTerminal,
+            Some("Terminal"),
+        ),
+        KeyBinding::new("shift-enter", PreviousMatch, Some("TerminalSearch > Input")),
         KeyBinding::new(copy, CopySelection, Some("Terminal")),
         KeyBinding::new(paste, PasteClipboard, Some("Terminal")),
     ]);
@@ -144,6 +160,9 @@ type TerminalInput = Box<dyn Fn(&[u8])>;
 pub struct TerminalView {
     screen: TerminalScreen,
     history_budget: usize,
+    search: Option<search::Search>,
+    ended: bool,
+    reconnect_enter_held: bool,
     input: TerminalInput,
     resize: Box<dyn Fn(u16, u16)>,
     fixed_grid: bool,
@@ -169,6 +188,9 @@ impl TerminalView {
                 history_budget,
             ),
             history_budget,
+            search: None,
+            ended: false,
+            reconnect_enter_held: false,
             input: Box::new(input),
             resize: Box::new(resize),
             fixed_grid: false,
@@ -180,6 +202,29 @@ impl TerminalView {
             blink: None,
         }
     }
+    pub fn offer_reconnect(&mut self, cx: &mut Context<Self>) {
+        self.ended = true;
+        cx.notify();
+    }
+
+    pub fn reconnect(
+        &mut self,
+        input: impl Fn(&[u8]) + 'static,
+        resize: impl Fn(u16, u16) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.ended = false;
+        self.input = Box::new(input);
+        self.resize = Box::new(resize);
+        self.composition = Composition::default();
+        self.screen.clear_selection();
+        self.screen.scroll_lines(-f32::MAX);
+        // Reset the remote application's VT modes before appending the new shell to retained history.
+        self.output(concat!("\x18\x1b[?1049l\x1b[?1047l\x1b[?47l\x1b[0m\x1b[r\x1b[?6l\x1b[?1l\x1b[?7h\x1b[4l\x1b>",
+            "\x1b(B\x1b)B\x0f\x1b[?25h\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l",
+            "\x1b[999B\r\n── Reconnecting ──\r\n").as_bytes(), cx);
+    }
+
     fn show_cursor(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
         if !crate::settings::cursor_blinks(cx)
             || !window.is_window_active()
@@ -209,6 +254,7 @@ impl TerminalView {
         self.fixed_grid = true;
         if let (Some(rows), Some(cols)) = (NonZeroU16::new(rows), NonZeroU16::new(cols)) {
             self.screen.resize(rows, cols);
+            self.schedule_search(cx);
         }
         cx.notify();
     }
@@ -221,12 +267,20 @@ impl TerminalView {
 
     pub fn is_focused(&self, window: &Window) -> bool {
         self.focus.is_focused(window)
+            || self
+                .search
+                .as_ref()
+                .is_some_and(|s| s.focus.is_focused(window))
     }
     pub fn focus(&self, window: &mut Window) {
-        self.focus.focus(window);
+        self.search
+            .as_ref()
+            .map_or(&self.focus, |s| &s.focus)
+            .focus(window);
     }
     pub fn output(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
         self.screen.write(bytes);
+        self.schedule_search(cx);
         cx.notify();
     }
     fn send(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
@@ -387,7 +441,11 @@ impl Render for TerminalView {
         let focus = self.focus.clone();
         let mut style = crate::settings::terminal_style(cx);
         style.cursor_visible = self.show_cursor(window, cx);
-        let grid = Grid::from_screen(self.screen.screen(), self.screen.selection(), style);
+        let grid = Grid::from_screen(
+            self.screen.screen(),
+            self.match_range().or_else(|| self.screen.selection()),
+            style,
+        );
         let cursor = self.screen.screen().cursor_position();
         let marked = self.composition.text.clone();
         let reported = self.reported;
@@ -415,6 +473,7 @@ impl Render for TerminalView {
                                     NonZeroU16::new(rows).unwrap(),
                                     NonZeroU16::new(cols).unwrap(),
                                 );
+                                view.schedule_search(cx);
                                 (view.resize)(cols, rows);
                                 cx.notify();
                             }
@@ -438,12 +497,15 @@ impl Render for TerminalView {
             },
         )
         .size_full();
-        div()
+        let terminal = div()
             .size_full()
             .overflow_hidden()
             .bg(rgb(style.background))
             .track_focus(&self.focus)
             .key_context("Terminal")
+            .on_action(
+                cx.listener(|view, _: &FindTerminal, window, cx| view.open_search(window, cx)),
+            )
             .on_action(cx.listener(|view, _: &CopySelection, _, cx| {
                 if let Some(text) = view.screen.selected_text() {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -458,6 +520,23 @@ impl Render for TerminalView {
                 }
             }))
             .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                let plain_enter = event.keystroke.key == "enter"
+                    && event.keystroke.modifiers == gpui::Modifiers::default();
+                if plain_enter
+                    && view.composition.text.is_empty()
+                    && (view.ended || (view.reconnect_enter_held && event.is_held))
+                {
+                    if view.ended && !event.is_held {
+                        view.reconnect_enter_held = true;
+                        cx.emit(Reconnect);
+                    }
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
+                if !event.is_held {
+                    view.reconnect_enter_held = false;
+                }
                 view.finish_unmark(cx);
                 if view.composition.text.is_empty()
                     && let Some(bytes) =
@@ -471,7 +550,7 @@ impl Render for TerminalView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|view, event: &MouseDownEvent, window, cx| {
-                    view.focus(window);
+                    view.focus.focus(window);
                     if let Some(metrics) = view.geometry.get() {
                         view.screen
                             .begin_selection(metrics.cell_boundary(event.position));
@@ -499,7 +578,13 @@ impl Render for TerminalView {
                     cx.notify();
                 }
             }))
-            .child(surface)
+            .child(surface);
+        div()
+            .size_full()
+            .relative()
+            .overflow_hidden()
+            .child(terminal)
+            .children(self.search_bar(cx))
     }
 }
 

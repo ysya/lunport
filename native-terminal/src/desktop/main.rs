@@ -141,13 +141,10 @@ fn run() -> Result<(), String> {
         application.on_reopen(|cx| connections::open(None, cx));
     }
     application.run(move |cx: &mut App| {
-        #[cfg(feature = "owned-core")]
-        {
-            gpui_component::init(cx);
-            // Single-line fields emit PressEnter and propagate. Consume the action after
-            // their parents handle it, before a platform commits a newline as text.
-            cx.on_action(|_: &gpui_component::input::Enter, _| {});
-        }
+        gpui_component::init(cx);
+        // Single-line fields emit PressEnter and propagate. Consume the action after
+        // their parents handle it, before a platform commits a newline as text.
+        cx.on_action(|_: &gpui_component::input::Enter, _| {});
         settings::init(&source, cx);
         terminal::bind_keys(cx);
         workspace::bind_keys(cx);
@@ -215,14 +212,8 @@ fn open_workspace(
                 workspace.update(cx, |view, cx| view.smoke(window, cx));
             }
             #[cfg(feature = "owned-core")]
-            {
-                connections::register_workspace(window, &workspace, cx);
-                cx.new(|cx| gpui_component::Root::new(workspace, window, cx))
-            }
-            #[cfg(not(feature = "owned-core"))]
-            {
-                workspace
-            }
+            connections::register_workspace(window, &workspace, cx);
+            cx.new(|cx| gpui_component::Root::new(workspace, window, cx))
         },
     )
     .map(Into::into)

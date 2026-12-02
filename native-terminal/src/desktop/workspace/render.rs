@@ -268,20 +268,54 @@ impl Workspace {
     ) -> gpui::Div {
         let colors = crate::settings::palette(cx);
         let title = self.tab(id).map(|t| t.name.clone()).unwrap_or_default();
-        let (status, view) = match content {
+        let (status, view, searchable) = match content {
             #[cfg(feature = "owned-core")]
             Content::Shell(shell) if shell.approval.is_some() => (
                 "Verification required".into(),
                 shell.approval.as_ref().unwrap().clone().into_any_element(),
+                false,
             ),
-            Content::Shell(shell) => (shell.status.clone(), shell.view.clone().into_any_element()),
-            Content::Tmux(view) => (String::new(), view.clone().into_any_element()),
+            Content::Shell(shell) => (
+                shell.status.clone(),
+                shell.view.clone().into_any_element(),
+                true,
+            ),
+            Content::Tmux(view) => (String::new(), view.clone().into_any_element(), false),
             _ => unreachable!("only terminals can dock"),
         };
         let controls = div()
             .flex()
             .gap_1()
             .flex_shrink_0()
+            .when(
+                matches!(content, Content::Shell(shell) if shell.ended),
+                |d| {
+                    d.child(button(
+                        colors,
+                        ("reconnect", id),
+                        "Reconnect",
+                        false,
+                        cx.listener(move |this, _, window, cx| {
+                            this.reconnect_shell(id, window, cx)
+                        }),
+                    ))
+                },
+            )
+            .when(searchable, |d| {
+                d.child(button(
+                    colors,
+                    ("find", id),
+                    "Find",
+                    false,
+                    cx.listener(move |this, _, window, cx| {
+                        if let Some(shell) = this.shell(id) {
+                            shell
+                                .view
+                                .update(cx, |view, cx| view.open_search(window, cx));
+                        }
+                    }),
+                ))
+            })
             .when(docked, |d| {
                 d.child(button(
                     colors,

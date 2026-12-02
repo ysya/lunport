@@ -1,4 +1,6 @@
 pub mod colors;
+mod terminal_search;
+pub use terminal_search::SearchMatch;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::Deserialize;
@@ -194,6 +196,10 @@ impl TerminalScreen {
 
     pub fn screen(&self) -> &vt100::Screen {
         self.parser.screen()
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selection = None;
     }
 
     pub fn begin_selection(&mut self, cell: CellPosition) {

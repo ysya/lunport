@@ -42,6 +42,33 @@ pub struct Snapshot {
     pub active_window_id: String,
     pub windows: Vec<Window>,
 }
+fn within_window_budget(count: usize, cells: usize) -> bool {
+    count <= MAX_VISIBLE_PANES
+        && cells <= MAX_WINDOW_CELLS
+        && cells * 2 * size_of::<vt100::Cell>()
+            + count * lunport_terminal_replay::HISTORY_CELL_BYTES
+            <= MAX_WINDOW_BYTES
+}
+
+impl Snapshot {
+    pub fn can_extend_layout(&self, window: &Window, split: bool) -> bool {
+        if self
+            .windows
+            .iter()
+            .map(|window| window.panes.len())
+            .sum::<usize>()
+            >= MAX_SNAPSHOT_ROWS
+        {
+            return false;
+        }
+        !split
+            || within_window_budget(
+                window.panes.len() + 1,
+                usize::from(window.width) * usize::from(window.height),
+            )
+    }
+}
+
 #[derive(Debug)]
 pub enum Update {
     Topology,
@@ -157,12 +184,7 @@ fn snapshot(lines: &[Vec<u8>], session: &(String, String)) -> Result<Snapshot, S
         for pane in window.panes.iter().filter(|p| p.visible) {
             let count = visible.len() + 1;
             cells += usize::from(pane.width) * usize::from(pane.height);
-            if count > MAX_VISIBLE_PANES
-                || cells > MAX_WINDOW_CELLS
-                || cells * 2 * size_of::<vt100::Cell>()
-                    + count * lunport_terminal_replay::HISTORY_CELL_BYTES
-                    > MAX_WINDOW_BYTES
-            {
+            if !within_window_budget(count, cells) {
                 return Err("Tmux window exceeds the terminal memory limit.".into());
             }
             if visible.iter().any(|p| {
@@ -277,7 +299,14 @@ fn capture(replies: &[Lines]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+#[derive(Clone, Copy)]
+pub enum Split {
+    Horizontal,
+    Vertical,
+}
+
 enum Kind {
+    Layout,
     Snapshot,
     Capture(String),
     Action,
@@ -401,6 +430,20 @@ impl Control {
             ],
         )
     }
+    pub fn new_window(&mut self) -> Result<Vec<u8>, String> {
+        let session = self.session_id()?;
+        self.enqueue(Kind::Layout, vec![format!("new-window -t '{session}:'")])
+    }
+
+    pub fn split_pane(&mut self, pane: &str, direction: Split) -> Result<Vec<u8>, String> {
+        let pane = id(pane, b'%')?;
+        let flag = match direction {
+            Split::Horizontal => "-h",
+            Split::Vertical => "-v",
+        };
+        self.enqueue(Kind::Layout, vec![format!("split-window {flag} -t {pane}")])
+    }
+
     pub fn select_window(&mut self, window: &str) -> Result<Vec<u8>, String> {
         let w = id(window, b'@')?;
         let s = self.session_id()?;
@@ -604,7 +647,7 @@ impl Control {
             return;
         };
         if !failed {
-            if matches!(req.kind, Kind::Action) {
+            if matches!(req.kind, Kind::Action | Kind::Layout) {
                 // Input batches can have 128 replies. Only their completion matters.
                 req.replies.push(Vec::new());
             } else {
@@ -625,7 +668,7 @@ impl Control {
             out.push(match req.kind {
                 Kind::Capture(pane) => Update::CaptureError(pane, reason),
                 Kind::Snapshot => Update::SnapshotError(reason),
-                Kind::Action => Update::Error(reason),
+                Kind::Action | Kind::Layout => Update::Error(reason),
             });
             return;
         }
@@ -638,6 +681,10 @@ impl Control {
                 Ok(bytes) => Update::Capture(p, bytes),
                 Err(reason) => Update::CaptureError(p, reason),
             },
+            Kind::Layout => {
+                self.dirty = true;
+                return;
+            }
             Kind::Action => return,
         };
         out.push(update);
@@ -754,6 +801,55 @@ mod tests {
         assert!(c.feed(&frame(3, b"")).is_empty());
         assert!(!c.closed && c.requests.is_empty());
     }
+    #[test]
+    fn layout_actions_are_typed_bounded_and_refresh_on_success() {
+        let mut c = attached();
+        c.snapshot().unwrap();
+        c.feed(&frame(
+            1,
+            b"$0|2|4:5|@0|0|1|80|24|0|%0|0|0|80|24|1|off|shell\n",
+        ));
+        assert!(c.split_pane("@1", Split::Horizontal).is_err());
+        assert_eq!(c.new_window().unwrap(), b"new-window -t '$0:'\n");
+        assert!(matches!(&c.feed(&frame(1, b""))[..], [Update::Topology]));
+        assert_eq!(
+            c.split_pane("%12", Split::Horizontal).unwrap(),
+            b"split-window -h -t %12\n"
+        );
+        assert_eq!(
+            c.split_pane("%12", Split::Vertical).unwrap(),
+            b"split-window -v -t %12\n"
+        );
+        for _ in 2..128 {
+            c.new_window().unwrap();
+        }
+        assert!(c.new_window().is_err());
+        assert!(c.split_pane("%12", Split::Vertical).is_err());
+        assert!(Control::new().new_window().is_err());
+    }
+
+    #[test]
+    fn splitting_at_the_pane_limit_keeps_the_existing_layout_accessible() {
+        let mut c = attached();
+        c.snapshot().unwrap();
+        let updates = c.feed(&frame(
+            1,
+            b"$0|2|4:5|@0|0|1|80|24|0|%0|0|0|80|24|1|off|shell\n",
+        ));
+        let Update::Snapshot(mut model) = updates.into_iter().next().unwrap() else {
+            panic!()
+        };
+        assert!(model.can_extend_layout(&model.windows[0], true));
+        let pane = model.windows[0].panes[0].clone();
+        model.windows[0]
+            .panes
+            .resize(MAX_VISIBLE_PANES, pane.clone());
+        assert!(!model.can_extend_layout(&model.windows[0], true));
+        assert!(model.can_extend_layout(&model.windows[0], false));
+        model.windows[0].panes.resize(MAX_SNAPSHOT_ROWS, pane);
+        assert!(!model.can_extend_layout(&model.windows[0], false));
+    }
+
     #[test]
     fn targets_and_binary_input() {
         let mut c = attached();
