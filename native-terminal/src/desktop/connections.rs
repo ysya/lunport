@@ -83,6 +83,13 @@ pub(crate) fn init(source: Source, cx: &mut App) {
     cx.on_window_closed(|cx| sync_focus(cx)).detach();
 }
 
+pub(crate) fn workspace_is_saving(cx: &App) -> bool {
+    cx.try_global::<Windows>()
+        .and_then(|windows| windows.workspace.as_ref())
+        .and_then(|(_, view)| view.upgrade())
+        .is_some_and(|workspace| workspace.read(cx).saving_other_documents(cx))
+}
+
 pub(crate) fn register_workspace(window: &Window, view: &Entity<Workspace>, cx: &mut App) {
     cx.global_mut::<Windows>().workspace = Some((window.window_handle(), view.downgrade()));
 }

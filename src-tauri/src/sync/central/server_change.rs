@@ -16,7 +16,7 @@ use std::{
 const INDEX: &str = "central-server.json";
 const PREFIX: &str = "server-workspace-";
 const MAX_INDEX: u64 = 4096;
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Selection {
     version: u8,
@@ -122,7 +122,9 @@ pub(crate) fn bind(active: Active) {
 /// A reopened native owner must use the process's bound credential and workspace selection.
 pub(crate) fn bind_owner(active: Active) -> Result<(), AppError> {
     if ACTIVE.get_or_init(|| active.clone()) != &active {
-        return Err(AppError::Other("Restart Lunport to open the newly selected sync server.".into()));
+        return Err(AppError::Other(
+            "Restart Lunport to open the newly selected sync server.".into(),
+        ));
     }
     Ok(())
 }
@@ -151,7 +153,7 @@ pub(crate) fn is_fresh_workspace(path: &Path) -> bool {
         .and_then(|n| n.strip_prefix(PREFIX))
         .is_some_and(|id| hex(id, 32))
 }
-fn select_at(root: &Path, service: &str) -> Result<(), AppError> {
+fn prepare_at(root: &Path, service: &str) -> Result<Selection, AppError> {
     if !origin(service) {
         return Err(invalid());
     }
@@ -181,16 +183,66 @@ fn select_at(root: &Path, service: &str) -> Result<(), AppError> {
         } if readback == state => {}
         _ => return Err(invalid()),
     }
-    let bytes = serde_json::to_vec(&selection).map_err(|_| invalid())?;
+    Ok(selection)
+}
+
+fn publish_at(root: &Path, selection: &Selection) -> Result<(), AppError> {
+    let bytes = serde_json::to_vec(selection).map_err(|_| invalid())?;
     fsutil::atomic_write(&root.join(INDEX), &bytes, 0o600)?;
     #[cfg(unix)]
     fs::File::open(root)?.sync_all()?;
-    let active = load_at(root)?;
-    if active.path != state_path || active.service.as_deref() != Some(service) {
+    if read_selection(root)?.as_ref() != Some(selection)
+        || load_at(root)?.path
+            != root
+                .join(format!("{PREFIX}{}", selection.workspace))
+                .join("sync-state.json")
+    {
         return Err(invalid());
     }
     Ok(())
 }
+
+fn select_at(root: &Path, service: &str) -> Result<(), AppError> {
+    publish_at(root, &prepare_at(root, service)?)
+}
+
+/// The old process owns the engine lock until exit. Its immutable active path remains in use.
+pub(crate) fn select_for_owner(
+    root: &Path,
+    expected_path: &Path,
+    service: &str,
+) -> Result<(), AppError> {
+    if load_at(root)?.path != expected_path {
+        return Err(invalid());
+    }
+    let previous = read_selection(root)?;
+    let selection = prepare_at(root, service)?;
+    publish_or_restore(root, &selection, previous.as_ref(), publish_at)
+}
+
+fn publish_or_restore(
+    root: &Path,
+    selection: &Selection,
+    previous: Option<&Selection>,
+    publish: impl FnOnce(&Path, &Selection) -> Result<(), AppError>,
+) -> Result<(), AppError> {
+    let Err(error) = publish(root, selection) else {
+        return Ok(());
+    };
+    if read_selection(root)?.as_ref() == Some(selection) {
+        if let Some(old) = previous {
+            publish_at(root, old)?;
+        } else {
+            let path = root.join(INDEX);
+            fsutil::check_write(&path)?;
+            fs::remove_file(path)?;
+            #[cfg(unix)]
+            fs::File::open(root)?.sync_all()?;
+        }
+    }
+    Err(error)
+}
+
 pub(crate) fn select(service: &str) -> Result<(), AppError> {
     select_at(&fsutil::app_data_root()?, service)
 }
@@ -198,6 +250,26 @@ pub(crate) fn select(service: &str) -> Result<(), AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_failed_publication_restores_the_previous_selection_and_retains_old_libraries() {
+        let root = tempfile::tempdir().unwrap();
+        let serve = "https://sync.example.com";
+        let a = prepare_at(root.path(), serve).unwrap();
+        let fail_after_write = |root: &Path, selection: &Selection| {
+            publish_at(root, selection)?;
+            Err(invalid())
+        };
+        assert!(publish_or_restore(root.path(), &a, None, fail_after_write).is_err());
+        assert!(read_selection(root.path()).unwrap().is_none());
+        publish_at(root.path(), &a).unwrap();
+        let retained = load_at(root.path()).unwrap().path;
+        let original = fs::read(&retained).unwrap();
+        let b = prepare_at(root.path(), serve).unwrap();
+        assert!(publish_or_restore(root.path(), &b, Some(&a), fail_after_write).is_err());
+        assert!(read_selection(root.path()).unwrap().as_ref() == Some(&a));
+        assert_eq!(fs::read(retained).unwrap(), original);
+    }
+
     #[test]
     fn an_unconfigured_workspace_has_no_distributor_server_or_sign_in_session() {
         use crate::sync::{

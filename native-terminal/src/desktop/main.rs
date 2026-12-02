@@ -36,6 +36,10 @@ use workspace::{Source, Workspace};
 
 fn run() -> Result<(), String> {
     #[cfg(feature = "owned-core")]
+    if let Some(result) = lunport_service::desktop_core::workspace_change::dispatch() {
+        return result;
+    }
+    #[cfg(feature = "owned-core")]
     if let Some(result) = lunport_service::desktop_core::updates::dispatch() {
         return result;
     }

@@ -59,6 +59,10 @@ pub(super) struct SqlConsole {
 }
 
 impl SqlConsole {
+    pub(super) fn working(&self) -> bool {
+        matches!(self.phase, Phase::Connecting | Phase::Running | Phase::Schema)
+    }
+
     pub(super) fn new(
         core: Arc<DesktopCore>,
         runtime: Handle,

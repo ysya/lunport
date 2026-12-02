@@ -7,6 +7,14 @@ use lunport_service::desktop_core::{DesktopCore, LibrarySnapshot};
 use std::sync::Arc;
 
 impl Workspace {
+    pub(crate) fn saving_other_documents(&self, cx: &App) -> bool {
+        self.tabs.iter().any(|tab| match &tab.content {
+            Content::Sync(_) => false,
+            Content::Console(view) => view.read(cx).working(),
+            content => content.busy(cx),
+        })
+    }
+
     pub(super) fn open_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(tab) = self
             .tabs

@@ -17,6 +17,7 @@ enum State {
 
 struct Controller {
     state: State,
+    changing_workspace: bool,
 }
 struct Updates(Entity<Controller>);
 impl Global for Updates {}
@@ -25,7 +26,10 @@ fn manager(cx: &mut App) -> Entity<Controller> {
     if let Some(updates) = cx.try_global::<Updates>() {
         return updates.0.clone();
     }
-    let controller = cx.new(|_| Controller { state: State::Idle });
+    let controller = cx.new(|_| Controller {
+        state: State::Idle,
+        changing_workspace: false,
+    });
     cx.set_global(Updates(controller.clone()));
     let weak = controller.downgrade();
     cx.on_app_quit(move |cx| {
@@ -43,6 +47,31 @@ fn manager(cx: &mut App) -> Entity<Controller> {
     controller
 }
 
+pub(crate) fn begin_workspace_change(cx: &mut App) -> Result<(), String> {
+    manager(cx).update(cx, |controller, cx| {
+        if controller.changing_workspace
+            || matches!(
+                controller.state,
+                State::Checking(_) | State::Downloading(_) | State::OnQuit(..)
+            )
+        {
+            return Err(
+                "Finish the pending update before restarting for another workspace.".into(),
+            );
+        }
+        controller.changing_workspace = true;
+        cx.notify();
+        Ok(())
+    })
+}
+
+pub(crate) fn cancel_workspace_change(cx: &mut App) {
+    manager(cx).update(cx, |controller, cx| {
+        controller.changing_workspace = false;
+        cx.notify();
+    });
+}
+
 fn selected(cx: &App) -> Channel {
     match crate::settings::update_preferences(cx).1 {
         "beta" => Channel::Beta,
@@ -52,7 +81,8 @@ fn selected(cx: &App) -> Channel {
 
 impl Controller {
     fn check(&mut self, cx: &mut Context<Self>) {
-        if !CURRENT.allows_os_integrations()
+        if self.changing_workspace
+            || !CURRENT.allows_os_integrations()
             || matches!(
                 self.state,
                 State::Checking(_) | State::Downloading(_) | State::OnQuit(..)
@@ -85,6 +115,9 @@ impl Controller {
     }
 
     fn download(&mut self, cx: &mut Context<Self>) {
+        if self.changing_workspace {
+            return;
+        }
         let State::Available(channel, offer) = &self.state else {
             return;
         };

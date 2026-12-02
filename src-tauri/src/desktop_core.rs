@@ -26,6 +26,7 @@ pub mod library_files;
 mod records;
 pub mod sql;
 pub mod startup;
+pub mod workspace_change;
 pub mod sync_ui;
 pub mod terminal;
 pub mod tunnels;

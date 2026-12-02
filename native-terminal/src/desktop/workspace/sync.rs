@@ -1,5 +1,6 @@
 //! Foreground account management. Opening the document reads only local status.
 mod account;
+mod separate;
 mod devices;
 mod reviews;
 mod smoke;
@@ -26,6 +27,7 @@ pub(super) struct SyncDocument {
     core: Arc<DesktopCore>,
     focus: FocusHandle,
     service: Entity<InputState>,
+    change_origin: Option<Entity<InputState>>,
     passwords: Option<(Entity<InputState>, Entity<InputState>)>,
     status: Option<Status>,
     methods: Option<(String, bool, bool)>,
@@ -67,6 +69,7 @@ impl SyncDocument {
             focus: cx.focus_handle(),
             service: cx
                 .new(|cx| InputState::new(window, cx).placeholder("https://sync.example.com")),
+            change_origin: None,
             passwords: None,
             status: None,
             methods: None,

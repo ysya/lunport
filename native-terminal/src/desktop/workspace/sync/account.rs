@@ -165,6 +165,6 @@ impl SyncDocument {
                 ));
             }
         }
-        form
+        self.separate_controls(form, s, window, cx)
     }
 }
