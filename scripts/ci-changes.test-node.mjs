@@ -21,7 +21,8 @@ test("native desktop changes build the GPUI targets", () => {
     assert.deepEqual(selectChecks([path], noRead), { ...unchanged, gpui: true });
   }
   for (const path of ["src-tauri/src/native_workspace.rs", "src-tauri/src/desktop_core.rs",
-    "src-tauri/src/desktop_core/sql.rs", "src-tauri/src/session/database_console.rs"]) {
+    "src-tauri/src/desktop_core/sql.rs", "src-tauri/src/session/database_console.rs",
+    "src-tauri/src/mcp.rs", "src-tauri/src/mcp/records.rs", "src-tauri/src/mcp_setup.rs"]) {
     assert.deepEqual(selectChecks([path], noRead), { ...unchanged, gpui: true, native: true });
   }
 });
