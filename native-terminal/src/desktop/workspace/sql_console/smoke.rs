@@ -101,6 +101,103 @@ async fn expect_run(
         .unwrap();
 }
 
+/// Type into the editor after `text` and wait until it holds `expected`.
+async fn typed(
+    editor: &Entity<InputState>,
+    text: &str,
+    keys: &[&str],
+    expected: &str,
+    cx: &mut AsyncWindowContext,
+) {
+    cx.update(|window, cx| {
+        editor.update(cx, |input, cx| {
+            input.set_value(text.to_owned(), window, cx);
+            input.set_cursor_position(input.text().offset_to_position(text.len()), window, cx);
+            input.focus(window, cx);
+        });
+    })
+    .unwrap();
+    next_frame(cx).await;
+    for key in keys {
+        press(key, cx).await;
+    }
+    until(|cx| editor.read(cx).value() == expected, cx).await;
+}
+
+/// The completion list follows the schema the console has read. Enter takes its first entry, and Escape closes it without
+/// reaching the text.
+async fn complete(
+    document: &Entity<SqlConsole>,
+    editor: &Entity<InputState>,
+    cx: &mut AsyncWindowContext,
+) {
+    use lunport_service::desktop_core::sql::{
+        ColumnNode, RelationKind, RelationNode, SchemaNode, SchemaTree,
+    };
+    let column = |name: &str, type_name: &str| ColumnNode {
+        name: name.into(),
+        type_name: type_name.into(),
+        primary_key: false,
+    };
+    let schema = SchemaTree {
+        truncated: false,
+        schemas: vec![SchemaNode {
+            name: "public".into(),
+            functions: Vec::new(),
+            relations: vec![RelationNode {
+                name: "orders".into(),
+                kind: RelationKind::Table,
+                columns: vec![column("id", "bigint"), column("Order Total", "numeric")],
+            }],
+        }],
+    };
+    document
+        .update(cx, |view, _| view.names.set(Some(schema)))
+        .unwrap();
+    typed(editor, "sel", &["e", "enter"], "SELECT", cx).await;
+    typed(
+        editor,
+        "SELECT * FROM public.",
+        &["o", "enter"],
+        "SELECT * FROM public.orders",
+        cx,
+    )
+    .await;
+    typed(
+        editor,
+        "SELECT o. FROM orders o",
+        &[],
+        "SELECT o. FROM orders o",
+        cx,
+    )
+    .await;
+    cx.update(|window, cx| {
+        editor.update(cx, |input, cx| {
+            input.set_cursor_position(input.text().offset_to_position("SELECT o.".len()), window, cx);
+        });
+    })
+    .unwrap();
+    for key in ["shift-o", "enter"] {
+        press(key, cx).await;
+    }
+    until(
+        |cx| editor.read(cx).value() == "SELECT o.\"Order Total\" FROM orders o",
+        cx,
+    )
+    .await;
+    // Escape closes the list; Enter then breaks the line as it does without one.
+    typed(editor, "SELECT ", &["f", "escape", "enter"], "SELECT f\n", cx).await;
+    // The grammar is the one the editor highlights with.
+    cx.update(|_, _| {
+        assert!(
+            gpui_component::highlighter::LanguageRegistry::singleton()
+                .language("sql")
+                .is_some_and(|language| language.name == "sql" && !language.highlights.is_empty())
+        );
+    })
+    .unwrap();
+}
+
 pub(in super::super) fn smoke(workspace: WeakEntity<Workspace>, window: &mut Window, cx: &mut App) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
@@ -217,12 +314,17 @@ async fn exercise(
         assert!(view.results[0].message.as_deref().unwrap().starts_with("Canceled"));
         assert!(view.results[1].message.is_none(), "statement after cancellation was run");
         assert!(editor.read(cx).focus_handle(cx).is_focused(window));
+    })
+    .unwrap();
+    complete(document, editor, cx).await;
+    cx.update(|window, cx| {
         workspace.update(cx, |workspace, cx| {
             assert_eq!(workspace.layout.active, id);
             assert!(matches!(workspace.tab(id).map(|t| &t.content), Some(Content::Console(v)) if v.entity_id() == document.entity_id()));
             workspace.close(id, window, cx);
         }).unwrap();
         println!("Verified SQL keyboard selection, current statement, Run all results and Escape cancellation in the active document.");
+        println!("Verified schema-aware completion, its Enter and Escape keys and the PostgreSQL grammar in the SQL editor.");
         crate::connections::smoke(window, cx, crate::workspace::records_editor::smoke);
     }).unwrap();
 }

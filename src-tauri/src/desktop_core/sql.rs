@@ -28,7 +28,9 @@ use crate::sync::env::SyncEnv;
 pub use crate::session::database_console::{
     ConsoleColumn, ConsoleOpened, ConsoleRun, ReadOnlyMode, Truncation,
 };
-pub use crate::session::database_console_schema::{ExportFormat, SchemaTree};
+pub use crate::session::database_console_schema::{
+    ColumnNode, ExportFormat, RelationKind, RelationNode, SchemaNode, SchemaTree,
+};
 
 /// Read at most one page when a person selects a relation from the PostgreSQL catalog.
 pub fn table_preview_sql(schema: &str, relation: &str) -> String {

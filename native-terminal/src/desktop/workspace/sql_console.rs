@@ -16,6 +16,8 @@ use std::sync::Arc;
 use tokio::{runtime::Handle, sync::watch};
 
 mod batch;
+mod completion;
+mod editor;
 mod execution;
 mod smoke;
 mod statements;
@@ -54,6 +56,8 @@ pub(super) struct SqlConsole {
     tab_id: String,
     id: String,
     editor: Entity<InputState>,
+    /// The schema the editor completes from, once the Schema panel has read it.
+    names: editor::SchemaNames,
     password: Entity<InputState>,
     phase: Phase,
     fixture: Option<Arc<smoke::Fixture>>,
@@ -99,12 +103,8 @@ impl SqlConsole {
         cx: &mut Context<Self>,
     ) -> Self {
         execution::bind_keys(cx);
-        let editor = cx.new(|cx| {
-            InputState::new(window, cx)
-                .multi_line(true)
-                .rows(4)
-                .placeholder("Enter a SQL statement")
-        });
+        let names = editor::SchemaNames::default();
+        let editor = cx.new(|cx| editor::state(&names, window, cx));
         let password = Self::password_field(window, cx);
         Self {
             core,
@@ -113,6 +113,7 @@ impl SqlConsole {
             tab_id: console_id,
             id: String::new(),
             editor,
+            names,
             password,
             phase: Phase::Closed,
             fixture: None,
@@ -154,6 +155,7 @@ impl SqlConsole {
         self.results.clear();
         self.cancel_request = None;
         self.catalog.clear();
+        self.names.set(None);
         let (core, id, db) = (self.core.clone(), self.id.clone(), self.database.clone());
         let (events, mut receive) = tokio::sync::watch::channel(None);
         let (approvals, routes) = core.sql_routes(Arc::new(move |prompt| {
@@ -374,6 +376,7 @@ impl SqlConsole {
                         } else {
                             ""
                         };
+                        this.names.set(Some(schema.clone()));
                         this.catalog = schema_lines(schema);
                         format!("{count} schemas{limit}")
                     }

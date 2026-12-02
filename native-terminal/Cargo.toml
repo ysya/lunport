@@ -9,7 +9,7 @@ license = "LicenseRef-PolyForm-Noncommercial-1.0.0"
 [features]
 default = ["desktop"]
 desktop = ["dep:gpui", "dep:async-channel", "dep:gpui-component"]
-owned-core = ["desktop", "dep:lunport-service", "dep:tokio", "dep:tray-icon", "dep:global-hotkey", "dep:gtk", "dep:x11rb", "dep:ashpd", "dep:async-io", "dep:wayland-client", "dep:wayland-protocols", "dep:futures-util", "dep:raw-window-handle", "dep:objc2", "dep:windows-sys"]
+owned-core = ["desktop", "dep:lunport-service", "dep:tokio", "dep:tray-icon", "dep:global-hotkey", "dep:gtk", "dep:x11rb", "dep:ashpd", "dep:async-io", "dep:wayland-client", "dep:wayland-protocols", "dep:futures-util", "dep:raw-window-handle", "dep:objc2", "dep:windows-sys", "dep:lsp-types", "dep:tree-sitter-sequel"]
 development-profile = ["lunport-service?/development-profile"]
 bundled-maintenance = ["lunport-service/bundled-maintenance"]
 
@@ -28,6 +28,9 @@ lunport-service = { package = "lunport", path = "../src-tauri", optional = true 
 gpui-component = { version = "=0.5.1", optional = true, default-features = false }
 tokio = { version = "1", optional = true, features = ["rt-multi-thread", "time", "sync"] }
 async-channel = { version = "2", optional = true }
+# The SQL console's completion entries and its grammar, in the versions gpui-component's editor reads.
+lsp-types = { version = "0.97", optional = true }
+tree-sitter-sequel = { version = "0.3.8", optional = true }
 base64 = "0.22"
 gpui = { version = "0.2.2", features = ["runtime_shaders"], optional = true }
 serde = { version = "1", features = ["derive"] }

@@ -1,6 +1,6 @@
 use super::*;
 use gpui::{App, EntityInputHandler, Focusable, Global, KeyBinding, actions};
-use gpui_component::RopeExt;
+use gpui_component::{RopeExt, input};
 use lunport_service::desktop_core::sql::Truncation;
 
 actions!(native_sql, [RunCurrent, RunAll, CancelQuery]);
@@ -129,7 +129,8 @@ impl SqlConsole {
                     .update(cx, |e, cx| e.marked_text_range(window, cx).is_some())
                 {
                     cx.propagate();
-                } else {
+                } else if !this.completion_key(&input::Escape, window, cx) {
+                    // An open completion list closes first; the next Escape cancels.
                     this.cancel(cx);
                 }
             }))
@@ -138,15 +139,41 @@ impl SqlConsole {
     pub(super) fn editor_element(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .key_context("SqlEditor")
+            .capture_action(cx.listener(|this, action: &input::Enter, window, cx| {
+                if !action.secondary {
+                    this.completion_key(action, window, cx);
+                }
+            }))
+            .capture_action(cx.listener(|this, action: &input::Escape, window, cx| {
+                this.completion_key(action, window, cx);
+            }))
             .on_action(cx.listener(|this, _: &RunCurrent, window, cx| this.run(false, window, cx)))
             .on_action(cx.listener(|this, _: &RunAll, window, cx| this.run(true, window, cx)))
             .child(Input::new(&self.editor))
+    }
+
+    /// Give `action` to the editor's completion list; whether one was open and took it. The key then ends there, so
+    /// that it neither reaches the text nor anything around the editor.
+    fn completion_key(
+        &mut self,
+        action: &dyn gpui::Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let taken = self.editor.update(cx, |editor, cx| {
+            editor.handle_action_for_context_menu(action.boxed_clone(), window, cx)
+        });
+        if taken {
+            cx.stop_propagation();
+        }
+        taken
     }
 
     pub(super) fn run(&mut self, all: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.phase != Phase::Ready {
             return;
         }
+        self.completion_key(&input::Escape, window, cx);
         let Some((text, range)) = self.editor.update(cx, |e, cx| {
             if e.marked_text_range(window, cx).is_some() {
                 return None;
