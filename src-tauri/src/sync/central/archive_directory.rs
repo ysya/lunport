@@ -1,23 +1,26 @@
-//! Closed private immutable archive roots. Source inventory and crypto authority remain in callers.
+//! Private, bounded archive and settings-export directories. Recovery and source archives are immutable.
 use super::{crypto, wire::invalid};
 use crate::{
     error::AppError,
     sync::{env::SyncEnv, record_runtime},
 };
 #[derive(Clone, Copy)]
-pub(super) enum Kind {
+pub(crate) enum Kind {
     Replacement,
     Source,
+    Exports,
 }
 impl Kind {
     fn name(self) -> &'static str {
         match self {
+            Self::Exports => "exports",
             Self::Replacement => "central-recovery-archives",
             Self::Source => "central-source-archives",
         }
     }
     fn maximum(self) -> u64 {
         match self {
+            Self::Exports => crate::sync::records_v3::importer::MAX_FILE_BYTES as u64,
             Self::Replacement => record_runtime::MAX_STATE_BYTES + 4096 + 28,
             Self::Source => 256 * 1024 * 1024,
         }
@@ -35,7 +38,7 @@ fn filename(name: &str) -> Result<(), AppError> {
     Ok(())
 }
 #[cfg(unix)]
-pub(super) struct ArchiveDirectory {
+pub(crate) struct ArchiveDirectory {
     directory: std::fs::File,
     base: std::fs::File,
     kind: Kind,
@@ -197,6 +200,7 @@ impl ArchiveDirectory {
         let metadata = file.metadata()?;
         use std::os::unix::fs::MetadataExt;
         if !metadata.is_file()
+            || matches!(self.kind, Kind::Exports) && metadata.nlink() != 1
             || metadata.len() > self.kind.maximum()
             || metadata.uid() != unsafe { libc::geteuid() }
             || metadata.mode() & 0o077 != 0
@@ -245,6 +249,9 @@ impl ArchiveDirectory {
         Ok(bytes)
     }
     pub fn publish(&self, name: &str, bytes: &[u8]) -> Result<(), AppError> {
+        self.write(name, bytes, false)
+    }
+    fn write(&self, name: &str, bytes: &[u8], replace: bool) -> Result<(), AppError> {
         if bytes.len() as u64 > self.kind.maximum() {
             return Err(invalid());
         }
@@ -271,21 +278,36 @@ impl ArchiveDirectory {
         let result: Result<(), AppError> = (|| {
             file.write_all(bytes)?;
             file.sync_all()?;
-            if unsafe {
-                libc::linkat(
-                    self.directory.as_raw_fd(),
-                    temporary.as_ptr(),
-                    self.directory.as_raw_fd(),
-                    name.as_ptr(),
-                    0,
-                )
-            } < 0
-            {
+            let published = if replace {
+                unsafe {
+                    libc::renameat(
+                        self.directory.as_raw_fd(),
+                        temporary.as_ptr(),
+                        self.directory.as_raw_fd(),
+                        name.as_ptr(),
+                    )
+                }
+            } else {
+                unsafe {
+                    libc::linkat(
+                        self.directory.as_raw_fd(),
+                        temporary.as_ptr(),
+                        self.directory.as_raw_fd(),
+                        name.as_ptr(),
+                        0,
+                    )
+                }
+            };
+            if published < 0 {
                 return Err(std::io::Error::last_os_error().into());
             }
             Ok(())
         })();
-        let removed = unsafe { libc::unlinkat(self.directory.as_raw_fd(), temporary.as_ptr(), 0) };
+        let removed = if replace && result.is_ok() {
+            0
+        } else {
+            unsafe { libc::unlinkat(self.directory.as_raw_fd(), temporary.as_ptr(), 0) }
+        };
         result?;
         if removed < 0 {
             return Err(std::io::Error::last_os_error().into());
@@ -322,7 +344,7 @@ impl ArchiveDirectory {
     }
 }
 #[cfg(windows)]
-pub(super) struct ArchiveDirectory {
+pub(crate) struct ArchiveDirectory {
     directory: crate::sync::central_files_windows::Directory,
     kind: Kind,
 }
@@ -351,12 +373,19 @@ impl ArchiveDirectory {
         }
     }
     pub fn publish(&self, name: &str, bytes: &[u8]) -> Result<(), AppError> {
+        self.write(name, bytes, false)
+    }
+    fn write(&self, name: &str, bytes: &[u8], replace: bool) -> Result<(), AppError> {
         filename(name)?;
         if bytes.len() as u64 > self.kind.maximum() {
             return Err(invalid());
         }
         self.directory.check_private()?;
-        crate::sync::central_files_windows::write(&self.directory.path().join(name), bytes, false)?;
+        crate::sync::central_files_windows::write(
+            &self.directory.path().join(name),
+            bytes,
+            replace,
+        )?;
         self.sync()
     }
     pub fn sync(&self) -> Result<(), AppError> {
@@ -364,7 +393,7 @@ impl ArchiveDirectory {
     }
 }
 #[cfg(not(any(unix, windows)))]
-pub(super) struct ArchiveDirectory;
+pub(crate) struct ArchiveDirectory;
 #[cfg(not(any(unix, windows)))]
 impl ArchiveDirectory {
     pub fn open(_: &SyncEnv, _: Kind) -> Result<Self, AppError> {
@@ -384,21 +413,43 @@ impl ArchiveDirectory {
     }
 }
 
+#[cfg(not(any(unix, windows)))]
+impl ArchiveDirectory {
+    pub(crate) fn write_export(&self, _: &str, _: &[u8], _: Option<&[u8]>) -> Result<(), AppError> {
+        Err(invalid())
+    }
+}
+
+#[cfg(any(unix, windows))]
+impl ArchiveDirectory {
+    /// Only disposable settings exports support an explicitly confirmed replacement.
+    pub(crate) fn write_export(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        previous: Option<&[u8]>,
+    ) -> Result<(), AppError> {
+        self.sync()?;
+        if !matches!(self.kind, Kind::Exports) || self.read(name)?.as_deref() != previous {
+            return Err(AppError::Other(
+                "The export destination changed. Choose it again.".into(),
+            ));
+        }
+        self.sync()?;
+        self.write(name, bytes, previous.is_some())
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::sync::{
-        testkit::{TestClock, TestDevice},
-    };
+    use crate::sync::testkit::{TestClock, TestDevice};
     use std::{
         fs,
         os::unix::fs::{symlink, PermissionsExt},
     };
     fn device() -> TestDevice {
-        TestDevice::new(
-            "source-archive-directory",
-            &TestClock::new(),
-        )
+        TestDevice::new("source-archive-directory", &TestClock::new())
     }
     #[test]
     fn closed_archive_roots_are_separate_immutable_and_private() {

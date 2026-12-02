@@ -1,0 +1,820 @@
+#[cfg(feature = "owned-core")]
+mod choices;
+#[cfg(feature = "owned-core")]
+mod cloud;
+#[cfg(feature = "owned-core")]
+mod connections;
+#[cfg(feature = "owned-core")]
+mod database_editor;
+#[cfg(feature = "owned-core")]
+mod groups;
+#[cfg(feature = "owned-core")]
+mod library_files;
+#[cfg(feature = "owned-core")]
+pub(crate) mod owned;
+#[cfg(feature = "owned-core")]
+mod records_editor;
+mod render;
+mod smoke;
+#[cfg(feature = "owned-core")]
+mod sql_console;
+#[cfg(feature = "owned-core")]
+mod tunnels;
+#[cfg(feature = "owned-core")]
+mod sync;
+
+#[cfg(feature = "owned-core")]
+use gpui::Focusable;
+
+use super::{
+    backend::{self, Event, Host, Session},
+    databases::{self, Database},
+    layout::{LIBRARY, Layout},
+    terminal::TerminalView,
+    tmux_view::TmuxView,
+};
+use gpui::{
+    App, ClickEvent, Context, Entity, FocusHandle, KeyBinding, PromptLevel, SharedString, Task,
+    Window, actions, div, prelude::*, px, rgb,
+};
+use std::{
+    cell::{Cell, RefCell},
+    path::PathBuf,
+    rc::Rc,
+};
+
+const MAX_SHELLS: usize = 8;
+
+actions!(native_workspace, [CloseTab, NextTab, PreviousTab]);
+
+pub fn bind_keys(cx: &mut App) {
+    let close = if cfg!(target_os = "macos") {
+        "cmd-w"
+    } else {
+        "ctrl-shift-w"
+    };
+    cx.bind_keys([
+        KeyBinding::new(close, CloseTab, Some("Workspace")),
+        KeyBinding::new("ctrl-tab", NextTab, Some("Workspace")),
+        KeyBinding::new("ctrl-shift-tab", PreviousTab, Some("Workspace")),
+    ]);
+}
+
+#[derive(Clone)]
+pub enum Source {
+    #[cfg(feature = "owned-core")]
+    Owned {
+        core: std::sync::Arc<lunport_service::desktop_core::DesktopCore>,
+        runtime: tokio::runtime::Handle,
+    },
+    Backend(PathBuf),
+    Smoke,
+}
+
+enum ShellLink {
+    Broker(Session),
+    Fixture(Vec<u8>),
+}
+
+struct TerminalPort {
+    session: RefCell<Option<ShellLink>>,
+    ready: Cell<bool>,
+    #[cfg(feature = "owned-core")]
+    awaiting_approval: Cell<bool>,
+    dimensions: Cell<(u16, u16)>,
+    errors: async_channel::Sender<String>,
+}
+
+impl TerminalPort {
+    fn input(&self, bytes: &[u8]) {
+        #[cfg(feature = "owned-core")]
+        if self.awaiting_approval.get() {
+            return;
+        }
+        if !self.ready.get() {
+            return;
+        }
+        match self.session.borrow_mut().as_mut() {
+            Some(ShellLink::Broker(session)) => self.report(session.input(bytes)),
+            Some(ShellLink::Fixture(input)) => input.extend_from_slice(bytes),
+            None => {}
+        }
+    }
+
+    fn resize(&self, cols: u16, rows: u16) {
+        self.dimensions.set((cols, rows));
+        if self.ready.get()
+            && let Some(ShellLink::Broker(session)) = self.session.borrow().as_ref()
+        {
+            self.report(session.resize(cols, rows));
+        }
+    }
+
+    fn report(&self, result: Result<(), String>) {
+        if let Err(error) = result {
+            let _ = self.errors.try_send(error);
+        }
+    }
+}
+
+struct Shell {
+    view: Entity<TerminalView>,
+    port: Rc<TerminalPort>,
+    status: String,
+    ended: bool,
+    #[cfg(feature = "owned-core")]
+    approval: Option<Entity<crate::approval::ApprovalView>>,
+    _events: Option<Task<()>>,
+    _errors: Task<()>,
+}
+
+enum Content {
+    Shell(Shell),
+    Tmux(Entity<TmuxView>),
+    Database(String),
+    #[cfg(feature = "owned-core")]
+    Editor(Entity<records_editor::RecordsEditor>),
+    #[cfg(feature = "owned-core")]
+    Console(Entity<sql_console::SqlConsole>),
+    #[cfg(feature = "owned-core")]
+    DatabaseEditor(Entity<database_editor::DatabaseEditor>),
+    #[cfg(feature = "owned-core")]
+    Group(Entity<groups::GroupEditor>),
+    #[cfg(feature = "owned-core")]
+    Sync(Entity<sync::SyncDocument>),
+    #[cfg(feature = "owned-core")]
+    Tunnels(Entity<tunnels::TunnelDocument>),
+    #[cfg(feature = "owned-core")]
+    Cloud(Entity<cloud::CloudDocument>),
+    #[cfg(feature = "owned-core")]
+    Files(Entity<library_files::LibraryFiles>),
+}
+
+#[cfg(feature = "owned-core")]
+impl Content {
+    fn busy(&self, cx: &App) -> bool {
+        match self {
+            Self::Sync(view) => view.read(cx).busy(),
+            Self::Tunnels(view) => view.read(cx).saving(),
+            Self::Cloud(view) => view.read(cx).busy(),
+            Self::Files(view) => view.read(cx).busy,
+            Self::Editor(view) => view.read(cx).saving(),
+            Self::Group(view) => view.read(cx).busy,
+            Self::DatabaseEditor(view) => view.read(cx).saving(),
+            _ => false,
+        }
+    }
+}
+
+struct Tab {
+    id: usize,
+    name: String,
+    content: Content,
+}
+
+enum Library {
+    Ready(backend::Catalog),
+    Loading,
+    Unavailable(String),
+}
+
+impl Library {
+    fn hosts(&self) -> &[Host] {
+        match self {
+            Self::Ready(catalog) => &catalog.hosts,
+            _ => &[],
+        }
+    }
+
+    fn databases(&self) -> &[Database] {
+        match self {
+            Self::Ready(catalog) => &catalog.databases,
+            _ => &[],
+        }
+    }
+}
+
+pub struct Workspace {
+    source: Source,
+    #[cfg(feature = "owned-core")]
+    pending_connections: std::collections::VecDeque<crate::connections::Open>,
+    #[cfg(feature = "owned-core")]
+    window_handle: gpui::AnyWindowHandle,
+    focus: FocusHandle,
+    library: Library,
+    #[cfg(feature = "owned-core")]
+    records: Option<lunport_service::desktop_core::LibrarySnapshot>,
+    refresh_pending: bool,
+    #[cfg(feature = "owned-core")]
+    resuming: bool,
+    notice: Option<String>,
+    tabs: Vec<Tab>,
+    next_id: usize,
+    layout: Layout,
+    confirming: bool,
+}
+
+impl Workspace {
+    pub fn new(source: Source, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        focus.focus(window);
+        let weak = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            weak.update(cx, |this, cx| this.request_window_close(window, cx))
+                .unwrap_or(true)
+        });
+        let mut workspace = Self {
+            source,
+            #[cfg(feature = "owned-core")]
+            pending_connections: Default::default(),
+            #[cfg(feature = "owned-core")]
+            window_handle: window.window_handle(),
+            focus,
+            library: Library::Ready(backend::Catalog::default()),
+            #[cfg(feature = "owned-core")]
+            records: None,
+            refresh_pending: false,
+            #[cfg(feature = "owned-core")]
+            resuming: false,
+            notice: None,
+            tabs: Vec::new(),
+            next_id: 1,
+            layout: Layout::default(),
+            confirming: false,
+        };
+        #[cfg(feature = "owned-core")]
+        if let Source::Owned { core, .. } = &workspace.source {
+            let mut changes = core.library_changes();
+            cx.spawn(async move |workspace, cx| {
+                while changes.changed().await.is_ok() {
+                    if workspace.update(cx, |view, cx| view.refresh(cx)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+            crate::connections::sync_focus(cx);
+            cx.observe_window_activation(window, move |workspace, window, cx| {
+                crate::connections::sync_focus(cx);
+                if window.is_window_active() {
+                    workspace.refresh(cx);
+                }
+            })
+            .detach();
+        }
+        workspace.refresh(cx);
+        workspace
+    }
+
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.library, Library::Loading) {
+            self.refresh_pending = true;
+            return;
+        }
+        #[cfg(feature = "owned-core")]
+        if let Source::Owned { core, .. } = &self.source {
+            self.refresh_records(core.clone(), cx);
+            return;
+        }
+        let Source::Backend(path) = &self.source else {
+            self.library = Library::Ready(backend::Catalog {
+                hosts: vec![Host {
+                    id: "web-1".into(),
+                    name: "web-1".into(),
+                    address: "localhost".into(),
+                }],
+                databases: vec![databases::smoke_database()],
+            });
+            return;
+        };
+        let path = path.clone();
+        self.library = Library::Loading;
+        let read = cx
+            .background_executor()
+            .spawn(async move { backend::catalog(&path) });
+        cx.spawn(async move |view, cx| {
+            let catalog = read.await;
+            let _ = view.update(cx, |this, cx| {
+                this.library = match catalog {
+                    Ok(catalog) => Library::Ready(catalog),
+                    Err(error) => Library::Unavailable(error),
+                };
+                this.finish_refresh(cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn finish_refresh(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.refresh_pending) {
+            self.refresh(cx);
+        }
+        #[cfg(feature = "owned-core")]
+        self.drain_connections(cx);
+        cx.notify();
+    }
+
+    fn tab(&self, id: usize) -> Option<&Tab> {
+        self.tabs.iter().find(|tab| tab.id == id)
+    }
+
+    fn shell(&self, id: usize) -> Option<&Shell> {
+        match &self.tab(id)?.content {
+            Content::Shell(shell) => Some(shell),
+            _ => None,
+        }
+    }
+
+    fn select(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(feature = "owned-core")]
+        if self.layout.active != id
+            && let Some(Content::Sync(view)) = self.tab(self.layout.active).map(|t| &t.content)
+        {
+            view.update(cx, |view, cx| view.clear_secrets(cx));
+        }
+        self.layout.select(id);
+        self.focus_tab(id, window, cx);
+        cx.notify();
+    }
+
+    fn focus_tab(&self, id: usize, window: &mut Window, cx: &App) {
+        match self.tab(id).map(|t| &t.content) {
+            #[cfg(feature = "owned-core")]
+            Some(Content::Sync(view)) => view.read(cx).focus_handle(cx).focus(window),
+            #[cfg(feature = "owned-core")]
+            Some(Content::Files(view)) => view.read(cx).focus.focus(window),
+            #[cfg(feature = "owned-core")]
+            Some(Content::Editor(view)) => view.read(cx).focus_handle(cx).focus(window),
+            #[cfg(feature = "owned-core")]
+            Some(Content::DatabaseEditor(view)) => view.focus_handle(cx).focus(window),
+            #[cfg(feature = "owned-core")]
+            Some(Content::Group(view)) => view.focus_handle(cx).focus(window),
+            #[cfg(feature = "owned-core")]
+            Some(Content::Shell(shell)) if shell.approval.is_some() => self.focus.focus(window),
+            Some(Content::Shell(shell)) => shell.view.read(cx).focus(window),
+            Some(Content::Tmux(view)) => view.read(cx).focus(window, cx),
+            _ => self.focus.focus(window),
+        }
+    }
+
+    fn terminal_focused(&self, id: usize, window: &Window, cx: &App) -> bool {
+        match self.tab(id).map(|t| &t.content) {
+            Some(Content::Shell(shell)) => shell.view.read(cx).is_focused(window),
+            Some(Content::Tmux(view)) => view.read(cx).is_focused(window, cx),
+            _ => false,
+        }
+    }
+
+    fn confirm_disconnect(&self, id: usize, cx: &App) -> bool {
+        match self.tab(id).map(|t| &t.content) {
+            Some(Content::Shell(shell)) => {
+                !shell.ended && crate::settings::confirm_terminal_close(cx)
+            }
+            Some(Content::Tmux(view)) => {
+                !view.read(cx).ended() && view.read(cx).may_end_on_detach()
+            }
+            _ => false,
+        }
+    }
+
+    fn cycle(&mut self, backward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let ids: Vec<_> = std::iter::once(LIBRARY)
+            .chain(self.tabs.iter().map(|t| t.id))
+            .filter(|id| Some(*id) != self.layout.docked)
+            .collect();
+        let current = ids
+            .iter()
+            .position(|id| *id == self.layout.active)
+            .unwrap_or_default();
+        let offset = if backward { ids.len() - 1 } else { 1 };
+        self.select(ids[(current + offset) % ids.len()], window, cx);
+    }
+
+    fn open_database(&mut self, record_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(db) = self
+            .library
+            .databases()
+            .iter()
+            .find(|db| db.id == record_id)
+        else {
+            return;
+        };
+        let id = self
+            .tabs
+            .iter()
+            .find(|tab| matches!(&tab.content, Content::Database(key) if key == &db.id))
+            .map(|tab| tab.id)
+            .unwrap_or_else(|| {
+                let id = self.next_id;
+                self.next_id += 1;
+                self.tabs.push(Tab {
+                    id,
+                    name: db.name.clone(),
+                    content: Content::Database(db.id.clone()),
+                });
+                id
+            });
+        self.select(id, window, cx);
+    }
+
+    fn has_terminal_space(&mut self, cx: &mut Context<Self>) -> bool {
+        if self
+            .tabs
+            .iter()
+            .filter(|t| matches!(t.content, Content::Shell(_) | Content::Tmux(_)))
+            .count()
+            < MAX_SHELLS
+        {
+            return true;
+        }
+        self.notice = Some("Close a terminal before opening another (maximum 8).".into());
+        cx.notify();
+        false
+    }
+
+    fn open_tmux(&mut self, record_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.has_terminal_space(cx) {
+            return;
+        }
+        let Some(host) = self
+            .library
+            .hosts()
+            .iter()
+            .find(|host| host.id == record_id)
+        else {
+            return;
+        };
+        let view = match &self.source {
+            #[cfg(feature = "owned-core")]
+            Source::Owned { core, .. } => {
+                cx.new(|cx| TmuxView::open_owned(core.clone(), &host.id, cx))
+            }
+            Source::Backend(path) => cx.new(|cx| TmuxView::open(path, &host.id, cx)),
+            Source::Smoke => cx.new(TmuxView::smoke),
+        };
+        let id = self.next_id;
+        self.next_id += 1;
+        self.notice = None;
+        self.tabs.push(Tab {
+            id,
+            name: format!("{} · tmux", host.name),
+            content: Content::Tmux(view),
+        });
+        self.select(id, window, cx);
+    }
+
+    fn open_shell(&mut self, record_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(feature = "owned-core")]
+        if let Source::Owned { core, .. } = &self.source
+            && let Some((terminal, new_tab)) = crate::settings::external_terminal(cx)
+        {
+            let core = core.clone();
+            let host = record_id.to_owned();
+            let launch = cx.background_executor().spawn(async move { core.open_external_terminal(&host, terminal.as_deref(), new_tab) });
+            cx.spawn(async move |view, cx| {
+                let result = launch.await;
+                let _ = view.update(cx, |this, cx| {
+                    this.notice = Some(result.err().unwrap_or_else(|| "Opened the external terminal.".into()));
+                    cx.notify();
+                });
+            }).detach();
+            return;
+        }
+        let Some(host) = self
+            .library
+            .hosts()
+            .iter()
+            .find(|host| host.id == record_id)
+            .cloned()
+        else {
+            return;
+        };
+        if !self.has_terminal_space(cx) {
+            return;
+        }
+        let opened = match &self.source {
+            #[cfg(feature = "owned-core")]
+            Source::Owned { core, .. } => Some(Session::open_owned(core.clone(), &host.id, 80, 24)),
+            Source::Backend(path) => Some(Session::open(path, &host.id, 80, 24)),
+            Source::Smoke => None,
+        };
+        let (session, events) = match opened {
+            Some(Ok((session, events))) => (ShellLink::Broker(session), Some(events)),
+            Some(Err(error)) => {
+                self.notice = Some(error);
+                cx.notify();
+                return;
+            }
+            None => (ShellLink::Fixture(Vec::new()), None),
+        };
+        self.notice = None;
+        let id = self.next_id;
+        self.next_id += 1;
+        let (errors, error_rx) = async_channel::bounded(1);
+        let port = Rc::new(TerminalPort {
+            session: RefCell::new(Some(session)),
+            ready: Cell::new(false),
+            #[cfg(feature = "owned-core")]
+            awaiting_approval: Cell::new(false),
+            dimensions: Cell::new((80, 24)),
+            errors,
+        });
+        let input = port.clone();
+        let resize = port.clone();
+        let terminal = cx.new(move |cx| {
+            TerminalView::new(
+                move |bytes| input.input(bytes),
+                move |cols, rows| resize.resize(cols, rows),
+                cx,
+            )
+        });
+        let errors = cx.spawn(async move |view, cx| {
+            while let Ok(error) = error_rx.recv().await {
+                if view
+                    .update(cx, |this, cx| this.receive(id, Event::Status(error), cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let events = events.map(|events| {
+            cx.spawn(async move |view, cx| {
+                while let Ok(event) = events.recv().await {
+                    let update = view.update(cx, |this, cx| {
+                        let mut event = Some(event);
+                        for _ in 0..8 {
+                            let Some(next) = event.take().or_else(|| events.try_recv().ok()) else {
+                                break;
+                            };
+                            let ended = matches!(next, Event::Ended(_));
+                            this.receive(id, next, cx);
+                            if ended {
+                                return true;
+                            }
+                        }
+                        false
+                    });
+                    if update.unwrap_or(true) {
+                        return;
+                    }
+                    // Yield the UI executor to input between bursts of buffered terminal output.
+                    if !events.is_empty() {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(1))
+                            .await;
+                    }
+                }
+                let _ = view.update(cx, |this, cx| {
+                    this.receive(id, Event::Ended("Terminal transport closed.".into()), cx)
+                });
+            })
+        });
+        let shell = Shell {
+            view: terminal,
+            port,
+            status: "Connecting…".into(),
+            ended: false,
+            #[cfg(feature = "owned-core")]
+            approval: None,
+            _events: events,
+            _errors: errors,
+        };
+        self.tabs.push(Tab {
+            id,
+            name: host.name.clone(),
+            content: Content::Shell(shell),
+        });
+        self.select(id, window, cx);
+    }
+
+    fn receive(&mut self, id: usize, event: Event, cx: &mut Context<Self>) {
+        let Some(Tab {
+            content: Content::Shell(shell),
+            ..
+        }) = self.tabs.iter_mut().find(|t| t.id == id)
+        else {
+            return;
+        };
+        match event {
+            Event::Output(bytes) => {
+                shell.view.update(cx, |view, cx| view.output(&bytes, cx));
+                return;
+            }
+            #[cfg(feature = "owned-core")]
+            Event::Prompt(prompt) => {
+                shell.port.awaiting_approval.set(prompt.is_some());
+                shell.approval = prompt.map(|prompt| {
+                    let port = Rc::downgrade(&shell.port);
+                    cx.new(|_| {
+                        crate::approval::ApprovalView::new(*prompt, move |p, value| {
+                            let port = port.upgrade().ok_or("Terminal closed")?;
+                            let session = port.session.borrow();
+                            let Some(ShellLink::Broker(session)) = session.as_ref() else {
+                                return Err("Terminal closed".into());
+                            };
+                            session.answer_prompt(p, value)
+                        })
+                    })
+                });
+            }
+            Event::Opened => {
+                shell.port.ready.set(true);
+                let (cols, rows) = shell.port.dimensions.get();
+                shell.port.resize(cols, rows);
+                shell.status = "Connected".into();
+            }
+            Event::TmuxSessions(_) => {
+                shell.status = "Unexpected tmux session list for an SSH shell.".into()
+            }
+            Event::Status(status) => shell.status = status,
+            Event::Ended(reason) => {
+                #[cfg(feature = "owned-core")]
+                {
+                    shell.approval = None;
+                }
+                shell.ended = true;
+                shell.port.ready.set(false);
+                shell.port.session.take();
+                shell.status = reason;
+            }
+        }
+        cx.notify();
+    }
+
+    fn dock(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.layout.dock(id);
+        self.focus_tab(id, window, cx);
+        cx.notify();
+    }
+
+    fn toggle_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.layout.docked {
+            self.layout.maximized = false;
+            self.layout.dock_visible = !self.layout.dock_visible;
+            let focus = if self.layout.dock_visible {
+                id
+            } else {
+                self.layout.active
+            };
+            self.focus_tab(focus, window, cx);
+            cx.notify();
+        }
+    }
+
+    fn undock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.layout.undock();
+        self.focus_tab(self.layout.active, window, cx);
+        cx.notify();
+    }
+
+    fn close(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.tabs.retain(|tab| tab.id != id);
+        self.layout.close(id);
+        self.focus_tab(self.layout.active, window, cx);
+        cx.notify();
+    }
+
+    fn request_close(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if id == LIBRARY || self.confirming {
+            return;
+        }
+        #[cfg(feature = "owned-core")]
+        if self.tab(id).is_some_and(|tab| tab.content.busy(cx)) {
+            return;
+        }
+        if self.confirm_disconnect(id, cx) {
+            self.confirm(Some(id), window, cx);
+        } else {
+            self.close(id, window, cx);
+        }
+    }
+
+    fn request_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        #[cfg(feature = "owned-core")]
+        if crate::system::background(window, cx) {
+            return false;
+        }
+
+        #[cfg(feature = "owned-core")]
+        if self.tabs.iter().any(|tab| tab.content.busy(cx)) {
+            self.notice = Some("Wait for the library to finish saving.".into());
+            cx.notify();
+            return false;
+        }
+        if !self
+            .tabs
+            .iter()
+            .any(|tab| self.confirm_disconnect(tab.id, cx))
+        {
+            return true;
+        }
+        if !self.confirming {
+            self.confirm(None, window, cx);
+        }
+        false
+    }
+
+    #[cfg(feature = "owned-core")]
+    pub(crate) fn quit_application(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.iter().any(|tab| tab.content.busy(cx)) {
+            crate::system::reveal(window, cx);
+            self.notice = Some("Wait for the library operation to finish before quitting.".into());
+            cx.notify();
+            return;
+        }
+        if !self
+            .tabs
+            .iter()
+            .any(|tab| self.confirm_disconnect(tab.id, cx))
+        {
+            cx.quit();
+            return;
+        }
+        if self.confirming {
+            return;
+        }
+        crate::system::reveal(window, cx);
+        self.confirming = true;
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            "Disconnect open sessions and quit Lunport?",
+            None,
+            &["Cancel", "Quit"],
+            cx,
+        );
+        cx.spawn(async move |view, cx| {
+            let quit = answer.await.ok() == Some(1);
+            let _ = view.update(cx, |this, cx| {
+                this.confirming = false;
+                if quit {
+                    cx.quit();
+                } else {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn confirm(&mut self, id: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        self.confirming = true;
+        let message = match id.and_then(|id| self.tab(id)) {
+            Some(Tab {
+                content: Content::Tmux(_),
+                ..
+            }) => "Detach this tmux client and close its tab?".to_string(),
+            Some(tab) => format!("Disconnect {} and close its terminal?", tab.name),
+            None => "Disconnect all terminals and close this window?".into(),
+        };
+        let remote_may_end = self.tabs.iter().filter(|tab| id.is_none_or(|id| tab.id == id))
+            .any(|t| matches!(&t.content, Content::Tmux(v) if !v.read(cx).ended() && v.read(cx).may_end_on_detach()));
+        let detail = remote_may_end.then_some("The remote tmux server is configured to end the session when its last client detaches.");
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &message,
+            detail,
+            &["Cancel", "Disconnect"],
+            cx,
+        );
+        cx.spawn_in(window, async move |view, cx| {
+            let disconnect = answer.await.ok() == Some(1);
+            let _ = view.update_in(cx, |this, window, cx| {
+                this.confirming = false;
+                if disconnect {
+                    if let Some(id) = id {
+                        this.close(id, window, cx);
+                    } else {
+                        window.remove_window();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_actions_and_database_routes_are_unavailable_during_and_after_a_failed_refresh() {
+        let mut library = Library::Ready(backend::Catalog {
+            hosts: vec![Host {
+                id: "web-1".into(),
+                name: "web-1".into(),
+                address: "localhost".into(),
+            }],
+            databases: vec![databases::smoke_database()],
+        });
+        assert_eq!(library.hosts().len(), 1);
+        assert_eq!(library.databases().len(), 1);
+        for state in [Library::Loading, Library::Unavailable("unavailable".into())] {
+            library = state;
+            assert!(library.hosts().is_empty());
+            assert!(library.databases().is_empty());
+        }
+    }
+}

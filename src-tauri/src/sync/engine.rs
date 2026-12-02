@@ -22,11 +22,11 @@ const ENGINE_LOCK_FILE: &str = "sync.lock";
 pub(crate) const ANOTHER_ENGINE_MESSAGE: &str = "Sync is running in another Lunport process — quit it to use sync here";
 /// The background thread's stack. A round can run central sync's first publication, whose frames hold whole library states and need
 /// about 2 MiB in a debug build, more on Windows: a default thread's whole stack. Tests get the same from `.cargo/config.toml`.
-const SYNC_THREAD_STACK: usize = 8 * 1024 * 1024;
+pub(crate) const SYNC_THREAD_STACK: usize = 8 * 1024 * 1024;
 
 /// 喚醒背景執行緒的原因(`wake`、`wake_implicit`):退避期間只有順便的喚醒要等。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Wake {
+pub(crate) enum Wake {
     /// 使用者要同步(Sync now)、Sync 命令,以及引擎自己的後續(一步做完了、要馬上再跑):立刻跑一輪。
     Now,
     /// 順便的喚醒(視窗取得焦點):退避期間要等到退避結束才跑。
@@ -205,7 +205,13 @@ fn wait_for_round(rx: &Receiver<Wake>, wait: &Wait) -> Result<(), RecvTimeoutErr
 
 /// 背景執行緒:啟動時馬上跑第一輪,之後每一輪結束依 `round::next_delay`(輪詢間隔、退避)等下一輪。一輪之前先把已經排隊的喚醒全部收掉(一次搬 60 台主機
 /// 會排上百則)。
-fn worker_loop(app: AppHandle, rx: Receiver<Wake>) {
+pub(crate) fn spawn_worker(rx: Receiver<Wake>, round: impl FnMut() -> Option<(Duration, Duration)> + Send + 'static) -> Result<(), AppError> {
+    std::thread::Builder::new().name(crate::identity::thread_name("sync")).stack_size(SYNC_THREAD_STACK)
+        .spawn(move || worker_rounds(rx, round))?;
+    Ok(())
+}
+
+fn worker_rounds(rx: Receiver<Wake>, mut round: impl FnMut() -> Option<(Duration, Duration)>) {
     let mut wait = Wait::launch(Instant::now());
     loop {
         if wait_for_round(&rx, &wait).is_err() {
@@ -214,22 +220,23 @@ fn worker_loop(app: AppHandle, rx: Receiver<Wake>) {
         while rx.try_recv().is_ok() {}
         // The desktop client uses central account sync exclusively. Legacy readers remain
         // available to explicit migration, but never run a background push/pull round.
-        let schedule = with_background_account_env(&app, |env| {
-            if !crate::sync::central::round::configured(env) {
-                return None;
-            }
-            let completed = crate::sync::central::round::sync_once(env)
-                .is_ok_and(|report| report.completed);
-            if completed {
-                crate::session::legacy_postgres_profiles::round_completed();
-            }
-            Some((
-                crate::sync::central::round::next_delay(env),
-                crate::sync::central::round::cooldown(env),
-            ))
-        }).ok().flatten();
-        wait = Wait::after_central_round(Instant::now(), schedule);
+        wait = Wait::after_central_round(Instant::now(), round());
     }
+}
+
+pub(crate) fn background_round(env: &SyncEnv) -> Option<(Duration, Duration)> {
+    if !crate::sync::central::round::configured(env) {
+        return None;
+    }
+    let completed = crate::sync::central::round::sync_once(env)
+        .is_ok_and(|report| report.completed);
+    if completed {
+        crate::session::legacy_postgres_profiles::round_completed();
+    }
+    Some((
+        crate::sync::central::round::next_delay(env),
+        crate::sync::central::round::cooldown(env),
+    ))
 }
 
 /// 取不到同步鎖時要顯示的說明。
@@ -242,7 +249,7 @@ const ENGINE_LOCK_ATTEMPTS: u32 = 10;
 const ENGINE_LOCK_RETRY_DELAY: Duration = Duration::from_millis(200);
 
 /// 取得 `<dir>/sync.lock` 的獨占鎖。回傳的 File 要一直活著。別的行程一直持有 → `ANOTHER_ENGINE_MESSAGE`。
-fn acquire_engine_lock(dir: &Path) -> Result<File, String> {
+pub(crate) fn acquire_engine_lock(dir: &Path) -> Result<File, String> {
     acquire_engine_lock_with(dir, ENGINE_LOCK_ATTEMPTS, || std::thread::sleep(ENGINE_LOCK_RETRY_DELAY))
 }
 
@@ -338,11 +345,12 @@ pub fn initialize(app: &AppHandle) -> Result<(), AppError> {
         }
     }
     let(tx,rx)=mpsc::channel();*WAKER.get_or_init(||Mutex::new(None)).lock().unwrap()=Some(tx);
-    let handle=app.clone();std::thread::Builder::new().name(crate::identity::thread_name("sync")).stack_size(SYNC_THREAD_STACK).spawn(move||worker_loop(handle,rx)).map_err(AppError::Io)?;
+    let handle = app.clone();
+    spawn_worker(rx, move || with_background_account_env(&handle, background_round).ok().flatten())?;
     Ok(())
 }
 
-fn default_device_name() -> String {
+pub(crate) fn default_device_name() -> String {
     std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
         .ok()

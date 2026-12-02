@@ -30,7 +30,7 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// How long a new connection may take for each of its first two messages, `hello` and `open_shell`.
-const HELLO_WAIT: Duration = Duration::from_secs(10);
+pub(crate) const HELLO_WAIT: Duration = Duration::from_secs(10);
 
 /// How long the app waits in `end_all` when it quits, so that a shell that has not printed anything yet is still told why its session
 /// ended. Such a shell is closed, and only then its client told, once it has printed something or `SETTLE` has passed since it opened (a
@@ -170,10 +170,22 @@ impl Broker {
         confirmer: Arc<dyn HostKeyConfirmer>,
         hello_wait: Duration,
     ) -> Arc<Broker> {
+        Self::with_grant_gates(engine, directory, keys, keychain, confirmer, hello_wait, Arc::default())
+    }
+
+    pub(crate) fn with_grant_gates(
+        engine: Arc<dyn SshEngine>,
+        directory: Arc<dyn HostDirectory>,
+        keys: Arc<dyn KeyStore>,
+        keychain: Arc<dyn Keychain>,
+        confirmer: Arc<dyn HostKeyConfirmer>,
+        hello_wait: Duration,
+        grants: Arc<GrantGates>,
+    ) -> Arc<Broker> {
         Arc::new(Broker {
             mcp: Mutex::new(None),
             authentication_owner: Mutex::new(None),
-            grants: Arc::new(GrantGates::default()),
+            grants,
             audit:Mutex::new(None),
             engine,
             directory,
@@ -306,6 +318,15 @@ impl Broker {
 
     /// Serves one client connection until it ends (the thread the IPC server gives it).
     pub fn serve(self: &Arc<Broker>, stream: Stream, pid: Option<u32>) {
+        self.serve_client(stream, pid, None);
+    }
+
+    /// The native public endpoint accepts the installed human CLI and a foreground-launch notification.
+    pub(crate) fn serve_human_cli(self: &Arc<Broker>, stream: Stream, pid: u32, activate: &dyn Fn()) {
+        self.serve_client(stream, Some(pid), Some(activate));
+    }
+
+    fn serve_client(self: &Arc<Broker>, stream: Stream, pid: Option<u32>, activate: Option<&dyn Fn()>) {
         let Ok(writer) = stream.try_clone() else { return };
         let link = Arc::new(FrameLink::new(writer));
         let mut reader = stream;
@@ -315,8 +336,17 @@ impl Broker {
         // `hello`, then `open_shell`, each within a short time (a connection is one of 64 and costs a thread); from then on no read timeout
         // (an idle shell is not a dead client).
         let _ = set_read_timeout(&reader, Some(self.hello_wait));
-        match greet(&mut reader, link.as_ref()) {
+        let first = first_frame(&mut reader);
+        if let (Some(activate), First::Control(frame)) = (activate, &first) {
+            if frame.as_slice() == crate::desktop_core::human_cli::ACTIVATE_FRAME {
+                activate();
+                let _ = std::io::Write::write_all(&mut reader, crate::desktop_core::human_cli::ACTIVATED);
+                return;
+            }
+        }
+        match greet(first, link.as_ref()) {
             Greeting::Connect => {},
+            Greeting::Mcp(_) if activate.is_some() => return refuse(kinds::UNSUPPORTED, "This endpoint accepts human terminal sessions."),
             Greeting::Mcp(info) => return self.serve_mcp(reader, link, pid, info),
             Greeting::Refused => return,
         }
@@ -328,7 +358,7 @@ impl Broker {
             First::Silent => return,
             First::Control(payload) => match decode::<ClientMessage>(&payload) {
                 Ok(ClientMessage::OpenShell { host, pty }) => (host, Some(pty)),
-                Ok(ClientMessage::OpenTmux { host }) => (host, None),
+                Ok(ClientMessage::OpenTmux { host }) if activate.is_none() => (host, None),
                 Ok(ClientMessage::Exec {}) => return refuse(kinds::UNSUPPORTED, "Running a command through Lunport's sessions is not supported yet."),
                 Ok(_) | Err(_) => return refuse(kinds::PROTOCOL, "Lunport expected open_shell."),
             },
@@ -671,12 +701,12 @@ fn hello_version(payload: &[u8]) -> Option<u64> {
 /// version is looked at first: a client of another version may say hello in ways this version cannot read, and what helps its user then
 /// is to be told to quit Lunport and open it again, whoever the client says it is.
 enum Greeting {Connect,Mcp(Option<serde_json::Value>),Refused}
-fn greet(reader: &mut Stream, link: &dyn ClientLink) -> Greeting {
+fn greet(first: First, link: &dyn ClientLink) -> Greeting {
     let refuse = |kind: &str, text: String| {
         let _ = tell(link, ServerMessage::Event(Event::Error { kind: kind.to_string(), text }));
         Greeting::Refused
     };
-    match first_frame(reader) {
+    match first {
         First::Silent => Greeting::Refused,
         First::Broken => refuse(kinds::PROTOCOL, "Lunport could not read the first message.".to_string()),
         First::Data => refuse(kinds::PROTOCOL, "The first message must be hello.".to_string()),

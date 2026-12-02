@@ -1,0 +1,92 @@
+use super::*;
+use std::time::{Duration, Instant};
+
+/// A real native tray, backed by a disposable library and in-memory preferences.
+pub(crate) fn run(test_hotkey: bool, cx: &mut App) {
+    let (core, temp) = lunport_service::desktop_core::sync_ui::isolated_sync_smoke().unwrap();
+    init(core, cx);
+    route_event(Event::Menu("connections".into()), cx);
+    cx.spawn(async move |cx| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let handle = loop {
+            let ready = cx.update(|cx| {
+                let system = cx.global::<System>();
+                assert!(system.tray_error.is_none(), "The native tray failed to initialize.");
+                if system.tray_active {
+                    cx.windows().first().copied()
+                } else {
+                    None
+                }
+            }).unwrap();
+            if let Some(handle) = ready { break handle; }
+            assert!(Instant::now() < deadline, "The native tray did not become available.");
+            cx.background_executor().timer(Duration::from_millis(25)).await;
+        };
+        cx.update(|cx| {
+            settings::set_os_preferences(true, true, test_hotkey, cx).unwrap();
+            handle.update(cx, |_, window, cx| {
+                assert!(background(window, cx));
+                #[cfg(target_os = "macos")]
+                assert!(!mac_visible(window));
+                #[cfg(windows)]
+                assert!(!windows_visible(window));
+            }).unwrap();
+            assert!(cx.global::<System>().hidden.iter().any(|h| h.handle == handle));
+            if test_hotkey {
+                assert!(cx.global::<System>().shortcut_active, "Global shortcut registration failed.");
+                println!("Waiting for the global quick-connect shortcut.");
+            } else {
+                route_event(Event::Menu("connections".into()), cx);
+            }
+        }).unwrap();
+        loop {
+            let ready = cx.update(|cx| {
+                cx.windows().contains(&handle) && !cx.global::<System>().hidden.iter().any(|h| h.handle == handle)
+            }).unwrap();
+            if ready { break; }
+            assert!(Instant::now() < deadline, "The desktop did not restore Connections.");
+            cx.background_executor().timer(Duration::from_millis(25)).await;
+        }
+        cx.update(|cx| {
+            #[cfg(target_os = "macos")]
+            handle.update(cx, |_, window, _| assert!(mac_visible(window))).unwrap();
+            #[cfg(windows)]
+            handle.update(cx, |_, window, _| assert!(windows_visible(window))).unwrap();
+            settings::set_os_preferences(false, false, false, cx).unwrap();
+            handle.update(cx, |_, window, cx| assert!(!background(window, cx))).unwrap();
+            println!("Verified native tray creation, backgrounding and reopening the same Connections window.");
+            route_event(Event::Menu("quit".into()), cx);
+        }).unwrap();
+        drop(temp);
+    }).detach();
+}
+
+#[cfg(windows)]
+fn windows_visible(window: &Window) -> bool {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let RawWindowHandle::Win32(native) = HasWindowHandle::window_handle(window).unwrap().as_raw()
+    else {
+        panic!("Expected a Windows handle");
+    };
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(native.hwnd.get() as _) != 0
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn mac_visible(window: &Window) -> bool {
+    use objc2::{
+        msg_send,
+        runtime::{AnyObject, Bool},
+    };
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let RawWindowHandle::AppKit(h) = HasWindowHandle::window_handle(window).unwrap().as_raw()
+    else {
+        panic!("Expected an AppKit window");
+    };
+    unsafe {
+        let native: *mut AnyObject = msg_send![h.ns_view.as_ptr().cast::<AnyObject>(), window];
+        let visible: Bool = msg_send![native, isVisible];
+        visible.as_bool()
+    }
+}

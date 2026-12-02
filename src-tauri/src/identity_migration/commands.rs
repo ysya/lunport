@@ -101,26 +101,45 @@ pub fn identity_migration_status() -> MigrationStatus {
     MigrationStatus::of(last().as_ref().map(|(_, report)| report))
 }
 
-/// Runs a blocked migration again (once the user has quit the earlier Lunport, say). A start that was not blocked has nothing to retry.
+#[derive(Clone, Copy, Debug)]
+pub enum FolderAction {
+    Retry,
+    Choose(ConflictChoice),
+    LeaveFolder,
+}
+
+/// Recheck the last displayed state before changing any folder. The mover rechecks
+/// the journal and folder contents again under its cross-process lock.
+pub fn apply_folder_action(action: FolderAction) -> Result<MigrationStatus, AppError> {
+    let Some((_, report)) = last() else { return Ok(identity_migration_status()) };
+    if !report.outcome.blocks_startup() {
+        return match action {
+            FolderAction::Retry => Ok(identity_migration_status()),
+            _ => Err(AppError::Other("The migration changed. Review its current status.".into())),
+        };
+    }
+    let roots = Roots::current().ok_or_else(|| AppError::Other("The data folder cannot be found.".into()))?;
+    let next = match (action, report.outcome) {
+        (FolderAction::Retry, _) => run(Entry::Desktop, &roots, &STARTUP),
+        (FolderAction::Choose(choice), Outcome::Conflict { .. }) => resolve(choice, &roots, &STARTUP),
+        (FolderAction::LeaveFolder, Outcome::Deferred(DeferReason::StepFailed { step, .. }))
+            if matches!(step, Step::BackupsRoot | Step::WebKitStore) => skip(step, &roots, &STARTUP),
+        _ => return Err(AppError::Other("The migration changed. Review its current status.".into())),
+    };
+    Ok(MigrationStatus::of(Some(&record(Entry::Desktop, next))))
+}
+
 #[tauri::command]
 pub async fn identity_migration_retry(app: tauri::AppHandle) -> Result<MigrationStatus, AppError> {
     if !super::blocks_startup() {
         return Ok(identity_migration_status());
     }
-    way_on(app, |roots| Ok(run(Entry::Desktop, roots, &STARTUP))).await
+    way_on(app, FolderAction::Retry).await
 }
 
-/// Settles the conflict this start found the way the user chose.
 #[tauri::command]
-pub async fn identity_migration_resolve_conflict(
-    app: tauri::AppHandle,
-    choice: ConflictChoice,
-) -> Result<MigrationStatus, AppError> {
-    way_on(app, move |roots| match last() {
-        Some((_, Report { outcome: Outcome::Conflict { .. }, .. })) => Ok(resolve(choice, roots, &STARTUP)),
-        _ => Err(AppError::Other("There is no conflict between data folders to settle.".into())),
-    })
-    .await
+pub async fn identity_migration_resolve_conflict(app: tauri::AppHandle, choice: ConflictChoice) -> Result<MigrationStatus, AppError> {
+    way_on(app, FolderAction::Choose(choice)).await
 }
 
 /// Moves the saved credentials again, from the window: once the user has unlocked their keyring, say. Only when the status asks for
@@ -129,32 +148,33 @@ pub async fn identity_migration_resolve_conflict(
 /// A run that finds the migration's lock held by another process is not recorded: this start stays as it was.
 #[tauri::command]
 pub async fn identity_migration_retry_credentials(app: tauri::AppHandle) -> Result<MigrationStatus, AppError> {
-    let Some(before) = last()
-        .filter(|(_, report)| {
-            !report.outcome.blocks_startup() && MigrationStatus::of(Some(report)).failed_step == Some(Step::Credentials)
-        })
-        .map(|(_, report)| report)
-    else {
-        return Ok(identity_migration_status());
-    };
-    let Some(running) = Retrying::take() else {
-        return Err(AppError::Other("Lunport is already moving the saved credentials.".into()));
-    };
-    let report = tauri::async_runtime::spawn_blocking(move || {
-        let _running = running;
-        let roots = Roots::current().ok_or_else(|| AppError::Other("The data folder cannot be found.".into()))?;
-        Ok::<_, AppError>(retry_credentials(&roots, &STARTUP))
-    })
-    .await
-    .map_err(|_| AppError::Other("The saved credentials could not be moved again.".into()))??;
-    if report.outcome.blocks_startup() {
-        return Err(not_run(&report));
+    apply_credentials_in_app(app, false).await
+}
+
+/// Reuse the existing credential mover for a foreground decision in either desktop.
+/// The native owner lets the user finish open sessions before restarting.
+pub fn review_credentials(allow_permission: bool) -> Result<(MigrationStatus, bool, Option<String>), AppError> {
+    let Some((_, before)) = last() else { return Ok((identity_migration_status(), false, None)) };
+    let status = MigrationStatus::of(Some(&before));
+    if before.outcome.blocks_startup() || if allow_permission { status.credentials_need_permission == 0 } else { status.failed_step != Some(Step::Credentials) } {
+        return Ok((status, false, None));
     }
+    let _running = Retrying::take().ok_or_else(|| AppError::Other("Lunport is already moving the saved credentials.".into()))?;
+    let roots = Roots::current().ok_or_else(|| AppError::Other("The data folder cannot be found.".into()))?;
+    let (report, stopped) = if allow_permission { adopted(&roots) } else { (retry_credentials(&roots, &STARTUP), None) };
+    if report.outcome.blocks_startup() { return Err(not_run(&report)); }
     let report = record(Entry::Desktop, report);
-    if restarts_after(&before, &report) {
-        app.restart();
+    Ok((MigrationStatus::of(Some(&report)), restarts_after(&before, &report), stopped))
+}
+
+async fn apply_credentials_in_app(app: tauri::AppHandle, allow_permission: bool) -> Result<MigrationStatus, AppError> {
+    let (status, restart, stopped) = tauri::async_runtime::spawn_blocking(move || review_credentials(allow_permission)).await
+        .map_err(|_| AppError::Other("The saved credentials could not be moved.".into()))??;
+    if restart { app.restart(); }
+    if let Some(why) = stopped {
+        return Err(AppError::Other(format!("Lunport could not ask macOS about every saved item: {why}")));
     }
-    Ok(identity_migration_status())
+    Ok(status)
 }
 
 /// Why a run of the saved credentials' step from the window (a retry, or the adopt run) could not go ahead, `report` being that run,
@@ -202,35 +222,7 @@ pub(super) fn restarts_after(before: &Report, after: &Report) -> bool {
 /// changed what the running app has (`restarts_after`). A run that stopped before it got to every item says why, as an error.
 #[tauri::command]
 pub async fn identity_migration_adopt_credentials(app: tauri::AppHandle) -> Result<MigrationStatus, AppError> {
-    let Some(before) = last()
-        .filter(|(_, report)| {
-            !report.outcome.blocks_startup() && MigrationStatus::of(Some(report)).credentials_need_permission > 0
-        })
-        .map(|(_, report)| report)
-    else {
-        return Ok(identity_migration_status());
-    };
-    let Some(running) = Retrying::take() else {
-        return Err(AppError::Other("Lunport is already moving the saved credentials.".into()));
-    };
-    let (report, stopped) = tauri::async_runtime::spawn_blocking(move || {
-        let _running = running;
-        let roots = Roots::current().ok_or_else(|| AppError::Other("The data folder cannot be found.".into()))?;
-        Ok::<_, AppError>(adopted(&roots))
-    })
-    .await
-    .map_err(|_| AppError::Other("The saved credentials could not be moved.".into()))??;
-    if report.outcome.blocks_startup() {
-        return Err(not_run(&report));
-    }
-    let report = record(Entry::Desktop, report);
-    if restarts_after(&before, &report) {
-        app.restart();
-    }
-    match stopped {
-        Some(why) => Err(AppError::Other(format!("Lunport could not ask macOS about every saved item: {why}"))),
-        None => Ok(identity_migration_status()),
-    }
+    apply_credentials_in_app(app, true).await
 }
 
 /// Remembers that the user chose Later in the sheet that asks their permission for saved credentials: later starts offer the reminder
@@ -281,33 +273,16 @@ impl Drop for Retrying {
 /// Goes on without the roaming backups or the WebKit store when it keeps failing to move: its old folder stays where it is, untouched.
 #[tauri::command]
 pub async fn identity_migration_continue_without_moving(app: tauri::AppHandle) -> Result<MigrationStatus, AppError> {
-    way_on(app, |roots| match last() {
-        Some((_, Report { outcome: Outcome::Deferred(DeferReason::StepFailed { step, .. }), .. }))
-            if matches!(step, Step::BackupsRoot | Step::WebKitStore) =>
-        {
-            Ok(skip(step, roots, &STARTUP))
-        }
-        _ => Err(AppError::Other("Only a folder that failed to move can stay where it is.".into())),
-    })
-    .await
+    way_on(app, FolderAction::LeaveFolder).await
 }
 
-/// Runs `work` off the main thread (the lock probe can wait seconds), records its run, and restarts the app when the run no longer
-/// blocks the start, so that it starts with its data in place.
-async fn way_on(
-    app: tauri::AppHandle,
-    work: impl FnOnce(&Roots) -> Result<Report, AppError> + Send + 'static,
-) -> Result<MigrationStatus, AppError> {
-    let report = tauri::async_runtime::spawn_blocking(move || {
-        let roots = Roots::current().ok_or_else(|| AppError::Other("The data folder cannot be found.".into()))?;
-        Ok::<_, AppError>(record(Entry::Desktop, work(&roots)?))
-    })
-    .await
-    .map_err(|_| AppError::Other("The data folders could not be checked again.".into()))??;
-    if !report.outcome.blocks_startup() {
+async fn way_on(app: tauri::AppHandle, action: FolderAction) -> Result<MigrationStatus, AppError> {
+    let status = tauri::async_runtime::spawn_blocking(move || apply_folder_action(action)).await
+        .map_err(|_| AppError::Other("The data folders could not be checked again.".into()))??;
+    if !matches!(status.state, MigrationState::Deferred | MigrationState::Conflict) {
         app.restart();
     }
-    Ok(identity_migration_status())
+    Ok(status)
 }
 
 /// What the window says of the AI tools' MCP settings (`McpMigrationNotice`), by the journal of this computer's data root: after an

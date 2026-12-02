@@ -5,7 +5,7 @@ import { cargoLockVersion, selectChecks, validateVersions, withoutVersion } from
 import { cratePackageName } from "./identity.mjs";
 import { setCargoPackageVersion } from "./set-app-version.mjs";
 
-const unchanged = { frontend: false, native: false, profiles: false, packages: false, credentials: false, windows: false, group_compat: false };
+const unchanged = { frontend: false, gpui: false, native: false, profiles: false, packages: false, credentials: false, windows: false, group_compat: false };
 // The application crate's package name, which ci-changes.mjs finds in Cargo.lock.
 const PACKAGE = cratePackageName(readFileSync("src-tauri/Cargo.toml", "utf8"));
 const noRead = () => { throw new Error("not a version-only change"); };
@@ -14,6 +14,16 @@ test("UI changes do not run three native suites; Rust changes do not rebuild UI"
   assert.deepEqual(selectChecks(["src/components/HostCard.tsx"], noRead), { ...unchanged, frontend: true });
   assert.deepEqual(selectChecks(["src-tauri/src/ssh/engine.rs"], noRead), { ...unchanged, native: true });
   assert.deepEqual(selectChecks(["src/bindings/Host.ts", "src-tauri/src/model.rs"], noRead), { ...unchanged, frontend: true, native: true });
+});
+
+test("native desktop changes build the GPUI targets", () => {
+  for (const path of ["native-terminal/src/desktop/main.rs", "native-terminal/Cargo.lock", "scripts/dev-native-desktop.mjs"]) {
+    assert.deepEqual(selectChecks([path], noRead), { ...unchanged, gpui: true });
+  }
+  for (const path of ["src-tauri/src/native_workspace.rs", "src-tauri/src/desktop_core.rs",
+    "src-tauri/src/desktop_core/sql.rs", "src-tauri/src/session/database_console.rs"]) {
+    assert.deepEqual(selectChecks([path], noRead), { ...unchanged, gpui: true, native: true });
+  }
 });
 
 test("version-only release edits skip compilation, dependency and config edits do not", () => {
@@ -38,8 +48,8 @@ test("Cargo dependency updates keep native checks without repeating release-prof
   const head = base.replace('russh = "1"', 'russh = "2"').replace('cc = "1"', 'cc = "2"').replace('windows-sys = "1"', 'windows-sys = "2"');
   const lock = `[[package]]\nname = "${PACKAGE}"\nversion = "2.0.0"\n[[package]]\nname = "russh"\nversion = "1"`;
   const read = (revision, path) => path.endsWith("Cargo.toml") ? revision === "base" ? base : head : revision === "base" ? lock : lock.replace('version = "1"', 'version = "2"');
-  assert.deepEqual(selectChecks(["src-tauri/Cargo.toml", "src-tauri/Cargo.lock"], read), { ...unchanged, native: true, credentials: true });
-  assert.deepEqual(selectChecks(["src-tauri/Cargo.lock"], read), { ...unchanged, native: true, credentials: true });
+  assert.deepEqual(selectChecks(["src-tauri/Cargo.toml", "src-tauri/Cargo.lock"], read), { ...unchanged, gpui: true, native: true, credentials: true });
+  assert.deepEqual(selectChecks(["src-tauri/Cargo.lock"], read), { ...unchanged, gpui: true, native: true, credentials: true });
   assert.equal(selectChecks(["src-tauri/Cargo.toml"], (revision) => revision === "base" ? base : head.replace('default = ["central-sync"]', 'default = []')).profiles, true);
   assert.equal(selectChecks(["src-tauri/Cargo.toml"], noRead).profiles, true);
 });
@@ -56,8 +66,8 @@ test("Tauri command registration changes do not repeat release-profile builds", 
 test("missing version files run checks, docs skip builds, manual runs force all routes", () => {
   assert.deepEqual(selectChecks(["src-tauri/tauri.conf.json"], noRead), { ...unchanged, native: true, profiles: true, packages: true, credentials: true });
   assert.deepEqual(selectChecks(["README.md", "src-tauri/signing/README.md"], noRead), unchanged);
-  assert.deepEqual(selectChecks([], noRead, true), { frontend: true, native: true, profiles: true, packages: true, credentials: true, windows: true, group_compat: true });
-  assert.deepEqual(selectChecks(["scripts/ci-changes.mjs"], noRead), { ...unchanged, frontend: true, native: true, profiles: true, credentials: true, group_compat: true });
+  assert.deepEqual(selectChecks([], noRead, true), { frontend: true, gpui: true, native: true, profiles: true, packages: true, credentials: true, windows: true, group_compat: true });
+  assert.deepEqual(selectChecks(["scripts/ci-changes.mjs"], noRead), { ...unchanged, frontend: true, gpui: true, native: true, profiles: true, credentials: true, group_compat: true });
   assert.equal(selectChecks(["scripts/validate-windows-startup.ps1"], noRead).native, true);
   assert.equal(selectChecks(["src-tauri/Cargo.lock"], noRead).credentials, true);
   assert.equal(selectChecks(["scripts/build-macos-release.sh"], noRead).credentials, true);
@@ -208,8 +218,15 @@ test("a stale lock or release manifest fails the cheap version gate", () => {
   assert.throws(() => validateVersions(path => path === ".release-please-manifest.json" ? '{".":"0.0.0"}' : read(path)));
 });
 
+test("native development and window checks select the GPUI workspace", () => {
+  for (const path of ["scripts/dev-native-desktop.mjs", "scripts/validate-native-window.sh"]) {
+    assert.deepEqual(selectChecks([path], noRead), { ...unchanged, gpui: true }, path);
+  }
+});
+
 test("terminal patches, workspace configuration and browser regressions run frontend checks", () => {
-  for (const path of ["patches/@wterm__dom@0.6.0.patch", "pnpm-workspace.yaml", "tests/browser/terminal-qa.mjs", "tests/browser/terminal-harness.ts", "tests/browser/terminal.html", "tests/browser/fixtures/ubuntu-vim-startup.json"]) {
+  assert.deepEqual(selectChecks(["tests/browser/fixtures/ubuntu-vim-startup.json"], noRead), { ...unchanged, frontend: true, gpui: true });
+  for (const path of ["patches/@wterm__dom@0.6.0.patch", "pnpm-workspace.yaml", "tests/browser/terminal-qa.mjs", "tests/browser/terminal-harness.ts", "tests/browser/terminal.html"]) {
     assert.deepEqual(selectChecks([path], noRead), { ...unchanged, frontend: true }, path);
   }
 });

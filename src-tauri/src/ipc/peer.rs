@@ -117,6 +117,11 @@ pub fn identify(chain: &[ProcInfo]) -> Option<Program> {
     })
 }
 
+/// The executable of the kernel-identified local peer.
+pub(crate) fn image_of(pid: u32) -> Option<std::path::PathBuf> {
+    proc_info(pid)?.path.map(Into::into)
+}
+
 /// 從 `pid` 往上找父程序(最多 64 層)。讀不到的程序(已經結束,或沒有權限讀)→ 鏈到那裡為止;一開始就讀不到 → 空的。
 /// 到 PID 1、父程序是自己、或父程序已經在鏈裡(Windows 不會重新指定父程序,舊的 PID 可能繞回來)也停。
 pub fn process_chain(pid: u32) -> Vec<ProcInfo> {

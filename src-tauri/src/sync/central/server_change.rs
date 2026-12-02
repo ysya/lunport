@@ -23,7 +23,7 @@ struct Selection {
     service: String,
     workspace: String,
 }
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Active {
     pub path: PathBuf,
     service: Option<String>,
@@ -118,6 +118,13 @@ pub(crate) fn load() -> Result<Active, AppError> {
 }
 pub(crate) fn bind(active: Active) {
     let _ = ACTIVE.set(active);
+}
+/// A reopened native owner must use the process's bound credential and workspace selection.
+pub(crate) fn bind_owner(active: Active) -> Result<(), AppError> {
+    if ACTIVE.get_or_init(|| active.clone()) != &active {
+        return Err(AppError::Other("Restart Lunport to open the newly selected sync server.".into()));
+    }
+    Ok(())
 }
 pub(crate) fn state_path() -> Result<PathBuf, AppError> {
     Ok(match ACTIVE.get() {

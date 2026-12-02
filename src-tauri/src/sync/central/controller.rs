@@ -639,19 +639,24 @@ fn establish_locked(
 /// Resume a saved, already-approved/pairing profile without opening UI or inventing an identity.
 /// Token rotation and opaque registration remain serialized with foreground account operations.
 pub fn resume(env: &SyncEnv, force_session: bool) -> Result<bool, AppError> {
-    resume_with_budget(env, force_session, None)
+    resume_with_budget(env, force_session, None, false)
+}
+/// Called only by an explicit foreground request to unlock the saved account.
+pub(crate) fn resume_foreground(env: &SyncEnv) -> Result<bool, AppError> {
+    resume_with_budget(env, true, None, true)
 }
 pub(super) fn resume_bounded(
     env: &SyncEnv,
     force_session: bool,
     budget: &super::request_budget::Budget,
 ) -> Result<bool, AppError> {
-    resume_with_budget(env, force_session, Some(budget))
+    resume_with_budget(env, force_session, Some(budget), false)
 }
 fn resume_with_budget(
     env: &SyncEnv,
     force_session: bool,
     budget: Option<&super::request_budget::Budget>,
+    interactive: bool,
 ) -> Result<bool, AppError> {
     if !enabled() {
         return Ok(false);
@@ -697,22 +702,23 @@ fn resume_with_budget(
         return Ok(true);
     }
     let background = credentials::Background(env.keychain);
+    let source: &dyn crate::sync::env::Keychain = if interactive { env.keychain } else { &background };
     let safe_env = SyncEnv {
         runtime: env.runtime,
         ssh_dir: env.ssh_dir.clone(),
         state_path: env.state_path.clone(),
         home: env.home.clone(),
-        keychain: &background,
+        keychain: source,
         events: env.events,
         clock: env.clock,
         platform: env.platform,
     };
     let profile = workspace.control.profile.profile()?;
     let identity = DeviceIdentity::load_selected(
-        &background,
+        source,
         &profile,
         workspace.identity_slot.as_deref(),
-        false,
+        interactive,
     )?;
     if identity.device() != workspace.control.device {
         return Err(invalid());
@@ -736,10 +742,10 @@ fn resume_with_budget(
                 None => super::oidc::BoundedHttp::new()?,
             };
             let tokens = credentials::renew(
-                &background,
+                source,
                 &profile,
                 &workspace.control.profile.login,
-                false,
+                interactive,
                 &http,
             )?;
             (Arc::new(tokens), Instant::now())

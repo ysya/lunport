@@ -1,0 +1,72 @@
+[package]
+name = "lunport-terminal-replay"
+version = "0.1.0"
+edition = "2024"
+default-run = "lunport-terminal-replay"
+publish = false
+license = "LicenseRef-PolyForm-Noncommercial-1.0.0"
+
+[features]
+default = ["desktop"]
+desktop = ["dep:gpui", "dep:async-channel"]
+owned-core = ["desktop", "dep:lunport-service", "dep:gpui-component", "dep:tokio", "dep:tray-icon", "dep:global-hotkey", "dep:gtk", "dep:x11rb", "dep:ashpd", "dep:futures-util", "dep:raw-window-handle", "dep:objc2", "dep:windows-sys"]
+development-profile = ["lunport-service?/development-profile"]
+bundled-maintenance = ["lunport-service/bundled-maintenance"]
+
+[[bin]]
+name = "lunport-terminal-replay"
+path = "src/main.rs"
+required-features = ["desktop"]
+
+[[bin]]
+name = "lunport-desktop"
+path = "src/desktop/main.rs"
+required-features = ["desktop"]
+
+[dependencies]
+lunport-service = { package = "lunport", path = "../src-tauri", optional = true }
+gpui-component = { version = "=0.5.1", optional = true, default-features = false }
+tokio = { version = "1", optional = true, features = ["rt-multi-thread", "time", "sync"] }
+async-channel = { version = "2", optional = true }
+base64 = "0.22"
+gpui = { version = "0.2.2", features = ["runtime_shaders"], optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+vt100 = "0.18.1"
+
+raw-window-handle = { version = "0.6", optional = true }
+global-hotkey = { version = "=0.8.0", optional = true }
+tray-icon = { version = "=0.23.1", default-features = false, optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "=0.11.1", default-features = false, features = ["async-std"], optional = true }
+futures-util = { version = "0.3", optional = true }
+x11rb = { version = "=0.13.2", optional = true }
+gtk = { version = "=0.18.2", optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6", optional = true }
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"], optional = true }
+
+[patch.crates-io]
+# Use the same WebView runtime fixes as the shared desktop service.
+tauri-runtime-wry = { path = "../src-tauri/vendor/tauri-runtime-wry" }
+# GPUI depends on zed-async-tar and its xattr 0.2 API.
+xattr = { path = "compat/xattr" }
+
+# Cargo reads profiles from the build root. Keep the service's crypto and key parsers
+# at their Development settings when the desktop is the executable being built.
+[profile.dev.package]
+num-bigint-dig = { opt-level = 3 }
+curve25519-dalek = { opt-level = 3 }
+sha2 = { opt-level = 3 }
+chacha20 = { opt-level = 3 }
+poly1305 = { opt-level = 3 }
+zeroize = { opt-level = 3 }
+ssh-key = { opt-level = 3 }
+ssh-encoding = { opt-level = 3 }
+pem-rfc7468 = { opt-level = 3 }
+base64ct = { opt-level = 3 }
+argon2 = { opt-level = 3 }
+blake2 = { opt-level = 3 }

@@ -1068,3 +1068,23 @@ mod gcp_transport {
         assert!(calls(&gcp).is_empty(), "a cancelled connect talks to nobody");
     }
 }
+
+#[test]
+fn an_open_uses_the_same_route_snapshot_its_database_checked() {
+    let shown = add(&state(), WEB, payload("web-1"));
+    let mut changed = payload("web-1");
+    changed.port = 2222;
+    let temporary = add(&state(), WEB, changed);
+    let (directory, live, reads) = fixture(shown.clone(), false, true);
+    let directory = directory.with_snapshot_guard(Arc::new(move |snapshot| {
+        let port = repo::get_host(snapshot, WEB).unwrap().effective_payload.port;
+        // Change the live source between validation and construction of the SSH target.
+        *live.lock().unwrap() = if port == 22 { temporary.clone() } else { shown.clone() };
+        if port == 22 { Ok(()) } else { Err(DirectoryError::Failed("Route changed".into())) }
+    }), Arc::new(|_, _| {}));
+    let host = HostQuery::Id(WEB.into());
+    assert_eq!(directory.resolve(&host).unwrap().hops[0].port, 22);
+    assert!(directory.resolve(&host).is_err());
+    assert_eq!(directory.resolve(&host).unwrap().hops[0].port, 22);
+    assert_eq!(reads.load(Ordering::SeqCst), 3);
+}

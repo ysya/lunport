@@ -34,6 +34,12 @@ pub(crate) struct LibraryLogins {
 }
 
 impl LibraryLogins {
+    pub(crate) fn new(
+        read: Read, read_background: Read, change: Change, keychain: Arc<dyn Keychain>,
+    ) -> Self {
+        Self { read, read_background, change, keychain }
+    }
+
     /// The library of the app, opened as the app opens it, and the system keychain.
     pub(crate) fn for_app(app: &tauri::AppHandle) -> LibraryLogins {
         let (for_read, for_background, for_change) = (app.clone(), app.clone(), app.clone());

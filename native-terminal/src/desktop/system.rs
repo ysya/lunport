@@ -1,0 +1,463 @@
+//! System-tray and quick-connect events enter the GPUI foreground executor.
+#[cfg(debug_assertions)]
+mod smoke;
+#[cfg(debug_assertions)]
+pub(crate) use smoke::run as smoke;
+#[cfg(target_os = "linux")]
+mod panel;
+mod tray;
+mod visibility;
+#[cfg(target_os = "linux")]
+mod wayland;
+
+use crate::{connections, settings};
+use global_hotkey::{
+    GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
+    hotkey::{Code, HotKey, Modifiers},
+};
+use gpui::{App, Global, Window, div, prelude::*};
+use gpui_component::{Disableable, button::Button};
+use lunport_service::desktop_core::{DesktopCore, system::RecordTrayItem};
+use std::sync::Arc;
+
+gpui::actions!(native_system, [QuitDesktop]);
+
+enum Event {
+    Menu(String),
+    QuickConnect,
+    #[cfg(target_os = "linux")]
+    PortalState(u64, Result<bool, String>),
+    #[cfg(target_os = "linux")]
+    PortalActivated(u64),
+    TrayState(Result<bool, String>),
+    #[cfg(target_os = "linux")]
+    PanelAvailable(bool),
+}
+
+struct System {
+    owner: Arc<DesktopCore>,
+    tray: Option<tray::Tray>,
+    hosts: Vec<RecordTrayItem>,
+    tray_visible: Option<bool>,
+    tray_active: bool,
+    tray_created: bool,
+    panel_available: bool,
+    hotkey: Option<GlobalHotKeyManager>,
+    shortcut: HotKey,
+    shortcut_active: bool,
+    #[cfg(target_os = "linux")]
+    portal: Option<async_channel::Sender<()>>,
+    #[cfg(target_os = "linux")]
+    generation: u64,
+    #[cfg(target_os = "linux")]
+    events: async_channel::Sender<Event>,
+    hidden: Vec<visibility::Hidden>,
+    tray_error: Option<String>,
+    shortcut_error: Option<String>,
+    login: Option<bool>,
+    login_busy: bool,
+    login_error: Option<String>,
+}
+impl Global for System {}
+
+pub(crate) fn init(core: Arc<DesktopCore>, cx: &mut App) {
+    cx.on_action(|_: &QuitDesktop, cx| connections::request_quit(cx));
+    if cfg!(target_os = "macos") {
+        cx.bind_keys([gpui::KeyBinding::new("cmd-q", QuitDesktop, None)]);
+        cx.set_menus(vec![gpui::Menu {
+            name: lunport_service::identity::current().product_name.into(),
+            items: vec![
+                gpui::MenuItem::action("Connections", connections::ShowConnections),
+                gpui::MenuItem::action("Settings…", settings::OpenSettings),
+                gpui::MenuItem::separator(),
+                gpui::MenuItem::action("Quit", QuitDesktop),
+            ],
+        }]);
+    }
+    let (send, events) = async_channel::unbounded();
+    let menus = send.clone();
+    tray_icon::menu::MenuEvent::set_event_handler(Some(move |e: tray_icon::menu::MenuEvent| {
+        let _ = menus.try_send(Event::Menu(e.id.0));
+    }));
+    let shortcut = HotKey::new(
+        Some(
+            Modifiers::ALT
+                | if cfg!(target_os = "macos") {
+                    Modifiers::SUPER
+                } else {
+                    Modifiers::CONTROL
+                },
+        ),
+        Code::KeyK,
+    );
+    let keys = send.clone();
+    GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
+        if e.id == shortcut.id() && e.state == HotKeyState::Pressed {
+            let _ = keys.try_send(Event::QuickConnect);
+        }
+    }));
+    let tray = tray::Tray::new(send.clone());
+    let error = tray.as_ref().err().cloned();
+    cx.set_global(System {
+        owner: core.clone(),
+        tray: tray.ok(),
+        hosts: vec![],
+        tray_visible: None,
+        tray_active: false,
+        tray_created: false,
+        panel_available: !cfg!(target_os = "linux"),
+        hotkey: None,
+        shortcut,
+        shortcut_active: false,
+        #[cfg(target_os = "linux")]
+        portal: None,
+        #[cfg(target_os = "linux")]
+        generation: 0,
+        #[cfg(target_os = "linux")]
+        events: send,
+        hidden: vec![],
+        tray_error: error,
+        shortcut_error: None,
+        login: None,
+        login_busy: false,
+        login_error: None,
+    });
+    cx.spawn(async move |cx| {
+        while let Ok(event) = events.recv().await {
+            if cx.update(|cx| route_event(event, cx)).is_err() {
+                break;
+            }
+        }
+    })
+    .detach();
+    let mut changes = core.library_changes();
+    cx.spawn(async move |cx| {
+        loop {
+            let owner = core.clone();
+            let hosts = cx
+                .background_executor()
+                .spawn(async move { owner.tray_hosts() })
+                .await
+                .unwrap_or_default();
+            if cx
+                .update(|cx| {
+                    let system = cx.global_mut::<System>();
+                    if system.hosts != hosts {
+                        system.hosts = hosts;
+                        if system.tray_visible == Some(true) {
+                            publish_tray(system, true);
+                        }
+                    }
+                })
+                .is_err()
+            {
+                break;
+            }
+            if changes.changed().await.is_err() {
+                break;
+            }
+        }
+    })
+    .detach();
+    cx.defer(apply_preferences);
+}
+
+fn route_event(event: Event, cx: &mut App) {
+    match event {
+        Event::QuickConnect if cx.global::<System>().hotkey.is_some() => {
+            connections::open(None, cx)
+        }
+        #[cfg(target_os = "linux")]
+        Event::PortalActivated(generation) => {
+            let system = cx.global::<System>();
+            if system.shortcut_active && system.generation == generation {
+                connections::open(None, cx);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        Event::PortalState(generation, result) => {
+            let system = cx.global_mut::<System>();
+            if system.generation != generation {
+                return;
+            }
+            system.shortcut_active = matches!(result, Ok(true));
+            system.shortcut_error = result
+                .err()
+                .map(|e| format!("Quick-connect shortcut is unavailable: {e}"));
+            if !system.shortcut_active && !system.tray_active {
+                restore_hidden(cx);
+            }
+            cx.refresh_windows();
+        }
+        Event::Menu(id) if id == "connections" => connections::open(None, cx),
+        Event::Menu(id) if id == "settings" => settings::open(cx),
+        Event::Menu(id) if id == "quit" => connections::request_quit(cx),
+        Event::Menu(id) => {
+            if let Some(host) = id.strip_prefix("record-connect:") {
+                let id = host.to_owned();
+                let owner = cx.global::<System>().owner.clone();
+                let read = cx
+                    .background_executor()
+                    .spawn(async move { owner.check_tray_host(&id) });
+                cx.spawn(async move |cx| {
+                    let answer = read.await;
+                    let _ = cx.update(|cx| match answer {
+                        Ok(id) => connections::open_tray_host(id, cx),
+                        Err(_) => connections::open(None, cx),
+                    });
+                })
+                .detach();
+            }
+        }
+        Event::TrayState(result) => {
+            let system = cx.global_mut::<System>();
+            system.tray_created = matches!(result, Ok(true));
+            system.tray_error = result.err();
+            update_tray_state(cx);
+        }
+        #[cfg(target_os = "linux")]
+        Event::PanelAvailable(available) => {
+            cx.global_mut::<System>().panel_available = available;
+            update_tray_state(cx);
+        }
+        Event::QuickConnect => {}
+    }
+}
+
+fn update_tray_state(cx: &mut App) {
+    let system = cx.global_mut::<System>();
+    system.tray_active =
+        system.tray_created && system.panel_available && system.tray_visible == Some(true);
+    if !system.tray_active && !system.hidden.is_empty() && !system.shortcut_active {
+        restore_hidden(cx);
+    }
+    cx.refresh_windows();
+}
+
+fn publish_tray(system: &mut System, visible: bool) {
+    system.tray_visible = Some(visible);
+    if let Some(tray) = &mut system.tray {
+        tray.update(tray::Model {
+            visible,
+            hosts: system.hosts.clone(),
+        });
+    }
+}
+
+pub(crate) fn apply_preferences(cx: &mut App) {
+    if !cx.has_global::<System>() {
+        return;
+    }
+    let (visible, close, hotkey) = settings::os_preferences(cx);
+    let system = cx.global_mut::<System>();
+    if system.tray_visible != Some(visible) {
+        publish_tray(system, visible);
+    }
+    #[cfg(target_os = "linux")]
+    let portal = cx.compositor_name() == "Wayland";
+    #[cfg(not(target_os = "linux"))]
+    let portal = false;
+    if !portal {
+        configure_hotkey(hotkey, cx.global_mut::<System>());
+    }
+    #[cfg(target_os = "linux")]
+    if portal {
+        let system = cx.global_mut::<System>();
+        if hotkey && system.portal.is_none() {
+            let (cancel, stop) = async_channel::bounded(1);
+            system.generation = system.generation.wrapping_add(1);
+            system.portal = Some(cancel);
+            let (generation, events) = (system.generation, system.events.clone());
+            cx.background_executor()
+                .spawn(wayland::listen(generation, events, stop))
+                .detach();
+        } else if !hotkey && system.portal.take().is_some() {
+            system.generation = system.generation.wrapping_add(1);
+            system.shortcut_active = false;
+            system.shortcut_error = None;
+        }
+    }
+    let system = cx.global::<System>();
+    if !close || (!visible && !system.shortcut_active) {
+        restore_hidden(cx);
+    }
+}
+
+fn configure_hotkey(hotkey: bool, system: &mut System) {
+    if hotkey && system.hotkey.is_none() {
+        let registration = GlobalHotKeyManager::new().and_then(|manager| {
+            manager.register(system.shortcut)?;
+            Ok(manager)
+        });
+        match registration {
+            Ok(manager) => {
+                system.hotkey = Some(manager);
+                system.shortcut_active = true;
+                system.shortcut_error = None;
+            }
+            Err(error) => {
+                system.shortcut_error =
+                    Some(format!("Quick-connect shortcut is unavailable: {error}"))
+            }
+        }
+    } else if !hotkey {
+        if let Some(manager) = system.hotkey.take() {
+            let _ = manager.unregister(system.shortcut);
+        }
+        system.shortcut_error = None;
+        system.shortcut_active = false;
+    }
+}
+
+fn restore_hidden(cx: &mut App) {
+    let handles = std::mem::take(&mut cx.global_mut::<System>().hidden);
+    cx.defer(move |cx| {
+        for hidden in handles {
+            let _ = hidden.handle.update(cx, |_, w, _| {
+                hidden.show(w);
+                w.activate_window();
+            });
+        }
+    });
+}
+
+/// Called on native close and shortcut close so the same session remains open.
+pub(crate) fn background(window: &mut Window, cx: &mut App) -> bool {
+    let Some(system) = cx.try_global::<System>() else {
+        return false;
+    };
+    if !settings::os_preferences(cx).1 || !(system.tray_active || system.shortcut_active) {
+        return false;
+    }
+    if system
+        .hidden
+        .iter()
+        .any(|h| h.handle == window.window_handle())
+    {
+        return true;
+    }
+    let Some(hidden) = visibility::Hidden::hide(window, cx) else {
+        return false;
+    };
+    cx.global_mut::<System>().hidden.push(hidden);
+    connections::sync_focus(cx);
+    true
+}
+
+pub(crate) fn reveal(window: &mut Window, cx: &mut App) {
+    if let Some(index) = cx.try_global::<System>().and_then(|s| {
+        s.hidden
+            .iter()
+            .position(|h| h.handle == window.window_handle())
+    }) {
+        let system = cx.global_mut::<System>();
+        if system.hidden[index].show(window) {
+            system.hidden.remove(index);
+        }
+    }
+    cx.activate(true);
+    window.activate_window();
+}
+
+pub(crate) fn refresh_login(desired: Option<bool>, cx: &mut App) {
+    if !lunport_service::app_profile::CURRENT.allows_os_integrations()
+        || !cx.has_global::<System>()
+        || cx.global::<System>().login_busy
+    {
+        return;
+    }
+    cx.global_mut::<System>().login_busy = true;
+    let work = cx
+        .background_executor()
+        .spawn(async move { lunport_service::desktop_core::system::launch_at_login(desired) });
+    cx.spawn(async move |cx| {
+        let result = work.await;
+        let _ = cx.update(|cx| {
+            let system = cx.global_mut::<System>();
+            system.login_busy = false;
+            match result {
+                Ok(on) => {
+                    system.login = Some(on);
+                    system.login_error = None;
+                }
+                Err(error) => {
+                    system.login = None;
+                    system.login_error = Some(format!("Could not access the login item: {error}"));
+                }
+            }
+            cx.refresh_windows();
+        });
+    })
+    .detach();
+    cx.refresh_windows();
+}
+
+pub(crate) fn controls(cx: &mut App) -> gpui::Div {
+    let (tray, close, hotkey) = settings::os_preferences(cx);
+    let mut panel = div()
+        .flex()
+        .flex_col()
+        .items_start()
+        .gap_2()
+        .child("Desktop integration");
+    for (label, on, next, enabled) in [
+        ("Show system tray icon", tray, (!tray, close, hotkey), true),
+        (
+            "Keep running when closing windows",
+            close,
+            (tray, !close, hotkey),
+            tray || hotkey || close,
+        ),
+        (
+            "Global quick-connect shortcut",
+            hotkey,
+            (tray, close, !hotkey),
+            true,
+        ),
+    ] {
+        panel = panel.child(
+            Button::new(label)
+                .label(format!("{} · {}", label, if on { "On" } else { "Off" }))
+                .disabled(!enabled)
+                .on_click(move |_, _, cx| {
+                    if let Err(error) = settings::set_os_preferences(next.0, next.1, next.2, cx)
+                        && cx.has_global::<System>()
+                    {
+                        cx.global_mut::<System>().tray_error = Some(error);
+                    }
+                    cx.refresh_windows();
+                }),
+        );
+    }
+    if let Some(system) = cx.try_global::<System>() {
+        if system.tray_created && !system.panel_available {
+            panel = panel.child("The desktop panel is not displaying a system tray.");
+        }
+        if lunport_service::app_profile::CURRENT.allows_os_integrations() {
+            let desired = system.login.map(|value| !value);
+            let label = match (system.login_busy, system.login) {
+                (true, _) => "Launch at login · Checking…",
+                (_, Some(true)) => "Launch at login · On",
+                (_, Some(false)) => "Launch at login · Off",
+                (_, None) => "Retry login item status",
+            };
+            panel = panel.child(
+                Button::new("login-item")
+                    .label(label)
+                    .disabled(system.login_busy)
+                    .on_click(move |_, _, cx| refresh_login(desired, cx)),
+            );
+        }
+        for error in [
+            &system.tray_error,
+            &system.shortcut_error,
+            &system.login_error,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            panel = panel.child(error.clone());
+        }
+    }
+    panel
+}

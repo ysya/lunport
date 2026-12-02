@@ -1,0 +1,271 @@
+//! A request belongs to one terminal and disappears when that terminal resolves or closes it.
+use gpui::{App, ClipboardItem, Context, Entity, Window, div, prelude::*, rgb};
+use gpui_component::{
+    Disableable,
+    button::Button,
+    input::{Input, InputState},
+};
+use lunport_service::desktop_core::terminal::Prompt;
+use std::time::Duration;
+
+pub fn secret_input(state: &Entity<InputState>) -> gpui::Div {
+    div()
+        .capture_action(|_: &gpui_component::input::Copy, _, cx| cx.stop_propagation())
+        .capture_action(|_: &gpui_component::input::Cut, _, cx| cx.stop_propagation())
+        .child(Input::new(state))
+}
+
+type Answer = Box<dyn Fn(&Prompt, Option<String>) -> Result<(), String>>;
+
+pub struct ApprovalView {
+    prompt: Prompt,
+    answer: Answer,
+    input: Option<Entity<InputState>>,
+    minutes: Option<Entity<InputState>>,
+    arming: bool,
+    armed: bool,
+    sent: bool,
+    error: Option<String>,
+}
+
+impl ApprovalView {
+    pub fn new(
+        prompt: Prompt,
+        answer: impl Fn(&Prompt, Option<String>) -> Result<(), String> + 'static,
+    ) -> Self {
+        Self {
+            prompt,
+            answer: Box::new(answer),
+            input: None,
+            minutes: None,
+            arming: false,
+            armed: false,
+            sent: false,
+            error: None,
+        }
+    }
+
+    fn submit(&mut self, accept: bool, cx: &mut Context<Self>) {
+        if self.sent || (accept && !self.armed) {
+            return;
+        }
+        let value = if !accept {
+            None
+        } else {
+            match &self.prompt {
+                Prompt::HostKey(r) => Some(r.fingerprint.clone()),
+                Prompt::Authentication(r) => {
+                    let Some(input) = self.input.as_ref() else {
+                        return;
+                    };
+                    let value = input.read(cx).value().to_string();
+                    if let Some(grant) = &r.grant {
+                        let minutes = self
+                            .minutes
+                            .as_ref()
+                            .and_then(|m| m.read(cx).value().trim().parse::<u32>().ok());
+                        let max = grant.max_minutes.unwrap_or(480).min(480);
+                        let Some(minutes) = minutes.filter(|n| (1..=max).contains(n)) else {
+                            self.error = Some(format!("Enter a duration of 1–{max} minutes."));
+                            cx.notify();
+                            return;
+                        };
+                        if value.trim().is_empty()
+                            || value.chars().count() > 512
+                            || value.chars().any(char::is_control)
+                        {
+                            self.error = Some(
+                                "Enter a one-line justification of up to 512 characters.".into(),
+                            );
+                            cx.notify();
+                            return;
+                        }
+                        Some(format!("{minutes}\n{}", value.trim()))
+                    } else {
+                        Some(value)
+                    }
+                }
+            }
+        };
+        match (self.answer)(&self.prompt, value) {
+            Ok(()) => {
+                self.sent = true;
+                self.input = None;
+                self.minutes = None;
+                self.error = None;
+            }
+            Err(e) => self.error = Some(e),
+        }
+        cx.notify();
+    }
+}
+
+// Make server and account labels unambiguous even when a record contains invisible characters.
+fn identity(value: &str) -> String {
+    value.escape_debug().to_string()
+}
+
+impl Render for ApprovalView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.arming {
+            self.arming = true;
+            cx.spawn(async move |view, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(700))
+                    .await;
+                let _ = view.update(cx, |this, cx| {
+                    this.armed = true;
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        let mut panel = div()
+            .id("ssh-verification")
+            .size_full()
+            .overflow_y_scroll()
+            .p_3()
+            .bg(rgb(crate::settings::palette(cx).surface))
+            .flex()
+            .flex_col()
+            .gap_2();
+        let label = match &self.prompt {
+            Prompt::HostKey(r) => {
+                panel = panel
+                    .child(div().text_lg().child(if r.changed.is_some() {
+                        "SSH host key changed"
+                    } else {
+                        "Verify SSH host key"
+                    }))
+                    .child(format!(
+                        "{} · {}@{}:{}",
+                        identity(&r.alias),
+                        identity(&r.user),
+                        identity(&r.hostname),
+                        r.port
+                    ))
+                    .child(format!(
+                        "{} · {}",
+                        identity(&r.algorithm),
+                        identity(&r.fingerprint)
+                    ));
+                let fingerprint = r.fingerprint.clone();
+                panel = panel.child(
+                    div().child(
+                        Button::new("copy-fingerprint")
+                            .label("Copy fingerprint")
+                            .on_click(move |_, _, cx: &mut App| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    fingerprint.clone(),
+                                ))
+                            }),
+                    ),
+                );
+                if let Some(old) = &r.changed {
+                    panel = panel
+                        .child(format!(
+                            "Saved fingerprint · {}",
+                            identity(&old.fingerprint)
+                        ))
+                        .child(
+                            "Confirm the replacement fingerprint with the server administrator.",
+                        );
+                    "Accept new key"
+                } else {
+                    panel = panel.child(if r.saved.is_some() {
+                        "This key matches the library. Confirm its fingerprint on this device."
+                    } else {
+                        "Verify the fingerprint through a trusted channel before connecting."
+                    });
+                    "Trust this key"
+                }
+            }
+            Prompt::Authentication(r) => {
+                let grant = r.grant.as_ref();
+                panel = panel.child(div().text_lg().child(if grant.is_some() {
+                    "Request temporary access"
+                } else {
+                    "SSH authentication"
+                }));
+                if let Some(hop) = &r.hop {
+                    panel = panel.child(format!(
+                        "{} · {}@{}:{}",
+                        identity(&hop.alias),
+                        identity(&hop.user),
+                        identity(&hop.hostname),
+                        hop.port
+                    ));
+                }
+                if let Some(grant) = grant {
+                    panel = panel.child(format!(
+                        "{} · {}",
+                        identity(&grant.project),
+                        identity(&grant.entitlement)
+                    ));
+                }
+                if !self.sent {
+                    let input = self.input.get_or_insert_with(|| {
+                        cx.new(|cx| {
+                            InputState::new(window, cx)
+                                .masked(!r.echo && grant.is_none())
+                                .default_value(
+                                    grant
+                                        .and_then(|g| g.justification.clone())
+                                        .unwrap_or_default(),
+                                )
+                                .placeholder(if grant.is_some() {
+                                    "Justification"
+                                } else {
+                                    "Answer"
+                                })
+                        })
+                    });
+                    if let Some(grant) = grant {
+                        let minutes = self.minutes.get_or_insert_with(|| {
+                            cx.new(|cx| {
+                                InputState::new(window, cx).default_value(grant.minutes.to_string())
+                            })
+                        });
+                        panel = panel
+                            .child("Duration in minutes")
+                            .child(Input::new(minutes));
+                    }
+                    // The server controls its prompt, while the verified destination above is supplied by the owner.
+                    panel = panel.child(div().text_sm().child(r.text.clone())).child(
+                        if !r.echo && grant.is_none() {
+                            secret_input(input).into_any_element()
+                        } else {
+                            Input::new(input).into_any_element()
+                        },
+                    );
+                }
+                if grant.is_some() {
+                    "Request grant"
+                } else {
+                    "Submit"
+                }
+            }
+        };
+        panel
+            .when_some(self.error.clone(), |p, e| {
+                p.child(div().text_color(rgb(crate::settings::palette(cx).error)).child(e))
+            })
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        Button::new("cancel-prompt")
+                            .label("Cancel")
+                            .disabled(self.sent)
+                            .on_click(cx.listener(|this, _, _, cx| this.submit(false, cx))),
+                    )
+                    .child(
+                        Button::new("answer-prompt")
+                            .label(label)
+                            .disabled(!self.armed || self.sent)
+                            .on_click(cx.listener(|this, _, _, cx| this.submit(true, cx))),
+                    ),
+            )
+    }
+}

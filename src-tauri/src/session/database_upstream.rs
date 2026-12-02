@@ -214,6 +214,17 @@ fn cloud_sql(db: &SavedDatabase) -> Result<(), NotReady> {
     }
 }
 
+/// Saves the person's grant choices in this library's device-local memory.
+pub(crate) fn remember_grant(env: &crate::sync::env::SyncEnv, name: &str, justification: &str, duration_secs: u32) -> Result<(), AppError> {
+    let now = env.now();
+    crate::sync::record_runtime::mutate_records(env, |state| {
+        Ok(crate::sync::pam_records::remember(state, name, justification, duration_secs, None, now)
+            .unwrap_or_else(|| state.clone()))
+    })?;
+    env.events.wake();
+    Ok(())
+}
+
 impl CloudSqlUpstream {
     /// The owner the questions of a connection that `cancel` cancels are put to.
     fn owner(&self, cancel: &CancelToken, asking: Asking<'_>) -> Box<dyn Owner + Send> {
@@ -231,11 +242,9 @@ impl CloudSqlUpstream {
         let hub = Arc::clone(&state.session.auth_questions);
         let requests = AtomicU64::new(0);
         let (for_owner, for_library, for_memory) = (app.clone(), app.clone(), app.clone());
-        CloudSqlUpstream {
-            gcp: state.gcp.clone(),
-            sql: Arc::clone(&state.sqladmin),
-            gates: broker.grants(),
-            make_owner: Arc::new(move |cancel: &CancelToken, ai: Option<&AiAsker>| -> Box<dyn Owner + Send> {
+        Self::new(
+            state.gcp.clone(), state.sqladmin.clone(), broker.grants(),
+            Arc::new(move |cancel: &CancelToken, ai: Option<&AiAsker>| -> Box<dyn Owner + Send> {
                 Box::new(NativeOwner {
                     ai: ai.cloned(),
                     hub: Arc::clone(&hub),
@@ -244,23 +253,25 @@ impl CloudSqlUpstream {
                     cancel: cancel.clone(),
                 })
             }),
-            now: Arc::new(SystemTime::now),
-            // Two small files of gcloud's, read for every connection: what the token source signs in as when it is given no account.
-            active_account: Arc::new(|| crate::gcp::auth::active_account(&super::transports::gcloud_config_dir())),
-            library: Arc::new(move || snapshot(&for_library)),
-            // What the person asked for is remembered for the entitlement on this device, as for a host; a memory that cannot be written
-            // does not fail the connection.
-            remember: Arc::new(move |name: &str, justification: &str, duration_secs: u32| {
+            Arc::new(move || snapshot(&for_library)),
+            Arc::new(move |name: &str, justification: &str, duration_secs: u32| {
                 let _ = crate::sync::engine::with_env(&for_memory, |env| {
-                    let now = env.now();
-                    crate::sync::record_runtime::mutate_records(env, |state| {
-                        Ok(crate::sync::pam_records::remember(state, name, justification, duration_secs, None, now).unwrap_or_else(|| state.clone()))
-                    })?;
-                    env.events.wake();
-                    Ok::<_, AppError>(())
+                    remember_grant(env, name, justification, duration_secs)
                 });
             }),
-            link: Arc::new(BrokerLink { app: app.clone() }),
+            Arc::new(BrokerLink { app: app.clone() }),
+        )
+    }
+
+    pub(crate) fn new(
+        gcp: Arc<dyn GcpClient>, sql: Arc<dyn SqlAdmin>, gates: Arc<GrantGates>,
+        make_owner: MakeOwner, library: super::postgres_upstream::Library,
+        remember: Arc<dyn Fn(&str, &str, u32) + Send + Sync>, link: Arc<dyn HostLink>,
+    ) -> Self {
+        Self {
+            gcp, sql, gates, make_owner, library, remember, link,
+            now: Arc::new(SystemTime::now),
+            active_account: Arc::new(|| crate::gcp::auth::active_account(&super::transports::gcloud_config_dir())),
             dial: Arc::new(|address: SocketAddr, config: Arc<ClientConfig>, name: ServerName<'static>| -> BoxFuture<'static, io::Result<BoxStream>> {
                 Box::pin(async move { cloudsql_tls::dial(address, config, name).await.map(|stream| Box::new(stream) as BoxStream) })
             }),

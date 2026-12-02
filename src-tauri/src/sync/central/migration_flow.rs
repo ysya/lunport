@@ -27,6 +27,16 @@ pub struct Scope {
     authorization_epoch: String,
 }
 impl Scope {
+    pub(crate) fn from_status(status: &controller::Status) -> Result<Self, AppError> {
+        Ok(Self {
+            service: status.service.clone().ok_or_else(invalid)?,
+            account_id: status.account_id.clone().ok_or_else(invalid)?,
+            device_id: status.device_id.clone().ok_or_else(invalid)?,
+            root_fingerprint: status.root_fingerprint.clone().ok_or_else(invalid)?,
+            membership_head: status.membership_head.clone().ok_or_else(invalid)?,
+            authorization_epoch: status.authorization_epoch.clone().ok_or_else(invalid)?,
+        })
+    }
     pub(super) fn from_state(state: &SyncStateV3) -> Result<Self, AppError> {
         let w = state.local.central.as_ref().ok_or_else(invalid)?;
         Ok(Self {
@@ -61,13 +71,13 @@ impl Scope {
 }
 #[derive(Clone, Serialize)]
 pub struct Progress {
-    pub(super) phase: &'static str,
-    pub(super) mode: &'static str,
-    pub(super) legacy_sources: bool,
-    pub(super) total: usize,
-    pub(super) staged: usize,
-    pub(super) verified: usize,
-    pub(super) approved: bool,
+    pub phase: &'static str,
+    pub mode: &'static str,
+    pub legacy_sources: bool,
+    pub total: usize,
+    pub staged: usize,
+    pub verified: usize,
+    pub approved: bool,
 }
 impl Default for Progress {
     fn default() -> Self {
@@ -89,8 +99,8 @@ pub struct Cached {
 }
 #[derive(Serialize)]
 pub struct Preparation {
-    pub(super) progress: Progress,
-    pub(super) review: Option<review::Preview>,
+    pub progress: Progress,
+    pub review: Option<review::Preview>,
 }
 struct Running<'a>(&'a std::sync::atomic::AtomicBool);
 impl Drop for Running<'_> {

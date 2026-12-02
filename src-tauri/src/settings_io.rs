@@ -19,7 +19,21 @@ fn read_capped(path: &std::path::Path, max: u64) -> Result<String, AppError> {
             "file is too large to be a settings export ({len} bytes; limit {max})"
         )));
     }
-    Ok(std::fs::read_to_string(path)?)
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(AppError::Other("Choose a regular preferences file.".into()));
+    }
+    let mut text = String::new();
+    file.take(max + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > max {
+        return Err(AppError::Other("The settings export is too large.".into()));
+    }
+    Ok(text)
+}
+
+pub(crate) fn read_settings_export(path: &std::path::Path) -> Result<String, AppError> {
+    read_capped(path, MAX_IMPORT_BYTES)
 }
 
 fn write_settings(path: &std::path::Path, json: &str) -> Result<(), AppError> {
@@ -68,7 +82,7 @@ pub async fn settings_import(app: tauri::AppHandle) -> Result<Option<String>, Ap
     let path = file_path
         .into_path()
         .map_err(|e| AppError::Other(e.to_string()))?;
-    Ok(Some(read_capped(&path, MAX_IMPORT_BYTES)?))
+    Ok(Some(read_settings_export(&path)?))
 }
 
 #[cfg(test)]

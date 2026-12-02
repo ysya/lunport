@@ -22,6 +22,13 @@ fn main() {
 
     // As `OsString`s: `std::env::args()` panics on an argument that is not UTF-8, whatever the mode.
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if let Some(result) = lunport_lib::native_workspace::dispatch(&args[1..]) {
+        if let Err(error) = result {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let entry = identity_migration::entry_for(args.get(1).map(|mode| mode.as_os_str()));
     let host = entry == Entry::Desktop
         && args.get(1).and_then(|mode| mode.to_str()).is_some_and(lunport_lib::host_start::is_host_flag);

@@ -10,7 +10,7 @@ pub struct ExportReceipt {
     groups: usize,
 }
 
-fn write_export(
+pub(crate) fn write_export(
     path: &std::path::Path,
     root: &std::path::Path,
     json: &str,

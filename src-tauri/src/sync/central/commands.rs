@@ -1,10 +1,7 @@
 //! User-facing account commands. Browser authorization and all token exchange remain native.
 use super::{
-    api::Api,
-    browser::BrowserLogin,
+    browser_account,
     controller::{self, Status},
-    crypto,
-    oidc::BoundedHttp,
 };
 use crate::{error::AppError, state::AppState, sync::engine};
 use tauri::{AppHandle, Manager};
@@ -46,18 +43,13 @@ pub async fn central_unlock_password(
     .await
     .map_err(engine::join_error)?
 }
-#[derive(serde::Serialize)]
-pub struct Capabilities { passkey: bool, oidc: bool }
 #[tauri::command]
-pub async fn central_server_capabilities(service: String) -> Result<Capabilities, AppError> {
-    controller::require_enabled()?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let info = Api::new(&service)?.info()?;
-        // Discovery is untrusted. Validate advertised login configurations before offering them.
-        let passkey = info.passkey.is_some() && info.login_for_method(&service, None, Some(super::authentication::Method::Passkey)).is_ok();
-        let oidc = info.oidc.is_some() && info.login_for_method(&service, None, Some(super::authentication::Method::Oidc)).is_ok();
-        Ok(Capabilities { passkey, oidc })
-    }).await.map_err(engine::join_error)?
+pub async fn central_server_capabilities(
+    service: String,
+) -> Result<browser_account::Capabilities, AppError> {
+    tauri::async_runtime::spawn_blocking(move || browser_account::capabilities(&service))
+        .await
+        .map_err(engine::join_error)?
 }
 #[tauri::command]
 pub async fn central_status(app: AppHandle) -> Result<Status, AppError> {
@@ -83,79 +75,31 @@ pub async fn central_change_server(app: AppHandle, service: String) -> Result<()
     .map_err(engine::join_error)?
 }
 #[tauri::command]
-pub async fn central_sign_in(app: AppHandle, service: String, method: Option<super::authentication::Method>) -> Result<Status, AppError> {
+pub async fn central_sign_in(
+    app: AppHandle,
+    service: String,
+    method: Option<super::authentication::Method>,
+) -> Result<Status, AppError> {
     controller::require_enabled()?;
-    if super::server_change::service().is_some_and(|selected|selected!=service) {return Err(AppError::Other("Apply the new server and restart before signing in.".into()));}
-    let operation = crypto::random_id(16)?;
-    {
-        let state = app.state::<AppState>();
-        let mut pending = state.sync.central_login.lock().unwrap();
-        if pending.is_some() {
-            return Err(AppError::Other(
-                "A sign-in is already in progress. Finish or cancel it first.".into(),
-            ));
-        }
-        // Reserve before discovery so cancellation also works while opening the provider.
-        *pending = Some((operation.clone(), None));
+    if super::server_change::service().is_some_and(|selected| selected != service) {
+        return Err(AppError::Other(
+            "Apply the new server and restart before signing in.".into(),
+        ));
     }
+    let operation = browser_account::reserve(&app.state::<AppState>().sync)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let _ = engine::with_env(&app, |env| env.events.status());
-        let result = (|| {
-            let info = Api::new(&service)?.info()?;
-            let (config, expected)=engine::with_env(&app,|env|{
-                let (state,_)=crate::sync::record_runtime::snapshot(env)?;
-                let config=info.login_for_method(&service,state.local.central.as_ref().map(|w|&w.control.profile),method)?;
-                controller::checked_config(env,&service,&config)?;
-                let expected=state.local.central.as_ref().map(|w| w.control.profile.locator.clone());
-                Ok::<_,AppError>((config, expected))
-            })??;
-            let http = BoundedHttp::new()?;
-            let (login, url) = BrowserLogin::begin_for(config.clone(), expected, &http)?;
-            {
-                let state = app.state::<AppState>();
-                let mut pending = state.sync.central_login.lock().unwrap();
-                if pending.as_ref().map(|(id, _)| id) != Some(&operation) {
-                    return Err(AppError::Other("Sign-in was cancelled.".into()));
-                }
-                *pending = Some((operation.clone(), Some(login.cancellation())));
-            }
-            app.opener().open_url(url, None::<&str>).map_err(|_| {
-                AppError::Other("Could not open the system browser for sign-in.".into())
-            })?;
-            let tokens = login.finish(&http)?;
-            engine::with_env(&app, |env| {
-                controller::establish(env, &service, config, tokens, Some(&operation))
-            })?
-        })();
-        let current = {
-            let state = app.state::<AppState>();
-            let mut pending = state.sync.central_login.lock().unwrap();
-            let current = pending.as_ref().map(|(id, _)| id) == Some(&operation);
-            if current {
-                if let Some((_, Some(cancel))) = pending.take() {
-                    cancel.cancel();
-                }
-            }
-            current
-        };
-        if current {
-            if let Err(ref error) = result {
-                app.state::<AppState>()
-                    .sync
-                    .core
-                    .lock()
-                    .unwrap()
-                    .central_user_action = Some(error.to_string());
-            }
-            let _ = engine::with_env(&app, |env| env.events.status());
-        }
-        let result = result.and_then(|_| {
-            engine::with_env(&app, |env| {
-                super::joining::initialize(env)?;
-                controller::status(env)
-            })?
+        let result = engine::with_env(&app, |env| {
+            browser_account::sign_in(env, &service, method, &operation, |url| {
+                app.opener().open_url(url, None::<&str>).map_err(|_| {
+                    AppError::Other("Could not open the system browser for sign-in.".into())
+                })
+            })
         });
-        result
+        // Environment creation can fail before the browser worker gets its reservation.
+        if result.is_err() {
+            browser_account::cancel(&app.state::<AppState>().sync, Some(&operation));
+        }
+        result?
     })
     .await
     .map_err(engine::join_error)?
@@ -163,12 +107,7 @@ pub async fn central_sign_in(app: AppHandle, service: String, method: Option<sup
 #[tauri::command]
 pub fn central_cancel_sign_in(app: AppHandle) -> Result<(), AppError> {
     controller::require_enabled()?;
-    let pending = app.state::<AppState>().sync.central_login.lock().unwrap().take();
-    if let Some((_, cancellation)) = pending {
-        if let Some(cancel) = cancellation {
-            cancel.cancel();
-        }
-        // Status delivery also refreshes the tray and must run off the main thread.
+    if browser_account::cancel(&app.state::<AppState>().sync, None) {
         tauri::async_runtime::spawn_blocking(move || {
             let _ = engine::with_env(&app, |env| env.events.status());
         });
@@ -253,57 +192,26 @@ pub async fn central_revoke_account_device(
         .await
         .map_err(engine::join_error)??
     };
-    let operation = crypto::random_id(16)?;
-    {
-        let state = app.state::<AppState>();
-        let mut pending = state.sync.central_login.lock().unwrap();
-        if pending.is_some() {
-            return Err(AppError::Other(
-                "A sign-in is already in progress. Finish or cancel it first.".into(),
-            ));
-        }
-        *pending = Some((operation.clone(), None));
-    }
+    let operation = browser_account::reserve(&app.state::<AppState>().sync)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let result = (|| {
-            let http = BoundedHttp::new()?;
-            let (login, url) = BrowserLogin::begin_fresh_for(prepared.profile.login.clone(), &prepared.profile.locator, &http)?;
-            {
-                let state = app.state::<AppState>();
-                let mut pending = state.sync.central_login.lock().unwrap();
-                if pending.as_ref().map(|(id, _)| id.as_str()) != Some(operation.as_str()) {
-                    return Err(AppError::Other(
-                        "Account authentication was cancelled.".into(),
-                    ));
-                }
-                *pending = Some((operation.clone(), Some(login.cancellation())));
-            }
-            app.opener().open_url(url, None::<&str>).map_err(|_| {
-                AppError::Other(
-                    "Could not open the system browser for account authentication.".into(),
-                )
-            })?;
-            let fresh = login.finish_fresh(&http)?;
-            engine::with_env(&app, |env| {
-                super::account_access::complete_revoke(env, prepared, fresh, &operation)
-            })?
-        })();
-        {
-            let state = app.state::<AppState>();
-            let mut pending = state.sync.central_login.lock().unwrap();
-            if pending.as_ref().map(|(id, _)| id.as_str()) == Some(operation.as_str()) {
-                if let Some((_, Some(cancel))) = pending.take() {
-                    cancel.cancel();
-                }
-            }
+        let result = engine::with_env(&app, |env| {
+            browser_account::revoke(env, prepared, &operation, |url| {
+                app.opener().open_url(url, None::<&str>).map_err(|_| {
+                    AppError::Other(
+                        "Could not open the system browser for account authentication.".into(),
+                    )
+                })
+            })
+        });
+        // Environment creation can fail before the browser worker gets its reservation.
+        if result.is_err() {
+            browser_account::cancel(&app.state::<AppState>().sync, Some(&operation));
         }
-        let _ = engine::with_env(&app, |env| env.events.status());
-        result
+        result?
     })
     .await
     .map_err(engine::join_error)?
 }
-
 
 // UI commands accept exact native invocation fences; convenience flow methods are not IPC APIs.
 

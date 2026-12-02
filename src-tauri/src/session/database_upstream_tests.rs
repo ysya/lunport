@@ -439,18 +439,18 @@ impl Cloud {
         let active = Arc::clone(&self.active);
         let remembered = Arc::clone(&self.remembered);
         let (dialled, refusing, failing, received) = (Arc::clone(&self.dialled), Arc::clone(&self.refusing), Arc::clone(&self.failing), Arc::clone(&self.received));
-        CloudSqlUpstream {
-            gcp: self.pam.clone(),
-            sql: self.admin.clone(),
-            gates: Arc::new(GrantGates::default()),
-            make_owner: Arc::new(move |_: &CancelToken, _: Option<&AiAsker>| -> Box<dyn Owner + Send> { Box::new(Shared(Arc::clone(&owner))) }),
-            now: Arc::new(move || clock.now()),
-            active_account: Arc::new(move || active.lock().unwrap().clone()),
-            library: Arc::new(|| -> Result<SyncStateV3, String> { Ok(library()) }),
-            remember: Arc::new(move |name: &str, justification: &str, secs: u32| {
+        let upstream = CloudSqlUpstream::new(
+            self.pam.clone(), self.admin.clone(), Arc::default(),
+            Arc::new(move |_, _| Box::new(Shared(Arc::clone(&owner)))),
+            Arc::new(|| Ok(library())),
+            Arc::new(move |name, justification, secs| {
                 remembered.lock().unwrap().push((name.to_string(), justification.to_string(), secs));
             }),
-            link: Arc::clone(&self.link) as Arc<dyn HostLink>,
+            self.link.clone(),
+        );
+        CloudSqlUpstream {
+            now: Arc::new(move || clock.now()),
+            active_account: Arc::new(move || active.lock().unwrap().clone()),
             dial: Arc::new(move |address: SocketAddr, _config: Arc<ClientConfig>, name: ServerName<'static>| -> BoxFuture<'static, io::Result<BoxStream>> {
                 dialled.lock().unwrap().push((address, name));
                 let failure = failing.lock().unwrap().clone();
@@ -475,8 +475,7 @@ impl Cloud {
                     Ok(Box::new(near) as BoxStream)
                 })
             }),
-            routes: Mutex::default(),
-            generations: AtomicU64::new(1),
+            ..upstream
         }
     }
 

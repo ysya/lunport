@@ -91,14 +91,29 @@ pub struct RestClient {
     oslogin_base: String,
     pam_base: String,
     /// The client library is asynchronous; the calls here block on this runtime, as reqwest's blocking client blocks on its own.
-    runtime: tokio::runtime::Runtime,
+    runtime: Option<tokio::runtime::Runtime>,
     /// One library client per account (the credentials differ), built on first use.
     pam: Mutex<HashMap<String, pam_api::client::PrivilegedAccessManager>>,
     /// How long one call may take, OS Login's and the library's alike.
     timeout: Duration,
 }
 
+impl Drop for RestClient {
+    fn drop(&mut self) {
+        // The last console may release its library on an asynchronous executor.
+        if tokio::runtime::Handle::try_current().is_ok() {
+            if let Some(runtime) = self.runtime.take() {
+                runtime.shutdown_background();
+            }
+        }
+    }
+}
+
 impl RestClient {
+    fn runtime(&self) -> &tokio::runtime::Runtime {
+        self.runtime.as_ref().expect("the client owns its runtime until drop")
+    }
+
     pub fn new(tokens: Arc<dyn TokenSource>) -> RestClient {
         RestClient::with_bases(tokens, OSLOGIN_BASE, PAM_BASE)
     }
@@ -117,7 +132,7 @@ impl RestClient {
             http,
             oslogin_base: oslogin_base.trim_end_matches('/').to_string(),
             pam_base: pam_base.trim_end_matches('/').to_string(),
-            runtime,
+            runtime: Some(runtime),
             pam: Mutex::new(HashMap::new()),
             timeout,
         }
@@ -144,7 +159,7 @@ impl RestClient {
         // One call, one timeout, as for OS Login: the library's own retries (ten attempts over a minute by default) are off, since the
         // broker's loops repeat what has to be repeated and look at `cancel` between tries; a call that hangs would otherwise hold a
         // session thread, and the grant gate with it, for as long as the socket lives.
-        let built = self.runtime.block_on(async {
+        let built = self.runtime().block_on(async {
             pam_api::client::PrivilegedAccessManager::builder()
                 .with_credentials(credentials(Arc::clone(&self.tokens), account.map(str::to_string)))
                 .with_endpoint(self.pam_base.clone())
@@ -216,7 +231,7 @@ impl GcpClient for RestClient {
     fn grants(&self, account: Option<&str>, entitlement: &str) -> Result<Vec<Grant>, GcpError> {
         let who = self.pam_account(account)?;
         let client = self.pam_client(account)?;
-        self.runtime.block_on(async {
+        self.runtime().block_on(async {
             let mut items = client
                 .search_grants()
                 .set_parent(entitlement)
@@ -240,13 +255,13 @@ impl GcpClient for RestClient {
         let grant = pam_api::model::Grant::new()
             .set_requested_duration(google_cloud_wkt::Duration::clamp(i64::from(duration_secs), 0))
             .set_justification(pam_api::model::Justification::new().set_unstructured_justification(justification));
-        self.runtime.block_on(client.create_grant().set_parent(entitlement).set_grant(grant).send()).map(Grant::from).map_err(|error| gax_error(&who, error))
+        self.runtime().block_on(client.create_grant().set_parent(entitlement).set_grant(grant).send()).map(Grant::from).map_err(|error| gax_error(&who, error))
     }
 
     fn search_entitlements(&self, account: Option<&str>, scope: &str) -> Result<Vec<EntitlementInfo>, GcpError> {
         let who = self.pam_account(account)?;
         let client = self.pam_client(account)?;
-        self.runtime.block_on(async {
+        self.runtime().block_on(async {
             let mut items = client
                 .search_entitlements()
                 .set_parent(scope)
@@ -267,7 +282,7 @@ impl GcpClient for RestClient {
     fn get_grant(&self, account: Option<&str>, name: &str) -> Result<Grant, GcpError> {
         let who = self.pam_account(account)?;
         let client = self.pam_client(account)?;
-        self.runtime.block_on(client.get_grant().set_name(name).send()).map(Grant::from).map_err(|error| gax_error(&who, error))
+        self.runtime().block_on(client.get_grant().set_name(name).send()).map(Grant::from).map_err(|error| gax_error(&who, error))
     }
 }
 
@@ -598,6 +613,15 @@ mod tests {
         let client = RestClient::with_bases(Arc::clone(&tokens), "http://127.0.0.1", "http://127.0.0.1");
         assert!(Arc::ptr_eq(&client.tokens(), &tokens), "the same source, so the same token cache");
         assert_eq!(client.tokens().access_token(Some(ACCOUNT)).unwrap().account, ACCOUNT);
+    }
+
+    #[test]
+    fn an_async_console_can_release_the_last_cloud_client() {
+        let client = RestClient::with_bases(
+            Arc::new(StaticToken("fixture".into())), "http://127.0.0.1", "http://127.0.0.1",
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        runtime.block_on(async move { drop(client) });
     }
 
     #[test]

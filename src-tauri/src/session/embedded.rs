@@ -736,6 +736,7 @@ TMUX_TMPDIR={socket_dir} exec {} -f /dev/null \"$@\"
             )
             .unwrap();
         let mut bytes = Vec::new();
+        let mut screen = lunport_terminal_replay::TerminalScreen::new(35u16.try_into().unwrap(), 100u16.try_into().unwrap());
         let mut ack = 0;
         let mut issued = false;
         let mut opened = false;
@@ -743,6 +744,7 @@ TMUX_TMPDIR={socket_dir} exec {} -f /dev/null \"$@\"
         loop {
             let packet = received.recv_timeout(Duration::from_secs(15)).unwrap_or_else(|error| panic!("SSH preview output: {error}; opened={issued}, exit={exit_code:?}, output={:?}", String::from_utf8_lossy(&bytes)));
             if packet[0] == 0 {
+                screen.write(&packet[1..]);
                 bytes.extend_from_slice(&packet[1..]);
                 ack += (packet.len() - 1) as u64;
                 if let Ok(terminal) = registry.get("test-preview") {
@@ -752,6 +754,7 @@ TMUX_TMPDIR={socket_dir} exec {} -f /dev/null \"$@\"
                 if opened && !issued && bytes.windows(2).any(|pair| pair == b"$ ") {
                     let terminal = registry.get("test-preview").unwrap();
                     terminal.input.send(Input::Resize(117, 52)).unwrap();
+                    screen.resize(52u16.try_into().unwrap(), 117u16.try_into().unwrap());
                     terminal.input.send(Input::Data(Zeroizing::new(b"printf '\\033[32mLUNPORT_\\351\\200\\243\\347\\267\\232\\346\\210\\220\\345\\212\\237\\033[0m\\n'; stty size; exit 7\r".to_vec()))).unwrap();
                     issued = true;
                 }
@@ -771,6 +774,9 @@ TMUX_TMPDIR={socket_dir} exec {} -f /dev/null \"$@\"
         let text = String::from_utf8(bytes).unwrap();
         assert!(text.contains("\x1b[32mLUNPORT_連線成功\x1b[0m"), "{text:?}");
         assert!(text.contains("52 117"), "remote PTY resized: {text:?}");
+        let visible = screen.screen().contents();
+        assert!(visible.contains("LUNPORT_連線成功"), "the native grid displays the remote Unicode output");
+        assert!(visible.contains("52 117"), "the native grid displays the size reported by the remote PTY");
         broker_thread.join().unwrap();
         crate::ssh::testing::eventually("preview registry cleaned", 3, || {
             registry.entries.lock().unwrap().is_empty()

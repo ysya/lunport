@@ -37,35 +37,47 @@ pub fn hides_on_close(close_to_tray: bool, host_keep_alive: bool, sessions: bool
     close_to_tray || host_keep_alive || sessions
 }
 
-/// The vault through the app's state: which keys are "Only in Lunport" (the sync state) and their private halves (the vault file).
-struct AppKeyStore {
-    app: tauri::AppHandle,
+/// The active library and its interactive credential source, shared by the desktop frontends.
+pub(crate) trait RecordContext: Clone + Send + Sync + 'static {
+    fn interactive_credentials(&self) -> &dyn Keychain;
+    fn read_env<T>(&self, read: impl FnOnce(&crate::sync::env::SyncEnv) -> T) -> Result<T, AppError>;
 }
 
-impl KeyStore for AppKeyStore {
-    fn key(&self,key_id:&str)->Option<VaultKey>{
-        let state=self.app.state::<AppState>();let core=state.sync.core.lock().unwrap();
-        match core.format {
-            crate::sync::record_runtime::RuntimeFormat::Records=>{
-                let key=crate::sync::record_repository::resolve_key(core.records.as_ref()?,key_id).ok()?;
-                if key.status!=crate::sync::record_repository::KeyStatus::Available{return None;}
-                let public=key.public?;Some(VaultKey{name:public.name,public_key:public.public_key})
+impl RecordContext for tauri::AppHandle {
+    fn interactive_credentials(&self) -> &dyn Keychain { &OsKeychain }
+    fn read_env<T>(&self, read: impl FnOnce(&crate::sync::env::SyncEnv) -> T) -> Result<T, AppError> {
+        crate::sync::engine::with_env(self, read)
+    }
+}
+
+pub(crate) struct AppKeyStore<C> {
+    pub(crate) app: C,
+}
+
+impl<C: RecordContext> KeyStore for AppKeyStore<C> {
+    fn key(&self, key_id: &str) -> Option<VaultKey> {
+        self.app.read_env(|env| {
+            let core = env.runtime.core.lock().unwrap();
+            let key = crate::sync::record_repository::resolve_key(core.records.as_ref()?, key_id).ok()?;
+            if core.format != crate::sync::record_runtime::RuntimeFormat::Records || key.status != crate::sync::record_repository::KeyStatus::Available {
+                return None;
             }
-            _=>None,
-        }
+            let public = key.public?;
+            Some(VaultKey { name: public.name, public_key: public.public_key })
+        }).ok().flatten()
     }
     fn private_text(&self,key_id:&str)->Result<Option<Zeroizing<String>>,String>{self.read_private(key_id,true)}
     fn private_text_noninteractive(&self,key_id:&str)->Result<Option<Zeroizing<String>>,String>{self.read_private(key_id,false)}
 
 }
 
-impl AppKeyStore {
+impl<C: RecordContext> AppKeyStore<C> {
     fn read_private(&self,key_id:&str,interactive:bool)->Result<Option<Zeroizing<String>>,String>{
         if !interactive && !cfg!(windows) {return Err("needs interaction: this credential source has no verified noninteractive read".into());}
-        crate::sync::engine::with_env(&self.app,|env|{
+        self.app.read_env(|env|{
             let _lifecycle=env.runtime.lifecycle.lock().unwrap();
             let noninteractive=crate::sync::env::NonInteractiveKeychain(env.keychain);
-            let read_keychain:&dyn Keychain=if interactive {&OsKeychain}else{&noninteractive};
+            let read_keychain:&dyn Keychain=if interactive {self.app.interactive_credentials()}else{&noninteractive};
             let format=env.runtime.core.lock().unwrap().format;
             match format {
                 crate::sync::record_runtime::RuntimeFormat::Records=>{
@@ -85,18 +97,18 @@ impl AppKeyStore {
         }
 }
 
-fn record_directory(app:&tauri::AppHandle)->super::record_directory::RecordDirectory{
+pub(crate) fn record_directory<C: RecordContext>(app:&C, gcp:Arc<dyn crate::gcp::rest::GcpClient>)->super::record_directory::RecordDirectory{
     let(for_state,for_material,for_pin)=(app.clone(),app.clone(),app.clone());
     let sources=super::record_directory::RecordSources{
-        snapshot:Box::new(move||crate::sync::engine::with_env(&for_state,|env|crate::sync::record_runtime::snapshot(env).map(|(s,_)|s)).map_err(|e|super::directory::DirectoryError::Failed(e.to_string()))?.map_err(|e|super::directory::DirectoryError::Failed(e.to_string()))),
-        material:Box::new(move|key|crate::sync::engine::with_env(&for_material,|env|{
+        snapshot:Box::new(move||for_state.read_env(|env|crate::sync::record_runtime::snapshot(env).map(|(s,_)|s)).map_err(|e|super::directory::DirectoryError::Failed(e.to_string()))?.map_err(|e|super::directory::DirectoryError::Failed(e.to_string()))),
+        material:Box::new(move|key|for_material.read_env(|env|{
             let Some(id)=&key.vault_id else{return Ok(false);};let _vault=env.runtime.vault.lock().unwrap();
-            let vault=crate::vault::store::read_vault(&crate::vault::store::vault_path(&env.state_path),&OsKeychain).map_err(|_|super::directory::DirectoryError::Failed("The vault is unavailable; its original file was retained.".into()))?;
+            let vault=crate::vault::store::read_vault(&crate::vault::store::vault_path(&env.state_path),for_material.interactive_credentials()).map_err(|_|super::directory::DirectoryError::Failed("The vault is unavailable; its original file was retained.".into()))?;
             let entry=vault.get(id).map_err(|_|super::directory::DirectoryError::Failed("The saved key cannot be read.".into()))?;
             super::record_material::available(key,entry.as_ref()).map_err(|message|super::directory::DirectoryError::Unsupported(message.into()))
         }).map_err(|e|super::directory::DirectoryError::Failed(e.to_string()))?),
         username:Box::new(||super::os_identity::current_username().map_err(|_|super::directory::DirectoryError::Failed("Cannot read this device's operating system username.".into()))),
-        pin:Box::new(move|id,endpoint,previous,candidate|crate::sync::engine::with_env(&for_pin,|env|{
+        pin:Box::new(move|id,endpoint,previous,candidate|for_pin.read_env(|env|{
             let now=env.now();
             let(s,_)=crate::sync::record_runtime::snapshot(env)?;
             crate::sync::record_repository::get_host(&s,id.as_str()).map_err(|e|AppError::Other(e.to_string()))?;
@@ -108,9 +120,8 @@ fn record_directory(app:&tauri::AppHandle)->super::record_directory::RecordDirec
     let for_grant = app.clone();
     let app = app.clone();
     // Google Cloud IAP transports: OS Login and PAM through the app's one client.
-    let gcp: Arc<dyn crate::gcp::rest::GcpClient> = app.state::<AppState>().gcp.clone();
     super::record_directory::RecordDirectory::new(sources).with_password_reader(Box::new(move |hop,keychain| {
-        crate::sync::engine::with_env(&for_password, |env| {
+        for_password.read_env(|env| {
             let safe=crate::sync::env::SyncEnv{runtime:env.runtime,ssh_dir:env.ssh_dir.clone(),state_path:env.state_path.clone(),home:env.home.clone(),keychain,events:env.events,clock:env.clock,platform:env.platform};
             crate::sync::central::passwords::read(&safe,hop.id.as_str())
         }).map_err(|_|super::directory::DirectoryError::Failed("The saved password is unavailable.".into()))?
@@ -120,7 +131,7 @@ fn record_directory(app:&tauri::AppHandle)->super::record_directory::RecordDirec
             // Native host-key trust authorizes this one credential read, without lifting the
             // background gate. Which questions an AI client's call may ask is the MCP
             // confirmer's (`mcp::records::ClientConfirmer`).
-            crate::sync::engine::with_env(&app, |env| {
+            app.read_env(|env| {
                 super::record_pin::confirm(env, hop, previous, key, cancel, guard)
             })
             .map_err(|e| super::directory::DirectoryError::Failed(e.to_string()))?
@@ -130,7 +141,7 @@ fn record_directory(app:&tauri::AppHandle)->super::record_directory::RecordDirec
     .with_gcp(gcp)
     // A grant the person requested from a connection: its justification and duration are remembered for its entitlement (the library's
     // grant memory) and offered next time; what an earlier release remembered for the host goes.
-    .with_grant_memory(Box::new(move |host, name, justification, duration_secs| crate::sync::engine::with_env(&for_grant, |env| {
+    .with_grant_memory(Box::new(move |host, name, justification, duration_secs| for_grant.read_env(|env| {
         let now = env.now();
         crate::sync::record_runtime::mutate_records(env, |s| Ok(crate::sync::pam_records::remember(s, name, justification, duration_secs, Some(host.as_str()), now).unwrap_or_else(|| s.clone())))?;
         env.events.wake();
@@ -173,7 +184,7 @@ fn listen(app: &tauri::AppHandle) -> BrokerStatus {
                 Arc::new(super::format_directory::FormatDirectory {
                     lifecycle: Arc::clone(&state.sync.lifecycle),
                     mode: { let app = app.clone(); Box::new(move || app.state::<AppState>().sync.core.lock().unwrap().format) },
-                    records: Arc::new(record_directory(app)),
+                    records: Arc::new(record_directory(app, state.gcp.clone())),
                 }),
                 Arc::new(AppKeyStore { app: app.clone() }),
                 Arc::new(OsKeychain),
@@ -208,13 +219,13 @@ fn listen(app: &tauri::AppHandle) -> BrokerStatus {
 
 /// The broker's endpoint: the socket `<dir>/sock` on macOS and Linux.
 #[cfg(unix)]
-fn listen_on(dir: &std::path::Path, handler: crate::ipc::server::Handler) -> Result<crate::ipc::server::Started, AppError> {
+pub(crate) fn listen_on(dir: &std::path::Path, handler: crate::ipc::server::Handler) -> Result<crate::ipc::server::Started, AppError> {
     crate::ipc::server::listen_unix(dir, handler)
 }
 
 /// The broker's endpoint: the user's named pipe on Windows, with the lock in `dir` as on the other platforms.
 #[cfg(windows)]
-fn listen_on(dir: &std::path::Path, handler: crate::ipc::server::Handler) -> Result<crate::ipc::server::Started, AppError> {
+pub(crate) fn listen_on(dir: &std::path::Path, handler: crate::ipc::server::Handler) -> Result<crate::ipc::server::Started, AppError> {
     crate::ipc::pipe_windows::listen(dir, &super::pipe_name()?, &crate::identity::thread_name("session"), handler)
 }
 

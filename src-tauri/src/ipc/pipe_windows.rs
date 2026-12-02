@@ -37,7 +37,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
 };
 use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, WaitNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+    ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, GetNamedPipeServerProcessId, WaitNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
     PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 use windows_sys::Win32::System::SystemServices::SECURITY_DESCRIPTOR_REVISION;
@@ -271,6 +271,14 @@ impl PipeStream {
     fn new(pipe: OwnedHandle) -> io::Result<PipeStream> {
         let shared = Shared { pipe, hung_up: AtomicBool::new(false), hang_up_event: event()?, deadline: timer()? };
         Ok(PipeStream { shared: Arc::new(shared) })
+    }
+
+    pub(crate) fn server_pid(&self) -> io::Result<u32> {
+        let mut pid = 0;
+        if unsafe { GetNamedPipeServerProcessId(raw(&self.shared.pipe), &mut pid) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(pid)
     }
 
     /// Another handle on the same connection, sharing its state. (It cannot fail; it returns a `Result` as `UnixStream::try_clone` does.)
@@ -571,6 +579,19 @@ pub(crate) fn accept(pipe: &OwnedHandle) -> io::Result<Option<u32>> {
     Ok(known.then_some(pid))
 }
 
+/// Connect both ends before returning either. Only this process can be accepted.
+pub(crate) fn private_pair() -> io::Result<(PipeStream, PipeStream)> {
+    let mut nonce = [0u8; 16];
+    getrandom::fill(&mut nonce).map_err(|_| io::Error::other("Cannot create a private pipe name"))?;
+    let name = format!("lunport-terminal-{:032x}", u128::from_be_bytes(nonce));
+    let server = create_instance(&wide_pipe_path(&name), &OwnerOnly::new()?, true, 1)?;
+    let client = connect(&name, Duration::ZERO)?;
+    if accept(&server)? != Some(std::process::id()) {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Unexpected private pipe peer"));
+    }
+    Ok((PipeStream::new(server)?, client))
+}
+
 /// Takes the lock in `dir`, opens `\\.\pipe\<name>` and hands every connection, as a `PipeStream`, to `handle` on a thread of its own
 /// (`dispatch`). The listener's own thread is named `thread` (`lunport-agent`, `lunport-session`). Another Lunport holds the lock →
 /// `OtherInstance`; the name is held by another program (or the pipe cannot be made) → an error.
@@ -657,6 +678,23 @@ mod tests {
     use crate::ipc::server::testing::{echoing, ping, PONG};
     use std::sync::{mpsc, Mutex};
     use std::thread;
+
+    #[test]
+    fn private_terminal_pair_carries_both_directions_and_ends_on_close() {
+        let (mut left, mut right) = private_pair().unwrap();
+        for end in [&left, &right] {
+            end.hang_up_after(Some(Duration::from_secs(5))).unwrap();
+        }
+        let mut byte = [0];
+        left.write_all(b"a").unwrap();
+        right.read_exact(&mut byte).unwrap();
+        assert_eq!(&byte, b"a");
+        right.write_all(b"b").unwrap();
+        drop(right);
+        left.read_exact(&mut byte).unwrap();
+        assert_eq!(&byte, b"b");
+        assert_eq!(left.read(&mut byte).unwrap(), 0);
+    }
 
     #[test]
     fn the_pipe_name_is_stable_hex_from_the_user() {

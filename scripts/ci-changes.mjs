@@ -52,12 +52,12 @@ function withoutTauriCommandRegistration(text) {
 }
 
 export function selectChecks(files, readRevision, force = false) {
-  const checks = { frontend: force, native: force, profiles: force, packages: force, credentials: force, windows: force, group_compat: force };
+  const checks = { frontend: force, gpui: force, native: force, profiles: force, packages: force, credentials: force, windows: force, group_compat: force };
   for (const path of files) {
     // CI policy edits exercise all routes once. Other workflow edits belong to
     // their own checks, rather than recompiling the app for a release label.
     if (/^scripts\/ci-changes(?:\.test-node)?\.mjs$/.test(path) || /^\.github\/workflows\/test-(engine|windows)\.yml$/.test(path)) {
-      checks.frontend = checks.native = checks.profiles = checks.credentials = checks.group_compat = true;
+      checks.frontend = checks.gpui = checks.native = checks.profiles = checks.credentials = checks.group_compat = true;
     }
     if (/\.md$/.test(path)) continue;
     let versionOnly = false;
@@ -69,6 +69,11 @@ export function selectChecks(files, readRevision, force = false) {
       }
     }
     if (versionOnly) continue;
+    if (/^native-terminal\/(?:(?:src|compat)\/|Cargo\.(?:toml|lock)$)/.test(path)
+      || /^src-tauri\/(?:src\/(?:desktop_core(?:\.rs|\/)|native_workspace(?:\.rs|\/)|session\/)|Cargo\.(?:toml|lock)$)/.test(path)
+      || path === "scripts/bundle-native-desktop.mjs" || path.startsWith("src-tauri/maintenance-assets/")
+      || path === "scripts/dev-native-desktop.mjs" || /^scripts\/validate-native-window\.(?:sh|ps1)$/.test(path)
+      || path === "tests/browser/fixtures/ubuntu-vim-startup.json") checks.gpui = true;
     if (/^(src\/|public\/|tests\/browser\/|patches\/|index\.html$|package\.json$|pnpm-(lock|workspace)\.yaml$|vite\.config\.|tsconfig)/.test(path)) checks.frontend = true;
     // The release-profile test links the app library and checks profile selection,
     // identity, guarded writes and central sync. Other Rust changes use the full

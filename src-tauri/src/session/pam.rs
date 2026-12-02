@@ -26,7 +26,7 @@ use crate::sync::transports::{self, HostTransport, TransportKind};
 /// How many calls the overview makes at once.
 const PARALLEL: usize = 4;
 /// After this long the overview starts no more calls: what is left reads as not answered in time.
-const OVERVIEW_BOUND: Duration = Duration::from_secs(60);
+pub(crate) const OVERVIEW_BOUND: Duration = Duration::from_secs(60);
 /// What a scope or an entitlement the overview did not get to says.
 const LATE: &str = "Google did not answer in time.";
 /// A grant's length when nothing else says one: the route's own default.
@@ -273,7 +273,7 @@ fn saved(app: &tauri::AppHandle) -> Result<(Vec<HostTransport>, Vec<PamScope>, V
 }
 
 /// Refuses an account that is not an email address: it names a directory under gcloud's config, so it is checked before any call is made.
-pub(super) fn checked_account(account: Option<&str>) -> Result<(), String> {
+pub(crate) fn checked_account(account: Option<&str>) -> Result<(), String> {
     if account.is_some_and(|account| !transports::is_email(account)) {
         return Err("Enter the Google account as an email address.".into());
     }

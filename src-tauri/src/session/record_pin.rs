@@ -64,6 +64,13 @@ fn require_approved_identity(
     Ok(())
 }
 
+/// The exact Records transition persisted for a single confirmed SSH hop.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PinReceipt {
+    pub previous: Option<crate::sync::records_v3::StoredHostKey>,
+    pub current: crate::sync::records_v3::StoredHostKey,
+}
+
 pub(crate) fn confirm(
     env: &SyncEnv,
     hop: &HopRef,
@@ -71,7 +78,7 @@ pub(crate) fn confirm(
     key: &HostKey,
     cancel: &CancelToken,
     guard: &(dyn Fn() -> Result<(), DirectoryError> + Sync),
-) -> Result<(), AppError> {
+) -> Result<PinReceipt, AppError> {
     live(cancel)?;
     let captured = {
         let _lifecycle = env.runtime.lifecycle.lock().unwrap();
@@ -107,6 +114,7 @@ pub(crate) fn confirm(
     guard().map_err(failed)?;
     live(cancel)?;
     let pinned_at_ms = env.now();
+    let mut receipt = None;
     {
         let _lifecycle = env.runtime.lifecycle.lock().unwrap();
         record_round::require_no_pending_migration(env)?;
@@ -131,11 +139,17 @@ pub(crate) fn confirm(
                 pinned_at_ms,
             )
             .map_err(failed)
-            .and_then(|next| super::credential_approval::approve(next, hop, key).map_err(failed))
+            .and_then(|next| {
+                let saved = repo::get_host(&next, hop.id.as_str()).map_err(failed)?
+                    .host.payload.host_key.ok_or_else(|| failed("The confirmed key was not saved."))?;
+                let approved = super::credential_approval::approve(next, hop, key).map_err(failed)?;
+                receipt = Some(PinReceipt { previous: expected.cloned(), current: saved });
+                Ok(approved)
+            })
         })?;
     }
     env.events.wake();
-    Ok(())
+    receipt.ok_or_else(|| failed("The confirmed key was not saved."))
 }
 
 #[cfg(all(test, unix))]

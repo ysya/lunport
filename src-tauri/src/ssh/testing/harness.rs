@@ -256,6 +256,17 @@ pub struct Sshd {
 
 impl Sshd {
     pub fn start(tools: &Tools, options: SshdOptions) -> Sshd {
+        Self::start_at(tools, options, None)
+    }
+
+    /// Replaces the scratch server at the same endpoint with one presenting fresh host keys.
+    pub fn rotate(self, tools: &Tools, options: SshdOptions) -> Sshd {
+        let port = self.port;
+        drop(self);
+        Self::start_at(tools, options, Some(port))
+    }
+
+    fn start_at(tools: &Tools, options: SshdOptions, port: Option<u16>) -> Sshd {
         assert!(!options.host_keys.is_empty(), "a server needs at least one host key");
         // What a test process killed by a signal left behind (module doc) goes first, before this server adds to it.
         sweep_stale(&std::env::temp_dir());
@@ -276,7 +287,7 @@ impl Sshd {
         let log_path = dir.path().join("sshd.log");
         let key_paths: Vec<&Path> = host_keys.iter().map(|key| key.private_path.as_path()).collect();
         for attempt in 1..=3 {
-            let port = free_port();
+            let port = port.unwrap_or_else(free_port);
             std::fs::write(&config_path, config_text(port, &key_paths, &authorized, &options.extra_config)).expect("write sshd_config");
             // `-t` checks the config and the keys without starting anything, so a typo fails here, in sshd's own words.
             let check = run_bounded(Command::new(&tools.sshd).arg("-t").arg("-f").arg(&config_path));
