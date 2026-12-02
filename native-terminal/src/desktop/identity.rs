@@ -12,7 +12,10 @@ pub(crate) fn preflight(hidden: bool) -> Result<bool, String> {
     let outcome = migration::run_before_startup(Entry::Desktop, hidden);
     if !outcome.blocks_startup() {
         #[cfg(target_os = "macos")]
-        lunport_service::macos_install::prepare_desktop_launch();
+        {
+            lunport_service::macos_install::prepare_desktop_launch();
+            lunport_service::macos_install::repair_login();
+        }
         return Ok(false);
     }
     if hidden {

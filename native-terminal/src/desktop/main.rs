@@ -12,6 +12,8 @@ mod databases;
 mod human_cli;
 #[cfg(feature = "owned-core")]
 mod identity;
+#[cfg(all(feature = "owned-core", target_os = "macos"))]
+mod installation;
 mod layout;
 #[cfg(feature = "owned-core")]
 mod migration;
@@ -80,6 +82,9 @@ fn run() -> Result<(), String> {
     let mut listener = None;
     #[cfg(all(debug_assertions, feature = "owned-core"))]
     let system_smoke = matches!(args.as_slice(),[flag] if flag=="--smoke-system" || (cfg!(any(target_os="linux", windows)) && flag=="--smoke-system-hotkey") || (cfg!(target_os="linux") && flag=="--smoke-system-unbound"));
+    #[cfg(all(debug_assertions, feature = "owned-core", target_os = "macos"))]
+    let installation_smoke =
+        matches!(args.as_slice(), [flag] if flag == "--smoke-installation");
     let source = match args.as_slice() {
         #[cfg(all(debug_assertions, feature = "owned-core"))]
         _ if system_smoke => Source::Smoke,
@@ -91,6 +96,8 @@ fn run() -> Result<(), String> {
             lunport_service::mcp::run_stdio();
             return Ok(());
         }
+        #[cfg(all(debug_assertions, feature = "owned-core", target_os = "macos"))]
+        _ if installation_smoke => Source::Smoke,
         #[cfg(feature = "owned-core")]
         [command, arguments @ ..] if command == "connect" => {
             use lunport_service::identity_migration::{self, Entry};
@@ -171,6 +178,11 @@ fn run() -> Result<(), String> {
             system::smoke(&args[0], cx);
             return;
         }
+        #[cfg(all(debug_assertions, feature = "owned-core", target_os = "macos"))]
+        if installation_smoke {
+            installation::smoke(cx);
+            return;
+        }
         #[cfg(feature = "owned-core")]
         if let Source::Owned { core, .. } = &source {
             if let Some(listener) = listener {
@@ -181,6 +193,8 @@ fn run() -> Result<(), String> {
                 connections::open(None, cx);
                 cx.activate(true);
             }
+            #[cfg(target_os = "macos")]
+            installation::init(core.clone(), hidden, cx);
             return;
         }
         let smoke = matches!(source, Source::Smoke);

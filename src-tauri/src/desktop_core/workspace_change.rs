@@ -103,7 +103,6 @@ impl DesktopCore {
 
     /// The app quits only after the replacement process can start and the new selection is durable.
     pub fn change_workspace_on_exit(&self, review: WorkspaceReview) -> Result<(), String> {
-        static EXIT_PIPE: Mutex<Option<std::process::ChildStdin>> = Mutex::new(None);
         let mut exit_pipe = EXIT_PIPE.lock().unwrap();
         if exit_pipe.is_some() {
             return Err("A workspace restart is already pending.".into());
@@ -115,7 +114,26 @@ impl DesktopCore {
         *exit_pipe = Some(child.detach());
         Ok(())
     }
+
+    /// Opens the same library in a new desktop process once this one has quit, for work only a fresh
+    /// start does, such as another attempt at renaming the macOS app bundle. The app quits only after
+    /// this returns, so the replacement process can start.
+    pub fn restart_on_exit(&self) -> Result<(), String> {
+        let mut exit_pipe = EXIT_PIPE.lock().unwrap();
+        if exit_pipe.is_some() {
+            return Err("A restart is already pending.".into());
+        }
+        let mut child = handoff::Handoff::start().map_err(|_| {
+            "The desktop restart helper could not start. Quit and reopen Lunport instead."
+        })?;
+        child.arm()?;
+        *exit_pipe = Some(child.detach());
+        Ok(())
+    }
 }
+
+// The helper that reopens the desktop reads this pipe's end as the exit of this process.
+static EXIT_PIPE: Mutex<Option<std::process::ChildStdin>> = Mutex::new(None);
 
 #[cfg(test)]
 mod tests;

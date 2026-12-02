@@ -568,8 +568,12 @@ impl Render for SettingsView {
             });
         #[cfg(feature = "owned-core")]
         let body = body.when_some(self.tools.clone(), |d, tools| d.child(tools));
-        body.child(div().mt_4().text_lg().child("About"))
-            .child(div().mt_1().text_color(rgb(colors.muted)).child(about))
+        let body = body
+            .child(div().mt_4().text_lg().child("About"))
+            .child(div().mt_1().text_color(rgb(colors.muted)).child(about));
+        #[cfg(all(feature = "owned-core", target_os = "macos"))]
+        let body = body.children(crate::installation::settings_entry(cx));
+        body
     }
 }
 
