@@ -73,7 +73,8 @@ export function selectChecks(files, readRevision, force = false) {
       || /^src-tauri\/(?:src\/(?:desktop_core(?:\.rs|\/)|native_workspace(?:\.rs|\/)|session\/)|Cargo\.(?:toml|lock)$)/.test(path)
       || path === "scripts/bundle-native-desktop.mjs" || path.startsWith("src-tauri/maintenance-assets/")
       || path === "scripts/dev-native-desktop.mjs" || /^scripts\/validate-native-window\.(?:sh|ps1)$/.test(path)
-      || path === "tests/browser/fixtures/ubuntu-vim-startup.json") checks.gpui = true;
+      || ["src/lib/color-presets.json", "src/lib/theme-notices.txt", "src/brand/product.json",
+          "tests/browser/fixtures/ubuntu-vim-startup.json"].includes(path)) checks.gpui = true;
     if (/^(src\/|public\/|tests\/browser\/|patches\/|index\.html$|package\.json$|pnpm-(lock|workspace)\.yaml$|vite\.config\.|tsconfig)/.test(path)) checks.frontend = true;
     // The release-profile test links the app library and checks profile selection,
     // identity, guarded writes and central sync. Other Rust changes use the full
