@@ -412,14 +412,8 @@ pub(crate) fn sync(cx: &mut App) {
 
 /// Render a waiting request and the access page with synthetic data on an isolated library.
 pub(crate) fn smoke(window: &mut Window, cx: &mut App) {
-    let (core, directory) = lunport_service::desktop_core::sync_ui::isolated_sync_smoke().unwrap();
-    core.create_host(&lunport_service::desktop_core::HostDraft {
-        alias: "web-1".into(),
-        hostname: "web-1.example.com".into(),
-        user: "frank".into(),
-        port: 22,
-    })
-    .unwrap();
+    let (core, directory) = lunport_service::desktop_core::isolated_hosts_smoke().unwrap();
+    core.keep_ai_access_unsaved();
     let request = McpPendingRequest {
         id: "smoke-request".into(),
         alias: "web-1".into(),

@@ -229,8 +229,19 @@ pub struct McpRuntime {
     pub keep_alive: AtomicBool,
     next_request_id: AtomicU64,
     last_client_at_ms: AtomicU64,
-    /// Where the policy is saved when the profile's owner chose the folder (`open`); otherwise the app's data folder.
-    policy_file: Mutex<Option<PathBuf>>,
+    policy_store: Mutex<PolicyStore>,
+}
+
+/// Where a change to the policy is saved.
+#[derive(Clone, Default)]
+enum PolicyStore {
+    /// The app's data folder.
+    #[default]
+    AppData,
+    /// The profile folder its owner opened (`open`).
+    File(PathBuf),
+    /// Nowhere: a library that exists in memory only.
+    Memory,
 }
 
 impl Default for McpRuntime {
@@ -246,7 +257,7 @@ impl Default for McpRuntime {
             keep_alive: AtomicBool::new(false),
             next_request_id: AtomicU64::new(1),
             last_client_at_ms: AtomicU64::new(0),
-            policy_file: Mutex::new(None),
+            policy_store: Mutex::new(PolicyStore::AppData),
         }
     }
 }
@@ -604,15 +615,23 @@ impl McpRuntime {
         let runtime = Self::default();
         let path = root.join("mcp-policy.json");
         *runtime.policy.lock().unwrap() = read_policy(&path).unwrap_or_default();
-        *runtime.policy_file.lock().unwrap() = Some(path);
+        *runtime.policy_store.lock().unwrap() = PolicyStore::File(path);
         runtime.load_audit(root.join("session-log.jsonl"));
         runtime
     }
 
+    /// A policy and a log kept in memory only, for a library that is.
+    pub(crate) fn unsaved() -> Self {
+        let runtime = Self::default();
+        *runtime.policy_store.lock().unwrap() = PolicyStore::Memory;
+        runtime
+    }
+
     fn persist(&self, policy: &McpPolicy) -> Result<(), AppError> {
-        let path = match self.policy_file.lock().unwrap().clone() {
-            Some(path) => path,
-            None => policy_path()?,
+        let path = match self.policy_store.lock().unwrap().clone() {
+            PolicyStore::File(path) => path,
+            PolicyStore::AppData => policy_path()?,
+            PolicyStore::Memory => return Ok(()),
         };
         let bytes = serde_json::to_vec_pretty(policy)
             .map_err(|e| AppError::Other(format!("cannot serialize MCP policy: {e}")))?;

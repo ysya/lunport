@@ -222,6 +222,12 @@ impl Host for AiHost {
 }
 
 impl DesktopCore {
+    /// Keeps this owner's AI policy in memory only, for the window smoke's library, which is never saved.
+    #[doc(hidden)]
+    pub fn keep_ai_access_unsaved(&self) {
+        let _ = self.ai.set(Arc::new(McpRuntime::unsaved()));
+    }
+
     /// The profile's AI access as its page shows it: the policy, the grants that apply to the active library and whether the endpoint
     /// serves clients.
     pub fn ai_status(&self) -> Result<McpStatus, String> {
