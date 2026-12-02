@@ -104,14 +104,24 @@ impl Workspace {
         assert_eq!(self.tabs.len(), 2);
 
         self.open_tmux("web-1", window, cx);
+        let terminated = self.layout.active;
+        let Content::Tmux(tmux) = &self.tab(terminated).unwrap().content else {
+            unreachable!()
+        };
+        tmux.clone().update(cx, |view, cx| view.smoke_session_ended(cx));
+        self.open_tmux("web-1", window, cx);
         let Content::Tmux(tmux) = &self.tab(self.layout.active).unwrap().content else {
             unreachable!()
         };
         let terminal = tmux.read(cx).active_terminal().unwrap().clone();
-        #[cfg(feature = "owned-core")]
         let workspace = cx.weak_entity();
         window.spawn(cx, async move |cx| {
             next_frame(cx).await;
+            workspace.update(cx, |this, _| {
+                assert!(this.tab(terminated).is_none());
+                assert_eq!(this.tabs.len(), 3);
+            }).unwrap();
+            println!("Verified a tmux session ended on request closes its tab.");
             let find = if cfg!(target_os = "macos") { "cmd-f" } else { "ctrl-f" };
             for key in [find, "p", "a", "n", "e"] { press(key, cx).await; }
             terminal.read_with(cx, |term, _| assert_eq!(term.search_status(), Some((1, 1)))).unwrap();

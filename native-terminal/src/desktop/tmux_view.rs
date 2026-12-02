@@ -12,6 +12,9 @@ use std::{
     time::Duration,
 };
 
+mod terminate;
+pub use terminate::SessionTerminated;
+
 #[derive(Clone)]
 enum Source {
     Backend(PathBuf),
@@ -68,6 +71,8 @@ pub struct TmuxView {
     layout_from_pane: Option<String>,
     rendered_pane: Option<(String, Entity<TerminalView>)>,
     ended: bool,
+    // A question about ending a window or the session is waiting for its answer.
+    ending: bool,
     detach_warning: bool,
     tasks: Vec<Task<()>>,
     viewport: Option<(u16, u16)>,
@@ -97,6 +102,7 @@ impl TmuxView {
             layout_from_pane: None,
             rendered_pane: None,
             ended: false,
+            ending: false,
             detach_warning: false,
             tasks: Vec::new(),
             viewport: None,
@@ -318,6 +324,7 @@ impl TmuxView {
                     self.layout_from_pane = None;
                     self.status = reason;
                 }
+                Update::SessionEnded => cx.emit(SessionTerminated),
                 Update::Exit(reason) => {
                     self.finish(reason);
                     cx.notify();
@@ -614,7 +621,7 @@ impl Render for TmuxView {
         let Some(active) = self.active() else {
             return root.child(tabs);
         };
-        let mut actions = div().flex().gap_1().flex_shrink_0();
+        let mut actions = div().flex().flex_wrap().gap_1().flex_shrink_0();
         for (id, label, split) in [
             ("new-window", "New window", None),
             (
@@ -670,6 +677,18 @@ impl Render for TmuxView {
                 }
             }),
         ));
+        for (id, label, session) in [
+            ("terminate-window", "Terminate window…", false),
+            ("terminate-session", "Terminate session…", true),
+        ] {
+            actions = actions.child(button(
+                colors,
+                id,
+                label.into(),
+                false,
+                cx.listener(move |this, _, window, cx| this.request_end(session, window, cx)),
+            ));
+        }
         let mut area = div()
             .relative()
             .flex_1()

@@ -469,6 +469,15 @@ impl Workspace {
         let id = self.next_id;
         self.next_id += 1;
         self.notice = None;
+        // A session ended on request leaves its tab nothing to show.
+        cx.subscribe_in(
+            &view,
+            window,
+            move |this, _, _: &crate::tmux_view::SessionTerminated, window, cx| {
+                this.close(id, window, cx);
+            },
+        )
+        .detach();
         self.tabs.push(Tab {
             id,
             name: format!("{} · tmux", host.name),

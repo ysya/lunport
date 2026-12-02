@@ -3,6 +3,8 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt::Write;
 use std::time::{Duration, Instant};
 
+mod terminate;
+
 const LINE_LIMIT: usize = 1024 * 1024;
 const REPLY_LIMIT: usize = 8 * LINE_LIMIT;
 // Only the selected window materializes terminal views. Budget both vt100 grids and
@@ -78,6 +80,7 @@ pub enum Update {
     SnapshotError(String),
     Output(String, Vec<u8>),
     Error(String),
+    SessionEnded,
     Exit(String),
 }
 
@@ -310,6 +313,7 @@ enum Kind {
     Snapshot,
     Capture(String),
     Action,
+    EndSession,
 }
 struct Request {
     kind: Kind,
@@ -647,7 +651,7 @@ impl Control {
             return;
         };
         if !failed {
-            if matches!(req.kind, Kind::Action | Kind::Layout) {
+            if matches!(req.kind, Kind::Action | Kind::Layout | Kind::EndSession) {
                 // Input batches can have 128 replies. Only their completion matters.
                 req.replies.push(Vec::new());
             } else {
@@ -668,7 +672,7 @@ impl Control {
             out.push(match req.kind {
                 Kind::Capture(pane) => Update::CaptureError(pane, reason),
                 Kind::Snapshot => Update::SnapshotError(reason),
-                Kind::Action | Kind::Layout => Update::Error(reason),
+                Kind::Action | Kind::Layout | Kind::EndSession => Update::Error(reason),
             });
             return;
         }
@@ -686,6 +690,7 @@ impl Control {
                 return;
             }
             Kind::Action => return,
+            Kind::EndSession => Update::SessionEnded,
         };
         out.push(update);
     }
