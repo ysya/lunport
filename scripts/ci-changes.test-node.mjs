@@ -219,7 +219,7 @@ test("a stale lock or release manifest fails the cheap version gate", () => {
 });
 
 test("native development and window checks select the GPUI workspace", () => {
-  for (const path of ["scripts/dev-native-desktop.mjs", "scripts/validate-native-window.sh"]) {
+  for (const path of ["scripts/dev-native-desktop.mjs", "scripts/validate-native-window.sh", "scripts/validate-native-wayland.sh"]) {
     assert.deepEqual(selectChecks([path], noRead), { ...unchanged, gpui: true }, path);
   }
 });

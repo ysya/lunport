@@ -144,6 +144,9 @@ fn run() -> Result<(), String> {
         #[cfg(feature = "owned-core")]
         {
             gpui_component::init(cx);
+            // Single-line fields emit PressEnter and propagate. Consume the action after
+            // their parents handle it, before a platform commits a newline as text.
+            cx.on_action(|_: &gpui_component::input::Enter, _| {});
         }
         settings::init(&source, cx);
         terminal::bind_keys(cx);

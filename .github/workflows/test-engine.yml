@@ -81,7 +81,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libasound2-dev libfontconfig1-dev libfreetype-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev mesa-vulkan-drivers xvfb xauth openbox wmctrl xdotool trayer dbus-x11
+          sudo apt-get install -y libasound2-dev libfontconfig1-dev libfreetype-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev mesa-vulkan-drivers xvfb xauth openbox wmctrl xdotool trayer dbus-x11 weston
       - name: Embed the Development maintenance profile
         shell: bash
         run: |
@@ -102,6 +102,13 @@ jobs:
           unset WAYLAND_DISPLAY
           target=$(cargo metadata --locked --manifest-path native-terminal/Cargo.toml --no-deps --format-version 1 | jq -r .target_directory)
           timeout 90 xvfb-run -a dbus-run-session -- bash scripts/validate-native-window.sh "$target/debug/lunport-desktop"
+      - name: Exercise the native workspace under Wayland
+        if: runner.os == 'Linux'
+        run: |
+          export XDG_RUNTIME_DIR
+          XDG_RUNTIME_DIR=$(mktemp -d)
+          target=$(cargo metadata --locked --manifest-path native-terminal/Cargo.toml --no-deps --format-version 1 | jq -r .target_directory)
+          timeout 90 xvfb-run -a dbus-run-session -- bash scripts/validate-native-wayland.sh "$target/debug/lunport-desktop"
 
   frontend:
     name: Frontend tests and build

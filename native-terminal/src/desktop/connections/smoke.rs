@@ -4,16 +4,17 @@ use std::time::{Duration, Instant};
 
 pub(crate) fn run(window: &mut Window, cx: &mut App, next: fn(&mut Window, &mut App)) {
     let first_window = window.window_handle();
-    let display = window.display(cx).map(|d| d.id());
-    open(display, cx);
     cx.spawn(async move |cx| {
         let deadline = Instant::now() + Duration::from_secs(15);
+        let display = Some(mapped_display(first_window, deadline, cx).await);
+        cx.update(|cx| open(display, cx)).unwrap();
         let (launcher, view) = loop {
             assert!(Instant::now() < deadline, "Connections did not load its fixture catalog");
             let ready = cx.update(|cx| {
                 let (launcher, view) = cx.global::<Windows>().connections.clone()?;
                 let view = view.upgrade()?;
                 view.read(cx).entries.as_ref()?;
+                launcher.update(cx, |_, w, cx| w.display(cx)).ok().flatten()?;
                 Some((launcher, view))
             }).unwrap();
             if let Some(ready) = ready { break ready; }
@@ -37,21 +38,33 @@ pub(crate) fn run(window: &mut Window, cx: &mut App, next: fn(&mut Window, &mut 
             }
             handle.update(cx, |_, window, _| window.remove_window()).unwrap();
         }).unwrap();
-        cx.update(|cx| {
+        let (handle, workspace, action) = cx.update(|cx| {
             assert!(cx.windows().contains(&launcher));
             assert!(!cx.windows().contains(&first_window));
             let action = Open::Database(databases::smoke_database().id);
             show_workspace(action.clone(),display,cx).unwrap();
             let (handle, workspace) = cx.global::<Windows>().workspace.clone().unwrap();
             assert!(handle != first_window);
-            handle.update(cx, |_, window, cx| {
-                assert_eq!(window.display(cx).map(|d|d.id()), display);
-                assert!(workspace.upgrade().unwrap().read(cx).showing_fixture(&action));
-                window.on_next_frame(move |window,cx| next(window,cx));
-                window.refresh();
-            }).unwrap();
-            launcher.update(cx,|_,window,_|window.remove_window()).unwrap();
-            println!("Searched Connections, routed database, SSH and tmux selections to one Workspace, and reopened it after closing its window.");
+            (handle, workspace, action)
         }).unwrap();
+        assert_eq!(Some(mapped_display(handle, deadline, cx).await), display);
+        handle.update(cx, |_, window, cx| {
+            assert!(workspace.upgrade().unwrap().read(cx).showing_fixture(&action));
+            window.on_next_frame(move |window,cx| next(window,cx));
+            window.refresh();
+        }).unwrap();
+        launcher.update(cx,|_,window,_|window.remove_window()).unwrap();
+        println!("Searched Connections, routed database, SSH and tmux selections to one Workspace, and reopened it after closing its window.");
     }).detach();
+}
+
+// Wayland assigns the output after configuring and mapping the new surface.
+async fn mapped_display(handle: AnyWindowHandle, deadline: Instant, cx: &mut gpui::AsyncApp) -> DisplayId {
+    loop {
+        if let Some(display) = handle.update(cx, |_, w, cx| w.display(cx).map(|d| d.id())).unwrap() {
+            return display;
+        }
+        assert!(Instant::now() < deadline, "The compositor did not place the workspace on a display");
+        cx.background_executor().timer(Duration::from_millis(12)).await;
+    }
 }
