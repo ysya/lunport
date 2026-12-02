@@ -79,8 +79,8 @@ impl Session {
         thread::Builder::new()
             .name("desktop-ssh-output".into())
             .spawn(move || {
-                let reason = super::backend::relay(reader, &send).unwrap_or_else(|e| e);
-                let _ = send.send_blocking(Event::Ended(reason));
+                let end = super::backend::relay(reader, &send).unwrap_or_else(Event::Ended);
+                let _ = send.send_blocking(end);
                 send.close();
             })
             .map_err(|e| e.to_string())?;

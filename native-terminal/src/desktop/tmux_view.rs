@@ -256,7 +256,7 @@ impl TmuxView {
                 self.status = "Waiting for tmux…".into();
             }
             Event::Status(message) => self.status = message,
-            Event::Ended(message) => self.finish(message),
+            Event::Ended(message) | Event::Lost(message) => self.finish(message),
             Event::TmuxSessions(sessions) => {
                 self.status = if sessions.is_empty() {
                     "No remote sessions."

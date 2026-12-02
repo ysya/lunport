@@ -92,6 +92,8 @@ pub enum Event {
     Prompt(Option<Box<lunport_service::desktop_core::terminal::Prompt>>),
     TmuxSessions(Vec<TmuxSession>),
     Ended(String),
+    /// The connection dropped, or could not be made, in a way another attempt may get past.
+    Lost(String),
 }
 
 pub struct Session {
@@ -178,13 +180,13 @@ impl Session {
         thread::Builder::new()
             .name("workspace-output".into())
             .spawn(move || {
-                let reason = relay(stdout, &send).unwrap_or_else(|e| e);
+                let end = relay(stdout, &send).unwrap_or_else(Event::Ended);
                 let child = owned_child.lock().unwrap().take();
                 if let Some(mut child) = child {
                     let _ = child.kill();
                     let _ = child.wait();
                 }
-                let _ = send.send_blocking(Event::Ended(reason));
+                let _ = send.send_blocking(end);
                 send.close();
             })
             .map_err(|e| e.to_string())?;
@@ -246,13 +248,28 @@ pub(super) fn write_input(mut writer: impl Write, queue: mpsc::Receiver<(u8, Vec
     }
 }
 
-pub(super) fn relay(mut stdout: impl Read, send: &Sender<Event>) -> Result<String, String> {
+/// Relays a session's frames and returns how it finished: `Event::Lost` when another attempt may
+/// get past the ending, `Event::Ended` when it would meet the same answer. A dropped connection and
+/// a failed connect or input can be tried again; a refused login, a rejected host key, a shell that
+/// reported its exit and a stream this reader cannot follow cannot.
+pub(super) fn relay(mut stdout: impl Read, send: &Sender<Event>) -> Result<Event, String> {
     let mut reason = String::from("The SSH service closed the connection");
+    // Whether the service reported an error or a disconnect since the session last made progress.
+    let mut reported = false;
+    let mut retryable = false;
+    let finish = |reason, retryable| {
+        if retryable {
+            Event::Lost(reason)
+        } else {
+            Event::Ended(reason)
+        }
+    };
     loop {
         let mut header = [0; 4];
         let first = stdout.read(&mut header[..1]).map_err(|e| e.to_string())?;
         if first == 0 {
-            return Ok(reason);
+            // The service went away without reporting an exit.
+            return Ok(finish(reason, retryable || !reported));
         }
         stdout
             .read_exact(&mut header[1..])
@@ -276,25 +293,36 @@ pub(super) fn relay(mut stdout: impl Read, send: &Sender<Event>) -> Result<Strin
                             .map_err(|_| "Invalid tmux session list")?;
                         Event::TmuxSessions(sessions)
                     }
-                    Some("opened") => Event::Opened,
+                    Some("opened") => {
+                        reported = false;
+                        Event::Opened
+                    }
                     Some("exited") => {
-                        return Ok(if let Some(code) = value["code"].as_u64() {
+                        let explicit = !value["code"].is_null() || !value["signal"].is_null();
+                        let reason = if let Some(code) = value["code"].as_u64() {
                             format!("Shell exited with code {code}")
                         } else if let Some(signal) = value["signal"].as_str() {
                             format!("Shell ended with signal {signal}")
                         } else {
                             reason
-                        });
+                        };
+                        return Ok(finish(reason, retryable && !explicit));
                     }
-                    Some("question") => Event::Status("Waiting for approval in Lunport".into()),
+                    Some("question") => {
+                        reported = false;
+                        Event::Status("Waiting for approval in Lunport".into())
+                    }
                     Some("event") => {
                         let status = value["text"]
                             .as_str()
                             .or(value["reason"].as_str())
                             .unwrap_or("Connected")
                             .to_owned();
-                        if matches!(value["event"].as_str(), Some("error" | "disconnected")) {
+                        if let Some(event @ ("error" | "disconnected")) = value["event"].as_str() {
                             reason = status.clone();
+                            reported = true;
+                            retryable = event == "disconnected"
+                                || matches!(value["kind"].as_str(), Some("connect" | "input"));
                         }
                         Event::Status(status)
                     }
@@ -328,12 +356,62 @@ mod tests {
         ));
         wire.extend(frame(1, br#"{"type":"exited","code":null,"signal":null}"#));
         let (send, events) = async_channel::bounded(8);
-        assert_eq!(relay(&wire[..], &send).unwrap(), "Connection lost");
+        assert!(
+            matches!(relay(&wire[..], &send), Ok(Event::Lost(reason)) if reason == "Connection lost")
+        );
         assert!(matches!(events.try_recv(), Ok(Event::Opened)));
         assert!(matches!(events.try_recv(),Ok(Event::Output(bytes)) if bytes == b"final bytes"));
         assert!(
             matches!(events.try_recv(),Ok(Event::Status(reason)) if reason == "Connection lost")
         );
+    }
+
+    #[test]
+    fn only_a_dropped_or_unreachable_connection_may_be_tried_again() {
+        let opened = br#"{"type":"opened","session_id":"test"}"#.as_slice();
+        let error = |kind: &str| {
+            format!(r#"{{"type":"event","event":"error","kind":"{kind}","text":"{kind} failed"}}"#)
+                .into_bytes()
+        };
+        let dropped = br#"{"type":"event","event":"disconnected","reason":"Connection reset by peer"}"#;
+        let exited = |code: &str, signal: &str| {
+            format!(r#"{{"type":"exited","code":{code},"signal":{signal}}}"#).into_bytes()
+        };
+        let finish = |messages: &[&[u8]]| {
+            let wire: Vec<u8> = messages.iter().flat_map(|m| frame(1, m)).collect();
+            let (send, _events) = async_channel::bounded(8);
+            relay(&wire[..], &send).unwrap()
+        };
+        let silent = exited("null", "null");
+        assert!(matches!(finish(&[opened]), Event::Lost(_)));
+        assert!(
+            matches!(finish(&[opened, dropped, &silent]), Event::Lost(reason) if reason == "Connection reset by peer")
+        );
+        for kind in ["connect", "input"] {
+            assert!(matches!(finish(&[&error(kind)]), Event::Lost(_)));
+            assert!(matches!(
+                finish(&[&error(kind), &silent]),
+                Event::Lost(_)
+            ));
+        }
+        for kind in ["auth", "host_key", "host", "shell", "tmux", "protocol", "unsupported"] {
+            assert!(
+                matches!(finish(&[&error(kind)]), Event::Ended(reason) if reason == format!("{kind} failed"))
+            );
+            assert!(matches!(
+                finish(&[opened, dropped, &error(kind), &silent]),
+                Event::Ended(_)
+            ));
+        }
+        for (code, signal) in [("0", "null"), ("7", "null"), ("null", "\"TERM\"")] {
+            assert!(matches!(
+                finish(&[opened, dropped, &exited(code, signal)]),
+                Event::Ended(_)
+            ));
+        }
+        assert!(matches!(finish(&[opened, &silent]), Event::Ended(_)));
+        let (send, _events) = async_channel::bounded(8);
+        assert!(relay(&[0, 0][..], &send).is_err());
     }
 
     #[test]

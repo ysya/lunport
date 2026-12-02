@@ -287,6 +287,7 @@ impl Workspace {
             Content::Tmux(view) => (String::new(), view.clone().into_any_element(), false),
             _ => unreachable!("only terminals can dock"),
         };
+        let waiting = matches!(content, Content::Shell(shell) if shell.waiting());
         let controls = div()
             .flex()
             .gap_1()
@@ -297,7 +298,7 @@ impl Workspace {
                     d.child(button(
                         colors,
                         ("reconnect", id),
-                        "Reconnect",
+                        if waiting { "Retry now" } else { "Reconnect" },
                         false,
                         cx.listener(move |this, _, window, cx| {
                             this.reconnect_shell(id, window, cx)
@@ -305,6 +306,15 @@ impl Workspace {
                     ))
                 },
             )
+            .when(waiting, |d| {
+                d.child(button(
+                    colors,
+                    ("stop-retrying", id),
+                    "Stop retrying",
+                    false,
+                    cx.listener(move |this, _, _, cx| this.stop_retrying(id, cx)),
+                ))
+            })
             .when(searchable, |d| {
                 d.child(button(
                     colors,
@@ -505,6 +515,8 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A changed preference redraws every window, which is when a waiting attempt learns of it.
+        self.stop_disabled_retries(cx);
         let colors = crate::settings::palette(cx);
         let mut content = div()
             .flex()

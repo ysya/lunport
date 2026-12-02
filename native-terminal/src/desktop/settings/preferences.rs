@@ -19,6 +19,7 @@ pub(super) struct Values {
     pub font_size: Option<u8>,
     pub confirm_terminal_close: Option<bool>,
     pub terminal_cursor_blink: Option<bool>,
+    pub terminal_auto_reconnect: Option<bool>,
     pub color_theme: Option<String>,
     pub motion: Option<String>,
     pub show_host_tags: Option<bool>,
@@ -278,6 +279,7 @@ pub(super) fn transfer_json(cx: &App) -> Result<String, String> {
         "globalHotkey": v.global_hotkey.unwrap_or(false), "newTabConnect": v.new_tab_connect.unwrap_or(false),
         "terminalId": v.terminal_id.clone().unwrap_or_else(|| Some("lunport".into())),
         "autoCheckUpdates": v.auto_check_updates.unwrap_or(true), "updateChannel": v.update_channel.unwrap_or_default(),
+        "terminalAutoReconnect": v.terminal_auto_reconnect.unwrap_or(true),
     });
     serde_json::to_string_pretty(&serde_json::json!({"state": state, "version": 1}))
         .map_err(|e| e.to_string())
@@ -297,6 +299,23 @@ pub(crate) fn external_terminal(cx: &App) -> Option<(Option<String>, bool)> {
 #[cfg(all(test, feature = "owned-core"))]
 mod tests {
     use super::*;
+    #[test]
+    fn the_automatic_reconnect_choice_is_unset_until_made_and_survives_saving_and_transfer() {
+        let untouched = Document::parse(&serde_json::to_string(&Document::default()).unwrap());
+        assert_eq!(untouched.unwrap().values.terminal_auto_reconnect, None);
+        let mut doc = Document::default();
+        doc.values.terminal_auto_reconnect = Some(false);
+        let saved = serde_json::to_string(&doc).unwrap();
+        assert!(saved.contains(r#""terminalAutoReconnect":false"#));
+        let reopened = Document::parse(&saved).unwrap();
+        assert_eq!(reopened.values.terminal_auto_reconnect, Some(false));
+        let imported =
+            read_transfer(r#"{"version":1,"state":{"terminalAutoReconnect":false}}"#).unwrap();
+        assert_eq!(imported.terminal_auto_reconnect, Some(false));
+        let earlier = read_transfer(r#"{"version":1,"state":{"theme":"dark"}}"#).unwrap();
+        assert_eq!(earlier.terminal_auto_reconnect, None);
+        assert!(read_transfer(r#"{"version":1,"state":{"terminalAutoReconnect":"no"}}"#).is_err());
+    }
     #[test]
     fn transfer_accepts_legacy_defaults_and_validates_before_replacing() {
         let old = read_transfer(r#"{"state":{"theme":"light","terminalId":null}}"#).unwrap();

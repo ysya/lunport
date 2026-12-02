@@ -1,0 +1,378 @@
+//! Automatic reconnection of an SSH shell whose connection dropped, in the same tab and terminal.
+use super::*;
+use std::time::{Duration, Instant};
+
+/// How long each automatic attempt waits before it starts. After the last one the person decides.
+const RETRY_DELAYS: [Duration; 5] = [
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+    Duration::from_secs(20),
+    Duration::from_secs(30),
+];
+/// A connection that stayed open this long has earned a full set of attempts again.
+const STABLE_CONNECTION: Duration = Duration::from_secs(10);
+const PAUSED: &str =
+    "Automatic reconnect paused after 5 attempts. Try again when the connection is available.";
+const STOPPED: &str = "Disconnected";
+
+/// What a shell tab remembers from one connection to the next.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Recovery {
+    retries: usize,
+    /// An automatic attempt is waiting or under way and has not opened a shell yet.
+    recovering: bool,
+    opened: Option<Instant>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Next {
+    /// Wait, then make the attempt with this number.
+    Retry(usize, Duration),
+    /// Every automatic attempt failed.
+    Paused,
+    /// The terminal stays ended until the person reconnects.
+    Stay,
+}
+
+impl Recovery {
+    pub(super) fn opened(&mut self, now: Instant) {
+        self.opened = Some(now);
+        self.recovering = false;
+    }
+
+    /// The connection ended at `now`. Only a connection that had opened, or an automatic attempt to
+    /// replace one, is retried: a first connection that fails waits for the person.
+    pub(super) fn ended(&mut self, retryable: bool, automatic: bool, now: Instant) -> Next {
+        let opened = self.opened.take();
+        if opened.is_some_and(|at| now.duration_since(at) >= STABLE_CONNECTION) {
+            self.retries = 0;
+        }
+        let recovering = std::mem::take(&mut self.recovering);
+        if !retryable || !automatic || (opened.is_none() && !recovering) {
+            return Next::Stay;
+        }
+        let Some(delay) = RETRY_DELAYS.get(self.retries) else {
+            return Next::Paused;
+        };
+        self.retries += 1;
+        self.recovering = true;
+        Next::Retry(self.retries, *delay)
+    }
+
+    /// The person asked for a connection, so the attempts start over.
+    fn manual(&mut self) {
+        *self = Self::default();
+    }
+
+    /// The person stopped the pending attempt. A later drop continues the count.
+    fn stop(&mut self) {
+        self.recovering = false;
+    }
+}
+
+fn waiting(attempt: usize) -> String {
+    format!(
+        "Waiting to reconnect ({attempt}/{}) · Enter to retry now",
+        RETRY_DELAYS.len()
+    )
+}
+
+impl Shell {
+    /// Whether an automatic attempt is waiting for its turn.
+    pub(super) fn waiting(&self) -> bool {
+        self.retry.is_some()
+    }
+
+    /// Follows the end of this shell's connection: schedules the next automatic attempt, or leaves the
+    /// terminal ended with the reason on screen.
+    pub(super) fn after_end(
+        &mut self,
+        id: usize,
+        retryable: bool,
+        window: gpui::AnyWindowHandle,
+        cx: &mut Context<Workspace>,
+    ) {
+        let automatic = crate::settings::auto_reconnect(cx);
+        match self.recovery.ended(retryable, automatic, Instant::now()) {
+            Next::Stay => {}
+            Next::Paused => self.status = PAUSED.into(),
+            Next::Retry(number, delay) => {
+                self.status = waiting(number);
+                let attempt = self.attempt;
+                self.retry = Some(cx.spawn(async move |workspace, cx| {
+                    cx.background_executor().timer(delay).await;
+                    let _ = window.update(cx, |_, window, cx| {
+                        let _ = workspace
+                            .update(cx, |this, cx| this.retry_shell(id, attempt, window, cx));
+                    });
+                }));
+            }
+        }
+    }
+}
+
+impl Workspace {
+    fn shell_mut(&mut self, id: usize) -> Option<&mut Shell> {
+        match &mut self.tabs.iter_mut().find(|tab| tab.id == id)?.content {
+            Content::Shell(shell) => Some(shell),
+            _ => None,
+        }
+    }
+
+    /// Replaces an ended shell's connection, keeping its tab, terminal and earlier output. A person's
+    /// request also moves the keyboard to the terminal; an automatic attempt leaves it where it is.
+    pub(super) fn restart_shell(
+        &mut self,
+        id: usize,
+        automatic: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(shell) = self.shell(id).filter(|shell| shell.ended) else {
+            return;
+        };
+        let host = shell.host_id.clone();
+        let view = shell.view.clone();
+        let attempt = shell.attempt + 1;
+        let mut recovery = shell.recovery;
+        if !automatic {
+            recovery.manual();
+        }
+        // Starting a connection replaces the workspace notice, which an attempt nobody asked for leaves alone.
+        let notice = automatic.then(|| self.notice.clone());
+        let started = self.start_shell(id, &host, attempt, Some(view), window, cx);
+        let failure = match notice {
+            Some(earlier) => std::mem::replace(&mut self.notice, earlier),
+            None => None,
+        };
+        match started {
+            Some(mut shell) => {
+                if automatic {
+                    shell.status = format!(
+                        "Reconnecting… ({}/{})",
+                        recovery.retries,
+                        RETRY_DELAYS.len()
+                    );
+                }
+                shell.recovery = recovery;
+                let tab = self.tabs.iter_mut().find(|tab| tab.id == id).unwrap();
+                tab.content = Content::Shell(shell);
+                if !automatic {
+                    self.focus_tab(id, window, cx);
+                }
+            }
+            // It reports its failure in its own terminal instead.
+            None if automatic => {
+                if let Some(shell) = self.shell_mut(id) {
+                    shell.recovery.stop();
+                    shell.status = failure.unwrap_or_else(|| STOPPED.into());
+                }
+            }
+            None => {}
+        }
+        cx.notify();
+    }
+
+    /// The wait before an automatic attempt is over. Nothing happens when the tab closed, the person
+    /// reconnected or stopped the attempt meanwhile, or turned automatic reconnection off.
+    fn retry_shell(
+        &mut self,
+        id: usize,
+        attempt: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let automatic = crate::settings::auto_reconnect(cx);
+        let Some(shell) = self
+            .shell_mut(id)
+            .filter(|shell| shell.ended && shell.attempt == attempt && shell.waiting())
+        else {
+            return;
+        };
+        if !automatic {
+            self.stop_retrying(id, cx);
+            return;
+        }
+        shell.retry = None;
+        self.restart_shell(id, true, window, cx);
+    }
+
+    pub(super) fn stop_retrying(&mut self, id: usize, cx: &mut Context<Self>) {
+        if let Some(shell) = self.shell_mut(id)
+            && shell.retry.take().is_some()
+        {
+            shell.recovery.stop();
+            shell.status = STOPPED.into();
+            cx.notify();
+        }
+    }
+
+    /// Turning automatic reconnection off also ends the attempts that are waiting.
+    pub(super) fn stop_disabled_retries(&mut self, cx: &mut Context<Self>) {
+        if crate::settings::auto_reconnect(cx) {
+            return;
+        }
+        let waiting: Vec<_> = self
+            .tabs
+            .iter()
+            .filter(|tab| matches!(&tab.content, Content::Shell(shell) if shell.waiting()))
+            .map(|tab| tab.id)
+            .collect();
+        for id in waiting {
+            self.stop_retrying(id, cx);
+        }
+    }
+
+    /// Drops the synthetic workspace's connection and follows the automatic attempt, its stale
+    /// callbacks, a stopped attempt and the Enter key.
+    pub(super) async fn smoke_reconnect(
+        workspace: &gpui::WeakEntity<Self>,
+        id: usize,
+        entity: gpui::EntityId,
+        cx: &mut gpui::AsyncWindowContext,
+    ) {
+        let lost = || Event::Lost("Connection reset by peer".into());
+        let attempt = workspace
+            .update(cx, |this, cx| {
+                let attempt = this.shell(id).unwrap().attempt;
+                this.receive(id, attempt, lost(), cx);
+                let shell = this.shell(id).unwrap();
+                assert!(shell.ended && shell.waiting());
+                assert_eq!(shell.status, waiting(1));
+                attempt
+            })
+            .unwrap();
+        cx.background_executor()
+            .timer(RETRY_DELAYS[0] + Duration::from_millis(500))
+            .await;
+        cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                let shell = this.shell(id).unwrap();
+                assert_eq!(shell.attempt, attempt + 1);
+                assert_eq!(shell.view.entity_id(), entity);
+                assert!(!shell.ended && !shell.waiting());
+                assert_eq!(shell.status, "Reconnecting… (1/5)");
+                assert!(shell.view.read(cx).is_focused(window));
+                this.receive(id, attempt, lost(), cx);
+                assert!(!this.shell(id).unwrap().ended);
+                this.receive(id, attempt + 1, lost(), cx);
+                assert_eq!(this.shell(id).unwrap().status, waiting(2));
+                this.stop_retrying(id, cx);
+                let shell = this.shell(id).unwrap();
+                assert!(shell.ended && !shell.waiting());
+                assert_eq!(shell.status, STOPPED);
+            })
+        })
+        .unwrap()
+        .unwrap();
+        smoke::press("enter", cx).await;
+        workspace
+            .update(cx, |this, cx| {
+                assert_eq!(this.shell(id).unwrap().attempt, attempt + 2);
+                this.receive(id, attempt + 2, Event::Opened, cx);
+                this.receive(
+                    id,
+                    attempt + 2,
+                    Event::Ended("Shell exited with code 0".into()),
+                    cx,
+                );
+                let shell = this.shell(id).unwrap();
+                assert!(shell.ended && !shell.waiting());
+                assert_eq!(shell.status, "Shell exited with code 0");
+            })
+            .unwrap();
+        smoke::press("enter", cx).await;
+        cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                let shell = this.shell(id).unwrap();
+                assert_eq!(shell.attempt, attempt + 3);
+                assert_eq!(shell.view.entity_id(), entity);
+                assert!(shell.view.read(cx).is_focused(window));
+                this.receive(id, attempt + 3, Event::Opened, cx);
+                assert!(this.shell(id).unwrap().port.ready.get());
+            })
+        })
+        .unwrap()
+        .unwrap();
+        println!(
+            "Verified automatic SSH reconnect after a dropped connection, its stale callbacks, a stopped attempt and Enter."
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LONG: Duration = Duration::from_secs(60);
+
+    fn lost(recovery: &mut Recovery, now: Instant) -> Next {
+        recovery.ended(true, true, now)
+    }
+
+    #[test]
+    fn a_dropped_connection_is_retried_with_longer_waits_and_then_paused() {
+        let now = Instant::now();
+        let mut recovery = Recovery::default();
+        recovery.opened(now);
+        for (index, seconds) in [2, 5, 10, 20, 30].into_iter().enumerate() {
+            assert_eq!(
+                lost(&mut recovery, now),
+                Next::Retry(index + 1, Duration::from_secs(seconds))
+            );
+        }
+        assert_eq!(lost(&mut recovery, now), Next::Paused);
+        assert_eq!(lost(&mut recovery, now), Next::Stay);
+        assert_eq!(
+            waiting(2),
+            "Waiting to reconnect (2/5) · Enter to retry now"
+        );
+    }
+
+    #[test]
+    fn a_first_connection_and_endings_no_attempt_can_change_wait_for_the_person() {
+        let now = Instant::now();
+        let mut first = Recovery::default();
+        assert_eq!(lost(&mut first, now), Next::Stay);
+
+        let mut refused = Recovery::default();
+        refused.opened(now);
+        assert_eq!(lost(&mut refused, now), Next::Retry(1, RETRY_DELAYS[0]));
+        assert_eq!(refused.ended(false, true, now), Next::Stay);
+        assert_eq!(lost(&mut refused, now), Next::Stay);
+
+        let mut exited = Recovery::default();
+        exited.opened(now);
+        assert_eq!(exited.ended(false, true, now + LONG), Next::Stay);
+
+        let mut disabled = Recovery::default();
+        disabled.opened(now);
+        assert_eq!(disabled.ended(true, false, now), Next::Stay);
+    }
+
+    #[test]
+    fn attempts_return_after_a_stable_connection_or_a_manual_reconnect_only() {
+        let now = Instant::now();
+        let mut recovery = Recovery::default();
+        recovery.opened(now);
+        assert_eq!(lost(&mut recovery, now), Next::Retry(1, RETRY_DELAYS[0]));
+        recovery.opened(now);
+        let brief = now + STABLE_CONNECTION - Duration::from_millis(1);
+        assert_eq!(lost(&mut recovery, brief), Next::Retry(2, RETRY_DELAYS[1]));
+        recovery.opened(now);
+        assert_eq!(
+            lost(&mut recovery, now + STABLE_CONNECTION),
+            Next::Retry(1, RETRY_DELAYS[0])
+        );
+
+        recovery.stop();
+        assert_eq!(lost(&mut recovery, now), Next::Stay);
+        recovery.opened(now);
+        assert_eq!(lost(&mut recovery, now), Next::Retry(2, RETRY_DELAYS[1]));
+        recovery.manual();
+        assert_eq!(lost(&mut recovery, now), Next::Stay);
+        recovery.opened(now);
+        assert_eq!(lost(&mut recovery, now), Next::Retry(1, RETRY_DELAYS[0]));
+    }
+}

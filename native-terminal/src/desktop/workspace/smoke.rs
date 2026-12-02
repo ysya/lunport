@@ -62,6 +62,7 @@ impl Workspace {
                     this.receive(id, 1, Event::Opened, cx);
                     this.receive(id, 1, Event::Output(b"web-1".to_vec()), cx);
                 }).unwrap()).unwrap();
+                Workspace::smoke_reconnect(&workspace, id, entity, cx).await;
 
                 let find = if cfg!(target_os = "macos") { "cmd-f" } else { "ctrl-f" };
                 for key in [find, "w", "e", "b"] { press(key, cx).await; }

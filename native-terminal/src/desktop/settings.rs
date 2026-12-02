@@ -134,6 +134,15 @@ pub(crate) fn show_host_tags(cx: &App) -> bool {
         .unwrap_or(true)
 }
 
+/// Whether an SSH terminal whose connection dropped connects again without being asked.
+pub(crate) fn auto_reconnect(cx: &App) -> bool {
+    cx.global::<Settings>()
+        .document
+        .values
+        .terminal_auto_reconnect
+        .unwrap_or(true)
+}
+
 fn ui_font_size(cx: &App) -> u8 {
     cx.global::<Settings>()
         .document
@@ -476,6 +485,15 @@ impl Render for SettingsView {
                 Self::change(cx, |v| v.confirm_terminal_close = Some(!confirm));
             },
         );
+        let reconnects = auto_reconnect(cx);
+        let reconnect = choice(
+            if reconnects { "On" } else { "Off" },
+            reconnects,
+            colors,
+            move |cx| {
+                Self::change(cx, |v| v.terminal_auto_reconnect = Some(!reconnects));
+            },
+        );
         let font = div()
             .flex()
             .items_center()
@@ -535,6 +553,7 @@ impl Render for SettingsView {
                 confirm_close,
                 colors,
             ))
+            .child(row("Automatically reconnect", reconnect, colors))
             .when_some(cx.global::<Settings>().notice.clone(), |d, notice| {
                 d.child(div().mt_2().text_color(rgb(colors.error)).child(notice))
             });

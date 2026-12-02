@@ -16,6 +16,7 @@ mod host_files;
 mod library_files;
 #[cfg(feature = "owned-core")]
 pub(crate) mod owned;
+mod reconnect;
 #[cfg(feature = "owned-core")]
 mod records_editor;
 mod render;
@@ -128,6 +129,9 @@ struct Shell {
     port: Rc<TerminalPort>,
     status: String,
     ended: bool,
+    recovery: reconnect::Recovery,
+    // The wait before the next automatic attempt. Dropping it cancels the attempt.
+    retry: Option<Task<()>>,
     #[cfg(feature = "owned-core")]
     approval: Option<Entity<crate::approval::ApprovalView>>,
     _events: Option<Task<()>>,
@@ -209,7 +213,6 @@ pub struct Workspace {
     source: Source,
     #[cfg(feature = "owned-core")]
     pending_connections: std::collections::VecDeque<crate::connections::Open>,
-    #[cfg(feature = "owned-core")]
     window_handle: gpui::AnyWindowHandle,
     focus: FocusHandle,
     library: Library,
@@ -238,7 +241,6 @@ impl Workspace {
             source,
             #[cfg(feature = "owned-core")]
             pending_connections: Default::default(),
-            #[cfg(feature = "owned-core")]
             window_handle: window.window_handle(),
             focus,
             library: Library::Ready(backend::Catalog::default()),
@@ -518,18 +520,7 @@ impl Workspace {
     }
 
     fn reconnect_shell(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(shell) = self.shell(id).filter(|shell| shell.ended) else {
-            return;
-        };
-        let host = shell.host_id.clone();
-        let view = shell.view.clone();
-        let attempt = shell.attempt + 1;
-        if let Some(shell) = self.start_shell(id, &host, attempt, Some(view), window, cx) {
-            let tab = self.tabs.iter_mut().find(|tab| tab.id == id).unwrap();
-            tab.content = Content::Shell(shell);
-            self.focus_tab(id, window, cx);
-        }
-        cx.notify();
+        self.restart_shell(id, false, window, cx);
     }
 
     fn start_shell(
@@ -611,7 +602,7 @@ impl Workspace {
                             let Some(next) = event.take().or_else(|| events.try_recv().ok()) else {
                                 break;
                             };
-                            let ended = matches!(next, Event::Ended(_));
+                            let ended = matches!(next, Event::Ended(_) | Event::Lost(_));
                             this.receive(id, attempt, next, cx);
                             if ended {
                                 return true;
@@ -646,6 +637,8 @@ impl Workspace {
             port,
             status: "Connecting…".into(),
             ended: false,
+            recovery: Default::default(),
+            retry: None,
             #[cfg(feature = "owned-core")]
             approval: None,
             _events: events,
@@ -664,6 +657,7 @@ impl Workspace {
         if shell.ended || shell.attempt != attempt {
             return;
         }
+        let lost = matches!(event, Event::Lost(_));
         match event {
             Event::Output(bytes) => {
                 shell.view.update(cx, |view, cx| view.output(&bytes, cx));
@@ -691,12 +685,13 @@ impl Workspace {
                 let (cols, rows) = shell.port.dimensions.get();
                 shell.port.resize(cols, rows);
                 shell.status = "Connected".into();
+                shell.recovery.opened(std::time::Instant::now());
             }
             Event::TmuxSessions(_) => {
                 shell.status = "Unexpected tmux session list for an SSH shell.".into()
             }
             Event::Status(status) => shell.status = status,
-            Event::Ended(reason) => {
+            Event::Ended(reason) | Event::Lost(reason) => {
                 #[cfg(feature = "owned-core")]
                 {
                     shell.approval = None;
@@ -706,6 +701,7 @@ impl Workspace {
                 shell.port.ready.set(false);
                 shell.port.session.take();
                 shell.status = reason;
+                shell.after_end(id, lost, self.window_handle, cx);
             }
         }
         cx.notify();
