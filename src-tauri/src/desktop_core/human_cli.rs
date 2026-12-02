@@ -153,43 +153,45 @@ pub fn another_owner(reason: &str) -> bool {
 
 /// Only a foreground launch asks an existing native owner to raise Connections.
 pub fn activate_existing() -> Result<(), String> {
-    let wait = Duration::from_secs(1);
+    #[cfg(unix)]
+    let stream = {
+        let root = crate::fsutil::app_data_root().map_err(|e| e.to_string())?;
+        Stream::connect(crate::session::socket_path(&root)).map_err(|e| e.to_string())?
+    };
+    #[cfg(windows)]
+    let stream = crate::ipc::pipe_windows::connect(
+        &crate::session::pipe_name().map_err(|e| e.to_string())?,
+        Duration::from_secs(1),
+    )
+    .map_err(|e| e.to_string())?;
+    activate(stream)
+}
+
+fn activate(mut stream: Stream) -> Result<(), String> {
     let executable = std::env::current_exe()
         .and_then(|p| p.canonicalize())
         .map_err(|e| e.to_string())?;
+    let wait = Duration::from_secs(1);
     #[cfg(unix)]
-    let mut stream = {
-        let root = crate::fsutil::app_data_root().map_err(|e| e.to_string())?;
-        let stream =
-            Stream::connect(crate::session::socket_path(&root)).map_err(|e| e.to_string())?;
-        if !crate::ipc::server::peer(&stream)
-            .ok()
-            .flatten()
-            .is_some_and(|pid| same_image(pid, &executable))
-        {
-            return Err("The running owner belongs to another executable.".into());
-        }
+    let peer = {
         stream
             .set_read_timeout(Some(wait))
             .map_err(|e| e.to_string())?;
         stream
             .set_write_timeout(Some(wait))
             .map_err(|e| e.to_string())?;
-        stream
+        crate::ipc::server::peer(&stream).ok().flatten()
     };
     #[cfg(windows)]
-    let mut stream = {
-        let pipe = crate::ipc::pipe_windows::connect(
-            &crate::session::pipe_name().map_err(|e| e.to_string())?,
-            wait,
-        )
-        .map_err(|e| e.to_string())?;
-        if !same_image(pipe.server_pid().map_err(|e| e.to_string())?, &executable) {
-            return Err("The running owner belongs to another executable.".into());
-        }
-        pipe.hang_up_after(Some(wait)).map_err(|e| e.to_string())?;
-        pipe
+    let peer = {
+        stream
+            .hang_up_after(Some(wait))
+            .map_err(|e| e.to_string())?;
+        stream.server_pid().ok()
     };
+    if !peer.is_some_and(|pid| same_image(pid, &executable)) {
+        return Err("The running owner belongs to another executable.".into());
+    }
     crate::session::protocol::write_frame(
         &mut stream,
         crate::session::protocol::CONTROL,
@@ -209,15 +211,19 @@ pub fn activate_existing() -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::session::protocol::{
-        decode, read_frame, write_control, write_frame, ClientKind, ClientMessage,
-        Event as SessionEvent, Frame, HostQuery, PtyRequest, ServerMessage, CONTROL,
-        MCP_PROTOCOL_VERSION, PROTOCOL_VERSION,
+        decode, read_frame, write_control, ClientKind, ClientMessage, Event as SessionEvent, Frame,
+        HostQuery, PtyRequest, ServerMessage, MCP_PROTOCOL_VERSION, PROTOCOL_VERSION,
     };
     use std::os::unix::net::UnixStream;
     use std::sync::mpsc;
 
     #[test]
     fn a_verified_local_cli_can_raise_the_owner_and_query_its_isolated_records() {
+        const CHILD_SOCKET: &str = "LUNPORT_TEST_ACTIVATION_SOCKET";
+        if let Some(socket) = std::env::var_os(CHILD_SOCKET) {
+            activate(UnixStream::connect(socket).unwrap()).unwrap();
+            return;
+        }
         let (core, _state) = super::super::sync_ui::isolated_sync_smoke().unwrap();
         let root = tempfile::Builder::new()
             .prefix("lc")
@@ -240,11 +246,16 @@ mod tests {
                 .unwrap();
             stream
         };
-        let mut launch = connect();
-        write_frame(&mut launch, CONTROL, ACTIVATE_FRAME).unwrap();
-        let mut ack = [0; 2];
-        launch.read_exact(&mut ack).unwrap();
-        assert_eq!(&ack, ACTIVATED);
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("desktop_core::human_cli::tests::a_verified_local_cli")
+            .env(CHILD_SOCKET, dir.join("sock"))
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "{}",
+            String::from_utf8_lossy(&child.stdout)
+        );
         assert!(matches!(
             events.recv_timeout(Duration::from_secs(3)),
             Ok(Event::Activate)
