@@ -321,7 +321,7 @@ impl McpRuntime {
     pub(crate) fn record_deployment(&self, entry: McpAuditEntry) -> Option<String> {
         self.record_result(entry)
     }
-    fn load_audit(&self,path:PathBuf) {
+    pub(crate) fn load_audit(&self,path:PathBuf) {
         let mut audit=self.audit.lock().unwrap();audit.path=Some(path.clone());
         match std::fs::File::open(&path).and_then(read_audit_bytes) {
             Ok(bytes) if bytes.len() as u64 <= AUDIT_READ_LIMIT=>{
@@ -425,13 +425,46 @@ fn policy_path() -> Result<PathBuf, AppError> {
 }
 
 fn load_policy() -> Result<McpPolicy, AppError> {
-    let path = policy_path()?;
-    match std::fs::read(&path) {
+    read_policy(&policy_path()?)
+}
+
+fn read_policy(path: &std::path::Path) -> Result<McpPolicy, AppError> {
+    match std::fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .map_err(|e| AppError::Other(format!("invalid MCP policy: {e}"))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(McpPolicy::default()),
         Err(e) => Err(AppError::Io(e)),
     }
+}
+
+/// Saved grants belong to the current workspace. The active bridge has its own runtime status.
+pub struct LocalAccess {
+    pub enabled: bool,
+    pub mode: ApprovalMode,
+    pub limit_mib: u32,
+    pub hosts: Vec<String>,
+    pub groups: Vec<String>,
+    pub databases: Vec<String>,
+}
+
+pub(crate) fn saved_access(root: &std::path::Path, records: &crate::sync::records_v3::SyncStateV3) -> Result<LocalAccess, AppError> {
+    let policy = read_policy(&root.join("mcp-policy.json"))?;
+    let rows = crate::sync::record_repository::snapshot(records).map_err(|e| AppError::Other(e.to_string()))?;
+    let database_grants = permissions::active_databases(&policy, records);
+    let group_grants = permissions::active_groups(&policy, records);
+    let databases = crate::native_workspace::databases::summaries(records).map_err(AppError::Other)?
+        .into_iter().filter(|row| database_grants.contains(&row.id)).map(|row| row.name).collect();
+    Ok(LocalAccess {
+        enabled: policy.enabled,
+        mode: policy.approval_mode,
+        limit_mib: transfer_limit_mib(&policy),
+        groups: rows.groups.into_iter()
+            .filter(|row| group_grants.contains(&permissions::group_key(&row.group.scope, &row.group.id)))
+            .map(|row| row.group.payload.name).collect(),
+        hosts: rows.hosts.into_iter().filter(|row| policy.allowed_hosts.contains(&row.host.id))
+            .map(|row| row.host.payload.alias).collect(),
+        databases,
+    })
 }
 
 fn save_policy(policy: &McpPolicy) -> Result<(), AppError> {

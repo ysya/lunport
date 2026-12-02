@@ -108,7 +108,7 @@ fn valid_file(path: &Path) -> Result<Option<FileStamp>, AppError> {
 }
 
 impl DesktopCore {
-    fn settings_root(&self) -> Result<&Path, AppError> {
+    pub(super) fn settings_root(&self) -> Result<&Path, AppError> {
         let parent = self
             .state_path
             .parent()

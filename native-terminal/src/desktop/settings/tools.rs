@@ -1,4 +1,5 @@
 //! Native preference transfer, product information and local diagnostics.
+mod activity;
 mod known_hosts;
 use super::{Settings, preferences};
 use gpui::{Context, PathPromptOptions, PromptLevel, Window, div, prelude::*};
@@ -9,6 +10,7 @@ pub(super) struct Tools {
     busy: bool,
     status: Option<String>,
     terminals: Vec<system::TerminalInfo>,
+    activity: Option<gpui::Entity<activity::Activity>>,
     identities: Option<gpui::Entity<known_hosts::KnownHosts>>,
 }
 
@@ -19,6 +21,7 @@ impl Tools {
             status: None,
             terminals: system::detect_terminals(),
             identities: None,
+            activity: None,
         }
     }
 
@@ -344,6 +347,21 @@ impl Render for Tools {
                     })),
             )
             .when_some(self.identities.clone(), |el, panel| el.child(panel))
+            .child(
+                Button::new("show-ai-activity")
+                    .label(if self.activity.is_some() {
+                        "Close AI access and activity"
+                    } else {
+                        "View AI access and activity…"
+                    })
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        if view.activity.take().is_none() {
+                            view.activity = Some(cx.new(activity::Activity::new));
+                        }
+                        cx.notify();
+                    })),
+            )
+            .when_some(self.activity.clone(), |el, panel| el.child(panel))
             .child("Preferences transfer")
             .child(
                 div()

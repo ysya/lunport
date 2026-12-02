@@ -11,6 +11,7 @@ use crate::sync::{
     runtime::SyncRuntime,
 };
 
+pub mod activity;
 pub mod cloud;
 pub mod database_editor;
 pub mod groups;
@@ -43,6 +44,7 @@ pub struct DesktopCore {
     sql: OnceLock<sql::SqlService>,
     terminals: OnceLock<terminal::Services>,
     tunnels: tunnels::NativeTunnels,
+    audit: OnceLock<crate::mcp::McpRuntime>,
     _ownership: File,
 }
 
@@ -196,6 +198,7 @@ impl DesktopCore {
             sql: OnceLock::new(),
             terminals: OnceLock::new(),
             tunnels: Default::default(),
+            audit: OnceLock::new(),
             _ownership: lock,
         });
         Ok((owner, rx))

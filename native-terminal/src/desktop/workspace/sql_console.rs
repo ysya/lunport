@@ -1,5 +1,5 @@
 //! A direct PostgreSQL console backed by the workspace's owned session.
-use gpui::{Context, Entity, Window, div, prelude::*, px};
+use gpui::{ClipboardItem, Context, ElementId, Entity, Window, div, prelude::*, px};
 use gpui_component::{
     button::Button,
     input::{Input, InputState},
@@ -33,6 +33,7 @@ struct Grid {
     offset: u32,
     page_size: u32,
     first_column: usize,
+    selected_row: Option<usize>,
 }
 
 pub(super) struct Closed;
@@ -52,7 +53,7 @@ pub(super) struct SqlConsole {
     connection_info: Option<String>,
     status: String,
     grid: Option<Grid>,
-    catalog: Vec<String>,
+    catalog: Vec<CatalogRow>,
     open_task: Option<tokio::task::AbortHandle>,
     generation: u64,
 }
@@ -247,17 +248,17 @@ impl SqlConsole {
     }
 
     fn run(&mut self, cx: &mut Context<Self>) {
-        if self.phase != Phase::Ready {
-            return;
-        }
         let sql = self.editor.read(cx).value().to_string();
-        if sql.trim().is_empty() {
+        self.run_statement(sql, cx);
+    }
+
+    fn run_statement(&mut self, sql: String, cx: &mut Context<Self>) {
+        if self.phase != Phase::Ready || sql.trim().is_empty() {
             return;
         }
         self.phase = Phase::Running;
         self.status = "Running…".into();
         self.grid = None;
-        self.catalog.clear();
         let (core, id, generation) = (self.core.clone(), self.id.clone(), self.generation);
         let job = self
             .runtime
@@ -282,6 +283,7 @@ impl SqlConsole {
                             columns,
                             page_size: first_page.len() as u32,
                             first_column: 0,
+                            selected_row: None,
                             rows: first_page,
                             result_id,
                             count: row_count,
@@ -408,8 +410,6 @@ impl SqlConsole {
         }
         self.phase = Phase::Schema;
         self.status = "Reading schema…".into();
-        self.grid = None;
-        self.catalog.clear();
         let (core, id, generation) = (self.core.clone(), self.id.clone(), self.generation);
         let job = self
             .runtime
@@ -457,6 +457,7 @@ impl SqlConsole {
             Ok(rows) => {
                 grid.offset = offset;
                 grid.rows = rows;
+                grid.selected_row = None;
             }
             Err(e) => self.status = e,
         }
@@ -592,26 +593,113 @@ impl Render for SqlConsole {
                     .px_2()
                     .child(value)
             };
-            let headings = div().flex().children(
-                grid.columns
-                    .iter()
-                    .skip(grid.first_column)
-                    .take(32)
-                    .map(|c| cell(c.name.clone())),
-            );
+            let headings = div()
+                .flex()
+                .child(div().w(px(56.)).flex_shrink_0().child("Row"))
+                .children(
+                    grid.columns
+                        .iter()
+                        .skip(grid.first_column)
+                        .take(32)
+                        .map(|c| cell(c.name.escape_debug().to_string())),
+                );
             let mut result = div()
                 .id("sql-results")
                 .flex_1()
                 .min_h_0()
                 .overflow_scroll()
                 .child(headings);
-            for row in &grid.rows {
-                result =
-                    result.child(div().flex().children(
-                        row.iter().skip(grid.first_column).take(32).map(|v| {
-                            cell(v.as_deref().unwrap_or("NULL").chars().take(512).collect())
-                        }),
+            let displayed_page = (grid.result_id, grid.offset);
+            for (index, row) in grid.rows.iter().enumerate() {
+                result = result.child(
+                    div()
+                        .flex()
+                        .child(
+                            Button::new(ElementId::NamedInteger(
+                                "inspect-row".into(),
+                                index as u64,
+                            ))
+                            .compact()
+                            .w(px(56.))
+                            .label((grid.offset as usize + index + 1).to_string())
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    if let Some(grid) = this
+                                        .grid
+                                        .as_mut()
+                                        .filter(|g| (g.result_id, g.offset) == displayed_page)
+                                    {
+                                        grid.selected_row = if grid.selected_row == Some(index) {
+                                            None
+                                        } else {
+                                            Some(index)
+                                        };
+                                    }
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                        .children(row.iter().skip(grid.first_column).take(32).map(|v| {
+                            cell(
+                                v.as_deref()
+                                    .unwrap_or("NULL")
+                                    .chars()
+                                    .take(512)
+                                    .flat_map(char::escape_debug)
+                                    .collect(),
+                            )
+                        })),
+                );
+            }
+            if let Some((index, row)) = grid
+                .selected_row
+                .and_then(|i| grid.rows.get(i).map(|r| (i, r)))
+            {
+                let mut detail = div()
+                    .id("record-details")
+                    .max_h(px(220.))
+                    .overflow_y_scroll()
+                    .child(format!("Record {}", grid.offset as usize + index + 1));
+                for (column, (name, value)) in grid.columns.iter().zip(row).enumerate() {
+                    let mut field = div().flex().items_start().gap_2().child(format!(
+                        "{} · {}",
+                        name.name.escape_debug(),
+                        name.type_name.escape_debug()
                     ));
+                    if let Some(value) = value {
+                        field = field.child(
+                            Button::new(ElementId::NamedInteger(
+                                "copy-field".into(),
+                                column as u64,
+                            ))
+                            .compact()
+                            .label("Copy")
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    if let Some(Some(value)) = this
+                                        .grid
+                                        .as_ref()
+                                        .filter(|g| (g.result_id, g.offset) == displayed_page)
+                                        .and_then(|g| g.rows.get(index))
+                                        .and_then(|r| r.get(column))
+                                    {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            value.clone(),
+                                        ));
+                                    }
+                                },
+                            )),
+                        );
+                    }
+                    detail = detail.child(field).child(
+                        value
+                            .as_deref()
+                            .unwrap_or("NULL")
+                            .escape_debug()
+                            .to_string(),
+                    );
+                }
+                body = body.child(detail);
             }
             if grid.columns.len() > 32 {
                 controls = controls.child(format!(
@@ -649,10 +737,33 @@ impl Render for SqlConsole {
                 gpui::uniform_list(
                     "sql-schema-list",
                     self.catalog.len(),
-                    cx.processor(|this, range: std::ops::Range<usize>, _, _| {
+                    cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
                         range
-                            .filter_map(|i| this.catalog.get(i))
-                            .map(|line| div().truncate().child(line.clone()))
+                            .filter_map(|index| {
+                                let row = this.catalog.get(index)?;
+                                let mut line = div().h(px(28.)).flex().items_center().gap_2();
+                                if row.preview.is_some() && this.phase == Phase::Ready {
+                                    line =
+                                        line.child(
+                                            Button::new(ElementId::NamedInteger(
+                                                "preview-relation".into(),
+                                                index as u64,
+                                            ))
+                                            .compact()
+                                            .label("Preview")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(sql) = this
+                                                    .catalog
+                                                    .get(index)
+                                                    .and_then(|row| row.preview.clone())
+                                                {
+                                                    this.run_statement(sql, cx);
+                                                }
+                                            })),
+                                        );
+                                }
+                                Some(line.child(div().truncate().child(row.label.clone())))
+                            })
                             .collect::<Vec<_>>()
                     }),
                 )
@@ -664,23 +775,46 @@ impl Render for SqlConsole {
     }
 }
 
-fn schema_lines(schema: SchemaTree) -> Vec<String> {
+struct CatalogRow {
+    label: String,
+    preview: Option<String>,
+}
+
+fn schema_lines(schema: SchemaTree) -> Vec<CatalogRow> {
+    let text = |label| CatalogRow {
+        label,
+        preview: None,
+    };
     let mut lines = Vec::new();
     for node in schema.schemas {
-        lines.push(node.name);
+        lines.push(text(node.name.escape_debug().to_string()));
         for table in node.relations {
-            lines.push(format!("   {}", table.name));
+            lines.push(CatalogRow {
+                label: format!("   {}", table.name.escape_debug()),
+                preview: Some(lunport_service::desktop_core::sql::table_preview_sql(
+                    &node.name,
+                    &table.name,
+                )),
+            });
             for column in table.columns {
                 let key = if column.primary_key {
                     " · primary key"
                 } else {
                     ""
                 };
-                lines.push(format!("       {}  {}{key}", column.name, column.type_name));
+                lines.push(text(format!(
+                    "       {}  {}{key}",
+                    column.name.escape_debug(),
+                    column.type_name.escape_debug()
+                )));
             }
         }
         for function in node.functions {
-            lines.push(format!("   {}({})", function.name, function.arguments));
+            lines.push(text(format!(
+                "   {}({})",
+                function.name.escape_debug(),
+                function.arguments.escape_debug()
+            )));
         }
     }
     lines

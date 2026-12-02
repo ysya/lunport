@@ -30,6 +30,13 @@ pub use crate::session::database_console::{
 };
 pub use crate::session::database_console_schema::{ExportFormat, SchemaTree};
 
+/// Read at most one page when a person selects a relation from the PostgreSQL catalog.
+pub fn table_preview_sql(schema: &str, relation: &str) -> String {
+    use crate::session::database_console::PAGE_ROWS;
+    let quote = |identifier: &str| format!("\"{}\"", identifier.replace('"', "\"\""));
+    format!("SELECT * FROM {}.{} LIMIT {PAGE_ROWS};", quote(schema), quote(relation))
+}
+
 /// Identifies the connection and retained rows selected before the destination dialog opened.
 pub struct SqlExport {
     id: String,
@@ -530,6 +537,14 @@ mod tests {
     }
 
     #[test]
+    fn table_preview_quotes_each_catalog_identifier_and_limits_rows() {
+        assert_eq!(
+            table_preview_sql("Sales Ops", r#"order."items"#),
+            r#"SELECT * FROM "Sales Ops"."order.""items" LIMIT 200;"#
+        );
+    }
+
+    #[test]
     fn password_prompts_keep_target_text_on_one_line() {
         let prompt = Arc::new(PasswordPrompt::default());
         let owner = PromptOwner(prompt.clone());
@@ -599,6 +614,10 @@ mod tests {
                 read_only: ReadOnlyMode::Transaction,
                 ..
             })
+        ));
+        assert!(matches!(
+            sql.run("tab", &table_preview_sql("pg_catalog", "pg_type")).await.unwrap(),
+            ConsoleRun::Rows { row_count: 200, .. }
         ));
         let ConsoleRun::Rows {
             row_count,
