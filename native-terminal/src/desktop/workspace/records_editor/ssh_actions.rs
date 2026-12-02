@@ -90,6 +90,7 @@ impl RecordsEditor {
                             key.read(cx).selected_value(),
                             Some(HostAuthentication::Keep)
                         )
+                        && self.details.as_ref().is_none_or(|d| d.unchanged(cx))
                 } else {
                     false
                 };

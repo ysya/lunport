@@ -1,0 +1,336 @@
+//! Tags, notes, jump hosts and the settings a host leaves to its Group.
+use super::*;
+use gpui_component::{checkbox::Checkbox, select::SelectEvent};
+use lunport_service::desktop_core::{
+    AuthKind, HostDetails, InheritedField, InheritedSettings, tags_from_text,
+};
+
+const MAX_JUMPS: usize = 5;
+
+#[derive(Clone)]
+struct JumpChoice {
+    label: SharedString,
+    id: String,
+}
+
+impl SelectItem for JumpChoice {
+    type Value = String;
+    fn title(&self) -> SharedString {
+        self.label.clone()
+    }
+    fn value(&self) -> &Self::Value {
+        &self.id
+    }
+}
+
+pub(super) struct DetailFields {
+    pub(super) tags: Entity<InputState>,
+    pub(super) notes: Entity<InputState>,
+    jump: Vec<String>,
+    next_jump: Entity<SelectState<Vec<JumpChoice>>>,
+    pub(super) inherit: Vec<InheritedField>,
+    saved: HostDetails,
+    inherited: Option<InheritedSettings>,
+    /// Whether the host can leave settings to a Group or the app defaults.
+    inheritable: bool,
+    grouped: bool,
+    host_id: Option<String>,
+    hosts: Vec<(String, String, String)>,
+    keys: Vec<(String, String)>,
+    _jump: gpui::Subscription,
+}
+
+impl DetailFields {
+    pub(super) fn new(
+        edit: &Edit,
+        snapshot: &LibrarySnapshot,
+        window: &mut Window,
+        cx: &mut Context<RecordsEditor>,
+    ) -> Option<Self> {
+        let host = match edit {
+            Edit::NewHost => None,
+            Edit::Host(host) => Some(host),
+            _ => return None,
+        };
+        let saved = host.map(|h| h.details.clone()).unwrap_or_default();
+        let hosts = snapshot
+            .hosts
+            .iter()
+            .map(|h| {
+                (
+                    h.id.clone(),
+                    h.draft.alias.clone(),
+                    h.effective_address.clone(),
+                )
+            })
+            .collect();
+        let next_jump = cx.new(|cx| SelectState::new(Vec::<JumpChoice>::new(), None, window, cx));
+        let added = cx.subscribe_in(
+            &next_jump,
+            window,
+            |view, _, event: &SelectEvent<Vec<JumpChoice>>, window, cx| {
+                let SelectEvent::Confirm(Some(id)) = event else {
+                    return;
+                };
+                if let Some(details) = &mut view.details {
+                    details.add_jump(id.clone(), window, cx);
+                }
+                cx.notify();
+            },
+        );
+        let notes = cx.new(|cx| {
+            InputState::new(window, cx)
+                .multi_line(true)
+                .rows(3)
+                .default_value(saved.notes.clone())
+        });
+        let details = Self {
+            tags: field(&saved.tags.join(", "), window, cx),
+            notes,
+            jump: saved.jump.clone(),
+            next_jump,
+            inherit: saved.inherit.clone(),
+            inherited: host.and_then(|h| h.inherited.clone()),
+            inheritable: host.is_some_and(|h| h.group_id.is_some() || !saved.inherit.is_empty()),
+            grouped: host.is_some_and(|h| h.group_id.is_some()),
+            host_id: host.map(|h| h.id.clone()),
+            hosts,
+            keys: snapshot
+                .keys
+                .iter()
+                .map(|k| (k.id.clone(), k.name.clone()))
+                .collect(),
+            saved,
+            _jump: added,
+        };
+        details.offer_jumps(window, cx);
+        Some(details)
+    }
+
+    /// The hosts that can still be added: every other saved host that is not in the list yet.
+    fn offer_jumps(&self, window: &mut Window, cx: &mut Context<RecordsEditor>) {
+        let choices: Vec<_> = self
+            .hosts
+            .iter()
+            .filter(|(id, ..)| Some(id) != self.host_id.as_ref() && !self.jump.contains(id))
+            .map(|(id, alias, address)| JumpChoice {
+                label: if alias == address {
+                    alias.clone().into()
+                } else {
+                    format!("{alias} · {address}").into()
+                },
+                id: id.clone(),
+            })
+            .collect();
+        self.next_jump.update(cx, |select, cx| {
+            select.set_items(choices, window, cx);
+            select.set_selected_index(None, window, cx);
+        });
+    }
+
+    pub(super) fn add_jump(
+        &mut self,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<RecordsEditor>,
+    ) {
+        if self.jump.len() < MAX_JUMPS && !self.jump.contains(&id) {
+            self.jump.push(id);
+        }
+        self.offer_jumps(window, cx);
+    }
+
+    pub(super) fn inherits(&self, field: InheritedField) -> bool {
+        self.inherit.contains(&field)
+    }
+
+    /// The Group's authentication while the draft leaves authentication to it.
+    pub(super) fn group_auth(&self) -> Option<Option<AuthKind>> {
+        self.inherits(InheritedField::Authentication)
+            .then(|| self.inherited.as_ref().map(|settings| settings.auth))
+    }
+
+    pub(super) fn read(&self, cx: &App) -> HostDetails {
+        HostDetails {
+            tags: tags_from_text(&self.tags.read(cx).value()),
+            notes: self.notes.read(cx).value().to_string(),
+            jump: self.jump.clone(),
+            inherit: self.inherit.clone(),
+        }
+    }
+
+    pub(super) fn unchanged(&self, cx: &App) -> bool {
+        self.read(cx) == self.saved
+    }
+
+    fn alias(&self, id: &str) -> String {
+        self.hosts
+            .iter()
+            .find(|(host, ..)| host == id)
+            .map_or_else(
+                || format!("Missing or conflicting host ({id})"),
+                |(_, alias, _)| alias.clone(),
+            )
+    }
+
+    /// What the Group supplies for a setting, as one line.
+    fn group_value(&self, field: InheritedField) -> Option<String> {
+        let settings = self.inherited.as_ref()?;
+        Some(match field {
+            InheritedField::User if settings.user.is_empty() => "OS username".into(),
+            InheritedField::User => settings.user.clone(),
+            InheritedField::Port => settings.port.to_string(),
+            InheritedField::Authentication => {
+                let key = settings
+                    .key_id
+                    .as_ref()
+                    .and_then(|id| self.keys.iter().find(|(key, _)| key == id));
+                match key {
+                    Some((_, name)) => format!("{} · {name}", settings.auth_label),
+                    None => settings.auth_label.clone(),
+                }
+            }
+            _ => return None,
+        })
+    }
+}
+
+impl RecordsEditor {
+    /// A setting the host can leave to its Group: the choice, then the Group's value or the host's own control.
+    pub(super) fn inheritable(
+        &self,
+        field: InheritedField,
+        title: &'static str,
+        control: impl IntoElement,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let muted = rgb(crate::settings::palette(cx).muted);
+        let column = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(div().text_sm().child(title));
+        let Some(details) = self.details.as_ref().filter(|d| d.inheritable) else {
+            return column.child(control);
+        };
+        let inherits = details.inherits(field);
+        let column = column.child(
+            Checkbox::new(SharedString::from(format!("inherit-{}", field.as_str())))
+                .label(if details.grouped {
+                    "Use group default"
+                } else {
+                    "Use app default"
+                })
+                .checked(inherits)
+                .disabled(self.saving)
+                .on_click(cx.listener(move |view, checked: &bool, _, cx| {
+                    if let Some(details) = &mut view.details {
+                        details.inherit.retain(|listed| *listed != field);
+                        if *checked {
+                            details.inherit.push(field);
+                        }
+                    }
+                    cx.notify();
+                })),
+        );
+        if !inherits {
+            return column.child(control);
+        }
+        let Some(settings) = &details.inherited else {
+            return column.child(
+                div()
+                    .text_sm()
+                    .text_color(muted)
+                    .child("Effective value unavailable"),
+            );
+        };
+        let column = match field {
+            InheritedField::Jump => {
+                settings
+                    .jump
+                    .iter()
+                    .enumerate()
+                    .fold(column, |column, (index, id)| {
+                        column.child(format!("{}. {}", index + 1, details.alias(id)))
+                    })
+            }
+            _ => column.child(details.group_value(field).unwrap_or_default()),
+        };
+        column.child(div().text_sm().text_color(muted).child(format!(
+            "Source: {}",
+            settings.source(field).unwrap_or("App default")
+        )))
+    }
+
+    /// The jump hosts in order, each removable, and the saved hosts that can still be added.
+    pub(super) fn jump_controls(&self, form: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
+        let Some(details) = &self.details else {
+            return form;
+        };
+        let mut own = div().flex().flex_col().gap_1();
+        for (index, id) in details.jump.iter().enumerate() {
+            own = own.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(format!("{}. {}", index + 1, details.alias(id))),
+                    )
+                    .child(
+                        Button::new(("remove-jump-host", index))
+                            .label("Remove")
+                            .disabled(self.saving)
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                if let Some(details) = &mut view.details {
+                                    if index < details.jump.len() {
+                                        details.jump.remove(index);
+                                    }
+                                    details.offer_jumps(window, cx);
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        own = own.child(
+            Select::new(&details.next_jump)
+                .placeholder("Add jump host…")
+                .disabled(self.saving || details.jump.len() >= MAX_JUMPS),
+        );
+        form.child(self.inheritable(InheritedField::Jump, "Jump hosts (in order)", own, cx))
+    }
+
+    /// Searchable tags and free-form notes.
+    pub(super) fn organization_controls(&self, form: gpui::Div, cx: &App) -> gpui::Div {
+        let Some(details) = &self.details else {
+            return form;
+        };
+        let labelled = |title: &'static str, state: &Entity<InputState>| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(div().text_sm().child(title))
+                .child(Input::new(state).disabled(self.saving))
+        };
+        form.child(
+            div()
+                .flex()
+                .flex_col()
+                .child("Organization")
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(crate::settings::palette(cx).muted))
+                        .child("Add searchable tags and notes for this host."),
+                ),
+        )
+        .child(labelled("Tags", &details.tags))
+        .child(labelled("Notes", &details.notes))
+    }
+}

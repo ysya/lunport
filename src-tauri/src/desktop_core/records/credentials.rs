@@ -66,12 +66,28 @@ impl DesktopCore {
         draft: &HostDraft,
         auth: HostAuthentication,
     ) -> Result<HostPasswordTarget, String> {
-        self.write_host(original, draft, auth, None)
+        self.write_host(original, draft, None, auth, None)
     }
+    /// Save the host with its tags, notes, jump hosts and the settings it leaves to its Group.
+    pub fn save_host_details(
+        &self,
+        original: Option<&EditableHost>,
+        draft: &HostDraft,
+        details: &HostDetails,
+        auth: HostAuthentication,
+    ) -> Result<HostPasswordTarget, String> {
+        if let Some(problem) = host_problem(original.map(|host| host.id.as_str()), draft, details)
+        {
+            return Err(problem.into());
+        }
+        self.write_host(original, draft, Some(details), auth, None)
+    }
+    /// Without `details` the saved tags, notes, jump hosts and inherited settings stay as they are.
     pub(super) fn write_host(
         &self,
         original: Option<&EditableHost>,
         draft: &HostDraft,
+        details: Option<&HostDetails>,
         auth: HostAuthentication,
         route: Option<&crate::sync::transports::RouteChange>,
     ) -> Result<HostPasswordTarget, String> {
@@ -102,6 +118,9 @@ impl DesktopCore {
                     }))
                     .map_err(|_| AppError::Other("Invalid host fields.".into()))?
                 };
+                if let Some(details) = details {
+                    details.apply(&mut payload);
+                }
                 if (payload.inherit.contains(&InheritedField::Port) && draft.port != payload.port)
                     || (payload.inherit.contains(&InheritedField::User)
                         && draft.user != payload.user)

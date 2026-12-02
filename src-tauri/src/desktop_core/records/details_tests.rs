@@ -1,0 +1,206 @@
+use super::*;
+use crate::desktop_core::{groups, tests::open_fixture};
+use crate::sync::testkit::MemKeychain;
+use std::sync::Arc;
+
+fn draft(alias: &str) -> HostDraft {
+    HostDraft {
+        alias: alias.into(),
+        hostname: format!("{alias}.example.com"),
+        user: "frank".into(),
+        port: 22,
+    }
+}
+
+#[test]
+fn tags_notes_and_jump_hosts_are_saved_with_the_host_and_kept_by_other_edits() {
+    let root = tempfile::tempdir().unwrap();
+    let owner = open_fixture(root.path(), Arc::new(MemKeychain::default())).unwrap();
+    owner.create_host(&draft("web-1")).unwrap();
+    let jump = owner.snapshot().unwrap().hosts.remove(0);
+    assert_eq!(jump.details, HostDetails::default());
+    let details = HostDetails {
+        tags: tags_from_text(" prod, web ,, "),
+        notes: "Primary web host\nBehind web-1".into(),
+        jump: vec![jump.id.clone()],
+        inherit: Vec::new(),
+    };
+    assert_eq!(details.tags, ["prod", "web"]);
+    owner
+        .save_host_details(None, &draft("web-2"), &details, HostAuthentication::Keep)
+        .unwrap();
+    let saved = |owner: &DesktopCore| {
+        let hosts = owner.snapshot().unwrap().hosts;
+        hosts
+            .into_iter()
+            .find(|h| h.draft.alias != "web-1")
+            .unwrap()
+    };
+    let host = saved(&owner);
+    assert_eq!(host.details, details);
+    assert!(host.inherited.is_some());
+
+    let mut renamed = draft("web-3");
+    renamed.port = 2222;
+    owner.update_host(&host, &renamed).unwrap();
+    let host = saved(&owner);
+    assert_eq!(host.details, details);
+
+    let mut cleared = details.clone();
+    cleared.tags.clear();
+    cleared.jump.clear();
+    assert!(owner
+        .save_host_details(Some(&jump), &renamed, &cleared, HostAuthentication::Keep)
+        .is_err());
+    owner
+        .save_host_details(Some(&host), &renamed, &cleared, HostAuthentication::Keep)
+        .unwrap();
+    drop(owner);
+    let owner = open_fixture(root.path(), Arc::new(MemKeychain::default())).unwrap();
+    let host = saved(&owner);
+    assert_eq!(host.details, cleared);
+    assert_eq!(host.draft, renamed);
+    owner
+        .with_env(|env| {
+            let state = record_runtime::snapshot(env)?.0;
+            let payload = repo::get_host(&state, &host.id).unwrap().host.payload;
+            assert_eq!(payload.schema, HOST_SCHEMA);
+            assert_eq!(payload.notes, details.notes);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn a_grouped_host_can_take_a_setting_from_its_group_or_override_it() {
+    let root = tempfile::tempdir().unwrap();
+    let owner = open_fixture(root.path(), Arc::new(MemKeychain::default())).unwrap();
+    let mut group = groups::new_group();
+    group.name = "Operations".into();
+    group.defaults.user = Some("ops".into());
+    group.defaults.port = Some(2222);
+    owner
+        .save_group(None, &groups::HostScope::Local, &group, true)
+        .unwrap();
+    owner.create_host(&draft("web-1")).unwrap();
+    let snapshot = owner.snapshot().unwrap();
+    owner
+        .move_host_to_group(&snapshot.hosts[0], Some(&snapshot.groups.entries[0]))
+        .unwrap();
+    let host = owner.snapshot().unwrap().hosts.remove(0);
+    assert!(host.details.inherit.is_empty());
+    assert_eq!((host.effective_port, host.draft.port), (22, 22));
+    let inherited = host.inherited.clone().unwrap();
+    assert_eq!((inherited.user.as_str(), inherited.port), ("ops", 2222));
+    assert_eq!(inherited.source(InheritedField::User), Some("Operations"));
+    assert_eq!(inherited.source(InheritedField::Port), Some("Operations"));
+    assert_eq!(inherited.source(InheritedField::Jump), None);
+    assert_eq!(inherited.auth_label, "Password");
+
+    let mut details = host.details.clone();
+    details.inherit = vec![InheritedField::User, InheritedField::Port];
+    owner
+        .save_host_details(Some(&host), &host.draft, &details, HostAuthentication::Keep)
+        .unwrap();
+    let host = owner.snapshot().unwrap().hosts.remove(0);
+    assert!(host.inherits_user && host.inherits_port && !host.inherits_auth);
+    assert_eq!(host.effective_port, 2222);
+    assert_eq!(host.draft, draft("web-1"));
+
+    let mut changed = host.draft.clone();
+    changed.port = 2200;
+    assert_eq!(
+        owner
+            .save_host_details(Some(&host), &changed, &details, HostAuthentication::Keep)
+            .err()
+            .as_deref(),
+        Some("Edit inherited connection fields in the host group.")
+    );
+    let mut by_group = details.clone();
+    by_group.inherit.push(InheritedField::Authentication);
+    assert_eq!(
+        owner
+            .save_host_details(
+                Some(&host),
+                &host.draft,
+                &by_group,
+                HostAuthentication::Interactive
+            )
+            .err()
+            .as_deref(),
+        Some("Authentication is set by the host group.")
+    );
+
+    details.inherit = vec![InheritedField::User];
+    owner
+        .save_host_details(Some(&host), &changed, &details, HostAuthentication::Keep)
+        .unwrap();
+    let host = owner.snapshot().unwrap().hosts.remove(0);
+    assert!(host.inherits_user && !host.inherits_port);
+    assert_eq!(host.effective_port, 2200);
+    assert_eq!(host.details.inherit, [InheritedField::User]);
+    assert!(host.group_id.is_some());
+}
+
+#[test]
+fn the_editor_names_the_first_field_that_cannot_be_saved() {
+    let details = HostDetails::default();
+    let problem = |edit: &dyn Fn(&mut HostDraft)| {
+        let mut host = draft("web-1");
+        edit(&mut host);
+        host_problem(None, &host, &details)
+    };
+    assert_eq!(problem(&|_| {}), None);
+    for alias in ["", "-web", "web 1"] {
+        assert_eq!(
+            problem(&|h| h.alias = alias.into()),
+            Some("Enter a valid alias without spaces.")
+        );
+    }
+    for hostname in ["", "web 1.example.com"] {
+        assert_eq!(
+            problem(&|h| h.hostname = hostname.into()),
+            Some("Enter a hostname or IP address without spaces.")
+        );
+    }
+    assert_eq!(
+        problem(&|h| h.port = 0),
+        Some("Port must be between 1 and 65535.")
+    );
+    assert_eq!(
+        problem(&|h| h.user = "frank example".into()),
+        Some("Username cannot contain spaces or control characters.")
+    );
+    let own = "00000000000000a1";
+    let jumps = |ids: &[&str]| HostDetails {
+        jump: ids.iter().map(|id| (*id).to_owned()).collect(),
+        ..Default::default()
+    };
+    let other: Vec<String> = (2..8).map(|n| format!("00000000000000a{n}")).collect();
+    let other: Vec<&str> = other.iter().map(String::as_str).collect();
+    assert_eq!(
+        host_problem(Some(own), &draft("web-1"), &jumps(&other[..5])),
+        None
+    );
+    for refused in [
+        jumps(&other),
+        jumps(&[other[0], other[0]]),
+        jumps(&[own]),
+        jumps(&["web-2"]),
+    ] {
+        assert_eq!(
+            host_problem(Some(own), &draft("web-1"), &refused),
+            Some("Choose up to five distinct jump hosts.")
+        );
+    }
+    let root = tempfile::tempdir().unwrap();
+    let owner = open_fixture(root.path(), Arc::new(MemKeychain::default())).unwrap();
+    assert_eq!(
+        owner
+            .save_host_details(None, &draft("web 1"), &details, HostAuthentication::Keep)
+            .err()
+            .as_deref(),
+        Some("Enter a valid alias without spaces.")
+    );
+    assert!(owner.snapshot().unwrap().hosts.is_empty());
+}

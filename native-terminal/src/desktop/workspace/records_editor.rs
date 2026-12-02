@@ -10,17 +10,19 @@ use gpui_component::{
     select::{SearchableVec, Select, SelectItem, SelectState},
 };
 use lunport_service::desktop_core::{
-    DesktopCore, EditableHost, HostAuthentication, HostDraft, HostPasswordTarget,
-    HostPasswordValue, KeyAlgorithm, KeyDestination, KeySummary,
+    DesktopCore, EditableHost, HostAuthentication, HostDetails, HostDraft, HostPasswordTarget,
+    HostPasswordValue, InheritedField, KeyAlgorithm, KeyDestination, KeySummary, host_problem,
 };
 use lunport_service::desktop_core::{LibrarySnapshot, groups::GroupView};
 use std::sync::Arc;
 
 mod actions;
 mod credentials;
+mod details;
 mod smoke;
 mod ssh_actions;
 use credentials::{KeyOptions, PasswordChange, PasswordEditor};
+use details::DetailFields;
 pub(super) use smoke::smoke;
 use ssh_actions::SshActions;
 
@@ -81,6 +83,7 @@ pub(super) struct RecordsEditor {
     core: Arc<DesktopCore>,
     edit: Edit,
     fields: Fields,
+    details: Option<DetailFields>,
     key_destination: KeyDestination,
     group: Option<Choices<Option<GroupView>>>,
     password: PasswordEditor,
@@ -194,7 +197,9 @@ impl RecordsEditor {
         let key_options = matches!(edit, Edit::NewKey).then(|| KeyOptions::new(window, cx));
         let ssh = SshActions::new(&edit, snapshot, window, cx);
         let password = PasswordEditor::new(&edit, core.clone(), cx);
+        let details = DetailFields::new(&edit, snapshot, window, cx);
         Self {
+            details,
             key_options,
             ssh,
             password,
@@ -274,39 +279,53 @@ impl RecordsEditor {
                 port,
                 key,
             } => {
-                let alias = alias.read(cx).value().to_string();
-                let hostname = hostname.read(cx).value().to_string();
-                if alias.is_empty() || hostname.is_empty() {
-                    return Err("Enter a host alias and hostname.");
-                }
-                let port = port
-                    .read(cx)
-                    .value()
-                    .parse::<u16>()
-                    .ok()
-                    .filter(|p| *p > 0)
-                    .ok_or("Enter a port between 1 and 65535.")?;
-                let draft = HostDraft {
-                    alias,
-                    hostname,
-                    user: user.read(cx).value().to_string(),
-                    port,
-                };
-                let auth = key
-                    .read(cx)
-                    .selected_value()
-                    .cloned()
-                    .unwrap_or(HostAuthentication::Keep);
                 let original = match &self.edit {
                     Edit::Host(h) => Some(h.clone()),
                     _ => None,
+                };
+                let details = self
+                    .details
+                    .as_ref()
+                    .map(|fields| fields.read(cx))
+                    .unwrap_or_default();
+                // A setting left to the Group keeps the host's own saved value.
+                let own = |field| {
+                    original
+                        .as_ref()
+                        .filter(|_| details.inherit.contains(&field))
+                        .map(|host| &host.draft)
+                };
+                let draft = HostDraft {
+                    alias: alias.read(cx).value().to_string(),
+                    hostname: hostname.read(cx).value().to_string(),
+                    user: match own(InheritedField::User) {
+                        Some(saved) => saved.user.clone(),
+                        None => user.read(cx).value().to_string(),
+                    },
+                    port: match own(InheritedField::Port) {
+                        Some(saved) => saved.port,
+                        None => port.read(cx).value().trim().parse().unwrap_or(0),
+                    },
+                };
+                if let Some(problem) =
+                    host_problem(original.as_ref().map(|h| h.id.as_str()), &draft, &details)
+                {
+                    return Err(problem);
+                }
+                let auth = if details.inherit.contains(&InheritedField::Authentication) {
+                    HostAuthentication::Keep
+                } else {
+                    key.read(cx)
+                        .selected_value()
+                        .cloned()
+                        .unwrap_or(HostAuthentication::Keep)
                 };
                 let change = if self.password_visible(cx) {
                     self.password.change(cx)?
                 } else {
                     PasswordChange::Keep
                 };
-                Ok(Save::Host(original, draft, auth, change))
+                Ok(Save::Host(original, draft, details, auth, change))
             }
             Fields::Key(input) => {
                 let name = input.read(cx).value().to_string();
@@ -338,6 +357,7 @@ enum Save {
     Host(
         Option<Box<EditableHost>>,
         HostDraft,
+        HostDetails,
         HostAuthentication,
         PasswordChange,
     ),
@@ -355,8 +375,9 @@ enum Save {
 impl Save {
     fn save(self, core: &DesktopCore) -> Result<Option<HostPasswordTarget>, String> {
         match self {
-            Self::Host(original, draft, auth, change) => {
-                let target = core.save_editor_host(original.as_deref(), &draft, auth)?;
+            Self::Host(original, draft, details, auth, change) => {
+                let target =
+                    core.save_host_details(original.as_deref(), &draft, &details, auth)?;
                 Ok(change.apply(core, target))
             }
             Self::Retry(target, change) => Ok(change.apply(core, target)),
@@ -393,9 +414,6 @@ impl Render for RecordsEditor {
                 .overflow_y_scroll()
                 .child(self.password_recovery(form, cx));
         }
-        let inherits_user = matches!(&self.edit, Edit::Host(host) if host.inherits_user);
-        let inherits_port = matches!(&self.edit, Edit::Host(host) if host.inherits_port);
-        let inherits_auth = matches!(&self.edit, Edit::Host(host) if host.inherits_auth);
         form = match &self.fields {
             Fields::Host {
                 alias,
@@ -403,26 +421,24 @@ impl Render for RecordsEditor {
                 user,
                 port,
                 key,
-            } => form
-                .child(input("Alias", alias, 0))
-                .child(input("Hostname", hostname, 1))
-                .when(!inherits_user, |f| f.child(input("User", user, 2)))
-                .when(inherits_user, |f| f.child("User is set by the host group."))
-                .when(!inherits_port, |f| f.child(input("Port", port, 3)))
-                .when(inherits_port, |f| f.child("Port is set by the host group."))
-                .when(inherits_auth, |f| {
-                    f.child("Authentication is set by the host group.")
-                })
-                .when(!inherits_auth, |f| {
-                    f.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(div().text_sm().child("Authentication"))
-                            .child(Select::new(key).disabled(self.saving)),
-                    )
-                }),
+            } => {
+                let user = Input::new(user).tab_index(2).disabled(self.saving);
+                let port = Input::new(port).tab_index(3).disabled(self.saving);
+                let auth = Select::new(key).disabled(self.saving);
+                let form = form
+                    .child(input("Alias", alias, 0))
+                    .child(input("Hostname", hostname, 1))
+                    .child(self.inheritable(InheritedField::User, "User", user, cx))
+                    .child(self.inheritable(InheritedField::Port, "Port", port, cx))
+                    .child(self.inheritable(
+                        InheritedField::Authentication,
+                        "Authentication",
+                        auth,
+                        cx,
+                    ));
+                let form = self.jump_controls(form, cx);
+                self.organization_controls(form, cx)
+            }
             Fields::Key(name) => form.child(input("Key name", name, 0)),
         };
         if let Edit::Key(key) = &self.edit {

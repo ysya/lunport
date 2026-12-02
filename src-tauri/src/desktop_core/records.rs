@@ -1,6 +1,8 @@
 //! Foreground Records operations. Editor handles retain the exact revision shown.
 mod credentials;
+mod details;
 mod key_management;
+mod smoke;
 mod ssh_actions;
 use super::DesktopCore;
 use crate::error::AppError;
@@ -9,12 +11,14 @@ use crate::sync::{
     record_import::central_local::{self, Invocation},
     record_repository::{self as repo, RecordRevision},
     record_runtime,
-    records_v3::{
-        AuthKind, HostPayload, HostScope, InheritedField, KeySlotPayload, SyncStateV3, HOST_SCHEMA,
-    },
+    records_v3::{HostPayload, HostScope, KeySlotPayload, SyncStateV3, HOST_SCHEMA},
 };
+pub use crate::sync::records_v3::{AuthKind, InheritedField};
 pub use credentials::{HostAuthentication, HostPasswordTarget, HostPasswordValue};
+pub use details::{host_problem, tags_from_text, HostDetails, InheritedSettings};
 pub use key_management::{KeyAlgorithm, KeyDeletion};
+#[doc(hidden)]
+pub use smoke::isolated_hosts_smoke;
 pub use ssh_actions::{
     DeploymentPreview, DeploymentResult, HostOperation, Outcome as DeployOutcome,
     ReviewedDeployment,
@@ -32,6 +36,9 @@ pub struct HostDraft {
 pub struct EditableHost {
     pub id: String,
     pub draft: HostDraft,
+    pub details: HostDetails,
+    /// What the Group would supply for the settings this host can leave to it.
+    pub inherited: Option<InheritedSettings>,
     pub effective_address: String,
     pub effective_port: u16,
     pub shared: bool,
@@ -41,6 +48,8 @@ pub struct EditableHost {
     pub inherits_user: bool,
     pub inherits_auth: bool,
     pub auth_label: String,
+    /// The host's own authentication, which applies while it does not take the Group's.
+    pub own_auth: AuthKind,
     pub key_id: Option<String>,
     pub password_auth: bool,
     pub ready: bool,
@@ -95,6 +104,14 @@ pub struct LibrarySnapshot {
     pub keys: Vec<KeySummary>,
     pub key_destination: KeyDestination,
     pub databases: Vec<DatabaseSummary>,
+}
+
+fn auth_label(auth: AuthKind) -> &'static str {
+    match auth {
+        AuthKind::Key => "SSH key",
+        AuthKind::Password => "Password",
+        AuthKind::Interactive => "Keyboard-interactive",
+    }
 }
 
 fn verified_key(
@@ -165,8 +182,11 @@ impl DesktopCore {
                 .hosts
                 .into_iter()
                 .map(|row| {
+                    let inherited = details::inherited(&state, &row.host, &records.groups);
                     let payload = row.host.payload;
                     EditableHost {
+                        details: HostDetails::of(&payload),
+                        inherited,
                         id: row.host.id,
                         ready: row.group_error.is_none()
                             && row.readiness == repo::HostReadiness::Ready,
@@ -178,12 +198,8 @@ impl DesktopCore {
                         pin: payload.host_key,
                         group_id: payload.group_id,
                         inherits_auth: payload.inherit.contains(&InheritedField::Authentication),
-                        auth_label: match payload.auth {
-                            AuthKind::Key => "SSH key",
-                            AuthKind::Password => "Password",
-                            AuthKind::Interactive => "Keyboard-interactive",
-                        }
-                        .into(),
+                        auth_label: auth_label(payload.auth).into(),
+                        own_auth: payload.auth,
                         key_id: payload.key_id,
                         inherits_port: payload.inherit.contains(&InheritedField::Port),
                         inherits_user: payload.inherit.contains(&InheritedField::User),
@@ -257,8 +273,14 @@ impl DesktopCore {
         selected: Option<&KeySummary>,
         route: Option<&crate::sync::transports::RouteChange>,
     ) -> Result<(), String> {
-        self.write_host(None, draft, HostAuthentication::from_key(selected), route)
-            .map(|_| ())
+        self.write_host(
+            None,
+            draft,
+            None,
+            HostAuthentication::from_key(selected),
+            route,
+        )
+        .map(|_| ())
     }
 
     pub fn update_host(&self, original: &EditableHost, draft: &HostDraft) -> Result<(), String> {
@@ -284,6 +306,7 @@ impl DesktopCore {
         self.write_host(
             Some(original),
             draft,
+            None,
             HostAuthentication::from_key(selected),
             route,
         )
@@ -479,5 +502,7 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod details_tests;
 #[cfg(test)]
 mod management_tests;

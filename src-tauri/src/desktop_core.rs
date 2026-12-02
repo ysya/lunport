@@ -35,10 +35,13 @@ pub mod tunnels;
 pub mod updates;
 pub mod system;
 pub use records::{
-    DatabaseSummary, DeployOutcome, DeploymentPreview, DeploymentResult, EditableHost,
-    HostAuthentication, HostDraft, HostOperation, HostPasswordTarget, HostPasswordValue,
+    host_problem, tags_from_text, AuthKind, DatabaseSummary, DeployOutcome,
+    DeploymentPreview, DeploymentResult, EditableHost, HostAuthentication, HostDetails, HostDraft,
+    HostOperation, HostPasswordTarget, HostPasswordValue, InheritedField, InheritedSettings,
     KeyAlgorithm, KeyDeletion, KeyDestination, KeySummary, LibrarySnapshot, ReviewedDeployment,
 };
+#[doc(hidden)]
+pub use records::isolated_hosts_smoke;
 
 pub struct DesktopCore {
     runtime: SyncRuntime,

@@ -1,4 +1,5 @@
 use super::*;
+use lunport_service::desktop_core::AuthKind;
 pub(super) enum PasswordChange {
     Keep,
     Set(HostPasswordValue),
@@ -82,9 +83,14 @@ impl RecordsEditor {
         let Fields::Host { key, .. } = &self.fields else {
             return false;
         };
+        if let Some(group) = self.details.as_ref().and_then(|d| d.group_auth()) {
+            return group == Some(AuthKind::Password);
+        }
         match key.read(cx).selected_value() {
             Some(HostAuthentication::Password) => true,
-            Some(HostAuthentication::Keep) => matches!(&self.edit,Edit::Host(h) if h.password_auth),
+            Some(HostAuthentication::Keep) => {
+                matches!(&self.edit, Edit::Host(h) if h.own_auth == AuthKind::Password)
+            }
             _ => false,
         }
     }
