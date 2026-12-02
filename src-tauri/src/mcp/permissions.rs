@@ -65,12 +65,12 @@ pub(super) fn ensure_record(
         Err(format!("host '{id}' is not allowed for AI access"))
     }
 }
-pub(super) fn authorize(state: &AppState, policy: &McpPolicy, id: &str) -> Result<(), String> {
+pub(super) fn authorize(sync: &crate::sync::runtime::SyncRuntime, policy: &McpPolicy, id: &str) -> Result<(), String> {
     // Preserve the existing individual-ID contract without loading Groups on that path.
     if policy.allowed_hosts.contains(id) {
         return Ok(());
     }
-    let core = state.sync.core.lock().unwrap();
+    let core = sync.core.lock().unwrap();
     let records =
         crate::sync::record_runtime::active_state(&core).map_err(|error| error.to_string())?;
     ensure_record(policy, records, id)

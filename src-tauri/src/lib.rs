@@ -26,7 +26,7 @@ pub mod macos_health;
 #[cfg(target_os = "macos")]
 pub mod macos_install;
 pub mod mcp;
-mod mcp_setup;
+pub mod mcp_setup;
 mod os_auth;
 mod process;
 mod quick_connect;

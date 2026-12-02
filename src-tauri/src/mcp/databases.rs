@@ -628,7 +628,7 @@ struct RouteHost {
 }
 
 /// `start_database`: a saved database of the client's started on its local port under Ask or Auto-log, as `start_tunnel` starts a tunnel.
-/// `start_port` starts it in the app (`starter`), with the windows on its way naming the client; the call waits until the port runs or
+/// `start_port` starts it in the app (`Host::start_database`), with the windows on its way naming the client; the call waits until the port runs or
 /// fails, up to `wait`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn start(
@@ -815,12 +815,6 @@ pub(super) fn stop(env: &SyncEnv, runtime: &McpRuntime, ports: &DatabasePorts, i
         ..audit_entry(&state, context, host.as_deref(), &view.database.name, policy.approval_mode, requested_at_ms, "database_stopped")
     });
     Ok(json!({"database": view_json(&usable, &view), "message": message}))
-}
-
-/// What starts a database in the app for `start_database`: the Databases page's Start, for the database as the client read it, refused
-/// when it is no longer saved so; the windows on the way name `ai`.
-pub(crate) fn starter(app: &AppHandle) -> impl Fn(&SavedDatabase, AiAsker) -> Result<(), String> + '_ {
-    move |database, ai| crate::session::databases::start(app, &database.id, Some(database), Some(ai))
 }
 
 pub(super) fn tool_definitions() -> Vec<Value> {

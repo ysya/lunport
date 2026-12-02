@@ -47,10 +47,9 @@ fn permitted(
     Ok(())
 }
 
-fn current_database(app: &AppHandle, original: &databases::SavedDatabase) -> Result<(), String> {
-    let state = app.state::<AppState>();
-    let policy = state.mcp.policy.lock().unwrap().clone();
-    let core = state.sync.core.lock().unwrap();
+fn current_database<H: super::host::Host>(host: &H, original: &databases::SavedDatabase) -> Result<(), String> {
+    let policy = host.runtime().policy.lock().unwrap().clone();
+    let core = host.sync().core.lock().unwrap();
     let records = record_runtime::active_state(&core).map_err(|e| e.to_string())?;
     let saved = chosen(records, &original.id)?;
     if &saved != original {
@@ -69,8 +68,8 @@ impl Drop for ActiveSql<'_> {
     }
 }
 
-pub(super) fn run(
-    app: &AppHandle,
+pub(super) fn run<H: super::host::Host>(
+    host: &H,
     records: &SyncStateV3,
     policy: &McpPolicy,
     params: &Value,
@@ -84,7 +83,7 @@ pub(super) fn run(
     permitted(policy, records, &db)?;
     supported(&db)?;
     database_query::validate_sql(&input.sql).map_err(|e| e.to_string())?;
-    let runtime = &app.state::<AppState>().mcp;
+    let runtime = host.runtime();
     let at_ms = unix_ms();
     let needs_approval = mode == SqlMode::Write || policy.approval_mode == ApprovalMode::Ask;
     let mut review = if needs_approval {
@@ -116,10 +115,7 @@ pub(super) fn run(
     };
     let run_result = (|| {
         if needs_approval {
-            let answer = runtime.wait_approval(&request, cancel, APPROVAL_TIMEOUT, || {
-                crate::show_main_window(app);
-                let _ = app.emit("mcp://approval-requested", &request);
-            });
+            let answer = runtime.wait_approval(&request, cancel, APPROVAL_TIMEOUT, || host.announce(&request));
             review = activity::review_of(answer);
             decision = Some(answer);
             match answer {
@@ -135,7 +131,7 @@ pub(super) fn run(
                 }
             }
         }
-        current_database(app, &db).map_err(SqlError::Rejected)?;
+        current_database(host, &db).map_err(SqlError::Rejected)?;
         if cancel.is_cancelled() {
             return Err(SqlError::Rejected("The request was canceled.".into()));
         }
@@ -153,7 +149,7 @@ pub(super) fn run(
                     "System authorization was denied.".into(),
                 ));
             }
-            current_database(app, &db).map_err(SqlError::Rejected)?;
+            current_database(host, &db).map_err(SqlError::Rejected)?;
         }
         runtime.sql_active.lock().unwrap().insert(
             context.id.clone(),
@@ -167,22 +163,12 @@ pub(super) fn run(
             runtime,
             id: context.id.clone(),
         };
-        current_database(app, &db).map_err(SqlError::Rejected)?;
+        current_database(host, &db).map_err(SqlError::Rejected)?;
         let ai = records::ai_asker(
             &context,
             (policy.approval_mode == ApprovalMode::AutoLog && mode == SqlMode::Read).then_some(Unreviewed::DatabaseQuery),
         );
-        let check_app = app.clone();
-        let check_db = db.clone();
-        tauri::async_runtime::block_on(database_query::run_direct(
-            app.clone(),
-            db.clone(),
-            input.sql.clone(),
-            mode,
-            ai,
-            cancel.clone(),
-            move || current_database(&check_app, &check_db),
-        ))
+        host.run_sql(db.clone(), input.sql.clone(), mode, ai, cancel.clone(), &|| current_database(host, &db))
     })();
     let mut audit = activity_entry(records, &db, context, input.sql, policy.approval_mode, at_ms, review);
     record_outcome(&mut audit, mode, &run_result, decision, cancel.is_cancelled());
