@@ -1028,7 +1028,7 @@ fn a_round_held_back_by_a_cooldown_has_not_completed() {
 }
 
 /// The library's databases are edited and removed through the same round: an edit is a dirty row and a removal a dirty tombstone, the
-/// capture publishes a Catalog with the edit and without the removed database, and the delta that reads it back leaves no tombstone.
+/// capture publishes a Catalog with the edit and without the removed database, and the delta that reads it back keeps a settled deletion for late password edits.
 #[test]
 fn an_edited_and_a_removed_database_reach_the_catalog_in_one_round() {
     use crate::sync::databases::{self, tests::database, SavedDatabase};
@@ -1057,7 +1057,8 @@ fn an_edited_and_a_removed_database_reach_the_catalog_in_one_round() {
     let after = state(&f.d);
     assert_eq!(after.local.central_projection.as_ref().unwrap().catalog.databases, vec![renamed.clone()]);
     assert_eq!(databases::view(&after).into_iter().map(|row| row.database).collect::<Vec<_>>(), vec![renamed]);
-    assert!(!after.account.as_ref().unwrap().records.contains_key(&tombstone), "read back, the removal is no row at all");
+    let deletion = &after.account.as_ref().unwrap().records[&tombstone];
+    assert!(deletion.record.deleted && !deletion.dirty && deletion.record.payload.is_null());
     let pushed = f.batches.lock().unwrap().len();
     round::sync_once(&f.d.env()).unwrap();
     assert_eq!(f.batches.lock().unwrap().len(), pushed, "published once");
