@@ -131,4 +131,6 @@ fn an_external_account_marker_and_an_unreadable_file_do_not_start_a_new_migratio
     records.migration_gate.as_mut().unwrap().phase = records_v3::MigrationPhase::Active;
     record_runtime::save_active(&path, &records).unwrap();
     assert!(gate.refresh().unwrap().ready());
+    fs::remove_file(&path).unwrap();
+    assert!(gate.enter().err().unwrap().contains("changed after review"));
 }

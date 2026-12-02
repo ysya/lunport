@@ -198,13 +198,37 @@ impl RecordsMigration {
     }
 
     pub fn enter(&self) -> Result<Arc<DesktopCore>, String> {
-        self.enter_with_access(false)
+        self.start(false, true)
     }
 
     pub(super) fn enter_with_access(&self, hidden: bool) -> Result<Arc<DesktopCore>, String> {
+        self.start(hidden, false)
+    }
+
+    fn start(&self, hidden: bool, reviewed: bool) -> Result<Arc<DesktopCore>, String> {
         let mut worker = self.worker.lock().unwrap();
         if worker.is_none() || !inspect(&self.owner)?.ready() {
             return Err("Finish reviewing the saved workspace before opening the library.".into());
+        }
+        // A foreground review can remain open while a user restores or replaces the state file.
+        if reviewed {
+            let probe = record_runtime::probe_startup(
+                &self.owner.state_path,
+                &engine::default_device_name(),
+            );
+            let matches = match probe {
+                record_runtime::StartupProbe::Records {
+                    state,
+                    fresh: false,
+                } => {
+                    let core = self.owner.runtime.core.lock().unwrap();
+                    core.records.as_ref() == Some(state.as_ref())
+                }
+                _ => false,
+            };
+            if !matches {
+                return Err("The saved workspace changed after review. Recheck it before opening the library.".into());
+            }
         }
         self.owner.load_account_keys(hidden)?;
         DesktopCore::start_worker(&self.owner, worker.take().unwrap())?;
