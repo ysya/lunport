@@ -164,9 +164,11 @@ Select a PostgreSQL or Cloud SQL for PostgreSQL database and choose **Open SQL c
 
 In **Connections**, open **Cloud SQL ports** to start or stop a configured loopback port for an external SQL client. You can copy the connection details, rotate the local password, and review a time-limited unlock for new connections to a production database.
 
-**Settings** opens a separate window. On the first native launch, a short-lived WebView reads installed preferences from the matching profile. Changes made while the reader runs take precedence. New preferences are saved by the Rust owner. Open Settings to change appearance, terminal text size and scrollback, tray visibility, close-to-tray and the global quick-connect shortcut. Choose **View AI access and activity** to inspect grants for the current library and recorded requests from this profile. The native desktop currently offers an offline view of this history. The shortcut opens Connections and focuses its search field. On Wayland, Settings shows the shortcut assigned by the desktop. Connections keeps its search when reopening a minimized launcher on a desktop that supplies no activation token. Close-to-tray requires an active shortcut or a visible system tray. Launch at login and signed application updates use the production profile.
+**Settings** opens a separate window. On the first native launch, a short-lived WebView reads installed preferences from the matching profile. Changes made while the reader runs take precedence. New preferences are saved by the Rust owner. Open Settings to change appearance, terminal text size and scrollback, tray visibility, close-to-tray and the global quick-connect shortcut. Choose **Manage AI access and activity** to turn AI access on or off, choose Ask or Auto-log, set the single-file transfer limit, allow hosts, Groups and a database's Direct SQL, and add Lunport to a local AI tool. The same page lists this profile's recorded AI requests and follows new ones while it is open. Search them, or narrow them by result or kind of action. The shortcut opens Connections and focuses its search field. On Wayland, Settings shows the shortcut assigned by the desktop. Connections keeps its search when reopening a minimized launcher on a desktop that supplies no activation token. Close-to-tray requires an active shortcut or a visible system tray. Launch at login and signed application updates use the production profile.
 
 To build a Development app with the existing Tauri bundler on macOS, run `pnpm bundle:native --debug --bundles=app`. The GPUI app uses the Development bundle identifier and credential store. The production update flow uses the existing signing keys and checks the selected version and signature before offering to install on exit.
+
+The native owner serves local AI tools itself. A tool starts the desktop executable with `--mcp`, which starts the owner in the background when none is running. A request that needs your approval opens an **AI request** window with the full command, paths, SQL or proposed change. A new or changed server key, a credential or a Privileged Access Manager grant on the way opens its own window and names the AI client. Closing a request's window denies it, and the client can never answer for you. A tunnel or database port that an AI client starts appears in the same panels as your own, where you can stop it.
 
 Each profile has one writable owner. Quit the native owner before returning to the regular Development desktop. To run the native terminal and catalog alongside the original Development service, use `pnpm dev:native --service`.
 
@@ -175,7 +177,7 @@ pnpm dev:native --build-only
 pnpm dev:native --smoke
 ```
 
-The smoke run uses disposable data and real GPUI windows. It exercises keyboard input, terminal resizing and docking, Connections search and Workspace reuse, database forms, SSH tunnels, Sync and Settings.
+The smoke run uses disposable data and real GPUI windows, so the display must be on. It exercises keyboard input, terminal resizing and docking, Connections search and Workspace reuse, database forms, SSH tunnels, Sync, an AI request with the AI access page, and Settings.
 
 ## Native terminal replay
 

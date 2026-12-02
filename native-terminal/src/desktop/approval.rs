@@ -6,6 +6,7 @@ use gpui_component::{
     input::{Input, InputState},
 };
 use lunport_service::desktop_core::terminal::Prompt;
+use lunport_service::desktop_core::ai::{Asker as AiAsker, Unreviewed};
 use std::time::Duration;
 
 pub fn secret_input(state: &Entity<InputState>) -> gpui::Div {
@@ -102,6 +103,42 @@ impl ApprovalView {
     }
 }
 
+/// Which window the person agrees in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AgreeingIn {
+    HostKey,
+    Grant,
+    Question,
+}
+
+/// Who asked, when an AI client's request opened the window: the client as the owner observed it.
+fn asked_by(ai: &AiAsker) -> String {
+    format!(
+        "Asked by {}, an AI client using Lunport AI access.",
+        crate::ai_request::reveal(&ai.client)
+    )
+}
+
+/// What goes ahead without per-operation review once the person agrees in this window, in Auto-log. Nothing does in Ask mode or
+/// after a verification.
+fn unreviewed_note(ai: &AiAsker, window: AgreeingIn) -> Option<String> {
+    let once = match window {
+        AgreeingIn::HostKey => "once you trust this key",
+        AgreeingIn::Grant => "once the grant is active",
+        AgreeingIn::Question => "once you answer",
+    };
+    Some(match ai.unreviewed? {
+        Unreviewed::Tunnel => format!("Auto-log is on: {once}, the tunnel the AI client asked for starts right away, without review."),
+        Unreviewed::Database => format!("Auto-log is on: {once}, the database the AI client asked for starts right away, without review."),
+        Unreviewed::DatabaseQuery => format!("Auto-log is on: {once}, the AI client's read-only database query runs without per-query review."),
+        Unreviewed::Transfer => format!("Auto-log is on: {once}, the AI client’s file transfer starts right away, without review."),
+        Unreviewed::Command if window == AgreeingIn::Grant => {
+            "Auto-log is on: while the grant lasts, the AI client’s commands run without per-command review.".into()
+        }
+        Unreviewed::Command => format!("Auto-log is on: {once}, the AI client’s command runs right away, without per-command review."),
+    })
+}
+
 // Make server and account labels unambiguous even when a record contains invisible characters.
 fn identity(value: &str) -> String {
     value.escape_debug().to_string()
@@ -142,6 +179,13 @@ impl Render for ApprovalView {
                     } else {
                         "Verify SSH host key"
                     }))
+                    .when_some(r.ai.as_ref(), |panel, ai| {
+                        panel
+                            .child(asked_by(ai))
+                            .when_some(unreviewed_note(ai, AgreeingIn::HostKey), |panel, note| {
+                                panel.child(div().font_weight(gpui::FontWeight::MEDIUM).child(note))
+                            })
+                    })
                     .child(format!(
                         "{} · {}@{}:{}",
                         identity(&r.alias),
@@ -192,6 +236,31 @@ impl Render for ApprovalView {
                 } else {
                     "SSH authentication"
                 }));
+                if let Some(ai) = &r.ai {
+                    let agreeing = if grant.is_some() {
+                        AgreeingIn::Grant
+                    } else {
+                        AgreeingIn::Question
+                    };
+                    panel = panel.child(asked_by(ai)).when_some(
+                        unreviewed_note(ai, agreeing),
+                        |panel, note| {
+                            panel.child(div().font_weight(gpui::FontWeight::MEDIUM).child(note))
+                        },
+                    );
+                }
+                if let Some(database) = &r.database {
+                    panel = panel.child(format!(
+                        "Database {} · {}{}",
+                        identity(&database.name),
+                        identity(&database.address),
+                        database
+                            .via
+                            .as_ref()
+                            .map(|host| format!(" · through {}", identity(host)))
+                            .unwrap_or_default()
+                    ));
+                }
                 if let Some(hop) = &r.hop {
                     panel = panel.child(format!(
                         "{} · {}@{}:{}",

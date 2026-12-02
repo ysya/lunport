@@ -1,4 +1,4 @@
-//! Human CLI connections served by the same Records owner as the native desktop.
+//! The clients of the native desktop's endpoint, served by its Records owner: the human CLI's terminals and the MCP adapter's calls.
 use super::{
     terminal::{Approvals, Interaction, Prompt},
     DesktopCore,
@@ -21,6 +21,8 @@ pub enum Event {
     Activate,
     Disconnected(u64),
     Prompt(u64, Option<Prompt>),
+    /// The AI requests that wait for the person changed.
+    Requests,
 }
 
 struct Client {
@@ -32,6 +34,8 @@ struct Client {
 struct State {
     closing: bool,
     clients: BTreeMap<u64, Client>,
+    /// What an AI client started that outlives its request (a tunnel, a database port): its questions still reach a window.
+    askers: BTreeMap<u64, Approvals>,
 }
 
 #[derive(Default)]
@@ -73,7 +77,11 @@ impl DesktopCore {
             active.serve(&core, stream, pid, notify.clone());
         });
         match crate::session::app::listen_on(directory, handler).map_err(|e| e.to_string())? {
-            Started::Running => Ok(clients),
+            Started::Running => {
+                self.serving
+                    .store(true, std::sync::atomic::Ordering::Release);
+                Ok(clients)
+            }
             Started::OtherInstance => {
                 Err("Another Lunport is serving terminal clients in this profile.".into())
             }
@@ -83,7 +91,7 @@ impl DesktopCore {
 
 impl Clients {
     fn serve(
-        &self,
+        self: &Arc<Self>,
         core: &Arc<DesktopCore>,
         stream: Stream,
         pid: u32,
@@ -96,6 +104,10 @@ impl Clients {
             Arc::new(move |prompt| changes(Event::Prompt(id, prompt))),
         );
         let broker = core.human_broker(&interaction, None);
+        // An MCP call is answered under the profile's AI policy; without it the endpoint says that MCP is unavailable.
+        if let Ok(host) = super::ai::AiHost::new(core, &interaction, self, &notify) {
+            broker.set_mcp_handler(host.handler());
+        }
         broker.set_authentication_owner(Arc::new(move |_, cancel| {
             Arc::new(interaction.owner(cancel))
         }));
@@ -118,15 +130,41 @@ impl Clients {
     }
 
     pub fn answer(&self, id: u64, prompt: &Prompt, value: Option<String>) -> Result<(), String> {
-        let approvals = self
-            .state
+        let approvals = {
+            let state = self.state.lock().unwrap();
+            state
+                .clients
+                .get(&id)
+                .map(|c| c.approvals.clone())
+                .or_else(|| state.askers.get(&id).cloned())
+                .ok_or("The client has disconnected.")?
+        };
+        approvals.answer(prompt, value)
+    }
+
+    /// A window of its own for the questions of something that outlives the request that started it.
+    pub(super) fn background(
+        &self,
+        kind: &str,
+        notify: &Arc<dyn Fn(Event) + Send + Sync>,
+    ) -> (u64, (Approvals, Interaction)) {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let changes = notify.clone();
+        let (approvals, interaction) = Interaction::new(
+            kind,
+            Arc::new(move |prompt| changes(Event::Prompt(id, prompt))),
+        );
+        self.state
             .lock()
             .unwrap()
-            .clients
-            .get(&id)
-            .map(|c| c.approvals.clone())
-            .ok_or("The terminal client has disconnected.")?;
-        approvals.answer(prompt, value)
+            .askers
+            .insert(id, approvals.clone());
+        (id, (approvals, interaction))
+    }
+
+    pub(super) fn forget(&self, id: u64, notify: &Arc<dyn Fn(Event) + Send + Sync>) {
+        self.state.lock().unwrap().askers.remove(&id);
+        notify(Event::Disconnected(id));
     }
 
     pub fn active(&self) -> bool {
@@ -300,20 +338,112 @@ mod tests {
         };
         assert_eq!(error(&mut client), crate::session::protocol::kinds::HOST);
         drop(client);
-        let mut other = connect();
-        write_control(
-            &mut other,
-            &ClientMessage::Hello {
-                client: ClientKind::Mcp,
-                version: MCP_PROTOCOL_VERSION,
-                client_info: None,
-            },
-        )
+        clients.quit();
+    }
+
+    #[test]
+    fn an_mcp_client_is_served_under_the_saved_policy_and_waits_for_the_person() {
+        use crate::session::protocol::{McpClientMessage, McpServerMessage};
+        use serde_json::json;
+        let (core, _state) = super::super::sync_ui::isolated_sync_smoke().unwrap();
+        let root = tempfile::Builder::new()
+            .prefix("lc")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let dir = root.path().join("ipc");
+        let (send, events) = mpsc::channel();
+        let clients = core
+            .listen_in(
+                &dir,
+                Arc::new(move |e| {
+                    let _ = send.send(e);
+                }),
+            )
+            .unwrap();
+        let socket = dir.join("sock");
+        let call = move |method: &str, params: serde_json::Value| {
+            let mut stream = UnixStream::connect(&socket).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            write_control(
+                &mut stream,
+                &ClientMessage::Hello {
+                    client: ClientKind::Mcp,
+                    version: MCP_PROTOCOL_VERSION,
+                    client_info: None,
+                },
+            )
+            .unwrap();
+            write_control(
+                &mut stream,
+                &McpClientMessage::McpCall {
+                    method: method.into(),
+                    params,
+                },
+            )
+            .unwrap();
+            let Some(Frame::Control(payload)) = read_frame(&mut stream).unwrap() else {
+                panic!("missing MCP answer");
+            };
+            let McpServerMessage::McpResult { result, error } = decode(&payload).unwrap();
+            result.ok_or_else(|| error.unwrap_or_default())
+        };
+        assert_eq!(call("mode", json!({})).unwrap()["mode"], "records");
+        assert!(call("list_hosts", json!({}))
+            .unwrap_err()
+            .contains("MCP access is disabled"));
+        assert!(!core.ai_status().unwrap().enabled);
+
+        core.set_ai_enabled(true).unwrap();
+        let status = core.ai_status().unwrap();
+        assert!(status.enabled && status.bridge_active);
+        core.create_host(&crate::desktop_core::HostDraft {
+            alias: "web-1".into(),
+            hostname: "web-1.example.com".into(),
+            user: "frank".into(),
+            port: 22,
+        })
         .unwrap();
-        assert_eq!(
-            error(&mut other),
-            crate::session::protocol::kinds::UNSUPPORTED
-        );
+        assert_eq!(call("list_hosts", json!({})).unwrap()["hosts"], json!([]));
+        let rows = core.ai_access_rows().unwrap();
+        let host = rows.hosts.iter().find(|row| row.name == "web-1").unwrap();
+        assert!(!host.allowed && !host.inherited);
+        core.set_ai_host_allowed(&host.id, true).unwrap();
+        let listed = call("list_hosts", json!({})).unwrap();
+        assert_eq!(listed["hosts"][0]["alias"], "web-1");
+        assert!(core.ai_access_rows().unwrap().hosts.iter().any(|row| row.allowed));
+
+        // A proposal waits in the owner for the person; the client cannot answer it.
+        while events.try_recv().is_ok() {}
+        let proposal = call.clone();
+        let proposing = std::thread::spawn(move || {
+            proposal(
+                "create_host",
+                json!({"alias":"web-2","hostname":"web-2.example.com","user":"frank","port":22}),
+            )
+        });
+        let waiting = loop {
+            match events.recv_timeout(Duration::from_secs(10)).unwrap() {
+                Event::Requests => {
+                    let waiting = core.ai_requests();
+                    if !waiting.is_empty() {
+                        break waiting;
+                    }
+                }
+                _ => {}
+            }
+        };
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].alias, "web-2");
+        core.answer_ai_request(&waiting[0].id, false).unwrap();
+        assert_eq!(proposing.join().unwrap().unwrap_err(), "Host creation was denied.");
+        assert!(core.ai_requests().is_empty());
+        assert!(core.answer_ai_request(&waiting[0].id, true).is_err());
+        assert_eq!(core.snapshot().unwrap().hosts.len(), 1);
+
+        core.set_ai_enabled(false).unwrap();
+        assert!(call("list_hosts", json!({})).is_err());
         clients.quit();
     }
 }

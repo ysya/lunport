@@ -1,16 +1,26 @@
 //! Native preference transfer, product information and local diagnostics.
 mod activity;
+mod ai_access;
 mod known_hosts;
 use super::{Settings, preferences};
 use gpui::{Context, PathPromptOptions, PromptLevel, Window, div, prelude::*};
 use gpui_component::{Disableable, button::Button};
 use lunport_service::{desktop_core::system, identity_migration as migration};
 
+pub(super) fn smoke_ai_access(
+    core: std::sync::Arc<lunport_service::desktop_core::DesktopCore>,
+    window: &mut Window,
+    cx: &mut gpui::App,
+) -> gpui::AnyView {
+    cx.new(|cx| ai_access::AiAccess::smoke(core, window, cx)).into()
+}
+
 pub(super) struct Tools {
     busy: bool,
     status: Option<String>,
     terminals: Vec<system::TerminalInfo>,
     activity: Option<gpui::Entity<activity::Activity>>,
+    access: Option<gpui::Entity<ai_access::AiAccess>>,
     identities: Option<gpui::Entity<known_hosts::KnownHosts>>,
 }
 
@@ -22,6 +32,7 @@ impl Tools {
             terminals: system::detect_terminals(),
             identities: None,
             activity: None,
+            access: None,
         }
     }
 
@@ -352,15 +363,19 @@ impl Render for Tools {
                     .label(if self.activity.is_some() {
                         "Close AI access and activity"
                     } else {
-                        "View AI access and activity…"
+                        "Manage AI access and activity…"
                     })
-                    .on_click(cx.listener(|view, _, _, cx| {
+                    .on_click(cx.listener(|view, _, window, cx| {
                         if view.activity.take().is_none() {
-                            view.activity = Some(cx.new(activity::Activity::new));
+                            view.access = ai_access::AiAccess::new_entity(window, cx);
+                            view.activity = Some(cx.new(|cx| activity::Activity::new(window, cx)));
+                        } else {
+                            view.access = None;
                         }
                         cx.notify();
                     })),
             )
+            .when_some(self.access.clone(), |el, panel| el.child(panel))
             .when_some(self.activity.clone(), |el, panel| el.child(panel))
             .child("Preferences transfer")
             .child(

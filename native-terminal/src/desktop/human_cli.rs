@@ -1,4 +1,4 @@
-//! Human CLI approvals belong to their requesting terminal, even with several clients open.
+//! The owner's clients: a terminal's or an AI request's questions belong to the client that asked, even with several open.
 use crate::connections;
 use gpui::{AnyWindowHandle, App, Global};
 use lunport_service::desktop_core::{
@@ -47,6 +47,7 @@ impl Listener {
                     .update(|cx| match event {
                         Event::Activate => connections::open(None, cx),
                         Event::Prompt(id, prompt) => display(id, prompt, cx),
+                        Event::Requests => crate::ai_request::sync(cx),
                         Event::Disconnected(id) => {
                             display(id, None, cx);
                             if cx.windows().is_empty() && should_quit(cx) {
@@ -75,8 +76,16 @@ fn display(id: u64, prompt: Option<Prompt>, cx: &mut App) {
     }
     let Some(prompt) = prompt else { return };
     let clients = cx.global::<Host>().clients.clone();
+    let asked_by_ai = match &prompt {
+        Prompt::HostKey(request) => request.ai.is_some(),
+        Prompt::Authentication(request) => request.ai.is_some(),
+    };
     if let Ok(handle) = crate::approval::open_window(
-        "Terminal verification",
+        if asked_by_ai {
+            "AI request verification"
+        } else {
+            "Terminal verification"
+        },
         None,
         prompt,
         move |p, value| clients.answer(id, p, value),

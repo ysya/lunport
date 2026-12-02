@@ -198,7 +198,7 @@ pub struct SqlService {
     pub(super) ports: crate::session::database_ports::DatabasePorts,
     port_clients: Mutex<ports::PortClients>,
     pub(super) secrets: Arc<DatabaseSecrets>,
-    library: Library,
+    pub(super) library: Library,
     pub(super) logins: LoginsFor,
     // Bind an answer to the record the person was shown, including its TLS policy.
     prompts: Mutex<HashMap<String, Challenge>>,

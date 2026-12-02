@@ -5,17 +5,16 @@ use crate::{mcp, sync::record_runtime};
 pub use crate::mcp::{LocalAccess, McpActivityLog};
 
 impl DesktopCore {
-    pub(crate) fn audit_runtime(&self) -> Result<&mcp::McpRuntime, String> {
+    /// The profile's AI policy, the requests that wait for the person and the audit log.
+    pub(crate) fn ai_runtime(&self) -> Result<&std::sync::Arc<mcp::McpRuntime>, String> {
         let root = self.settings_root().map_err(|e| e.to_string())?;
-        Ok(self.audit.get_or_init(|| {
-            let log = mcp::McpRuntime::default();
-            log.load_audit(root.join("session-log.jsonl"));
-            log
-        }))
+        Ok(self
+            .ai
+            .get_or_init(|| std::sync::Arc::new(mcp::McpRuntime::open(root))))
     }
 
     pub fn saved_ai_activity(&self, since: Option<u64>) -> Result<McpActivityLog, String> {
-        Ok(self.audit_runtime()?.activity(since))
+        Ok(self.ai_runtime()?.activity(since))
     }
 
     pub fn saved_ai_access(&self) -> Result<LocalAccess, String> {

@@ -1,6 +1,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 #[cfg(feature = "owned-core")]
+mod ai_request;
+#[cfg(feature = "owned-core")]
 mod approval;
 mod backend;
 #[cfg(feature = "owned-core")]
@@ -81,6 +83,14 @@ fn run() -> Result<(), String> {
     let source = match args.as_slice() {
         #[cfg(all(debug_assertions, feature = "owned-core"))]
         _ if system_smoke => Source::Smoke,
+        // The MCP adapter an AI client starts: JSON-RPC on standard input and output, every tool served by the running owner.
+        #[cfg(feature = "owned-core")]
+        [flag] if flag == "--mcp" => {
+            use lunport_service::identity_migration::{self, Entry};
+            identity_migration::run_before_startup(Entry::Mcp, false);
+            lunport_service::mcp::run_stdio();
+            return Ok(());
+        }
         #[cfg(feature = "owned-core")]
         [command, arguments @ ..] if command == "connect" => {
             use lunport_service::identity_migration::{self, Entry};
@@ -224,7 +234,7 @@ fn open_workspace(
 
 fn usage() -> &'static str {
     if cfg!(feature = "owned-core") {
-        "Usage: lunport-desktop [--owned | --host | --backend <absolute-path> | --smoke]\n       lunport-desktop connect <alias> | --id <host-id>"
+        "Usage: lunport-desktop [--owned | --host | --mcp | --backend <absolute-path> | --smoke]\n       lunport-desktop connect <alias> | --id <host-id>"
     } else {
         "Usage: lunport-desktop --backend <absolute-path> | --smoke"
     }

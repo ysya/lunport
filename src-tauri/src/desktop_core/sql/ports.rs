@@ -295,6 +295,82 @@ impl DesktopCore {
         Ok(())
     }
 
+    /// An AI client's start of `database`'s local port, provided it is still saved as the client read it. `upstream` reaches the
+    /// instance with the windows on the way naming the client, and `ended` runs once the port is over or could not start.
+    pub(crate) fn start_database_port_for_ai(
+        self: &Arc<Self>,
+        database: &crate::sync::databases::SavedDatabase,
+        ai: crate::session::protocol::AiAsker,
+        upstream: Arc<dyn crate::session::database_ports::Upstream>,
+        ended: Box<dyn FnOnce() + Send>,
+    ) -> Result<(), String> {
+        /// Held by the port until it stops.
+        struct Hold {
+            _port: mpsc::Sender<()>,
+            ended: Option<Box<dyn FnOnce() + Send>>,
+        }
+        impl Drop for Hold {
+            fn drop(&mut self) {
+                if let Some(ended) = self.ended.take() {
+                    ended();
+                }
+            }
+        }
+        let (port, port_ended) = mpsc::channel::<()>();
+        let hold = Hold {
+            _port: port,
+            ended: Some(ended),
+        };
+        let sql = self.sql();
+        let _editing = sql.ports.editing();
+        if sql.port_clients.lock().unwrap().closing {
+            return Err("The workspace is closing.".into());
+        }
+        let state = (sql.library)()?;
+        let id = &database.id;
+        let db = databases::startable(&state, id, Some(database))?;
+        if sql.ports.running(id) {
+            return Err("The database already has an active port.".into());
+        }
+        let attempt = RouteAttempt::new(Target::read(&state, id)?);
+        let password = ensure_password(self.keychain().as_ref(), id)?;
+        attempt.check(&(sql.library)()?)?;
+        let library = sql.library.clone();
+        sql.ports.use_library(|| {
+            Arc::new(move |id| {
+                library().map(|state| {
+                    crate::sync::databases::view(&state)
+                        .into_iter()
+                        .find(|v| v.database.id == id)
+                        .map(|v| v.database)
+                })
+            })
+        });
+        let mut clients = sql.port_clients.lock().unwrap();
+        if clients.closing {
+            return Err("The workspace is closing.".into());
+        }
+        sql.ports.start_with_upstream(
+            &db,
+            password,
+            CancelToken::default(),
+            Box::new(hold),
+            Some(ai),
+            upstream,
+        )?;
+        clients.generation += 1;
+        let generation = clients.generation;
+        clients.live.insert(
+            id.clone(),
+            Running {
+                generation,
+                route: attempt,
+                ended: port_ended,
+            },
+        );
+        Ok(())
+    }
+
     /// The returned local password goes directly to the requested clipboard destination.
     pub fn copy_database_port_password(self: &Arc<Self>, row: &PortRow) -> Result<String, String> {
         let sql = self.sql();

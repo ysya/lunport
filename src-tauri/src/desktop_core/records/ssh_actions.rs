@@ -207,7 +207,7 @@ impl DesktopCore {
                     &owner,
                     cancel,
                     &current,
-                    self.audit_runtime().map_err(AppError::Other)?,
+                    self.ai_runtime().map_err(AppError::Other)?,
                 ))
             })
             .map_err(|e| e.to_string())

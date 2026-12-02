@@ -346,7 +346,6 @@ impl Broker {
         }
         match greet(first, link.as_ref()) {
             Greeting::Connect => {},
-            Greeting::Mcp(_) if activate.is_some() => return refuse(kinds::UNSUPPORTED, "This endpoint accepts human terminal sessions."),
             Greeting::Mcp(info) => return self.serve_mcp(reader, link, pid, info),
             Greeting::Refused => return,
         }

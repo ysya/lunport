@@ -79,6 +79,12 @@ pub(crate) struct Palette {
     pub error: u32,
 }
 
+/// The owner of the active library, when this desktop is one.
+#[cfg(feature = "owned-core")]
+pub(crate) fn owner(cx: &App) -> Option<std::sync::Arc<lunport_service::desktop_core::DesktopCore>> {
+    cx.global::<Settings>().owner.clone()
+}
+
 pub(crate) fn palette(cx: &App) -> Palette {
     let (preset, dark) = appearance::current(cx);
     appearance::palette(preset, dark)
@@ -590,6 +596,16 @@ pub(crate) fn set_os_preferences(
             values.global_hotkey = Some(hotkey);
         }
     })
+}
+
+/// The AI access page of `core`, after it turned access on, allowed the first host and saved a transfer limit as the page does.
+#[cfg(feature = "owned-core")]
+pub(crate) fn smoke_ai_access(
+    core: std::sync::Arc<lunport_service::desktop_core::DesktopCore>,
+    window: &mut Window,
+    cx: &mut App,
+) -> gpui::AnyView {
+    tools::smoke_ai_access(core, window, cx)
 }
 
 /// Exercise the same shortcuts and controls as a desktop user in the synthetic workspace.

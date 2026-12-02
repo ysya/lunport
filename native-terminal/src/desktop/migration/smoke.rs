@@ -43,7 +43,7 @@ pub(crate) fn smoke(window: &mut Window, cx: &mut App) {
             println!("Rendered and refreshed the Legacy workspace review without changing its saved state.");
             drop(runtime);
             drop(directory);
-            cx.update(crate::settings::smoke).unwrap();
+            cx.update(crate::ai_request::smoke).unwrap();
         }).detach();
     });
 }

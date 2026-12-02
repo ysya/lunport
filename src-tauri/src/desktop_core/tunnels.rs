@@ -17,7 +17,7 @@ use std::{
 
 #[derive(Default)]
 pub(super) struct NativeTunnels {
-    live: Tunnels,
+    pub(super) live: Tunnels,
     sessions: Mutex<HashMap<String, Session>>,
     closing: std::sync::atomic::AtomicBool,
 }
@@ -28,6 +28,28 @@ struct Session {
     generation: u64,
     approvals: Approvals,
     prompt: Arc<Mutex<Option<Prompt>>>,
+}
+
+/// Who starts a tunnel: the person in the panel, or an AI client whose request was allowed.
+enum Starter {
+    Person,
+    Ai {
+        asker: crate::session::protocol::AiAsker,
+        work: live::Work,
+        approvals: Approvals,
+        interaction: Interaction,
+        ended: Ended,
+    },
+}
+
+/// Runs once when the tunnel it belongs to is over, however that came about.
+struct Ended(Option<Box<dyn FnOnce() + Send>>);
+impl Drop for Ended {
+    fn drop(&mut self) {
+        if let Some(ended) = self.0.take() {
+            ended();
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -143,6 +165,36 @@ impl DesktopCore {
     }
 
     pub fn start_tunnel(self: &Arc<Self>, expected: &TunnelRule) -> Result<(), String> {
+        self.launch_tunnel(expected, Starter::Person).map(drop)
+    }
+
+    /// An AI client's start: `work` guards the connection, the questions on the way name the client in `interaction`'s windows, and
+    /// `ended` runs once the tunnel is over or could not start.
+    pub(super) fn start_tunnel_for_ai(
+        self: &Arc<Self>,
+        expected: &TunnelRule,
+        asker: crate::session::protocol::AiAsker,
+        work: live::Work,
+        (approvals, interaction): (Approvals, Interaction),
+        ended: Box<dyn FnOnce() + Send>,
+    ) -> Result<Arc<Entry>, String> {
+        self.launch_tunnel(
+            expected,
+            Starter::Ai {
+                asker,
+                work,
+                approvals,
+                interaction,
+                ended: Ended(Some(ended)),
+            },
+        )
+    }
+
+    fn launch_tunnel(
+        self: &Arc<Self>,
+        expected: &TunnelRule,
+        starter: Starter,
+    ) -> Result<Arc<Entry>, String> {
         let _editing = self.tunnels.live.editing();
         if self
             .tunnels
@@ -151,13 +203,17 @@ impl DesktopCore {
         {
             return Err("The desktop is closing.".into());
         }
+        let started_by = match &starter {
+            Starter::Person => None,
+            Starter::Ai { asker, .. } => Some(asker.client.clone()),
+        };
         let ((rule, entry, generation), account_id) = self
             .with_edit_env(|env| {
                 let (state, _) = record_runtime::snapshot(env)?;
                 let keys = env.runtime.core.lock().unwrap().account_keys.clone();
                 self.tunnels
                     .live
-                    .prepare(&state, expected, keys.as_ref(), None)
+                    .prepare(&state, expected, keys.as_ref(), started_by)
                     .map(|prepared| {
                         (
                             prepared,
@@ -171,11 +227,23 @@ impl DesktopCore {
             })
             .map_err(|e| e.to_string())?;
         let prompt = Arc::new(Mutex::new(None));
-        let output = prompt.clone();
-        let (approvals, interaction) = Interaction::new(
-            "tunnel",
-            Arc::new(move |question| *output.lock().unwrap() = question),
-        );
+        let (approvals, interaction, ai) = match starter {
+            Starter::Person => {
+                let output = prompt.clone();
+                let (approvals, interaction) = Interaction::new(
+                    "tunnel",
+                    Arc::new(move |question| *output.lock().unwrap() = question),
+                );
+                (approvals, interaction, None)
+            }
+            Starter::Ai {
+                asker,
+                work,
+                approvals,
+                interaction,
+                ended,
+            } => (approvals, interaction, Some((asker, work, ended))),
+        };
         let broker = self.human_broker(&interaction, None);
         let activity = broker
             .register_tunnel(entry.cancel_token())
@@ -196,7 +264,7 @@ impl DesktopCore {
         let spawned = std::thread::Builder::new()
             .name(crate::identity::thread_name("tunnel"))
             .spawn(move || {
-                let owner = interaction.owner(worker.cancel_token());
+                let mut owner = interaction.owner(worker.cancel_token());
                 let account = || {
                     core.runtime
                         .core
@@ -215,19 +283,30 @@ impl DesktopCore {
                         .as_ref()
                         .is_some_and(|s| live::route_needs_grant(s, host))
                 };
-                let result = live::run(
-                    &rule,
-                    &worker,
-                    &broker.connector(),
-                    &owner,
-                    &Watch {
-                        account: &account,
-                        needs_grant: &grant,
-                        connected: &|_| core.check_tunnel_target(&rule, account_id.as_deref()),
-                    },
-                );
+                let (result, ended) = match ai {
+                    Some((asker, work, ended)) => {
+                        owner.ai = Some(asker);
+                        let result = work(&rule, &worker, &broker.connector(), &owner, &account, &grant);
+                        (result, Some(ended))
+                    }
+                    None => (
+                        live::run(
+                            &rule,
+                            &worker,
+                            &broker.connector(),
+                            &owner,
+                            &Watch {
+                                account: &account,
+                                needs_grant: &grant,
+                                connected: &|_| core.check_tunnel_target(&rule, account_id.as_deref()),
+                            },
+                        ),
+                        None,
+                    ),
+                };
                 core.finish_tunnel(&rule.id, generation, &worker, result);
                 drop(activity);
+                drop(ended);
             });
         if spawned.is_err() {
             self.tunnels.sessions.lock().unwrap().remove(&id);
@@ -235,7 +314,7 @@ impl DesktopCore {
             return Err("Could not start the tunnel worker.".into());
         }
         self.library_events.send_replace(());
-        Ok(())
+        Ok(entry)
     }
 
     fn finish_tunnel(&self, id: &str, generation: u64, entry: &Entry, result: Result<(), String>) {
