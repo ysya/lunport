@@ -204,7 +204,7 @@ impl Workspace {
     }
 
     pub(super) fn edit(&mut self, edit: Edit, window: &mut Window, cx: &mut Context<Self>) {
-        let Source::Owned { core, .. } = &self.source else {
+        let Source::Owned { core, runtime } = &self.source else {
             return;
         };
         let Some(snapshot) = &self.records else {
@@ -218,7 +218,9 @@ impl Workspace {
         };
         let id = self.next_id;
         self.next_id += 1;
-        let editor = cx.new(|cx| RecordsEditor::new(core.clone(), edit, snapshot, window, cx));
+        let editor = cx.new(|cx| {
+            RecordsEditor::new(core.clone(), runtime.clone(), edit, snapshot, window, cx)
+        });
         cx.subscribe_in(&editor, window, |this, _, request: &ManageIap, window, cx| {
             this.open_cloud_document(Some(&request.0), window, cx);
         }).detach();

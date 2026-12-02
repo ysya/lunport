@@ -17,10 +17,12 @@ use lunport_service::desktop_core::{LibrarySnapshot, groups::GroupView};
 use std::sync::Arc;
 
 mod actions;
+mod connection_check;
 mod credentials;
 mod details;
 mod smoke;
 mod ssh_actions;
+use connection_check::ConnectionChecks;
 use credentials::{KeyOptions, PasswordChange, PasswordEditor};
 use details::DetailFields;
 pub(super) use smoke::smoke;
@@ -81,9 +83,11 @@ pub(super) struct ManageIap(pub String);
 
 pub(super) struct RecordsEditor {
     core: Arc<DesktopCore>,
+    runtime: tokio::runtime::Handle,
     edit: Edit,
     fields: Fields,
     details: Option<DetailFields>,
+    check: ConnectionChecks,
     key_destination: KeyDestination,
     group: Option<Choices<Option<GroupView>>>,
     password: PasswordEditor,
@@ -100,6 +104,7 @@ impl EventEmitter<ManageIap> for RecordsEditor {}
 impl RecordsEditor {
     pub(super) fn new(
         core: Arc<DesktopCore>,
+        runtime: tokio::runtime::Handle,
         edit: Edit,
         snapshot: &LibrarySnapshot,
         window: &mut Window,
@@ -199,7 +204,9 @@ impl RecordsEditor {
         let password = PasswordEditor::new(&edit, core.clone(), cx);
         let details = DetailFields::new(&edit, snapshot, window, cx);
         Self {
+            runtime,
             details,
+            check: ConnectionChecks::default(),
             key_options,
             ssh,
             password,
@@ -470,6 +477,7 @@ impl Render for RecordsEditor {
         if let Some(options) = &self.key_options {
             form = form.child(options.render(self.saving));
         }
+        form = self.connection_check_controls(form, cx);
         form = self.ssh_controls(form, cx);
         let form = self.record_actions(form, cx);
         div()

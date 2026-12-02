@@ -35,7 +35,7 @@ pub mod tunnels;
 pub mod updates;
 pub mod system;
 pub use records::{
-    host_problem, tags_from_text, AuthKind, DatabaseSummary, DeployOutcome,
+    host_problem, tags_from_text, AuthKind, ConnectionCheck, DatabaseSummary, DeployOutcome,
     DeploymentPreview, DeploymentResult, EditableHost, HostAuthentication, HostDetails, HostDraft,
     HostOperation, HostPasswordTarget, HostPasswordValue, InheritedField, InheritedSettings,
     KeyAlgorithm, KeyDeletion, KeyDestination, KeySummary, LibrarySnapshot, ReviewedDeployment,
