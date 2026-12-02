@@ -57,11 +57,8 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          node scripts/ci-changes.mjs
-          if [[ "${{ inputs.windows_workspace }}" == 'true' ]]; then
-            for check in frontend native profiles group_compat; do echo "$check=false" >> "$GITHUB_OUTPUT"; done
-          fi
+          WINDOWS_WORKSPACE_ONLY: ${{ inputs.windows_workspace }}
+        run: node scripts/ci-changes.mjs
       - name: Lint all application workflows
         run: docker run --rm -v "$GITHUB_WORKSPACE:/repo" -w /repo rhysd/actionlint:1.7.12 -shellcheck='' -color
 

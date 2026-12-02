@@ -133,6 +133,9 @@ function main() {
   // No rename detection: moving a file must check both its old and new area.
   const files = force ? [] : git(["diff", "--name-only", "--no-renames", "-z", refs.base, refs.head]).split("\0").filter(Boolean);
   const checks = selectChecks(files, (revision, path) => git(["show", `${refs[revision]}:${path}`]), force);
+  if (process.env.GITHUB_EVENT_NAME === "workflow_dispatch" && process.env.WINDOWS_WORKSPACE_ONLY === "true") {
+    for (const key of Object.keys(checks)) checks[key] = key === "gpui";
+  }
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, Object.entries(checks).map(([key, value]) => `${key}=${value}\n`).join(""));
   console.log(JSON.stringify({ version, checks }, null, 2));
 }

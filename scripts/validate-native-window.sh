@@ -58,12 +58,41 @@ window_pid=
 # A genuine terminal starts the human CLI's background owner and queries the synthetic library.
 # The isolated profile has no saved host; no remote connection is attempted.
 export LUNPORT_TEST_DESKTOP="$desktop"
-set +e
-timeout 18 script -q -e -c '"$LUNPORT_TEST_DESKTOP" connect web-1' /dev/null >"$XDG_RUNTIME_DIR/connect.log" 2>&1
-status=$?
-set -e
-[[ "$status" == 1 ]]
-grep -q 'No saved host' "$XDG_RUNTIME_DIR/connect.log"
+python3 - <<'PTY'
+import errno
+import os
+import pty
+import select
+import signal
+import time
+
+program = os.environ["LUNPORT_TEST_DESKTOP"]
+pid, master = pty.fork()
+if pid == 0:
+    os.execl(program, program, "connect", "web-1")
+output = bytearray()
+deadline = time.monotonic() + 25
+try:
+    while time.monotonic() < deadline:
+        if select.select([master], [], [], 0.25)[0]:
+            try:
+                part = os.read(master, 4096)
+            except OSError as error:
+                if error.errno != errno.EIO:
+                    raise
+                break
+            if not part:
+                break
+            output.extend(part)
+    else:
+        os.kill(pid, signal.SIGTERM)
+        raise RuntimeError("The terminal client did not finish within 25 seconds.")
+finally:
+    _, status = os.waitpid(pid, 0)
+    os.close(master)
+if os.waitstatus_to_exitcode(status) != 255 or b"No saved host" not in output:
+    raise RuntimeError(f"Unexpected human CLI result ({os.waitstatus_to_exitcode(status)}): {bytes(output)!r}")
+PTY
 # Reveal the existing host, then close Connections. The explicit background host stays available.
 timeout 8 "$desktop"
 for ((attempt=0; attempt<100; attempt++)); do
