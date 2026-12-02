@@ -19,6 +19,7 @@ type Answer = Box<dyn Fn(&Prompt, Option<String>) -> Result<(), String>>;
 
 pub struct ApprovalView {
     prompt: Prompt,
+    target: Option<String>,
     answer: Answer,
     input: Option<Entity<InputState>>,
     minutes: Option<Entity<InputState>>,
@@ -35,6 +36,7 @@ impl ApprovalView {
     ) -> Self {
         Self {
             prompt,
+            target: None,
             answer: Box::new(answer),
             input: None,
             minutes: None,
@@ -129,6 +131,9 @@ impl Render for ApprovalView {
             .flex()
             .flex_col()
             .gap_2();
+        if let Some(target) = &self.target {
+            panel = panel.child(div().text_sm().child(target.clone()));
+        }
         let label = match &self.prompt {
             Prompt::HostKey(r) => {
                 panel = panel
@@ -248,7 +253,11 @@ impl Render for ApprovalView {
         };
         panel
             .when_some(self.error.clone(), |p, e| {
-                p.child(div().text_color(rgb(crate::settings::palette(cx).error)).child(e))
+                p.child(
+                    div()
+                        .text_color(rgb(crate::settings::palette(cx).error))
+                        .child(e),
+                )
             })
             .child(
                 div()
@@ -267,5 +276,53 @@ impl Render for ApprovalView {
                             .on_click(cx.listener(|this, _, _, cx| this.submit(true, cx))),
                     ),
             )
+    }
+}
+
+pub(crate) fn open_window(
+    title: &'static str,
+    target: Option<String>,
+    prompt: Prompt,
+    answer: impl Fn(&Prompt, Option<String>) -> Result<(), String> + 'static,
+    cx: &mut App,
+) -> Result<gpui::AnyWindowHandle, String> {
+    let answer = std::rc::Rc::new(answer);
+    let dismiss = answer.clone();
+    let current = prompt.clone();
+    let reject = (answer.clone(), prompt.clone());
+    let bounds = gpui::Bounds::centered(None, gpui::size(gpui::px(560.), gpui::px(430.)), cx);
+    let opened = cx.open_window(
+        gpui::WindowOptions {
+            window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+            window_min_size: Some(gpui::size(gpui::px(400.), gpui::px(300.))),
+            titlebar: Some(gpui::TitlebarOptions {
+                title: Some(title.into()),
+                ..Default::default()
+            }),
+            ..crate::window_options()
+        },
+        move |window, cx| {
+            crate::settings::watch_window(window);
+            window.on_window_should_close(cx, move |_, _| {
+                let _ = dismiss(&current, None);
+                true
+            });
+            let view = cx.new(|_| {
+                let mut view = ApprovalView::new(prompt, move |p, v| answer(p, v));
+                view.target = target;
+                view
+            });
+            cx.new(|cx| gpui_component::Root::new(view, window, cx))
+        },
+    );
+    match opened {
+        Ok(handle) => {
+            cx.activate(true);
+            Ok(handle.into())
+        }
+        Err(e) => {
+            let _ = reject.0(&reject.1, None);
+            Err(e.to_string())
+        }
     }
 }

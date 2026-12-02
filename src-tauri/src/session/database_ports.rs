@@ -383,6 +383,8 @@ struct PortRuntime(Option<tokio::runtime::Runtime>);
 
 impl PortRuntime {
     fn new() -> Option<PortRuntime> {
+        #[cfg(unix)]
+        raise_open_file_limit();
         let runtime =
             tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name(crate::identity::thread_name("database")).enable_all().build().ok()?;
         Some(PortRuntime(Some(runtime)))
@@ -511,8 +513,15 @@ impl DatabasePorts {
     /// be opened it stops as `stop` stops it and ends failed, with the sentence of why and the step it failed at. A port stopped meanwhile
     /// ends stopped.
     pub fn start(&self, db: &SavedDatabase, password: Zeroizing<String>, quit: CancelToken, hold: Box<dyn Send>, ai: Option<AiAsker>) -> Result<(), String> {
-        let Some(number) = db.local_port else { return Err(NO_PORT_CHOSEN.to_string()) };
+        if db.local_port.is_none() { return Err(NO_PORT_CHOSEN.to_string()); }
         let upstream = Arc::clone(self.upstream.get().ok_or(UNAVAILABLE)?);
+        self.start_with_upstream(db, password, quit, hold, ai, upstream)
+    }
+
+    /// Each native start keeps its own route snapshot and human approval surface.
+    pub(crate) fn start_with_upstream(&self, db: &SavedDatabase, password: Zeroizing<String>, quit: CancelToken,
+        hold: Box<dyn Send>, ai: Option<AiAsker>, upstream: Arc<dyn Upstream>) -> Result<(), String> {
+        let Some(number) = db.local_port else { return Err(NO_PORT_CHOSEN.to_string()) };
         let runtime = self.runtime()?;
         let port = {
             let mut ports = locked(&self.ports);
@@ -522,7 +531,9 @@ impl DatabasePorts {
             if ports.values().filter(|port| port.busy()).count() >= MAX_RUNNING_DATABASES {
                 return Err(format!("Lunport runs up to {MAX_RUNNING_DATABASES} databases at once."));
             }
-            let port = Arc::new(Port::new(db.clone(), password, quit, self.clocks.clone(), self.reader()));
+            let mut port = Port::new(db.clone(), password, quit, self.clocks.clone(), self.reader());
+            port.upstream = Some(Arc::downgrade(&upstream));
+            let port = Arc::new(port);
             ports.insert(db.id.clone(), Arc::clone(&port));
             port
         };
@@ -561,7 +572,8 @@ impl DatabasePorts {
 
     /// The address of the instance the database `id`'s connections reach, as the upstream knows it.
     fn instance_address(&self, id: &str) -> Option<String> {
-        self.upstream.get()?.instance_address(id)
+        self.port(id).and_then(|port| port.upstream.as_ref()?.upgrade())
+            .or_else(|| self.upstream.get().cloned())?.instance_address(id)
     }
 
     /// The database the port of `id` runs, as it was saved when the port started, while the port starts, runs or stops.
@@ -634,6 +646,7 @@ struct Port {
     /// The database as it was saved when the port started: an edit elsewhere changes nothing that runs, except that a database saved as
     /// prod since then locks the port's next connections (`locks_as_prod`).
     db: SavedDatabase,
+    upstream: Option<std::sync::Weak<dyn Upstream>>,
     /// Reads the database as it is saved now.
     saved: ReadSaved,
     password: Mutex<Zeroizing<String>>,
@@ -669,6 +682,7 @@ struct PortState {
 impl Port {
     fn new(db: SavedDatabase, password: Zeroizing<String>, quit: CancelToken, clocks: Clocks, saved: ReadSaved) -> Port {
         Port {
+            upstream: None,
             db,
             saved,
             password: Mutex::new(password),

@@ -1,9 +1,6 @@
 //! Human CLI approvals belong to their requesting terminal, even with several clients open.
-use crate::{approval::ApprovalView, connections, settings};
-use gpui::{
-    AnyWindowHandle, App, Bounds, Global, TitlebarOptions, WindowBounds, WindowOptions, prelude::*,
-    px, size,
-};
+use crate::connections;
+use gpui::{AnyWindowHandle, App, Global};
 use lunport_service::desktop_core::{
     DesktopCore,
     human_cli::{Clients, Event},
@@ -78,40 +75,13 @@ fn display(id: u64, prompt: Option<Prompt>, cx: &mut App) {
     }
     let Some(prompt) = prompt else { return };
     let clients = cx.global::<Host>().clients.clone();
-    let on_error = (clients.clone(), prompt.clone());
-    let bounds = Bounds::centered(None, size(px(560.), px(430.)), cx);
-    let result = cx.open_window(
-        WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(400.), px(300.))),
-            titlebar: Some(TitlebarOptions {
-                title: Some("Terminal verification".into()),
-                ..Default::default()
-            }),
-            ..crate::window_options()
-        },
-        move |window, cx| {
-            settings::watch_window(window);
-            let (dismiss, current) = (clients.clone(), prompt.clone());
-            window.on_window_should_close(cx, move |_, _| {
-                let _ = dismiss.answer(id, &current, None);
-                true
-            });
-            let view = cx.new(|_| {
-                ApprovalView::new(prompt, move |prompt, value| {
-                    clients.answer(id, prompt, value)
-                })
-            });
-            cx.new(|cx| gpui_component::Root::new(view, window, cx))
-        },
-    );
-    match result {
-        Ok(handle) => {
-            cx.global_mut::<Host>().approvals.insert(id, handle.into());
-            cx.activate(true);
-        }
-        Err(_) => {
-            let _ = on_error.0.answer(id, &on_error.1, None);
-        }
+    if let Ok(handle) = crate::approval::open_window(
+        "Terminal verification",
+        None,
+        prompt,
+        move |p, value| clients.answer(id, p, value),
+        cx,
+    ) {
+        cx.global_mut::<Host>().approvals.insert(id, handle);
     }
 }

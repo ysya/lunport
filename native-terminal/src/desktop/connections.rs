@@ -30,6 +30,7 @@ pub(crate) enum Open {
     NewKey,
     Sync,
     Tunnels,
+    DatabasePorts,
     Cloud,
 }
 
@@ -47,6 +48,7 @@ pub(crate) fn init(source: Source, cx: &mut App) {
         let core = core.clone();
         cx.on_app_quit(move |_| {
             core.stop_tunnels_on_quit();
+            core.stop_database_ports_on_quit();
             std::future::ready(())
         })
         .detach();
@@ -445,7 +447,9 @@ impl Render for Connections {
             );
         if owned {
             bar = bar
-                .child(self.action("tunnels", "SSH tunnels", Open::Tunnels, cx)).child(self.action("cloud", "Google Cloud", Open::Cloud, cx))
+                .child(self.action("tunnels", "SSH tunnels", Open::Tunnels, cx))
+                .child(self.action("database-ports", "Cloud SQL ports", Open::DatabasePorts, cx))
+                .child(self.action("cloud", "Google Cloud", Open::Cloud, cx))
                 .child(self.action("sync", "Sync", Open::Sync, cx));
         }
         let mut list = div()

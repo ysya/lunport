@@ -111,6 +111,7 @@ impl DesktopCore {
         let mut child = handoff::Handoff::start()?;
         child.arm()?;
         self.commit_separate_library(review)?;
+        self.stop_database_ports_on_quit();
         *exit_pipe = Some(child.detach());
         Ok(())
     }

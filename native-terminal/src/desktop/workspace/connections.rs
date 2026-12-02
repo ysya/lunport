@@ -70,6 +70,7 @@ impl Workspace {
             Open::Sync => self.open_sync(window, cx),
             Open::Cloud => self.open_cloud(window, cx),
             Open::Tunnels => self.open_tunnels(window, cx),
+            Open::DatabasePorts => self.open_database_ports(window, cx),
             _ => self.unavailable(cx),
         }
     }

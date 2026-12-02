@@ -404,6 +404,8 @@ impl Workspace {
             #[cfg(feature = "owned-core")]
             Some(Content::Tunnels(view)) => self.edit_document(id, view.clone(), cx),
             #[cfg(feature = "owned-core")]
+            Some(Content::DatabasePorts(view)) => self.edit_document(id, view.clone(), cx),
+            #[cfg(feature = "owned-core")]
             Some(Content::Files(view)) => self.edit_document(id, view.clone(), cx),
             #[cfg(feature = "owned-core")]
             Some(Content::Editor(view)) => self.edit_document(id, view.clone(), cx),
@@ -436,6 +438,18 @@ impl Workspace {
                             cx.listener(move |this, _, window, cx| {
                                 this.edit_database(Some(&id), window, cx)
                             }),
+                        )));
+                    }
+                    #[cfg(feature = "owned-core")]
+                    if matches!(self.source, Source::Owned { .. })
+                        && db.kind == "Cloud SQL for PostgreSQL"
+                    {
+                        panel = panel.child(div().px_4().child(button(
+                            colors,
+                            "database-local-ports",
+                            "Manage local ports",
+                            false,
+                            cx.listener(|this, _, window, cx| this.open_database_ports(window, cx)),
                         )));
                     }
                     #[cfg(feature = "owned-core")]

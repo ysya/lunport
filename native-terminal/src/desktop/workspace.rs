@@ -7,6 +7,8 @@ mod connections;
 #[cfg(feature = "owned-core")]
 mod database_editor;
 #[cfg(feature = "owned-core")]
+mod database_ports;
+#[cfg(feature = "owned-core")]
 mod groups;
 #[cfg(feature = "owned-core")]
 mod library_files;
@@ -140,6 +142,8 @@ enum Content {
     Console(Entity<sql_console::SqlConsole>),
     #[cfg(feature = "owned-core")]
     DatabaseEditor(Entity<database_editor::DatabaseEditor>),
+    #[cfg(feature = "owned-core")]
+    DatabasePorts(Entity<database_ports::PortsDocument>),
     #[cfg(feature = "owned-core")]
     Group(Entity<groups::GroupEditor>),
     #[cfg(feature = "owned-core")]

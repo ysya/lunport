@@ -60,6 +60,7 @@ pub enum SqlRequest {
     WithoutLock,
 }
 
+pub mod ports;
 mod target;
 pub(super) use target::RouteAttempt;
 use target::Target;
@@ -97,6 +98,7 @@ impl SqlApprovals {
             .lock()
             .unwrap()
             .as_ref()
+            .filter(|scope| !scope.cancel.is_cancelled())
             .map(|scope| scope.attempt.saved.description())
     }
 
@@ -194,6 +196,7 @@ impl Owner for PromptOwner {
 pub struct SqlService {
     consoles: Consoles,
     pub(super) ports: crate::session::database_ports::DatabasePorts,
+    port_clients: Mutex<ports::PortClients>,
     pub(super) secrets: Arc<DatabaseSecrets>,
     library: Library,
     pub(super) logins: LoginsFor,
@@ -206,6 +209,7 @@ impl SqlService {
         Self {
             consoles: Consoles::default(),
             ports: Default::default(),
+            port_clients: Default::default(),
             secrets: Arc::default(),
             library,
             logins,
