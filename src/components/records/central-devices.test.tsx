@@ -5,6 +5,7 @@ import { CentralDevices, CentralDeviceList } from "./CentralDevices";
 import { centralDevicesKey, type CentralStatus } from "@/lib/central-sync";
 import { buttonTag, DISABLED, text } from "@/components/keychain/test-markup";
 const status: CentralStatus = {
+  automatic_phase: "syncing",
   available: true,
   configured: true,
   phase: "enrolled",

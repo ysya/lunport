@@ -437,10 +437,11 @@ else {
         ];
         if (command === "records_hosts_export") return {path:"/fixture/lunport-hosts.json",hosts:21,groups:4};
         if (command === "central_server_capabilities") return {passkey:true,oidc:false};
-        if (["central_status","central_automatic_status","central_conflict_resolve"].includes(command) && ["sync-layout","sync-active","sync-conflicts","sync-cooldown","sync-revoked","sync-reconnect","sync-reconnecting","sync-failure","iap"].includes(scenario ?? "")) {
+        if (["central_status","central_conflict_resolve"].includes(command) && ["sync-layout","sync-active","sync-conflicts","sync-cooldown","sync-revoked","sync-reconnect","sync-reconnecting","sync-failure","iap"].includes(scenario ?? "")) {
           if (command === "central_conflict_resolve") conflictResolved = true;
           const active = scenario !== "sync-layout";
           const status={
+            automatic_phase: scenario === "sync-reconnecting" ? "connecting" : ["sync-revoked", "sync-reconnect"].includes(scenario ?? "") ? "password_recovery" : active ? "ready" : "password_setup",
             available: true, configured: true, phase: scenario === "sync-revoked" ? "revoked" : active ? "active" : "setup", service: "https://sync.example.com",
             account_id: "a".repeat(64), device_id: "b".repeat(32), root_fingerprint: active ? "c".repeat(64) : null,
             membership_head: active ? "d".repeat(64) : null, authorization_epoch: "1", has_session: true, account_authenticated:true, login_pending: false,
@@ -449,7 +450,7 @@ else {
             connecting: scenario === "sync-reconnecting", automatic_sync:true, cooldown_seconds: scenario === "sync-cooldown" ? 25 : 0,
             error: scenario === "sync-failure" ? "Invalid central sync protocol data." : null,
           } satisfies CentralStatus;
-          return command === "central_automatic_status" ? {phase:active ? "ready" : "password_setup",status} : status;
+          return status;
         }
         if (command === "central_conflicts") return conflictResolved ? [] : [{id:"1".repeat(64),token:"2".repeat(64),kind:"host",name:"production-web",database:false,local:{hostname:"web-old.example.com",port:22,user:"deploy"},remote:{hostname:"web-new.example.com",port:2222,user:"deploy"},local_deleted:false,remote_deleted:false,remote_revision:"3",can_resolve:true,can_remote:true,can_copy:true}];
         if (command === "central_account_access") return {authorization_epoch:"1",barrier_pending:false,devices:[{id:"b".repeat(32),name:"Example laptop",created_at_ms:"1",state:"active",current:true}]};

@@ -14,6 +14,7 @@ import {
 import type { CentralStatus } from "@/lib/central-sync";
 import { text } from "@/components/keychain/test-markup";
 const status: CentralStatus = {
+  automatic_phase: "syncing",
   available: true,
   configured: true,
   phase: "enrolled",

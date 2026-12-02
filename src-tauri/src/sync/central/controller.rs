@@ -31,6 +31,7 @@ pub struct Status {
     pub available: bool,
     pub configured: bool,
     pub phase: String,
+    pub automatic_phase: &'static str,
     pub service: Option<String>,
     pub account_id: Option<String>,
     pub device_id: Option<String>,
@@ -49,6 +50,8 @@ pub struct Status {
     pub conflicts: usize,
     pub error: Option<String>,
     pub cooldown_seconds: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cooldown_until_ms: Option<u64>,
     pub syncing: bool,
     pub connecting: bool,
     pub automatic_sync: bool,
@@ -90,6 +93,44 @@ pub fn status(env: &SyncEnv) -> Result<Status, AppError> {
         Phase::Revoked => "revoked",
         Phase::SignedOut => "signed_out",
     });
+    let session = core.central_session.as_ref();
+    let device = session.and_then(|s| s.device.as_ref());
+    let account_authenticated = session.is_some_and(|s| s.tokens_started.elapsed() < s.tokens.expires_in);
+    let has_session = device.is_some_and(|d| !d.expired());
+    let needs_recovery = session.is_some_and(|s| {
+        s.device_access_denied
+            || s.identity.is_none()
+            || device.is_some_and(|d| d.device_state == DeviceState::Active)
+                && ws.is_some_and(|w| w.control.anchor.is_none())
+    });
+    let reconnect_available = ws.is_some_and(|w| w.bootstrap.is_none()
+        && w.recovery.as_ref().is_none_or(|r| !r.requires_cleanup())
+        && w.replacement.as_ref().is_none_or(|i| i.route == super::replacement::Route::SyncPassword));
+    let replacement_pending = ws.is_some_and(|w| w.replacement.is_some());
+    let needs_reconciliation = ws.is_some_and(super::replacement_reconciliation::required);
+    let device_recovery = needs_recovery || phase == "revoked" || replacement_pending;
+    let automatic_phase = if reconnect_available && account_authenticated && device_recovery {
+        if connecting { "connecting" } else { "password_recovery" }
+    } else if device_recovery || needs_reconciliation || phase == "rekey" {
+        "needs_attention"
+    } else if phase == "signed_out" {
+        "signed_out"
+    } else if connecting {
+        "connecting"
+    } else if !has_session {
+        "sign_in_required"
+    } else {
+        match phase {
+            "setup" | "backup_required" => "password_setup",
+            "awaiting_approval" => "password_unlock",
+            "enrolled" => "syncing",
+            "active" => "ready",
+            _ => "needs_attention",
+        }
+    };
+    let cooldown = core.central_poll.service_retry_at
+        .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+        .unwrap_or_default();
     static OBSERVATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     Ok(Status {
         observation: OBSERVATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst).to_string(),
@@ -104,34 +145,19 @@ pub fn status(env: &SyncEnv) -> Result<Status, AppError> {
         authorization_epoch: ws.map(|w| w.control.auth_epoch.to_string()),
         configured: ws.is_some(),
         phase: phase.into(),
+        automatic_phase,
         // A service is selected by the user, never inherited from a distributor's build URL.
         service: ws.map(|w| w.control.profile.origin.clone())
             .or_else(|| super::server_change::service_for(&env.state_path)),
         account_id: ws.map(|w| w.control.account_id.clone()),
         device_id: ws.map(|w| w.control.device.id.clone()),
-        account_authenticated: core.central_session.as_ref().is_some_and(|s| s.tokens_started.elapsed() < s.tokens.expires_in),
-        has_session: core
-            .central_session
-            .as_ref()
-            .is_some_and(|s| s.device.as_ref().is_some_and(|d| !d.expired())),
-        needs_recovery: core.central_session.as_ref().is_some_and(|s| {
-            s.device_access_denied
-                || s.identity.is_none()
-                || s.device
-                    .as_ref()
-                    .is_some_and(|d| d.device_state == DeviceState::Active)
-                    && ws.is_some_and(|w| w.control.anchor.is_none())
-        }),
-        reconnect_available: ws.is_some_and(|w| w.bootstrap.is_none()
-            && w.recovery.as_ref().is_none_or(|r| !r.requires_cleanup())
-            && w.replacement.as_ref().is_none_or(|i| i.route == super::replacement::Route::SyncPassword)),
-        replacement_pending: ws.is_some_and(|w| w.replacement.is_some()),
-        needs_reconciliation: ws.is_some_and(super::replacement_reconciliation::required),
-        can_sync: ws.is_some_and(Workspace::can_upload)
-            && core
-                .central_session
-                .as_ref()
-                .is_some_and(|s| s.device.as_ref().is_some_and(|d| !d.expired())),
+        account_authenticated,
+        has_session,
+        needs_recovery,
+        reconnect_available,
+        replacement_pending,
+        needs_reconciliation,
+        can_sync: ws.is_some_and(Workspace::can_upload) && has_session,
         pending: ws
             .and_then(|w| w.replica.as_ref())
             .map_or(0, |r| r.pending.len()),
@@ -140,9 +166,9 @@ pub fn status(env: &SyncEnv) -> Result<Status, AppError> {
             .and_then(|w| w.replica.as_ref())
             .map_or(0, |r| r.conflicts.len()),
         error: core.central_user_action.clone(),
-        cooldown_seconds: core.central_poll.service_retry_at.map_or(0, |deadline| {
-            let left = deadline.saturating_duration_since(Instant::now());
-            left.as_secs() + u64::from(left.subsec_nanos() > 0)
+        cooldown_seconds: cooldown.as_secs() + u64::from(cooldown.subsec_nanos() > 0),
+        cooldown_until_ms: (!cooldown.is_zero()).then(|| {
+            env.now().saturating_add(u64::try_from(cooldown.as_millis()).unwrap_or(u64::MAX))
         }),
         connecting,
         syncing: env.runtime.syncing.load(std::sync::atomic::Ordering::SeqCst),

@@ -3,7 +3,10 @@ import type { HostTransport } from "@/bindings/HostTransport";
 import type { SavedDatabase } from "@/bindings/SavedDatabase";
 import type { TunnelRule } from "@/bindings/TunnelRule";
 import type { HostScope } from "@/lib/records";
+export type AutomaticSyncPhase = "signed_out" | "sign_in_required" | "password_setup" | "password_unlock" | "password_recovery" | "connecting" | "syncing" | "ready" | "needs_attention";
+
 export type CentralStatus = {
+  automatic_phase: AutomaticSyncPhase;
   observation?: string;
   available: boolean;
   configured: boolean;
@@ -34,6 +37,7 @@ export type CentralStatus = {
   conflicts: number;
   error: string | null;
   cooldown_seconds?: number;
+  cooldown_until_ms?: number;
   syncing?: boolean;
   connecting?: boolean;
   automatic_sync?: boolean;
@@ -129,11 +133,9 @@ export const centralRevokeAccountDevice = (selection: {
   });
 
 export type AutomaticSyncProgress = {
-  phase: "signed_out" | "sign_in_required" | "password_setup" | "password_unlock" | "password_recovery" | "connecting" | "syncing" | "ready" | "needs_attention";
+  phase: AutomaticSyncPhase;
   status: CentralStatus;
 };
-export const automaticSyncKey = ["central-automatic-sync"] as const;
-export const centralAutomaticStatus = () => tauriInvoke<AutomaticSyncProgress>("central_automatic_status");
 export const centralAutomaticStart = () => tauriInvoke<AutomaticSyncProgress>("central_automatic_start");
 export const centralAutomaticStep = () => tauriInvoke<AutomaticSyncProgress>("central_automatic_step");
 // Password stays in the form/call only; never put it in a Query or mutation cache.

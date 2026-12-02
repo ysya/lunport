@@ -958,15 +958,24 @@ mod tests {
         d.runtime.core.lock().unwrap().central_poll.service_retry_at =
             Some(std::time::Instant::now() + std::time::Duration::from_secs(65));
         let worker = d.runtime.central_unlock.lock().unwrap();
+        let observed_at = d.env().now();
         let status = controller::status(&d.env()).unwrap();
         assert!(status.connecting && status.cooldown_seconds > 0);
+        let deadline = serde_json::to_value(&status).unwrap()["cooldown_until_ms"].as_u64().unwrap();
+        let rounded_deadline = d.env().now() + status.cooldown_seconds * 1000;
+        let earliest_deadline = observed_at + (status.cooldown_seconds - 1) * 1000;
+        assert!((earliest_deadline..=rounded_deadline).contains(&deadline));
+        assert_eq!(serde_json::to_value(&status).unwrap()["automatic_phase"], "connecting");
         assert_eq!(
             super::super::automatic::status(&d.env()).unwrap().phase,
             "connecting"
         );
         drop(worker);
+        d.runtime.core.lock().unwrap().central_poll.service_retry_at = None;
         let ready = controller::status(&d.env()).unwrap();
+        assert!(serde_json::to_value(&ready).unwrap().get("cooldown_until_ms").is_none());
         assert!(!ready.connecting);
+        assert_eq!(serde_json::to_value(&ready).unwrap()["automatic_phase"], "sign_in_required");
         assert!(
             ready.observation.parse::<u64>().unwrap() > status.observation.parse::<u64>().unwrap()
         );

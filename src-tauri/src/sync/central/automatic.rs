@@ -89,26 +89,7 @@ pub(crate) struct Progress {
 }
 pub(crate) fn status(env: &SyncEnv) -> Result<Progress, AppError> {
     let status = controller::status(env)?;
-    let phase = if status.reconnect_available && status.account_authenticated && (status.needs_recovery || status.phase == "revoked" || status.replacement_pending) {
-        if status.connecting { "connecting" } else { "password_recovery" }
-    } else if !status.configured || status.phase == "signed_out" {
-        "signed_out"
-    } else if status.needs_recovery {
-        "needs_attention"
-    } else if status.connecting {
-        "connecting"
-    } else if !status.has_session {
-        "sign_in_required"
-    } else {
-        match status.phase.as_str() {
-            "setup" | "backup_required" => "password_setup",
-            "awaiting_approval" => "password_unlock",
-            "enrolled" => "syncing",
-            "active" => "ready",
-            _ => "needs_attention",
-        }
-    };
-    Ok(Progress { phase, status })
+    Ok(Progress { phase: status.automatic_phase, status })
 }
 pub(crate) fn password(env: &SyncEnv, password: &str) -> Result<Progress, AppError> {
     let current = controller::status(env)?;

@@ -12,6 +12,7 @@ import {
 } from "@/lib/central-sync";
 import { buttonTag, DISABLED, text } from "@/components/keychain/test-markup";
 const status: CentralStatus = {
+  automatic_phase: "needs_attention",
   available: true,
   configured: true,
   phase: "revoked",

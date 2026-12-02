@@ -3,7 +3,7 @@ import { useState } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, it, expect, vi } from "vitest";
 import { CentralAccountPanel, CentralAccountSection } from "./CentralAccountPanel";
-import { centralStatusKey, type CentralStatus } from "@/lib/central-sync";
+import type { CentralStatus } from "@/lib/central-sync";
 import { buttonTag, DISABLED, text } from "@/components/keychain/test-markup";
 vi.mock("react", async (original) => {
   const actual = await original<typeof import("react")>();
@@ -13,6 +13,7 @@ const base: CentralStatus = {
   available: true,
   configured: true,
   phase: "setup",
+  automatic_phase: "password_setup",
   service: "https://sync.example.com",
   account_id: "a".repeat(64),
   device_id: "b".repeat(32),
@@ -32,10 +33,25 @@ const base: CentralStatus = {
 const render = (patch: Partial<CentralStatus> = {}) =>
   renderToStaticMarkup(
     <QueryClientProvider client={new QueryClient()}>
-      <CentralAccountPanel status={{ ...base, ...patch }} update={vi.fn()} />
+      <CentralAccountPanel observedAt={Date.now()} status={{ ...base, ...patch }} update={vi.fn()} />
     </QueryClientProvider>,
   );
 describe("automatic encrypted sync", () => {
+  it("uses the automatic phase from the same native observation during unlock", () => {
+    const html = render({ phase: "awaiting_approval", has_session: false, connecting: true, automatic_phase: "connecting" });
+    expect(text(html)).toContain("Unlocking and connecting this device");
+    expect(text(html)).not.toContain("Sign in again to resume automatic sync");
+  });
+  it("shows a capacity error on the sync panel without opening technical details", () => {
+    const html = render({ error: "Synchronization capacity was reached. Local data has been retained." });
+    expect(text(html.split("<details")[0])).toContain("capacity");
+    expect(text(html.split("<details")[0])).toContain("retained");
+  });
+  it("shows the remaining cooldown when Sync opens on an earlier observation", () => {
+    const query = { data: { ...base, cooldown_seconds: 20, cooldown_until_ms: Date.now() + 5_000 }, dataUpdatedAt: Date.now(), isError: false, refetch: vi.fn() };
+    const html = renderToStaticMarkup(<QueryClientProvider client={new QueryClient()}><CentralAccountSection query={query} /></QueryClientProvider>);
+    expect(text(html)).toContain("retry in 5 seconds");
+  });
   it("uses one password setup instead of manual Vault and library steps", () => {
     const html=render();
     expect(text(html)).toContain("Sync unlock password");
@@ -53,26 +69,26 @@ describe("automatic encrypted sync", () => {
     expect(html).not.toContain('aria-label="Offline recovery kit"');
   });
   it("asks a new device to unlock without exposing a pairing code", () => {
-    const html=render({phase:"awaiting_approval"});
+    const html=render({phase:"awaiting_approval", automatic_phase: "password_unlock"});
     expect(text(html)).toContain("password you set on your first device");
     expect(buttonTag(html,"Unlock and sync")).toContain(DISABLED);
     expect(text(html)).not.toContain("Show pairing code");
     expect(text(html)).not.toContain("Confirm sync unlock password");
   });
   it("requires sign-in again when the session is unavailable", () => {
-    const html=render({has_session:false});
+    const html=render({has_session:false,automatic_phase: "sign_in_required"});
     expect(text(html)).toContain("Sign in again to resume automatic sync");
     expect(buttonTag(html,"Sign in again")).not.toContain(DISABLED);
     expect(text(html)).not.toContain("Set password and sync");
   });
   it("keeps credential recovery separate from creating a fresh encrypted root", () => {
-    const html=render({needs_recovery:true,has_session:false});
+    const html=render({needs_recovery:true,has_session:false, automatic_phase: "needs_attention"});
     expect(text(html)).toContain("saved credentials");
     expect(text(html)).not.toContain("Set password and sync");
   });
   it("reconnects missing or revoked credentials in the same library after account sign-in", () => {
     for (const patch of [{ needs_recovery: true, has_session: false }, {phase: "revoked" as const}, {replacement_pending: true}]) {
-      const html = render({...patch, account_authenticated: true});
+      const html = render({...patch, account_authenticated: true, automatic_phase: "password_recovery"});
       expect(text(html)).toContain("Reconnect this device");
       expect(buttonTag(html, "Reconnect and sync")).toContain(DISABLED);
       expect(text(html)).toContain("Sync unlock password");
@@ -82,17 +98,17 @@ describe("automatic encrypted sync", () => {
     }
   });
   it("waits during native recovery without offering another password submission", () => {
-    const html = render({needs_recovery: true, replacement_pending: true, account_authenticated: true, has_session: false, connecting: true});
+    const html = render({needs_recovery: true, replacement_pending: true, account_authenticated: true, has_session: false, connecting: true, automatic_phase: "connecting"});
     expect(text(html)).toContain("Unlocking and connecting this device");
     expect(text(html)).not.toContain("Reconnect and sync");
   });
   it("offers browser sign-in when account authentication expires during recovery", () => {
-    const html = render({needs_recovery: true, has_session: true, account_authenticated: false});
+    const html = render({needs_recovery: true, has_session: true, account_authenticated: false, automatic_phase: "needs_attention"});
     expect(buttonTag(html, "Sign in again")).not.toContain(DISABLED);
     expect(text(html)).not.toContain("Reconnect and sync");
   });
   it("keeps unsupported older replacement journals on their retained-data review path", () => {
-    const html = render({replacement_pending: true, reconnect_available: false, account_authenticated: true});
+    const html = render({replacement_pending: true, reconnect_available: false, account_authenticated: true, automatic_phase: "needs_attention"});
     expect(text(html)).not.toContain("Reconnect and sync");
     expect(text(html)).toContain("original files and progress are retained");
   });
@@ -101,7 +117,7 @@ describe("automatic encrypted sync", () => {
   });
 });
 it("starts with a blank user-deployed server and explicit whole-library sign-in consent", () => {
-  const html=render({configured:false,has_session:false,phase:"signed_out",service:null});
+  const html=render({configured:false,has_session:false,phase:"signed_out", automatic_phase: "signed_out",service:null});
   expect(html).toContain('value=""');
   expect(buttonTag(html,"Sign in and sync with Passkey")).toContain(DISABLED);
   expect(text(html)).toContain("Deploy your own sync server");
@@ -111,8 +127,8 @@ it("starts with a blank user-deployed server and explicit whole-library sign-in 
 
 it("explains unavailable platform support without offering a broken sign-in flow", () => {
   const client = new QueryClient();
-  client.setQueryData(centralStatusKey, { ...base, available: false, configured: false });
-  const html = renderToStaticMarkup(<QueryClientProvider client={client}><CentralAccountSection /></QueryClientProvider>);
+  const query = { data: { ...base, available: false, configured: false }, dataUpdatedAt: Date.now(), isError: false, refetch: vi.fn() };
+  const html = renderToStaticMarkup(<QueryClientProvider client={client}><CentralAccountSection query={query} /></QueryClientProvider>);
   expect(text(html)).toContain("Central account sync is unavailable in this build");
   expect(text(html)).toContain("Your local library remains available without signing in");
   expect(text(html)).not.toContain("Older sync-code libraries");
@@ -133,13 +149,13 @@ it("requires applying a changed server before login and explains the empty libra
 
 it("lets a first-time local library sign in to the typed server without resetting that library", () => {
   vi.mocked(useState).mockReturnValueOnce(["https://selfhost.example.com", vi.fn()]);
-  const html=render({service:null,configured:false,has_session:false,phase:"signed_out"});
+  const html=render({service:null,configured:false,has_session:false,phase:"signed_out", automatic_phase: "signed_out"});
   expect(buttonTag(html,"Sign in and sync with Passkey")).not.toContain(DISABLED);
   expect(text(html)).not.toContain("Change server and restart");
 });
 
 it("offers a separate fresh workspace for a new account while a signed-out library remains account-bound", () => {
-  const html=render({has_session:false,phase:"signed_out"});
+  const html=render({has_session:false,phase:"signed_out", automatic_phase: "signed_out"});
   expect(buttonTag(html,"Use a separate account…")).not.toContain(DISABLED);
   expect(text(html)).toContain("open an empty local library");
   expect(text(html)).toContain("open terminal sessions close");

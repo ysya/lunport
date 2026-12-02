@@ -37,6 +37,7 @@ const render = (node: ReactNode) =>
       {node}
     </QueryClientProvider>,
   );
+const loadingSync = { data: undefined, dataUpdatedAt: 0, isError: false, refetch: vi.fn() };
 const editor = (
   host: ReturnType<typeof hostView> | null,
   hostId: string | null = host?.id ?? null,
@@ -76,6 +77,7 @@ describe("records host controls", () => {
   it("does not revive the old sync-code setup while its journal is active", () => {
     const html = render(
       <RecordsAccountPanel
+        query={loadingSync}
         overview={recordOverview({
           syncing: true,
           shared_writes_blocked: true,
@@ -97,6 +99,7 @@ describe("records host controls", () => {
   it("keeps local use available without offering legacy setup resumption", () => {
     const html = render(
       <RecordsAccountPanel
+        query={loadingSync}
         overview={recordOverview({
           shared_writes_blocked: true,
           pending_account: {
@@ -292,6 +295,7 @@ describe("explicit import consent and key/account controls", () => {
   it("removes the legacy account controls even when old shared writes are gated", () => {
     const html = render(
       <RecordsAccountPanel
+        query={loadingSync}
         overview={recordOverview({ shared_writes_blocked: true })}
       />,
     );

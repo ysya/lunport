@@ -99,6 +99,7 @@ pub async fn central_sign_in(app: AppHandle, service: String, method: Option<sup
         *pending = Some((operation.clone(), None));
     }
     tauri::async_runtime::spawn_blocking(move || {
+        let _ = engine::with_env(&app, |env| env.events.status());
         let result = (|| {
             let info = Api::new(&service)?.info()?;
             let (config, expected)=engine::with_env(&app,|env|{
@@ -162,9 +163,15 @@ pub async fn central_sign_in(app: AppHandle, service: String, method: Option<sup
 #[tauri::command]
 pub fn central_cancel_sign_in(app: AppHandle) -> Result<(), AppError> {
     controller::require_enabled()?;
-    let state = app.state::<AppState>();
-    if let Some((_, Some(cancel))) = state.sync.central_login.lock().unwrap().take() {
-        cancel.cancel();
+    let pending = app.state::<AppState>().sync.central_login.lock().unwrap().take();
+    if let Some((_, cancellation)) = pending {
+        if let Some(cancel) = cancellation {
+            cancel.cancel();
+        }
+        // Status delivery also refreshes the tray and must run off the main thread.
+        tauri::async_runtime::spawn_blocking(move || {
+            let _ = engine::with_env(&app, |env| env.events.status());
+        });
     }
     Ok(())
 }

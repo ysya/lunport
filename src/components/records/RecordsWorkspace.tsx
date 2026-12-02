@@ -576,6 +576,7 @@ export function RecordsWorkspace({
               {panel === "transports" && <GoogleCloudPanel overview={overview} accept={accept} createIapHost={createIapHost} editHost={editHost} />}
               {panel === "account" && (
                 <RecordsAccountPanel
+                  query={central}
                   onOpenImport={() => setPanel("import")}
                   overview={overview}
                   onBusyChange={setAccountBusy}
