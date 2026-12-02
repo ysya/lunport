@@ -1,4 +1,7 @@
 //! Foreground Records operations. Editor handles retain the exact revision shown.
+mod credentials;
+mod key_management;
+mod ssh_actions;
 use super::DesktopCore;
 use crate::error::AppError;
 use crate::sync::{
@@ -9,6 +12,12 @@ use crate::sync::{
     records_v3::{
         AuthKind, HostPayload, HostScope, InheritedField, KeySlotPayload, SyncStateV3, HOST_SCHEMA,
     },
+};
+pub use credentials::{HostAuthentication, HostPasswordTarget, HostPasswordValue};
+pub use key_management::{KeyAlgorithm, KeyDeletion};
+pub use ssh_actions::{
+    DeploymentPreview, DeploymentResult, HostOperation, Outcome as DeployOutcome,
+    ReviewedDeployment,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,6 +42,10 @@ pub struct EditableHost {
     pub inherits_auth: bool,
     pub auth_label: String,
     pub key_id: Option<String>,
+    pub password_auth: bool,
+    pub ready: bool,
+    generation: u64,
+    invocation: Option<Invocation>,
     pub(super) revision: RecordRevision,
 }
 
@@ -153,6 +166,11 @@ impl DesktopCore {
                     let payload = row.host.payload;
                     EditableHost {
                         id: row.host.id,
+                        ready: row.group_error.is_none()
+                            && row.readiness == repo::HostReadiness::Ready,
+                        password_auth: row.effective_payload.auth == AuthKind::Password,
+                        generation,
+                        invocation: invocation.clone(),
                         shared: !matches!(row.host.scope, HostScope::Local),
                         effective_port: row.effective_payload.port,
                         pin: payload.host_key,
@@ -237,30 +255,8 @@ impl DesktopCore {
         selected: Option<&KeySummary>,
         route: Option<&crate::sync::transports::RouteChange>,
     ) -> Result<(), String> {
-        let payload: HostPayload = serde_json::from_value(serde_json::json!({
-            "schema": HOST_SCHEMA, "alias": draft.alias, "hostname": draft.hostname,
-            "user": draft.user, "port": draft.port, "auth": AuthKind::Interactive,
-        }))
-        .map_err(|e| e.to_string())?;
-        let id = record_commands::new_host_id().map_err(|e| e.to_string())?;
-        self.with_edit_env(|env| {
-            let verified = selected.map(|key| verified_key(env, key)).transpose()?;
-            edit_records(env, |state, now| {
-                let mut payload = payload.clone();
-                assign_key(state, &mut payload, verified.as_ref())?;
-                record_commands::create_host_with_route(
-                    state,
-                    &id,
-                    &HostScope::Local,
-                    &payload,
-                    false,
-                    route,
-                    now,
-                )
-            })
-        })
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+        self.write_host(None, draft, HostAuthentication::from_key(selected), route)
+            .map(|_| ())
     }
 
     pub fn update_host(&self, original: &EditableHost, draft: &HostDraft) -> Result<(), String> {
@@ -283,44 +279,13 @@ impl DesktopCore {
         selected: Option<&KeySummary>,
         route: Option<&crate::sync::transports::RouteChange>,
     ) -> Result<(), String> {
-        self.with_edit_env(|env| {
-            let verified = selected.map(|key| verified_key(env, key)).transpose()?;
-            edit_records(env, |state, now| {
-                let current = repo::get_host(state, &original.id)
-                    .map_err(|e| AppError::Other(e.to_string()))?;
-                if current.revision != original.revision {
-                    return Err(AppError::Other(
-                        "This host changed. Reopen its editor to review the current settings."
-                            .into(),
-                    ));
-                }
-                let mut payload = current.host.payload;
-                if (payload.inherit.contains(&InheritedField::Port) && draft.port != payload.port)
-                    || (payload.inherit.contains(&InheritedField::User)
-                        && draft.user != payload.user)
-                {
-                    return Err(AppError::Other(
-                        "Edit inherited connection fields in the host group.".into(),
-                    ));
-                }
-                assign_key(state, &mut payload, verified.as_ref())?;
-                payload.alias.clone_from(&draft.alias);
-                payload.hostname.clone_from(&draft.hostname);
-                payload.user.clone_from(&draft.user);
-                payload.port = draft.port;
-                record_commands::update_host_with_route(
-                    state,
-                    &original.id,
-                    &original.revision,
-                    &payload,
-                    false,
-                    route,
-                    now,
-                )
-            })
-        })
+        self.write_host(
+            Some(original),
+            draft,
+            HostAuthentication::from_key(selected),
+            route,
+        )
         .map(|_| ())
-        .map_err(|e| e.to_string())
     }
 
     pub fn forget_host_identity(&self, host: &EditableHost) -> Result<(), String> {
@@ -358,13 +323,23 @@ impl DesktopCore {
     }
 
     pub fn generate_key_at(&self, name: &str, destination: &KeyDestination) -> Result<(), String> {
+        self.generate_selected_key(name, destination, KeyAlgorithm::Ed25519, name, None)
+    }
+    pub fn generate_selected_key(
+        &self,
+        name: &str,
+        destination: &KeyDestination,
+        algorithm: KeyAlgorithm,
+        comment: &str,
+        passphrase: Option<HostPasswordValue>,
+    ) -> Result<(), String> {
         self.with_edit_env(|env| {
             crate::sync::record_keys::generate_local_scoped(
                 env,
                 name,
-                crate::vault::generate::KeyAlgorithm::Ed25519,
-                name,
-                None,
+                algorithm,
+                comment,
+                passphrase.map(HostPasswordValue::into_secret),
                 destination.0.as_ref(),
             )?;
             Ok(())
@@ -501,3 +476,6 @@ mod tests {
             .unwrap();
     }
 }
+
+#[cfg(test)]
+mod management_tests;

@@ -210,7 +210,11 @@ impl RecordsEditor {
         cx.notify();
     }
 
-    fn finish_action(&mut self, result: Option<Result<(), String>>, cx: &mut Context<Self>) {
+    pub(super) fn finish_action(
+        &mut self,
+        result: Option<Result<(), String>>,
+        cx: &mut Context<Self>,
+    ) {
         self.saving = false;
         match result {
             Some(Ok(())) => cx.emit(Saved),

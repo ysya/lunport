@@ -10,12 +10,19 @@ use gpui_component::{
     select::{SearchableVec, Select, SelectItem, SelectState},
 };
 use lunport_service::desktop_core::{
-    DesktopCore, EditableHost, HostDraft, KeyDestination, KeySummary,
+    DesktopCore, EditableHost, HostAuthentication, HostDraft, HostPasswordTarget,
+    HostPasswordValue, KeyAlgorithm, KeyDestination, KeySummary,
 };
 use lunport_service::desktop_core::{LibrarySnapshot, groups::GroupView};
 use std::sync::Arc;
 
 mod actions;
+mod credentials;
+mod smoke;
+mod ssh_actions;
+use credentials::{KeyOptions, PasswordChange, PasswordEditor};
+pub(super) use smoke::smoke;
+use ssh_actions::SshActions;
 
 #[derive(Clone)]
 pub(super) enum Edit {
@@ -39,16 +46,16 @@ impl Edit {
 #[derive(Clone)]
 struct KeyChoice {
     label: SharedString,
-    key: Option<Arc<KeySummary>>,
+    auth: HostAuthentication,
 }
 
 impl SelectItem for KeyChoice {
-    type Value = Option<Arc<KeySummary>>;
+    type Value = HostAuthentication;
     fn title(&self) -> SharedString {
         self.label.clone()
     }
     fn value(&self) -> &Self::Value {
-        &self.key
+        &self.auth
     }
 }
 
@@ -76,6 +83,10 @@ pub(super) struct RecordsEditor {
     fields: Fields,
     key_destination: KeyDestination,
     group: Option<Choices<Option<GroupView>>>,
+    password: PasswordEditor,
+    key_options: Option<KeyOptions>,
+    ssh: SshActions,
+    _auth: Option<gpui::Subscription>,
     saving: bool,
     error: Option<String>,
 }
@@ -135,11 +146,21 @@ impl RecordsEditor {
                 };
                 let mut choices = vec![KeyChoice {
                     label: current.into(),
-                    key: None,
+                    auth: HostAuthentication::Keep,
                 }];
+                choices.push(KeyChoice {
+                    label: "Password".into(),
+                    auth: HostAuthentication::Password,
+                });
+                if matches!(edit, Edit::Host(_)) {
+                    choices.push(KeyChoice {
+                        label: "Keyboard-interactive".into(),
+                        auth: HostAuthentication::Interactive,
+                    });
+                }
                 choices.extend(keys.into_iter().filter(|k| k.available).map(|k| KeyChoice {
                     label: format!("{} · {}", k.name, k.fingerprint).into(),
-                    key: Some(Arc::new(k)),
+                    auth: HostAuthentication::Key(Arc::new(k)),
                 }));
                 let key = cx.new(|cx| {
                     SelectState::new(
@@ -166,7 +187,18 @@ impl RecordsEditor {
             Fields::Key(name) => name,
         };
         first.update(cx, |input, cx| input.focus(window, cx));
+        let auth = match &fields {
+            Fields::Host { key, .. } => Some(cx.observe(key, |_, _, cx| cx.notify())),
+            _ => None,
+        };
+        let key_options = matches!(edit, Edit::NewKey).then(|| KeyOptions::new(window, cx));
+        let ssh = SshActions::new(&edit, snapshot, window, cx);
+        let password = PasswordEditor::new(&edit, core.clone(), cx);
         Self {
+            key_options,
+            ssh,
+            password,
+            _auth: auth,
             core,
             edit,
             fields,
@@ -192,7 +224,14 @@ impl RecordsEditor {
         if self.saving {
             return;
         }
-        let job = match self.prepare(cx) {
+        let job = match self.password.retry.clone() {
+            Some(target) => self
+                .password
+                .change(cx)
+                .map(|change| Save::Retry(target, change)),
+            None => self.prepare(cx),
+        };
+        let job = match job {
             Ok(job) => job,
             Err(error) => {
                 self.error = Some(error.into());
@@ -211,7 +250,12 @@ impl RecordsEditor {
             let _ = view.update(cx, |this, cx| {
                 this.saving = false;
                 match result {
-                    Ok(()) => cx.emit(Saved),
+                    Ok(None) => cx.emit(Saved),
+                    Ok(Some(target)) => {
+                        this.password.retry = Some(target);
+                        this.error =
+                            Some("Host saved. Retry or discard the password change.".into());
+                    }
                     Err(error) => this.error = Some(error),
                 }
                 cx.notify();
@@ -248,11 +292,21 @@ impl RecordsEditor {
                     user: user.read(cx).value().to_string(),
                     port,
                 };
-                let selected = key.read(cx).selected_value().cloned().flatten();
-                match &self.edit {
-                    Edit::Host(host) => Ok(Save::UpdateHost(host.clone(), draft, selected)),
-                    _ => Ok(Save::CreateHost(draft, selected)),
-                }
+                let auth = key
+                    .read(cx)
+                    .selected_value()
+                    .cloned()
+                    .unwrap_or(HostAuthentication::Keep);
+                let original = match &self.edit {
+                    Edit::Host(h) => Some(h.clone()),
+                    _ => None,
+                };
+                let change = if self.password_visible(cx) {
+                    self.password.change(cx)?
+                } else {
+                    PasswordChange::Keep
+                };
+                Ok(Save::Host(original, draft, auth, change))
             }
             Fields::Key(input) => {
                 let name = input.read(cx).value().to_string();
@@ -261,7 +315,19 @@ impl RecordsEditor {
                 }
                 match &self.edit {
                     Edit::Key(key) => Ok(Save::RenameKey(key.clone(), name)),
-                    _ => Ok(Save::GenerateKey(name, self.key_destination.clone())),
+                    _ => {
+                        let options = self
+                            .key_options
+                            .as_ref()
+                            .ok_or("Key options unavailable.")?;
+                        Ok(Save::GenerateKey(
+                            name,
+                            self.key_destination.clone(),
+                            options.algorithm(cx),
+                            options.comment(cx),
+                            options.passphrase(cx),
+                        ))
+                    }
                 }
             }
         }
@@ -269,21 +335,35 @@ impl RecordsEditor {
 }
 
 enum Save {
-    CreateHost(HostDraft, Option<Arc<KeySummary>>),
-    UpdateHost(Box<EditableHost>, HostDraft, Option<Arc<KeySummary>>),
-    GenerateKey(String, KeyDestination),
+    Host(
+        Option<Box<EditableHost>>,
+        HostDraft,
+        HostAuthentication,
+        PasswordChange,
+    ),
+    Retry(HostPasswordTarget, PasswordChange),
+    GenerateKey(
+        String,
+        KeyDestination,
+        KeyAlgorithm,
+        String,
+        Option<HostPasswordValue>,
+    ),
     RenameKey(Box<KeySummary>, String),
 }
 
 impl Save {
-    fn save(self, core: &DesktopCore) -> Result<(), String> {
+    fn save(self, core: &DesktopCore) -> Result<Option<HostPasswordTarget>, String> {
         match self {
-            Self::CreateHost(draft, key) => core.create_host_with_key(&draft, key.as_deref()),
-            Self::UpdateHost(host, draft, key) => {
-                core.update_host_with_key(&host, &draft, key.as_deref())
+            Self::Host(original, draft, auth, change) => {
+                let target = core.save_editor_host(original.as_deref(), &draft, auth)?;
+                Ok(change.apply(core, target))
             }
-            Self::GenerateKey(name, target) => core.generate_key_at(&name, &target),
-            Self::RenameKey(key, name) => core.rename_key(&key, &name),
+            Self::Retry(target, change) => Ok(change.apply(core, target)),
+            Self::GenerateKey(name, target, algorithm, comment, passphrase) => core
+                .generate_selected_key(&name, &target, algorithm, &comment, passphrase)
+                .map(|_| None),
+            Self::RenameKey(key, name) => core.rename_key(&key, &name).map(|_| None),
         }
     }
 }
@@ -306,6 +386,13 @@ impl Render for RecordsEditor {
             .w_full()
             .max_w(px(480.))
             .child(div().text_lg().child(self.edit.title()));
+        if self.password.retry.is_some() {
+            return div()
+                .id("record-form")
+                .size_full()
+                .overflow_y_scroll()
+                .child(self.password_recovery(form, cx));
+        }
         let inherits_user = matches!(&self.edit, Edit::Host(host) if host.inherits_user);
         let inherits_port = matches!(&self.edit, Edit::Host(host) if host.inherits_port);
         let inherits_auth = matches!(&self.edit, Edit::Host(host) if host.inherits_auth);
@@ -354,9 +441,20 @@ impl Render for RecordsEditor {
         };
         if let Edit::Host(host) = &self.edit {
             let id = host.id.clone();
-            form = form.child(Button::new("manage-host-iap").label("Manage IAP route").disabled(self.saving)
-                .on_click(cx.listener(move |_, _, _, cx| cx.emit(ManageIap(id.clone())))));
+            form = form.child(
+                Button::new("manage-host-iap")
+                    .label("Manage IAP route")
+                    .disabled(self.saving)
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(ManageIap(id.clone())))),
+            );
         }
+        if self.password_visible(cx) {
+            form = self.password_controls(form, cx);
+        }
+        if let Some(options) = &self.key_options {
+            form = form.child(options.render(self.saving));
+        }
+        form = self.ssh_controls(form, cx);
         let form = self.record_actions(form, cx);
         div()
             .id("record-form")

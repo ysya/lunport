@@ -1,0 +1,177 @@
+use super::*;
+use crate::sync::central::{credentials::Background, passwords};
+use std::{cell::RefCell, sync::Arc};
+use zeroize::Zeroizing;
+
+#[derive(Clone)]
+pub enum HostAuthentication {
+    Keep,
+    Password,
+    Interactive,
+    Key(Arc<KeySummary>),
+}
+impl HostAuthentication {
+    pub(super) fn from_key(key: Option<&KeySummary>) -> Self {
+        key.map_or(Self::Keep, |k| Self::Key(Arc::new(k.clone())))
+    }
+}
+pub struct HostPasswordValue(Zeroizing<String>);
+impl HostPasswordValue {
+    pub fn new(value: String) -> Self {
+        Self(Zeroizing::new(value))
+    }
+    pub(super) fn into_secret(self) -> Zeroizing<String> {
+        self.0
+    }
+    pub(super) fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+#[derive(Clone)]
+pub struct HostPasswordTarget {
+    id: String,
+    revision: RecordRevision,
+    generation: u64,
+    invocation: Option<Invocation>,
+}
+impl DesktopCore {
+    pub fn host_password_status(&self, host: &EditableHost) -> Result<bool, String> {
+        let guard = Background(self.credentials.as_ref());
+        let env = self.env(&guard);
+        passwords::read(&env, &host.id)
+            .map(|v| v.is_some())
+            .map_err(|_| "The saved password status is unavailable.".into())
+    }
+    pub fn change_host_password(
+        &self,
+        target: &HostPasswordTarget,
+        value: Option<HostPasswordValue>,
+    ) -> Result<(), String> {
+        self.with_edit_env(|env| {
+            passwords::change(
+                env,
+                &target.id,
+                &target.revision,
+                target.generation,
+                target.invocation.as_ref(),
+                value.as_ref().map(HostPasswordValue::as_str),
+            )
+        })
+        .map_err(|_| "The password change could not be applied to this saved host.".into())
+    }
+    pub fn save_editor_host(
+        &self,
+        original: Option<&EditableHost>,
+        draft: &HostDraft,
+        auth: HostAuthentication,
+    ) -> Result<HostPasswordTarget, String> {
+        self.write_host(original, draft, auth, None)
+    }
+    pub(super) fn write_host(
+        &self,
+        original: Option<&EditableHost>,
+        draft: &HostDraft,
+        auth: HostAuthentication,
+        route: Option<&crate::sync::transports::RouteChange>,
+    ) -> Result<HostPasswordTarget, String> {
+        let id = match original {
+            Some(host) => host.id.clone(),
+            None => record_commands::new_host_id().map_err(|e| e.to_string())?,
+        };
+        self.with_edit_env(|env| {
+            let verified = match &auth {
+                HostAuthentication::Key(key) => Some(verified_key(env, key)?),
+                _ => None,
+            };
+            let review = RefCell::new(None);
+            let generation = record_commands::apply_records(env, |state, now| {
+                let mut payload = if let Some(host) = original {
+                    let current =
+                        repo::get_host(state, &id).map_err(|e| AppError::Other(e.to_string()))?;
+                    if current.revision != host.revision {
+                        return Err(AppError::Other(
+                            "This host changed. Reopen its editor.".into(),
+                        ));
+                    }
+                    current.host.payload
+                } else {
+                    serde_json::from_value::<HostPayload>(serde_json::json!({
+                        "schema": HOST_SCHEMA, "alias": draft.alias, "hostname": draft.hostname,
+                        "user": draft.user, "port": draft.port, "auth": AuthKind::Interactive
+                    }))
+                    .map_err(|_| AppError::Other("Invalid host fields.".into()))?
+                };
+                if (payload.inherit.contains(&InheritedField::Port) && draft.port != payload.port)
+                    || (payload.inherit.contains(&InheritedField::User)
+                        && draft.user != payload.user)
+                {
+                    return Err(AppError::Other(
+                        "Edit inherited connection fields in the host group.".into(),
+                    ));
+                }
+                if payload.inherit.contains(&InheritedField::Authentication)
+                    && !matches!(auth, HostAuthentication::Keep)
+                {
+                    return Err(AppError::Other(
+                        "Authentication is set by the host group.".into(),
+                    ));
+                }
+                match auth {
+                    HostAuthentication::Password | HostAuthentication::Interactive => {
+                        payload.auth = if matches!(auth, HostAuthentication::Password) {
+                            AuthKind::Password
+                        } else {
+                            AuthKind::Interactive
+                        };
+                        payload.key_id = None;
+                    }
+                    HostAuthentication::Key(_) => {
+                        assign_key(state, &mut payload, verified.as_ref())?
+                    }
+                    HostAuthentication::Keep => {}
+                }
+                payload.alias.clone_from(&draft.alias);
+                payload.hostname.clone_from(&draft.hostname);
+                payload.user.clone_from(&draft.user);
+                payload.port = draft.port;
+                let next = match original {
+                    Some(host) => record_commands::update_host_with_route(
+                        state,
+                        &id,
+                        &host.revision,
+                        &payload,
+                        false,
+                        route,
+                        now,
+                    )?,
+                    None => record_commands::create_host_with_route(
+                        state,
+                        &id,
+                        &HostScope::Local,
+                        &payload,
+                        false,
+                        route,
+                        now,
+                    )?,
+                };
+                let saved =
+                    repo::get_host(&next, &id).map_err(|e| AppError::Other(e.to_string()))?;
+                review.replace(Some((saved.revision, central_local::invocation(&next))));
+                Ok(next)
+            })?;
+            env.events.status();
+            env.events.wake();
+            let (revision, invocation) = review
+                .into_inner()
+                .expect("successful host edit supplied its revision");
+            Ok(HostPasswordTarget {
+                id: id.clone(),
+                revision,
+                generation,
+                invocation: invocation.map(|scope| scope.with_generation(generation)),
+            })
+        })
+        .map_err(|e| e.to_string())
+    }
+}

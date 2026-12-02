@@ -447,6 +447,17 @@ pub(crate) fn edit_records(
     env: &SyncEnv,
     transform: impl Fn(&SyncStateV3, u64) -> Result<SyncStateV3, AppError>,
 ) -> Result<RecordOverview, AppError> {
+    apply_records(env, transform)?;
+    let view = overview(env)?;
+    env.events.status();
+    env.events.wake();
+    Ok(view)
+}
+/// Generation of this publication, for a subsequent credential update bound to the same host.
+pub(crate) fn apply_records(
+    env: &SyncEnv,
+    transform: impl Fn(&SyncStateV3, u64) -> Result<SyncStateV3, AppError>,
+) -> Result<u64, AppError> {
     let lifecycle = env.runtime.lifecycle.lock().unwrap();
     let now = env.now();
     env.runtime.note_activity(now);
@@ -464,12 +475,9 @@ pub(crate) fn edit_records(
             "Shared writes are blocked until the pending account operation completes.".into(),
         ));
     }
-    record_runtime::mutate_records(env, |s| transform(s, now))?;
+    let generation = record_runtime::mutate_records(env, |s| transform(s, now))?;
     drop(lifecycle);
-    let view = overview(env)?;
-    env.events.status();
-    env.events.wake();
-    Ok(view)
+    Ok(generation)
 }
 async fn edit(
     app: AppHandle,

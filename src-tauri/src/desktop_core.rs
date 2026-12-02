@@ -32,7 +32,11 @@ pub mod terminal;
 pub mod tunnels;
 pub mod updates;
 pub mod system;
-pub use records::{DatabaseSummary, EditableHost, HostDraft, KeyDestination, KeySummary, LibrarySnapshot};
+pub use records::{
+    DatabaseSummary, DeployOutcome, DeploymentPreview, DeploymentResult, EditableHost,
+    HostAuthentication, HostDraft, HostOperation, HostPasswordTarget, HostPasswordValue,
+    KeyAlgorithm, KeyDeletion, KeyDestination, KeySummary, LibrarySnapshot, ReviewedDeployment,
+};
 
 pub struct DesktopCore {
     runtime: SyncRuntime,

@@ -44,7 +44,7 @@ impl Workspace {
                         assert!(matches!(this.tab(this.layout.active).unwrap().content, Content::Tmux(_)));
                         println!("Rendered the database, shell and native tmux workspace. Verified keyboard input, resize and session identity across dock changes.");
                         #[cfg(feature = "owned-core")]
-                        crate::connections::smoke(window, cx, super::database_editor::smoke);
+                        crate::connections::smoke(window, cx, super::records_editor::smoke);
                         #[cfg(not(feature = "owned-core"))]
                         {
                             let _ = window;
