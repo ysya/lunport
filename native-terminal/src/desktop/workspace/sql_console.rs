@@ -17,8 +17,10 @@ use tokio::{runtime::Handle, sync::watch};
 
 mod batch;
 mod execution;
+mod smoke;
 mod statements;
 use execution::ResultTab;
+pub(super) use smoke::smoke;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Phase {
@@ -54,6 +56,7 @@ pub(super) struct SqlConsole {
     editor: Entity<InputState>,
     password: Entity<InputState>,
     phase: Phase,
+    fixture: Option<Arc<smoke::Fixture>>,
     approval: Option<Entity<crate::approval::ApprovalView>>,
     prompt_task: Option<gpui::Task<()>>,
     connection_info: Option<String>,
@@ -82,6 +85,19 @@ impl SqlConsole {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let mut this = Self::disconnected(core, runtime, database_id, console_id, window, cx);
+        this.connect(SqlRequest::Connect, cx);
+        this
+    }
+
+    fn disconnected(
+        core: Arc<DesktopCore>,
+        runtime: Handle,
+        database_id: String,
+        console_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         execution::bind_keys(cx);
         let editor = cx.new(|cx| {
             InputState::new(window, cx)
@@ -90,7 +106,7 @@ impl SqlConsole {
                 .placeholder("Enter a SQL statement")
         });
         let password = Self::password_field(window, cx);
-        let mut this = Self {
+        Self {
             core,
             runtime,
             database: database_id,
@@ -98,7 +114,8 @@ impl SqlConsole {
             id: String::new(),
             editor,
             password,
-            phase: Phase::Connecting,
+            phase: Phase::Closed,
+            fixture: None,
             approval: None,
             prompt_task: None,
             connection_info: None,
@@ -109,9 +126,7 @@ impl SqlConsole {
             catalog: Vec::new(),
             open_task: None,
             generation: 0,
-        };
-        this.connect(SqlRequest::Connect, cx);
-        this
+        }
     }
 
     fn password_field(window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {

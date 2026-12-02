@@ -44,11 +44,11 @@ fn bindings() -> [KeyBinding; 4] {
 }
 
 pub(super) struct ResultTab {
-    sql: Arc<str>,
+    pub(super) sql: Arc<str>,
     start: Option<usize>,
-    message: Option<String>,
+    pub(super) message: Option<String>,
     error_at: Option<u32>,
-    grid: Option<Grid>,
+    pub(super) grid: Option<Grid>,
 }
 
 impl ResultTab {
@@ -203,9 +203,14 @@ impl SqlConsole {
         let id = self.id.clone();
         let document = self.tab_id.clone();
         let generation = self.generation;
+        let fixture = self.fixture.clone();
         let job = self.runtime.spawn(async move {
+            let statements = statements.into_iter().map(|(_, sql)| sql).collect();
+            if let Some(fixture) = fixture {
+                return fixture.execute(statements, requests, send).await;
+            }
             batch::execute(
-                statements.into_iter().map(|(_, sql)| sql).collect(),
+                statements,
                 |sql, fresh| {
                     let (service, id, document) = (core.sql(), id.as_str(), document.as_str());
                     async move {

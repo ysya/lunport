@@ -1,6 +1,6 @@
 use super::*;
 
-async fn next_frame(cx: &mut gpui::AsyncWindowContext) {
+pub(super) async fn next_frame(cx: &mut gpui::AsyncWindowContext) {
     let (send, receive) = async_channel::bounded(1);
     cx.update(|window, _| window.refresh()).unwrap();
     cx.on_next_frame(move |_, _| {
@@ -9,7 +9,7 @@ async fn next_frame(cx: &mut gpui::AsyncWindowContext) {
     receive.recv().await.unwrap();
 }
 
-async fn press(key: &str, cx: &mut gpui::AsyncWindowContext) {
+pub(super) async fn press(key: &str, cx: &mut gpui::AsyncWindowContext) {
     cx.update(|window, cx| {
         assert!(
             window.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx),
@@ -107,6 +107,8 @@ impl Workspace {
             unreachable!()
         };
         let terminal = tmux.read(cx).active_terminal().unwrap().clone();
+        #[cfg(feature = "owned-core")]
+        let workspace = cx.weak_entity();
         window.spawn(cx, async move |cx| {
             next_frame(cx).await;
             let find = if cfg!(target_os = "macos") { "cmd-f" } else { "ctrl-f" };
@@ -117,7 +119,7 @@ impl Workspace {
                 assert!(terminal.read(cx).is_focused(window));
                 println!("Verified docked SSH reconnect, stale callbacks, terminal and tmux search, focus and tab identity.");
                 #[cfg(feature = "owned-core")]
-                crate::connections::smoke(window, cx, super::records_editor::smoke);
+                super::sql_console::smoke(workspace, window, cx);
                 #[cfg(not(feature = "owned-core"))]
                 cx.quit();
             }).unwrap();

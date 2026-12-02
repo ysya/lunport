@@ -277,6 +277,17 @@ impl Workspace {
                 cx,
             )
         });
+        self.attach_console(id, name, view, window, cx);
+    }
+
+    pub(super) fn attach_console(
+        &mut self,
+        id: usize,
+        name: String,
+        view: Entity<SqlConsole>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         cx.subscribe_in(&view, window, move |this, _, _: &Closed, window, cx| {
             this.close(id, window, cx);
         })
