@@ -13,6 +13,9 @@ use crate::{
     },
 };
 
+mod order;
+pub use order::GroupMove;
+
 fn failed(e: repo::RepositoryError) -> AppError {
     AppError::Other(e.to_string())
 }
@@ -23,14 +26,17 @@ pub struct Groups {
     pub creation_scope: Option<HostScope>,
     pub members: Vec<(String, String, String)>,
     deletion_token: String,
+    order: order::SavedOrder,
 }
 
 impl Groups {
     pub(super) fn from_snapshot(
         state: &SyncStateV3,
         rows: &repo::RepositorySnapshot,
+        account_keys: Option<&crate::sync::crypto::ChainKeys>,
     ) -> Result<Self, AppError> {
         Ok(Self {
+            order: order::SavedOrder::read(state, account_keys),
             entries: rows.groups.clone(),
             creation_scope: record_library::creation_scope(state).ok(),
             members: rows

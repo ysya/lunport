@@ -156,7 +156,9 @@ impl DesktopCore {
         self.with_env(|env| {
             let (state, generation) = record_runtime::snapshot(env)?;
             let records = repo::snapshot(&state).map_err(|e| AppError::Other(e.to_string()))?;
-            let groups = super::groups::Groups::from_snapshot(&state, &records)?;
+            let account_keys = env.runtime.core.lock().unwrap().account_keys.clone();
+            let groups =
+                super::groups::Groups::from_snapshot(&state, &records, account_keys.as_ref())?;
             let invocation =
                 central_local::invocation(&state).map(|i| i.with_generation(generation));
             let hosts = records

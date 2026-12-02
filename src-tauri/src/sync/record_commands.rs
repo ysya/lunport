@@ -489,6 +489,31 @@ async fn edit(
     .await
     .map_err(crate::sync::engine::join_error)?
 }
+/// The Group order as both desktops save it: refused while the synced order cannot be read, and in the
+/// person's words when the order, the Group list or the library's room changed meanwhile.
+pub(crate) fn set_group_order(
+    state: &SyncStateV3,
+    account_keys: Option<&crate::sync::crypto::ChainKeys>,
+    expected_ids: &[String],
+    revision: Option<&RecordRevision>,
+    ids: Vec<String>,
+    now: u64,
+) -> Result<SyncStateV3, AppError> {
+    if crate::sync::group_order::blocked_by_opaque(state, account_keys) {
+        return Err(AppError::Other(
+            "The synced group order cannot be read yet. Review Sync before reordering.".into(),
+        ));
+    }
+    crate::sync::group_order::set(state, expected_ids, revision, ids, now).map_err(|e| match e {
+        repo::RepositoryError::NoRoom => AppError::Other(e.to_string()),
+        repo::RepositoryError::ReadOnlyAccount => AppError::Other(
+            "Group ordering is paused. Review Sync and app updates before trying again.".into(),
+        ),
+        _ => AppError::Other(
+            "The group list or its order changed. Refresh the library and try again.".into(),
+        ),
+    })
+}
 #[tauri::command]
 pub async fn records_group_order(
     app: AppHandle,
@@ -501,23 +526,14 @@ pub async fn records_group_order(
         env.runtime.core.lock().unwrap().account_keys.clone()
     })?;
     edit(app, move |state, now| {
-        if crate::sync::group_order::blocked_by_opaque(state, account_keys.as_ref()) {
-            return Err(AppError::Other(
-                "The synced group order cannot be read yet. Review Sync before reordering.".into(),
-            ));
-        }
-        crate::sync::group_order::set(state, &expected_ids, revision.as_ref(), ids.clone(), now)
-            .map_err(|e| match e {
-                repo::RepositoryError::NoRoom => AppError::Other(e.to_string()),
-                repo::RepositoryError::ReadOnlyAccount => AppError::Other(
-                    "Group ordering is paused. Review Sync and app updates before trying again."
-                        .into(),
-                ),
-                _ => AppError::Other(
-                    "The group list or its order changed. Refresh the library and try again."
-                        .into(),
-                ),
-            })
+        set_group_order(
+            state,
+            account_keys.as_ref(),
+            &expected_ids,
+            revision.as_ref(),
+            ids.clone(),
+            now,
+        )
     })
     .await
 }

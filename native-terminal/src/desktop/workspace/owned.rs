@@ -127,16 +127,7 @@ impl Workspace {
                 .text_color(rgb(colors.muted))
                 .child("Groups"),
         );
-        for group in &snapshot.groups.entries {
-            let id = group.group.id.clone();
-            list = list.child(button(
-                colors,
-                SharedString::from(format!("group-{id}")),
-                group.group.payload.name.clone(),
-                false,
-                cx.listener(move |this, _, window, cx| this.edit_group(Some(&id), window, cx)),
-            ));
-        }
+        list = self.group_rows(list, snapshot, cx);
         list = list.child(button(
             colors,
             "add-group",
