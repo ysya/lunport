@@ -172,6 +172,16 @@ impl Wait {
         Self { deadline: now + delay, hold_until: now + backoff.min(delay), defer_explicit: false }
     }
 
+    fn after_central_round(now: Instant, schedule: Option<(Duration, Duration)>) -> Self {
+        if let Some((delay, cooldown)) = schedule {
+            let mut wait = Self::after_round(now, delay, cooldown);
+            wait.defer_explicit = true;
+            wait
+        } else {
+            Self::after_round(now, crate::sync::relay::IDLE_POLL_INTERVAL, Duration::ZERO)
+        }
+    }
+
     /// Explicit wakes bypass legacy backoff; Records also defers them until cooldown ends.
     fn runs_on(&self, wake: Wake, now: Instant) -> bool {
         (wake == Wake::Now && !self.defer_explicit) || now >= self.hold_until
@@ -196,9 +206,7 @@ fn wait_for_round(rx: &Receiver<Wake>, wait: &Wait) -> Result<(), RecvTimeoutErr
 /// 背景執行緒:啟動時馬上跑第一輪,之後每一輪結束依 `round::next_delay`(輪詢間隔、退避)等下一輪。一輪之前先把已經排隊的喚醒全部收掉(一次搬 60 台主機
 /// 會排上百則)。
 fn worker_loop(app: AppHandle, rx: Receiver<Wake>) {
-    let (mut delay, mut backoff) = (crate::sync::relay::IDLE_POLL_INTERVAL, Duration::ZERO);
     let mut wait = Wait::launch(Instant::now());
-    let mut records = false;
     loop {
         if wait_for_round(&rx, &wait).is_err() {
             return;
@@ -206,36 +214,21 @@ fn worker_loop(app: AppHandle, rx: Receiver<Wake>) {
         while rx.try_recv().is_ok() {}
         // The desktop client uses central account sync exclusively. Legacy readers remain
         // available to explicit migration, but never run a background push/pull round.
-        delay = crate::sync::relay::IDLE_POLL_INTERVAL;
-        backoff = Duration::ZERO;
-        records = app.state::<AppState>().sync.core.lock().unwrap().format
-            == crate::sync::record_runtime::RuntimeFormat::Records;
-        if let Ok(Some((central_delay, central_backoff, completed))) =
-            with_background_account_env(&app, |env| {
-                if !crate::sync::central::round::configured(env) {
-                    return None;
-                }
-                let completed = crate::sync::central::round::sync_once(env).is_ok_and(|report| report.completed);
-                Some((
-                    crate::sync::central::round::next_delay(env),
-                    crate::sync::central::round::cooldown(env),
-                    completed,
-                ))
-            })
-        {
-            delay = delay.max(central_delay);
-            backoff = backoff.max(central_backoff);
-            records = true;
-            // This device's rows hold what the other devices saved: the import of an earlier build's PostgreSQL connections may save
-            // now. It runs on a thread of its own; this only marks the round and wakes that thread, if it still has a file to import.
+        let schedule = with_background_account_env(&app, |env| {
+            if !crate::sync::central::round::configured(env) {
+                return None;
+            }
+            let completed = crate::sync::central::round::sync_once(env)
+                .is_ok_and(|report| report.completed);
             if completed {
                 crate::session::legacy_postgres_profiles::round_completed();
             }
-        }
-        wait = Wait::after_round(Instant::now(), delay, backoff);
-        // Records Sync now coalesces during a failed round's cooldown. It must not
-        // turn a relay rejection into an unbounded stream of manual retries.
-        wait.defer_explicit = records;
+            Some((
+                crate::sync::central::round::next_delay(env),
+                crate::sync::central::round::cooldown(env),
+            ))
+        }).ok().flatten();
+        wait = Wait::after_central_round(Instant::now(), schedule);
     }
 }
 
@@ -385,6 +378,19 @@ mod tests {
         let normal = Wait::after_round(now, second(45), Duration::ZERO);
         assert!(normal.runs_on(Wake::Implicit, now + second(1)) && normal.runs_on(Wake::Now, now + second(1)));
         assert!(Wait::launch(now).runs_on(Wake::Implicit, now));
+    }
+
+    #[test]
+    fn worker_uses_the_active_poll_deadline_and_honors_longer_cooldowns() {
+        let now = Instant::now();
+        let seconds = Duration::from_secs;
+        let active = Wait::after_central_round(now, Some((seconds(90), Duration::ZERO)));
+        assert_eq!(active.deadline, now + seconds(90));
+        let limited = Wait::after_central_round(now, Some((seconds(600), seconds(480))));
+        assert_eq!(limited.deadline, now + seconds(600));
+        assert!(!limited.runs_on(Wake::Now, now + seconds(479)));
+        assert!(limited.runs_on(Wake::Now, now + seconds(480)));
+        assert_eq!(Wait::after_central_round(now, None).deadline, now + seconds(300));
     }
 
     #[test]
