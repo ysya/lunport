@@ -160,6 +160,8 @@ Open **Sync** to sign in, review device access, resolve conflicts or work with t
 
 Select a host to open a terminal. Verify the host key and answer authentication prompts in that terminal. **Dock below** places it below the previous document. **Maximize**, **Restore**, **Hide**, **Show terminal** and **Undock** retain its session. Select **tmux** next to a host to create or attach a remote session, then select a window or pane to direct your input. Press Command+F on macOS or Control+F elsewhere to search the terminal and its scrollback. If SSH disconnects, press Enter to reconnect in the same tab or dock. Use the tmux controls to create a window or split the selected pane. Closing a live terminal asks for confirmation. Closing a tmux tab detaches its client. The remote server's settings determine whether the session survives its last client. Control+Tab and Control+Shift+Tab cycle through tabs. Command+W on macOS or Control+Shift+W elsewhere closes the focused terminal or document.
 
+Select **Files** next to a host to browse its folders, upload one local file or download one file. Verify the host key and answer authentication prompts in that tab. Drag a file onto the folder to upload it. An upload asks before replacing a remote file, and a download never replaces a local file. A running transfer shows its progress and can be cancelled; finish or cancel it before closing the tab.
+
 Select a PostgreSQL or Cloud SQL for PostgreSQL database and choose **Open SQL console** to run read-only queries, browse its schema and page through results. Run the selected SQL or the statement at the cursor. **Run all** executes up to 50 statements in order. Select a result to inspect it or cancel a running batch. In **Schema**, choose **Preview** on a table or view to read its first 200 rows while keeping your SQL draft. Select a row number to inspect its fields and copy a full value. Use **Export CSV** or **Export JSON** to save all retained rows of the displayed result. The console follows the saved route, including its SSH host. Cloud SQL requests the read-only lock when opening a tab. If the instance cannot provide the lock, the tab asks before opening a read-only session without that lock. Close the tab to release the database connection.
 
 In **Connections**, open **Cloud SQL ports** to start or stop a configured loopback port for an external SQL client. You can copy the connection details, rotate the local password, and review a time-limited unlock for new connections to a production database.
@@ -177,7 +179,7 @@ pnpm dev:native --build-only
 pnpm dev:native --smoke
 ```
 
-The smoke run uses disposable data and real GPUI windows, so the display must be on. It exercises keyboard input, terminal resizing and docking, Connections search and Workspace reuse, database forms, SSH tunnels, Sync, an AI request with the AI access page, and Settings.
+The smoke run uses disposable data and real GPUI windows, so the display must be on. It exercises keyboard input, terminal resizing and docking, Connections search and Workspace reuse, database forms, SSH tunnels, host files, Sync, an AI request with the AI access page, and Settings.
 
 ## Native terminal replay
 

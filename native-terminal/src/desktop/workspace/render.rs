@@ -103,6 +103,8 @@ impl Workspace {
                 cx.listener(move |this, _, window, cx| this.open_tmux(&tmux_id, window, cx)),
             ));
             #[cfg(feature = "owned-core")]
+            let row = self.host_files_action(row, &host.id, cx);
+            #[cfg(feature = "owned-core")]
             let row = self.host_edit_action(row, &host.id, cx);
             list = list.child(row);
         }
@@ -407,6 +409,8 @@ impl Workspace {
             Some(Content::DatabasePorts(view)) => self.edit_document(id, view.clone(), cx),
             #[cfg(feature = "owned-core")]
             Some(Content::Files(view)) => self.edit_document(id, view.clone(), cx),
+            #[cfg(feature = "owned-core")]
+            Some(Content::HostFiles(view)) => self.edit_document(id, view.clone(), cx),
             #[cfg(feature = "owned-core")]
             Some(Content::Editor(view)) => self.edit_document(id, view.clone(), cx),
             #[cfg(feature = "owned-core")]

@@ -11,6 +11,8 @@ mod database_ports;
 #[cfg(feature = "owned-core")]
 mod groups;
 #[cfg(feature = "owned-core")]
+mod host_files;
+#[cfg(feature = "owned-core")]
 mod library_files;
 #[cfg(feature = "owned-core")]
 pub(crate) mod owned;
@@ -154,6 +156,8 @@ enum Content {
     Cloud(Entity<cloud::CloudDocument>),
     #[cfg(feature = "owned-core")]
     Files(Entity<library_files::LibraryFiles>),
+    #[cfg(feature = "owned-core")]
+    HostFiles(Entity<host_files::HostFiles>),
 }
 
 #[cfg(feature = "owned-core")]
@@ -164,6 +168,7 @@ impl Content {
             Self::Tunnels(view) => view.read(cx).saving(),
             Self::Cloud(view) => view.read(cx).busy(),
             Self::Files(view) => view.read(cx).busy,
+            Self::HostFiles(view) => view.read(cx).transferring(),
             Self::Editor(view) => view.read(cx).saving(),
             Self::Group(view) => view.read(cx).busy,
             Self::DatabaseEditor(view) => view.read(cx).saving(),

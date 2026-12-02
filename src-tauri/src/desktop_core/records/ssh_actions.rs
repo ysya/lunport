@@ -47,6 +47,12 @@ impl HostOperation {
         }
         self.approvals.answer(prompt, answer)
     }
+    pub(in crate::desktop_core) fn interaction(&self) -> &Interaction {
+        &self.interaction
+    }
+    pub(in crate::desktop_core) fn cancel_token(&self) -> &CancelToken {
+        &self.cancel
+    }
 }
 
 fn deployments() -> &'static Deployments {

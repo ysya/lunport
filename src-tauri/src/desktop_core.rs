@@ -22,6 +22,7 @@ mod database_routes_tests;
 #[cfg(test)]
 mod postgres_test_cluster;
 pub mod preferences;
+pub mod host_files;
 pub mod human_cli;
 pub mod library_files;
 mod records;

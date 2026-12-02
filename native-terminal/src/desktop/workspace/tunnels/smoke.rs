@@ -19,7 +19,7 @@ pub(in super::super) fn smoke(window: &mut Window, cx: &mut App) {
         });
         window.on_next_frame(move |window, cx| {
             println!("Rendered the SSH tunnel manager and its native forwarding rule editor.");
-            crate::workspace::cloud::smoke(window, cx);
+            crate::workspace::host_files::smoke(window, cx);
             drop(directory);
         });
     });
