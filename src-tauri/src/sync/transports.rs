@@ -39,7 +39,7 @@ const MAX_ENTITLEMENTS: usize = 8;
 /// The most routes one library holds, as many as it holds tunnels. The central Catalog enforces it.
 pub const MAX_ROUTES: usize = 256;
 /// The refusal of a save that would leave the library's Catalog too large for one sync record.
-pub const NO_ROOM: &str = "This library has no room for more routes, tunnels or databases: together they would exceed what one sync record holds. Remove a route, a tunnel or a database, then try again.";
+pub const NO_ROOM: &str = "The library catalog is full. Choose “Sort groups by name” to clear the custom order, or remove a saved tunnel, host route, database or PAM search scope, then try again.";
 /// The refusal of a save whose displayed route is no longer the saved one: `set`'s compare-and-set (`RepositoryError::RouteChanged`).
 pub const ROUTE_CHANGED: &str = "The host's route changed while you were editing; reload and try again.";
 /// What the host editor says of a library whose writes are blocked. A write of a route, a tunnel or a saved database refused for that
@@ -310,17 +310,14 @@ pub(crate) fn central_library(state: &SyncStateV3) -> bool {
     records_v3::central_cutover(state) && state.account.is_some()
 }
 
-/// The room check of a save in a library that uses central sync: the Catalog `next` would
-/// publish must fit in one sync record, else `RepositoryError::NoRoom`. Only what the library must publish counts, not the routes saved
-/// on this device alone, which simply stay there while there is no room. A Catalog that cannot be built refuses the save with its own
-/// sentence, under `field` and `id`. Removing a route or a tunnel is never checked.
-pub(crate) fn ensure_room(next: &SyncStateV3, field: &'static str, id: &str) -> Result<(), RepositoryError> {
-    let catalog = central::catalog_of(next, &Catalog::default()).map_err(|error| repo::invalid(field, id, &error.to_string()))?;
-    if catalog_fits(&catalog) {
-        Ok(())
-    } else {
-        Err(RepositoryError::NoRoom)
+/// Local and chain-mode saves have no central Catalog. Deletions never need room.
+pub(crate) fn ensure_room(previous: &SyncStateV3, next: &SyncStateV3, field: &'static str, id: &str) -> Result<(), RepositoryError> {
+    if central_library(next)
+        && !central::catalog_edit_fits(Some(previous), next).map_err(|error| repo::invalid(field, id, &error.to_string()))?
+    {
+        return Err(RepositoryError::NoRoom);
     }
+    Ok(())
 }
 
 /// Where the routes saved on this device alone stand in a library that uses central sync:
@@ -531,8 +528,7 @@ fn write(state: &SyncStateV3, host_id: &str, transport: Option<HostTransport>, n
 /// writes a rule's. The row holds the route as the Catalog does, without the justification an earlier release kept in it (the editor
 /// sends such a route back as it displayed it), so what is read back is what the library publishes. The copy this device kept before the
 /// library held the route goes: the row supersedes it, and a tombstone would otherwise let it come back. A save must leave the Catalog
-/// room: at most `MAX_ROUTES` routes, counted first because the Catalog would refuse a longer list with a sentence of its own, and an
-/// encoding that fits in one record (`ensure_room`). The version is raised to `SYNC_STATE_VERSION`, which the library's rows need.
+/// room within the Catalog's entry and byte limits (`ensure_room`). The version is raised to `SYNC_STATE_VERSION`, which the library's rows need.
 fn write_library(state: &SyncStateV3, host_id: &str, transport: Option<HostTransport>, now: u64) -> Result<SyncStateV3, RepositoryError> {
     let transport = transport.map(without_justification);
     let wire = wire_id(host_id);
@@ -548,10 +544,7 @@ fn write_library(state: &SyncStateV3, host_id: &str, transport: Option<HostTrans
     let seq = previous.map_or(0, |row| row.seq);
     records.insert(key, LocalRecord { record, seq, dirty: true });
     if transport.is_some() {
-        if records.values().filter(|row| decode(&row.record).is_some()).count() > MAX_ROUTES {
-            return Err(RepositoryError::NoRoom);
-        }
-        ensure_room(&next, "transport", host_id)?;
+        ensure_room(state, &next, "transport", host_id)?;
     }
     Ok(next)
 }

@@ -141,7 +141,7 @@ fn a_memory_replaces_the_hosts_memory_an_earlier_release_kept() {
 #[test]
 fn in_a_full_library_older_memories_make_room_and_a_scope_is_refused() {
     let brink = filled_short_of(central_with_host(HOST), |catalog| catalog.pam_scopes.push(scope(S1, "projects/acme-dev-654321")));
-    assert_eq!(save_scope(&brink, scope(S1, "projects/acme-dev-654321"), 2).unwrap_err(), NO_SCOPE_ROOM);
+    assert_eq!(save_scope(&brink, scope(S1, "projects/acme-dev-654321"), 2).unwrap_err(), transports::NO_ROOM);
 
     let with_old = remember(&central_with_host(HOST), DEV, "old work", 1800, None, 1).unwrap();
     let brink = filled_short_of(with_old, |catalog| catalog.pam_requests.push(memory_of(OPERATE, "restart app-api")));

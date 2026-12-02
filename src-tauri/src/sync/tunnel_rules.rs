@@ -209,9 +209,8 @@ pub fn set(
         },
     );
     next.version = next.version.max(STATE_VERSION);
-    // Tunnels share the Catalog's room with routes.
-    if rule.is_some() && crate::sync::transports::central_library(state) {
-        crate::sync::transports::ensure_room(&next, "tunnel", id)?;
+    if rule.is_some() {
+        crate::sync::transports::ensure_room(state, &next, "tunnel", id)?;
     }
     Ok(next)
 }

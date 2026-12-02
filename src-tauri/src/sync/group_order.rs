@@ -181,6 +181,7 @@ pub fn set(
     } else {
         next.local.group_order = ids;
     }
+    crate::sync::transports::ensure_room(state, &next, "group_order", RECORD_ID)?;
     Ok(next)
 }
 

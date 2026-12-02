@@ -138,3 +138,29 @@ fn unreadable_navigation_cannot_be_overwritten_but_legacy_meta_does_not_block_or
         .insert(sealed_key("meta", &row.envelope.id_hash), row);
     assert!(!blocked_by_opaque(&s, Some(&keys)));
 }
+
+#[test]
+fn adding_an_order_to_a_full_catalog_is_refused_only_after_central_cutover() {
+    use crate::sync::{central::payload::{self, Catalog}, transports::tests::in_central_mode};
+    let mut library = in_central_mode(state());
+    let mut catalog = Catalog {
+        group_orders: vec![payload::GroupOrder {
+            scope: HostScope::Local,
+            ids: (100..3600).map(|id| format!("{id:016x}")).collect(),
+        }],
+        ..Catalog::default()
+    };
+    while !payload::catalog_fits(&catalog) {
+        catalog.group_orders[0].ids.pop().unwrap();
+    }
+    let ids = catalog.group_orders.remove(0).ids;
+    library.local.group_order = ids.clone();
+    let mut larger = ids.clone();
+    larger.push(A.to_string());
+    assert!(matches!(set(&library, &ids, None, larger.clone(), 2), Err(RepositoryError::NoRoom)));
+    assert_eq!(view(&library).ids, ids);
+
+    library.local.central = None;
+    let chain = set(&library, &ids, None, larger.clone(), 2).unwrap();
+    assert_eq!(view(&chain).ids, larger);
+}

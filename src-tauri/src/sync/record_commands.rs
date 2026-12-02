@@ -500,6 +500,7 @@ pub async fn records_group_order(
         }
         crate::sync::group_order::set(state, &expected_ids, revision.as_ref(), ids.clone(), now)
             .map_err(|e| match e {
+                repo::RepositoryError::NoRoom => AppError::Other(e.to_string()),
                 repo::RepositoryError::ReadOnlyAccount => AppError::Other(
                     "Group ordering is paused. Review Sync and app updates before trying again."
                         .into(),

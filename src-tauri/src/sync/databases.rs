@@ -602,8 +602,8 @@ pub fn set(state: &SyncStateV3, id: &str, expected: Option<&SavedDatabase>, data
         None => None,
     };
     let next = write(state, &wire, payload, now)?;
-    if database.is_some() && central {
-        transports::ensure_room(&next, "database", id)?;
+    if database.is_some() {
+        transports::ensure_room(state, &next, "database", id)?;
     }
     Ok(next)
 }
@@ -628,7 +628,7 @@ pub(crate) fn publish_local(state: &SyncStateV3, now: u64) -> Result<Option<Sync
             continue;
         }
         let moved = write(&next, &row.record.id, Some(payload_of(&database)), now).map_err(transports::refusal)?;
-        match transports::ensure_room(&moved, "database", &database.id) {
+        match transports::ensure_room(&next, &moved, "database", &database.id) {
             Ok(()) => next = moved,
             Err(RepositoryError::NoRoom) => {}
             Err(other) => return Err(transports::refusal(other)),
@@ -704,15 +704,14 @@ pub(crate) fn catalog_rows(catalog: &Catalog) -> Vec<(String, serde_json::Value)
     catalog.databases.iter().map(|database| (wire_id(&database.id), payload_of(database))).collect()
 }
 
-/// Whether the Catalog's databases are well-formed: at most `MAX_DATABASES`, each valid, ids unique, and none with the justification of
+/// Whether the Catalog's database entries are well-formed: each valid, ids unique, and none with the justification of
 /// a grant request. A justification is never stored on a database record (it goes to the entitlement's grant memory, which syncs in a
 /// library that uses central sync), so a Catalog that carries one is refused when built and read.
 pub(crate) fn valid_catalog(catalog: &Catalog) -> bool {
     let mut ids = BTreeSet::new();
-    catalog.databases.len() <= MAX_DATABASES
-        && catalog.databases.iter().all(|database| {
-            database.validate().is_ok() && database.pam.as_ref().is_none_or(|pam| pam.justification.is_none()) && ids.insert(&database.id)
-        })
+    catalog.databases.iter().all(|database| {
+        database.validate().is_ok() && database.pam.as_ref().is_none_or(|pam| pam.justification.is_none()) && ids.insert(&database.id)
+    })
 }
 
 #[cfg(test)]

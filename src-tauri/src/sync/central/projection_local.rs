@@ -133,10 +133,39 @@ fn is_group_order(row: &LocalRecord) -> bool {
 /// The Catalog `public_rows` publishes: the collections, group orders, tunnels and routes of this state, each in `original`'s order
 /// and then new ones by id. Its routes are the account's `transport:` rows, the library's, never the routes saved on this device alone,
 /// and none keeps a justification. Account rows the Catalog does not carry are skipped, those it does not know included:
-/// `public_rows` is what refuses an unknown row, so a caller of `catalog_of` alone (the room check of route and tunnel saves,
-/// `transports::ensure_room`, and the publish step's walk, `transports::local_routes`) learns the Catalog, not whether the state can be
+/// `public_rows` is what refuses an unknown row, so a caller of `catalog_of` alone (the publish step's walk,
+/// `transports::local_routes`) learns the Catalog, not whether the state can be
 /// captured. Its saved databases, search scopes and grant memory are the account's rows on the same terms (`databases::catalog_list`).
 pub(crate) fn catalog_of(state: &SyncStateV3, original: &Catalog) -> Result<Catalog, AppError> {
+    let catalog = collect_catalog(state, original)?;
+    catalog.validate()?;
+    Ok(catalog)
+}
+
+/// Measure the candidate against the same Catalog base as capture. A legacy oversized
+/// library can be repaired incrementally, provided no limit gets worse. A background
+/// publication with no previous state must already fit.
+pub(in crate::sync) fn catalog_edit_fits(previous: Option<&SyncStateV3>, next: &SyncStateV3) -> Result<bool, AppError> {
+    let empty = Catalog::default();
+    let original = next.local.central_projection.as_ref().map_or(&empty, |ledger| &ledger.catalog);
+    let excess = |catalog: &Catalog| -> Result<_, AppError> {
+        let bytes = payload::catalog_size(catalog)?.saturating_sub(super::wire::MAX_PLAINTEXT_BYTES);
+        Ok((catalog.excess_counts(), bytes))
+    };
+    let candidate = collect_catalog(next, original)?;
+    candidate.validate_entries()?;
+    let (counts, bytes) = excess(&candidate)?;
+    if counts == [0; 8] && bytes == 0 {
+        return Ok(true);
+    }
+    let Some(previous) = previous else { return Ok(false) };
+    let (old_counts, old_bytes) = excess(&collect_catalog(previous, original)?)?;
+    Ok((bytes < old_bytes || counts != old_counts)
+        && bytes <= old_bytes
+        && counts.iter().zip(old_counts).all(|(new, old)| *new <= old))
+}
+
+fn collect_catalog(state: &SyncStateV3, original: &Catalog) -> Result<Catalog, AppError> {
     let account = state.account.as_ref().ok_or_else(invalid)?;
     if !account.sealed.is_empty() || !account.chain_deletes.is_empty() {
         return Err(invalid());
@@ -272,7 +301,6 @@ pub(crate) fn catalog_of(state: &SyncStateV3, original: &Catalog) -> Result<Cata
         }
     }
     catalog.transports.extend(routes.into_values());
-    catalog.validate()?;
     Ok(catalog)
 }
 
@@ -290,6 +318,41 @@ mod tests {
     const HOST: &str = "0000000000000001";
     const OTHER: &str = "0000000000000002";
     const THIRD: &str = "0000000000000003";
+
+    #[test]
+    fn saving_a_route_counts_the_collection_order_kept_in_the_ledger() {
+        use crate::sync::{record_repository::RepositoryError, transports::tests::iap};
+        let (mut state, _, _) = super::super::projection_state::tests::initial();
+        state.local.central.as_mut().unwrap().control.cutover = true;
+        let catalog = &mut state.local.central_projection.as_mut().unwrap().catalog;
+        let scoped = catalog.group_orders.iter().position(|order| matches!(order.scope, HostScope::Space { .. })).unwrap();
+        catalog.group_orders[scoped].ids = (0..3500).map(|n| format!("{n:016x}")).collect();
+        while !payload::catalog_fits(catalog) {
+            catalog.group_orders[scoped].ids.pop().unwrap();
+        }
+        assert!(matches!(transports::set(&state, HOST, None, Some(iap(HOST)), 2), Err(RepositoryError::NoRoom)));
+    }
+
+    #[test]
+    fn a_smaller_order_can_repair_an_oversized_catalog_in_steps() {
+        use crate::sync::group_order;
+        let (mut state, _, _) = super::super::projection_state::tests::initial();
+        state.local.central.as_mut().unwrap().control.cutover = true;
+        let original = &mut state.local.central_projection.as_mut().unwrap().catalog;
+        let scoped = original.group_orders.iter_mut().find(|order| matches!(order.scope, HostScope::Space { .. })).unwrap();
+        scoped.ids = (0..600).map(|n| format!("{n:016x}")).collect();
+        state.local.group_order = (1000..4900).map(|n| format!("{n:016x}")).collect();
+        let mut ids = state.local.group_order.clone();
+        ids.pop();
+        let smaller = group_order::set(&state, &state.local.group_order, None, ids, 2).unwrap();
+        let original = &smaller.local.central_projection.as_ref().unwrap().catalog;
+        let partial = collect_catalog(&smaller, original).unwrap();
+        assert!(partial.group_orders.iter().map(|order| order.ids.len()).sum::<usize>() > payload::MAX_ORDERED_GROUPS);
+        assert!(!payload::catalog_fits(&partial));
+        let current = group_order::view(&smaller);
+        let fixed = group_order::set(&smaller, &current.ids, current.revision.as_ref(), vec![], 3).unwrap();
+        assert!(payload::catalog_fits(&catalog_of(&fixed, original).unwrap()));
+    }
 
     fn empty() -> Catalog {
         Catalog::default()

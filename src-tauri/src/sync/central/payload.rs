@@ -199,12 +199,31 @@ fn is_catalog_route(route: &HostTransport) -> bool {
     route.validate().is_ok() && pam.as_ref().is_none_or(|pam| pam.justification.is_none())
 }
 impl Catalog {
+    /// Excess entries in each independently bounded list. An edit to an old, oversized
+    /// Catalog can reduce one excess without spending the room of another.
+    pub(super) fn excess_counts(&self) -> [usize; 8] {
+        [
+            (self.collections.len(), MAX_COLLECTIONS),
+            (self.tunnels.len(), MAX_TUNNELS),
+            (self.transports.len(), transports::MAX_ROUTES),
+            (self.databases.len(), crate::sync::databases::MAX_DATABASES),
+            (self.pam_scopes.len(), crate::sync::pam_records::MAX_SCOPES),
+            (self.pam_requests.len(), crate::sync::pam_records::MAX_REQUESTS),
+            (self.group_orders.len(), MAX_GROUP_ORDERS),
+            (self.group_orders.iter().map(|order| order.ids.len()).sum(), MAX_ORDERED_GROUPS),
+        ].map(|(count, limit)| count.saturating_sub(limit))
+    }
+
     pub fn validate(&self) -> Result<(), AppError> {
-        let mut ids = BTreeSet::new();
-        let mut scopes = BTreeSet::new();
-        if self.collections.len() > MAX_COLLECTIONS || self.group_orders.len() > MAX_GROUP_ORDERS {
+        if self.excess_counts() != [0; 8] {
             return Err(invalid());
         }
+        self.validate_entries()
+    }
+
+    pub(super) fn validate_entries(&self) -> Result<(), AppError> {
+        let mut ids = BTreeSet::new();
+        let mut scopes = BTreeSet::new();
         for c in &self.collections {
             if !hex(&c.id, 64)
                 || !ids.insert(&c.id)
@@ -217,27 +236,24 @@ impl Catalog {
             }
         }
         let mut tunnel_ids = BTreeSet::new();
-        if self.tunnels.len() > MAX_TUNNELS
-            || self
-                .tunnels
-                .iter()
-                .any(|r| r.validate().is_err() || !tunnel_ids.insert(&r.id))
+        if self
+            .tunnels
+            .iter()
+            .any(|r| r.validate().is_err() || !tunnel_ids.insert(&r.id))
         {
             return Err(invalid());
         }
         let mut route_hosts = BTreeSet::new();
-        if self.transports.len() > transports::MAX_ROUTES
-            || self
-                .transports
-                .iter()
-                .any(|r| !is_catalog_route(r) || !route_hosts.insert(&r.host_id))
+        if self
+            .transports
+            .iter()
+            .any(|r| !is_catalog_route(r) || !route_hosts.insert(&r.host_id))
         {
             return Err(invalid());
         }
         if !crate::sync::pam_records::valid_catalog(self) || !crate::sync::databases::valid_catalog(self) {
             return Err(invalid());
         }
-        let mut groups = 0;
         for order in &self.group_orders {
             if !scopes.insert(&order.scope) || !crate::sync::group_order::valid_ids(&order.ids) {
                 return Err(invalid());
@@ -246,10 +262,6 @@ impl Catalog {
                 if !ids.contains(space_id) {
                     return Err(invalid());
                 }
-            }
-            groups += order.ids.len();
-            if groups > MAX_ORDERED_GROUPS {
-                return Err(invalid());
             }
         }
         Ok(())
@@ -368,7 +380,7 @@ fn logical(kind: &str, deleted: bool, incoming: Incoming<'_>) -> Result<Admitted
     check(&identity, &data)?;
     Ok(Admitted { identity, data })
 }
-fn bytes<T: Serialize>(identity: &Identity, payload: &T) -> Result<Zeroizing<Vec<u8>>, AppError> {
+fn serialize<T: Serialize>(identity: &Identity, payload: &T) -> Result<Zeroizing<Vec<u8>>, AppError> {
     #[derive(Serialize)]
     struct Outgoing<'a, T> {
         schema: u32,
@@ -376,7 +388,7 @@ fn bytes<T: Serialize>(identity: &Identity, payload: &T) -> Result<Zeroizing<Vec
         scope: &'a Option<HostScope>,
         payload: &'a T,
     }
-    let bytes = Zeroizing::new(
+    Ok(Zeroizing::new(
         serde_json::to_vec(&Outgoing {
             schema: 1,
             id: &identity.id,
@@ -384,7 +396,10 @@ fn bytes<T: Serialize>(identity: &Identity, payload: &T) -> Result<Zeroizing<Vec
             payload,
         })
         .map_err(|_| invalid())?,
-    );
+    ))
+}
+fn bytes<T: Serialize>(identity: &Identity, payload: &T) -> Result<Zeroizing<Vec<u8>>, AppError> {
+    let bytes = serialize(identity, payload)?;
     if bytes.len() > MAX_PLAINTEXT_BYTES {
         return Err(invalid());
     }
@@ -415,17 +430,14 @@ pub fn encode(identity: &Identity, data: &Data) -> Result<Zeroizing<Vec<u8>>, Ap
         }
     }
 }
-/// Whether the Catalog, encoded as capture encodes it, stays within one record's plaintext
-/// (`MAX_PLAINTEXT_BYTES`). A Catalog that does not fit fails the whole capture, and with it
-/// everything the library syncs, so a write that changes the Catalog checks its candidate here.
-/// It is `encode`'s verdict, so it is also false for a Catalog that `validate` refuses.
+/// Plaintext length including the same envelope used by capture, even for an oversized Catalog.
+pub(super) fn catalog_size(catalog: &Catalog) -> Result<usize, AppError> {
+    let identity = Identity { kind: "meta".into(), id: "catalog".into(), scope: None };
+    Ok(serialize(&identity, catalog)?.len())
+}
+
 pub fn catalog_fits(catalog: &Catalog) -> bool {
-    let identity = Identity {
-        kind: "meta".into(),
-        id: "catalog".into(),
-        scope: None,
-    };
-    encode(&identity, &Data::Catalog(catalog.clone())).is_ok()
+    catalog.validate().is_ok() && catalog_size(catalog).is_ok_and(|size| size <= MAX_PLAINTEXT_BYTES)
 }
 
 #[cfg(test)]
