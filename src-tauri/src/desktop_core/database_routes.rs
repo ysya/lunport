@@ -80,7 +80,55 @@ impl HostLink for BoundHost {
     }
 }
 
+/// The route host of a draft under test, opened only while its captured hops stay as they were.
+struct DraftHost {
+    route: super::sql::DraftRoute,
+    routes: DatabaseRoutes,
+}
+
+impl HostLink for DraftHost {
+    fn open(
+        &self,
+        host: &str,
+        owner: &dyn Owner,
+        cancel: &CancelToken,
+        ai: Option<&AiAsker>,
+    ) -> Result<Box<dyn Session>, String> {
+        if ai.is_some() {
+            return Err("A connection test requires a human connection.".into());
+        }
+        if host != self.route.host() {
+            return Err("The route host changed. Test the connection again.".into());
+        }
+        let core = self.routes.core.upgrade().ok_or("The library closed.")?;
+        let route = self.route.clone();
+        let guard = Arc::new(move |state: &crate::sync::records_v3::SyncStateV3| {
+            route
+                .check(state)
+                .map_err(crate::session::directory::DirectoryError::Failed)
+        });
+        let pins = self.route.pins.clone();
+        let confirmed =
+            Arc::new(move |host: &crate::ssh::HostId, receipt| pins.record(host, receipt));
+        let broker = core.human_broker(&self.routes.interaction, Some((guard, confirmed)));
+        open_on(&broker.connector(), host, owner, cancel, None)
+    }
+}
+
 impl DatabaseRoutes {
+    /// The way to the route host of a draft under test.
+    pub(super) fn draft_link(&self, route: super::sql::DraftRoute) -> Arc<dyn HostLink> {
+        Arc::new(DraftHost {
+            route,
+            routes: self.clone(),
+        })
+    }
+
+    /// The owner that puts a route host's login questions to the person.
+    pub(super) fn host_owner(&self, cancel: CancelToken) -> Box<dyn Owner + Send> {
+        Box::new(self.interaction.owner(cancel))
+    }
+
     pub(crate) fn upstream(
         &self,
         attempt: &super::sql::RouteAttempt,

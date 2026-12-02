@@ -62,7 +62,7 @@ pub enum SqlRequest {
 
 pub mod ports;
 mod target;
-pub(super) use target::RouteAttempt;
+pub(super) use target::{DraftRoute, RouteAttempt};
 use target::Target;
 
 enum Challenge {

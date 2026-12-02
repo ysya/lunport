@@ -11,13 +11,24 @@ use gpui_component::{
 };
 use lunport_service::desktop_core::{DesktopCore, database_editor::*};
 use std::sync::Arc;
+use tokio::runtime::Handle;
 
 mod form;
+mod instances;
+mod testing;
+mod url;
 pub(super) use form::smoke::smoke;
-use form::{Form, TYPES, labeled};
+use form::{Extras, Form, TYPES, labeled};
 
 struct Saved;
 impl EventEmitter<Saved> for DatabaseEditor {}
+
+/// Text a server, Google or a pasted URL supplied, on one line without control characters.
+fn shown(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PasswordAction {
@@ -29,6 +40,7 @@ enum PasswordAction {
 
 pub(super) struct DatabaseEditor {
     core: Arc<DesktopCore>,
+    runtime: Handle,
     original: Option<EditableDatabase>,
     hosts: Vec<(String, String)>,
     form: Option<Form>,
@@ -38,6 +50,9 @@ pub(super) struct DatabaseEditor {
     action: PasswordAction,
     busy: bool,
     error: Option<String>,
+    url: Option<url::UrlField>,
+    test: testing::Test,
+    instances: Option<instances::Instances>,
 }
 
 impl Focusable for DatabaseEditor {
@@ -51,6 +66,7 @@ impl Focusable for DatabaseEditor {
 impl DatabaseEditor {
     fn new(
         core: Arc<DesktopCore>,
+        runtime: Handle,
         initial: Option<(EditableDatabase, PasswordState)>,
         hosts: Vec<(String, String)>,
         window: &mut Window,
@@ -62,10 +78,11 @@ impl DatabaseEditor {
         let status = initial
             .as_ref()
             .map_or(PasswordState::None, |(_, status)| *status);
-        Self {
+        let mut editor = Self {
             core,
+            runtime,
             original: initial.map(|(db, _)| db),
-            form,
+            form: None,
             hosts,
             focus: cx.focus_handle(),
             password: cx.new(|cx| InputState::new(window, cx).masked(true)),
@@ -73,7 +90,23 @@ impl DatabaseEditor {
             action: PasswordAction::Keep,
             busy: false,
             error: None,
+            url: None,
+            test: Default::default(),
+            instances: None,
+        };
+        if let Some(form) = form {
+            editor.open_form(form, window, cx);
         }
+        editor
+    }
+
+    /// Show `form` with the helpers its database type has: a connection URL for a PostgreSQL server, and the instance
+    /// list for Cloud SQL, which a new database opens at.
+    fn open_form(&mut self, form: Form, window: &mut Window, cx: &mut Context<Self>) {
+        self.url = (form.draft.kind() == DatabaseKind::Postgres)
+            .then(|| url::UrlField::new(0, window, cx));
+        self.instances = instances::Instances::new(&form, self.original.is_none(), window, cx);
+        self.form = Some(form);
     }
 
     pub(super) fn saving(&self) -> bool {
@@ -184,6 +217,12 @@ impl DatabaseEditor {
 
 impl Render for DatabaseEditor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_test(cx);
+        let extras = Extras {
+            url: self.url_element(cx),
+            instances: self.instances_element(cx),
+        };
+        let test = self.test_controls(cx);
         let mut body = div()
             .id("database-editor")
             .track_focus(&self.focus)
@@ -202,14 +241,14 @@ impl Render for DatabaseEditor {
                     move |this, _, window, cx| {
                         let form = Form::new(new_database(kind), false, &this.hosts, window, cx);
                         form.focus_handle(cx).focus(window);
-                        this.form = Some(form);
+                        this.open_form(form, window, cx);
                         cx.notify();
                     },
                 )));
             }
             return body.child(picker);
         };
-        let mut fields = form.render(self.busy).max_w(px(560.));
+        let mut fields = form.render(self.busy, extras).max_w(px(560.));
         if form.draft.server.is_some() {
             let status = match self.status {
                 PasswordState::None => "No password is saved.",
@@ -292,7 +331,7 @@ impl Render for DatabaseEditor {
                         ),
                 )
             });
-        body = body.child(fields.child(actions));
+        body = body.child(fields.children(test).child(actions));
         body
     }
 }
@@ -304,7 +343,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Source::Owned { core, .. } = &self.source else {
+        let Source::Owned { core, runtime } = &self.source else {
             return;
         };
         let Some(snapshot) = &self.records else {
@@ -313,6 +352,7 @@ impl Workspace {
         if snapshot.account_locked {
             return;
         }
+        let runtime = runtime.clone();
         let hosts: Vec<_> = snapshot
             .hosts
             .iter()
@@ -333,7 +373,8 @@ impl Workspace {
                     } else {
                         "Add database"
                     };
-                    let view = cx.new(|cx| DatabaseEditor::new(core, initial, hosts, window, cx));
+                    let view = cx
+                        .new(|cx| DatabaseEditor::new(core, runtime, initial, hosts, window, cx));
                     let id = this.next_id;
                     this.next_id += 1;
                     cx.subscribe_in(&view, window, move |workspace, _, _: &Saved, window, cx| {

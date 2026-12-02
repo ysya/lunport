@@ -1,0 +1,245 @@
+//! A connection test of the PostgreSQL server as the form holds it. Nothing is saved.
+use super::{DatabaseEditor, PasswordAction, shown};
+use crate::approval::ApprovalView;
+use gpui::{App, Context, Entity, Task, div, prelude::*, px, rgb};
+use gpui_component::{Disableable, button::Button};
+use lunport_service::desktop_core::database_editor::{
+    DatabaseKind, SavedDatabase, TestCancel, same_connection, test_draft, test_failure_line,
+    test_result_line,
+};
+use std::{
+    hash::{Hash, Hasher},
+    sync::Arc,
+};
+
+/// What a test was given, to tell whether the form still holds it.
+struct Tested {
+    draft: SavedDatabase,
+    /// Stands for the typed password without keeping another copy of it.
+    password: Option<u64>,
+}
+
+#[derive(Default)]
+enum Run {
+    #[default]
+    Idle,
+    Running {
+        tested: Tested,
+        cancel: TestCancel,
+    },
+    Passed {
+        tested: Tested,
+        line: String,
+    },
+    Failed {
+        tested: Tested,
+        line: String,
+    },
+}
+
+#[derive(Default)]
+pub(super) struct Test {
+    run: Run,
+    /// Names the test whose answer and questions are still wanted.
+    generation: u64,
+    target: Option<String>,
+    approval: Option<Entity<ApprovalView>>,
+    prompts: Option<Task<()>>,
+}
+
+impl Test {
+    /// Let go of a result, shown or still to come.
+    fn reset(&mut self) {
+        if let Run::Running { cancel, .. } = &self.run {
+            cancel.cancel();
+        }
+        self.generation += 1;
+        self.run = Run::Idle;
+        self.target = None;
+        self.approval = None;
+        self.prompts = None;
+    }
+}
+
+impl Drop for Test {
+    fn drop(&mut self) {
+        if let Run::Running { cancel, .. } = &self.run {
+            cancel.cancel();
+        }
+    }
+}
+
+fn fingerprint(password: Option<&str>) -> Option<u64> {
+    password.map(|password| {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        password.hash(&mut hasher);
+        hasher.finish()
+    })
+}
+
+impl DatabaseEditor {
+    /// The draft a test takes and the password typed for it; none leaves a saved database to the password this device holds.
+    fn test_input(&self, cx: &App) -> Result<(SavedDatabase, Option<String>), String> {
+        let form = self.form.as_ref().ok_or("Choose a database type.")?;
+        let draft = test_draft(form.read_for_test(cx)?);
+        let typed = matches!(self.action, PasswordAction::Save | PasswordAction::Remember)
+            .then(|| self.password.read(cx).value().to_string())
+            .filter(|password| !password.is_empty());
+        Ok((draft, typed))
+    }
+
+    pub(super) fn start_test(&mut self, cx: &mut Context<Self>) {
+        if self.busy || matches!(self.test.run, Run::Running { .. }) {
+            return;
+        }
+        let (draft, password) = match self.test_input(cx) {
+            Ok(input) => input,
+            Err(error) => {
+                self.error = Some(error);
+                cx.notify();
+                return;
+            }
+        };
+        self.error = None;
+        self.test.reset();
+        let generation = self.test.generation;
+        let (events, mut receive) = tokio::sync::watch::channel(None);
+        let (approvals, test) = self.core.database_test(Arc::new(move |prompt| {
+            events.send_replace(prompt);
+        }));
+        let approvals = Arc::new(approvals);
+        let cancel = test.canceller();
+        self.test.prompts = Some(cx.spawn(async move |view, cx| {
+            while receive.changed().await.is_ok() {
+                let prompt = receive.borrow_and_update().clone();
+                let shown = view.update(cx, |this, cx| {
+                    if this.test.generation != generation
+                        || !matches!(this.test.run, Run::Running { .. })
+                    {
+                        return;
+                    }
+                    this.test.target = prompt.as_ref().and_then(|_| approvals.target());
+                    this.test.approval = prompt.map(|prompt| {
+                        let approvals = approvals.clone();
+                        cx.new(move |_| {
+                            ApprovalView::new(prompt, move |p, value| approvals.answer(p, value))
+                        })
+                    });
+                    cx.notify();
+                });
+                if shown.is_err() {
+                    break;
+                }
+            }
+        }));
+        let tested = Tested {
+            draft: draft.clone(),
+            password: fingerprint(password.as_deref()),
+        };
+        let job = self.runtime.spawn(test.run(draft, password));
+        cx.spawn(async move |view, cx| {
+            let result = job.await.map_err(|e| e.to_string()).and_then(|r| r);
+            let _ = view.update(cx, |this, cx| {
+                if this.test.generation != generation {
+                    return;
+                }
+                let Run::Running { tested, .. } = std::mem::take(&mut this.test.run) else {
+                    return;
+                };
+                this.test.target = None;
+                this.test.approval = None;
+                this.test.prompts = None;
+                this.test.run = match result {
+                    Ok(test) => Run::Passed {
+                        tested,
+                        line: test_result_line(&test),
+                    },
+                    Err(sentence) => Run::Failed {
+                        tested,
+                        line: test_failure_line(&sentence),
+                    },
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+        self.test.run = Run::Running { tested, cancel };
+        cx.notify();
+    }
+
+    fn cancel_test(&mut self) {
+        if let Run::Running { cancel, .. } = &self.test.run {
+            cancel.cancel();
+        }
+    }
+
+    /// A result describes the connection it tested: once the form holds another, or another password, it is dropped and a
+    /// test still running is cancelled. The name and the environment leave it.
+    pub(super) fn sync_test(&mut self, cx: &App) {
+        let tested = match &self.test.run {
+            Run::Idle => return,
+            Run::Running { tested, .. }
+            | Run::Passed { tested, .. }
+            | Run::Failed { tested, .. } => tested,
+        };
+        let same = self.test_input(cx).is_ok_and(|(draft, password)| {
+            same_connection(&tested.draft, &draft)
+                && tested.password == fingerprint(password.as_deref())
+        });
+        if !same {
+            self.test.reset();
+        }
+    }
+
+    /// The test button of a PostgreSQL server, its result line and the questions of the host it is reached through.
+    pub(super) fn test_controls(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let form = self.form.as_ref()?;
+        if form.draft.kind() != DatabaseKind::Postgres {
+            return None;
+        }
+        let colors = crate::settings::palette(cx);
+        let line = |text: String, color: u32| div().text_sm().text_color(rgb(color)).child(text);
+        let button = if matches!(self.test.run, Run::Running { .. }) {
+            Button::new("cancel-test")
+                .label("Cancel test")
+                .on_click(cx.listener(|this, _, _, _| this.cancel_test()))
+        } else {
+            Button::new("test-connection")
+                .label("Test connection")
+                .disabled(self.busy)
+                .on_click(cx.listener(|this, _, _, cx| this.start_test(cx)))
+        };
+        let controls = div().flex().flex_col().gap_1().child(div().child(button));
+        let controls = match &self.test.run {
+            Run::Idle => controls,
+            Run::Running { .. } => {
+                controls.child(line("Testing the connection…".into(), colors.muted))
+            }
+            Run::Passed { line: text, .. } => controls.child(line(shown(text), colors.muted)),
+            Run::Failed { line: text, .. } => controls.child(line(shown(text), colors.error)),
+        };
+        Some(
+            controls
+                .when_some(self.test.target.clone(), |view, target| {
+                    view.child(div().text_sm().child(target))
+                })
+                .when_some(self.test.approval.clone(), |view, approval| {
+                    view.child(div().h(px(320.)).child(approval))
+                }),
+        )
+    }
+}
+
+/// What the smoke run reads of a test.
+impl DatabaseEditor {
+    pub(super) fn smoke_test_failure(&self) -> Option<&str> {
+        match &self.test.run {
+            Run::Failed { line, .. } => Some(line),
+            _ => None,
+        }
+    }
+
+    pub(super) fn smoke_test_idle(&self) -> bool {
+        matches!(self.test.run, Run::Idle)
+    }
+}

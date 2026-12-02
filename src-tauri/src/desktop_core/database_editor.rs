@@ -19,6 +19,17 @@ pub use crate::sync::databases::{
 };
 pub use crate::sync::transports::PamCheck;
 
+mod assist;
+mod connection_test;
+pub use assist::{
+    addresses, instance_problem, is_project_id, read_connection_url, version_name, ConnectionUrl,
+    InstanceSummary, ProjectInstances,
+};
+pub use connection_test::{
+    same_connection, test_draft, test_failure_line, test_result_line, ConnectionTest,
+    DatabaseTest, TestApprovals, TestCancel,
+};
+
 const CHANGED: &str = "This database changed. Reopen its editor to review the saved settings.";
 
 #[derive(Clone)]

@@ -1,7 +1,14 @@
 //! Exercise the same form rendered by the database editor using only synthetic records.
+use super::super::{DatabaseEditor, PasswordAction};
 use super::{Form, TYPES};
-use gpui::{App, Focusable, Window, prelude::*};
-use lunport_service::desktop_core::database_editor::*;
+use crate::workspace::smoke::next_frame;
+use gpui::{App, AsyncWindowContext, Entity, Focusable, Window, prelude::*};
+use lunport_service::desktop_core::{DesktopCore, database_editor::*};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::runtime::Handle;
 
 pub(in super::super::super) fn smoke(window: &mut Window, cx: &mut App) {
     let hosts: Vec<(String, String)> = vec![("00000000000000d1".into(), "web-1".into())];
@@ -41,20 +48,30 @@ pub(in super::super::super) fn smoke(window: &mut Window, cx: &mut App) {
         );
     }
     let mut record = new_database(DatabaseKind::Postgres);
-    assert!(
-        Form::new(record.clone(), false, &[], window, cx)
-            .read(cx)
-            .is_err()
+    let unfilled = Form::new(record.clone(), false, &[], window, cx);
+    assert!(unfilled.read(cx).is_err());
+    // A test takes a draft with no environment chosen yet; saving does not.
+    assert_eq!(
+        unfilled.read_for_test(cx).unwrap().environment,
+        DatabaseEnvironment::Dev
     );
     record.name = "dbname=orders password=synthetic".into();
     let (core, directory) = lunport_service::desktop_core::sync_ui::isolated_sync_smoke().unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let handle = runtime.handle().clone();
     let target = record.server.as_mut().unwrap();
     target.host = "web-1".into();
     target.user = "frank".into();
     let expected = record.clone();
     let editor = cx.new(|cx| {
-        let mut editor = super::super::DatabaseEditor::new(core, None, hosts, window, cx);
-        editor.form = Some(Form::new(record, true, &editor.hosts, window, cx));
+        let mut editor =
+            DatabaseEditor::new(core.clone(), handle.clone(), None, hosts.clone(), window, cx);
+        let form = Form::new(record, true, &editor.hosts, window, cx);
+        editor.open_form(form, window, cx);
         editor
     });
     assert!(
@@ -79,7 +96,158 @@ pub(in super::super::super) fn smoke(window: &mut Window, cx: &mut App) {
             expected
         );
         println!("Rendered the native database editor and verified all four saved database forms.");
-        crate::workspace::tunnels::smoke(window, cx);
-        drop(directory);
+        window
+            .spawn(cx, async move |cx| {
+                helpers(&editor, core, handle, hosts, cx).await;
+                cx.update(|window, cx| {
+                    println!(
+                        "Verified the connection URL, connection test and Cloud SQL instance picker in the native database editor."
+                    );
+                    crate::workspace::tunnels::smoke(window, cx);
+                })
+                .unwrap();
+                drop((editor, runtime, directory));
+            })
+            .detach();
     });
+}
+
+async fn until(check: impl Fn(&App) -> bool, cx: &mut AsyncWindowContext) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !cx.update(|_, cx| check(cx)).unwrap() {
+        assert!(
+            Instant::now() < deadline,
+            "The database editor smoke timed out"
+        );
+        cx.background_executor()
+            .timer(Duration::from_millis(12))
+            .await;
+    }
+}
+
+/// A loopback port nothing listens on, so that a test ends at once without leaving this computer.
+fn closed_port() -> u16 {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+async fn helpers(
+    editor: &Entity<DatabaseEditor>,
+    core: Arc<DesktopCore>,
+    runtime: Handle,
+    hosts: Vec<(String, String)>,
+    cx: &mut AsyncWindowContext,
+) {
+    // A pasted URL fills the server fields, hands its password to the password field and leaves the URL field empty.
+    let port = closed_port();
+    let url =
+        format!("postgresql://frank@127.0.0.1:{port}/orders?sslmode=disable&password=synthetic");
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| editor.smoke_paste_url(&url, window, cx))
+    })
+    .unwrap();
+    until(|cx| editor.read(cx).smoke_url_filled(cx), cx).await;
+    cx.update(|_, cx| {
+        let view = editor.read(cx);
+        let draft = view.form.as_ref().unwrap().read(cx).unwrap();
+        let server = draft.server.as_ref().unwrap();
+        assert_eq!(
+            (server.host.as_str(), server.port, server.user.as_str()),
+            ("127.0.0.1", port, "frank")
+        );
+        assert_eq!(server.tls, TlsMode::Disable);
+        assert_eq!(draft.default_database, "orders");
+        assert!(view.action == PasswordAction::Save);
+        assert_eq!(view.password.read(cx).value().as_ref(), "synthetic");
+    })
+    .unwrap();
+    next_frame(cx).await;
+
+    // The test runs against the draft as the form holds it, and its result is dropped once the form holds another.
+    cx.update(|_, cx| editor.update(cx, |editor, cx| editor.start_test(cx)))
+        .unwrap();
+    until(|cx| editor.read(cx).smoke_test_failure().is_some(), cx).await;
+    next_frame(cx).await;
+    cx.update(|window, cx| {
+        let view = editor.read(cx);
+        let line = view.smoke_test_failure().unwrap();
+        assert!(
+            line.starts_with("Could not reach the server: "),
+            "unexpected test result {line}"
+        );
+        assert!(view.core.snapshot().unwrap().databases.is_empty());
+        let database = view.form.as_ref().unwrap().database.input.clone();
+        database.update(cx, |input, cx| input.set_value("warehouse", window, cx));
+    })
+    .unwrap();
+    next_frame(cx).await;
+    editor
+        .read_with(cx, |view, _| assert!(view.smoke_test_idle()))
+        .unwrap();
+
+    // A new Cloud SQL database opens at the instance list; picking an instance fills in where it is and how it is reached.
+    let mut draft = new_database(DatabaseKind::CloudSql);
+    draft.project = "acme-dev-654321".into();
+    let instance = |name: &str, public_ip, iam_authentication| InstanceSummary {
+        name: name.into(),
+        region: "asia-east1".into(),
+        database_version: "POSTGRES_16".into(),
+        public_ip,
+        private_ip: true,
+        iam_authentication,
+    };
+    let cloud = cx
+        .update(|window, cx| {
+            let cloud = cx.new(|cx| {
+                let mut editor =
+                    DatabaseEditor::new(core, runtime, None, hosts.clone(), window, cx);
+                let form = Form::new(draft, false, &editor.hosts, window, cx);
+                editor.open_form(form, window, cx);
+                editor.smoke_list_instances(
+                    "acme-dev-654321",
+                    ProjectInstances {
+                        instances: vec![
+                            instance("orders", false, true),
+                            instance("reports", true, false),
+                        ],
+                        jump_hosts: vec![hosts[0].0.clone()],
+                    },
+                );
+                editor
+            });
+            window.replace_root(cx, |window, cx| {
+                gpui_component::Root::new(cloud.clone(), window, cx)
+            });
+            cloud
+        })
+        .unwrap();
+    next_frame(cx).await;
+    cx.update(|window, cx| {
+        cloud.update(cx, |editor, cx| {
+            // An instance without IAM sign-in is listed but cannot be picked.
+            editor.pick_instance(1, window, cx);
+            let unpicked = editor.form.as_ref().unwrap().read_for_test(cx).unwrap();
+            assert!(unpicked.instance.is_empty());
+            editor.pick_instance(0, window, cx);
+        })
+    })
+    .unwrap();
+    next_frame(cx).await;
+    cloud
+        .read_with(cx, |editor, cx| {
+            let picked = editor.form.as_ref().unwrap().read_for_test(cx).unwrap();
+            assert_eq!(
+                (
+                    picked.project.as_str(),
+                    picked.region.as_str(),
+                    picked.instance.as_str()
+                ),
+                ("acme-dev-654321", "asia-east1", "orders")
+            );
+            assert_eq!(picked.name, "orders");
+            assert_eq!(picked.default_database, "postgres");
+            assert_eq!(picked.via_host.as_deref(), Some(hosts[0].0.as_str()));
+            assert_eq!(picked.network, DatabaseNetwork::Private);
+        })
+        .unwrap();
 }

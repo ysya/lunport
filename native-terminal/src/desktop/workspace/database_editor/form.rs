@@ -1,5 +1,6 @@
-use gpui::{App, Entity, FocusHandle, Focusable, Window, div, prelude::*};
+use gpui::{AnyElement, App, Entity, FocusHandle, Focusable, Window, div, prelude::*};
 use gpui_component::{
+    IndexPath,
     input::{Input, InputState},
     select::Select,
 };
@@ -59,6 +60,15 @@ impl Text {
     fn field(&self, busy: bool) -> gpui::Div {
         labeled(self.label, Input::new(&self.input).disabled(busy))
     }
+
+    /// Replace the field with a value read for the person, including a hidden saved one.
+    fn fill(&mut self, value: &str, window: &mut Window, cx: &mut App) {
+        self.hidden = None;
+        self.input.update(cx, |input, cx| {
+            input.set_placeholder("", window, cx);
+            input.set_value(value.to_owned(), window, cx);
+        });
+    }
 }
 
 pub(super) fn labeled(label: &'static str, input: impl IntoElement) -> gpui::Div {
@@ -111,6 +121,15 @@ pub(super) struct Form {
     route: Choices<Option<String>>,
     database: Text,
     target: Target,
+}
+
+/// Editor-owned controls shown among the form's own fields.
+#[derive(Default)]
+pub(super) struct Extras {
+    /// Above the name of a PostgreSQL server.
+    pub(super) url: Option<AnyElement>,
+    /// Below the project and account of a Cloud SQL instance.
+    pub(super) instances: Option<AnyElement>,
 }
 
 impl Form {
@@ -233,14 +252,23 @@ impl Form {
     }
 
     pub(super) fn read(&self, cx: &App) -> Result<SavedDatabase, String> {
+        self.read_as(cx, false)
+    }
+
+    /// The draft a connection test takes: one with no environment chosen yet is tested as Development.
+    pub(super) fn read_for_test(&self, cx: &App) -> Result<SavedDatabase, String> {
+        self.read_as(cx, true)
+    }
+
+    fn read_as(&self, cx: &App, test: bool) -> Result<SavedDatabase, String> {
         let optional = |s: String| (!s.is_empty()).then_some(s);
         let mut draft = self.draft.clone();
         draft.name = self.name.value(cx)?;
-        draft.environment = *self
-            .environment
-            .read(cx)
-            .selected_value()
-            .ok_or("Choose the environment.")?;
+        draft.environment = match self.environment.read(cx).selected_value() {
+            Some(environment) => *environment,
+            None if test => DatabaseEnvironment::Dev,
+            None => return Err("Choose the environment.".into()),
+        };
         draft.default_database = self.database.value(cx)?;
         draft.via_host = self
             .route
@@ -316,7 +344,107 @@ impl Form {
         Ok(draft)
     }
 
-    pub(super) fn render(&self, busy: bool) -> gpui::Div {
+    /// Fill the server fields from a connection URL the person pasted.
+    pub(super) fn fill_from_url(&mut self, url: &ConnectionUrl, window: &mut Window, cx: &mut App) {
+        let Target::Server {
+            host,
+            port,
+            user,
+            tls,
+            ca,
+            options,
+        } = &mut self.target
+        else {
+            return;
+        };
+        host.fill(&url.server.host, window, cx);
+        port.fill(&url.server.port.to_string(), window, cx);
+        user.fill(&url.server.user, window, cx);
+        ca.fill(url.server.ca_pem.as_deref().unwrap_or_default(), window, cx);
+        if let Some(options) = options {
+            options.fill(url.server.options.as_deref().unwrap_or_default(), window, cx);
+        }
+        tls.update(cx, |tls, cx| {
+            tls.set_selected_value(&url.server.tls, window, cx)
+        });
+        self.database.fill(&url.database, window, cx);
+    }
+
+    /// The project and account fields a Cloud SQL instance list follows.
+    pub(super) fn cloud_lookup_inputs(&self) -> Option<[Entity<InputState>; 2]> {
+        match &self.target {
+            Target::Cloud {
+                project, account, ..
+            } => Some([project.input.clone(), account.input.clone()]),
+            _ => None,
+        }
+    }
+
+    /// The project and the account, none for the active one, whose instances are listed.
+    pub(super) fn cloud_lookup(&self, cx: &App) -> Option<(String, Option<String>)> {
+        let Target::Cloud {
+            project, account, ..
+        } = &self.target
+        else {
+            return None;
+        };
+        let project = project.value(cx).ok()?.trim().to_owned();
+        let account = account.value(cx).ok()?.trim().to_owned();
+        Some((project, (!account.is_empty()).then_some(account)))
+    }
+
+    /// The region and instance the form names now, and its route: a host, the public IP, or none chosen yet.
+    pub(super) fn cloud_place(
+        &self,
+        cx: &App,
+    ) -> Option<(String, String, Option<Option<String>>)> {
+        let Target::Cloud {
+            region, instance, ..
+        } = &self.target
+        else {
+            return None;
+        };
+        let route = self.route.read(cx).selected_value().cloned();
+        Some((region.value(cx).ok()?, instance.value(cx).ok()?, route))
+    }
+
+    /// Move the form to an instance picked from the list. Its name follows the instance while it is empty or still the name
+    /// of the instance it was at, the database starts again from `postgres`, and the route is the instance's public IP when
+    /// it has one, else the project's one jump host, or none yet when there are several or none.
+    pub(super) fn pick_instance(
+        &mut self,
+        picked: &InstanceSummary,
+        jump_hosts: &[String],
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let Target::Cloud {
+            region, instance, ..
+        } = &mut self.target
+        else {
+            return;
+        };
+        let name = self.name.input.read(cx).value();
+        let follows = self.name.hidden.is_none()
+            && (name.trim().is_empty() || name == instance.input.read(cx).value());
+        region.fill(&picked.region, window, cx);
+        instance.fill(&picked.name, window, cx);
+        if follows {
+            self.name.fill(&picked.name, window, cx);
+        }
+        self.database.fill("postgres", window, cx);
+        let host = match jump_hosts {
+            _ if picked.public_ip => Some(None),
+            [host] => Some(Some(host.clone())),
+            _ => None,
+        };
+        self.route.update(cx, |route, cx| match host {
+            Some(host) => route.set_selected_value(&host, window, cx),
+            None => route.set_selected_index(None::<IndexPath>, window, cx),
+        });
+    }
+
+    pub(super) fn render(&self, busy: bool, extras: Extras) -> gpui::Div {
         let title = TYPES
             .iter()
             .find(|(_, kind)| *kind == self.draft.kind())
@@ -327,6 +455,7 @@ impl Form {
             .flex_col()
             .gap_3()
             .child(div().text_lg().child(title))
+            .children(extras.url)
             .child(self.name.field(busy))
             .child(labeled(
                 "Environment",
@@ -364,9 +493,10 @@ impl Form {
                 minutes,
             } => form
                 .child(project.field(busy))
+                .child(account.field(busy))
+                .children(extras.instances)
                 .child(region.field(busy))
                 .child(instance.field(busy))
-                .child(account.field(busy))
                 .child(self.database.field(busy))
                 .child(port.field(busy))
                 .child(entitlements.field(busy))

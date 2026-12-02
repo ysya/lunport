@@ -283,7 +283,7 @@ fn grant_status(gcp: &dyn GcpClient, state: &SyncStateV3, id: &str) -> Result<Pa
 /// not an address is refused as the entitlement suggestions refuse it. Any other failure is its sentence, so that the dialog can say why
 /// the list is empty (the Cloud SQL Admin API not enabled in the project, a sign-in that expired). Blocks on the Admin API, so it runs on
 /// a blocking thread.
-fn list_instances(sql: &dyn SqlAdmin, account: Option<&str>, project: &str) -> Result<Vec<InstanceSummary>, String> {
+pub(crate) fn list_instances(sql: &dyn SqlAdmin, account: Option<&str>, project: &str) -> Result<Vec<InstanceSummary>, String> {
     checked_account(account)?;
     if !transports::is_project(project) {
         return Ok(Vec::new());

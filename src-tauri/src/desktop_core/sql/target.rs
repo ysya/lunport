@@ -107,6 +107,42 @@ impl RouteIdentity {
     }
 }
 
+/// The SSH route of an editor draft whose connection is tested before the draft is saved.
+#[derive(Clone)]
+pub(in crate::desktop_core) struct DraftRoute {
+    host: String,
+    route: RouteIdentity,
+    pub(in crate::desktop_core) pins: PinReceipts,
+}
+
+impl DraftRoute {
+    pub(in crate::desktop_core) fn capture(state: &SyncStateV3, host: &str) -> Result<Self, String> {
+        Ok(Self {
+            host: host.to_owned(),
+            route: RouteIdentity::capture(state, host)?,
+            pins: PinReceipts::default(),
+        })
+    }
+
+    pub(in crate::desktop_core) fn host(&self) -> &str {
+        &self.host
+    }
+
+    /// Accept only the hops captured for this test and the pins this test committed.
+    pub(in crate::desktop_core) fn check(&self, state: &SyncStateV3) -> Result<(), String> {
+        let live = RouteIdentity::capture(state, &self.host)?;
+        if self.route.matches_connection(&live, &self.pins) {
+            Ok(())
+        } else {
+            Err("The route host changed. Test the connection again.".into())
+        }
+    }
+
+    pub(in crate::desktop_core) fn description(&self) -> String {
+        format!("Via {}", self.route.description())
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(in crate::desktop_core) struct Target {
     pub(in crate::desktop_core) db: SavedDatabase,
