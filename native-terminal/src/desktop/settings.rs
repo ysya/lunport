@@ -1,3 +1,4 @@
+mod appearance;
 mod preferences;
 #[cfg(feature = "owned-core")]
 pub(crate) use preferences::external_terminal;
@@ -53,6 +54,7 @@ impl Default for Preferences {
 struct Settings {
     prefs: Preferences,
     system: WindowAppearance,
+    system_reduced_motion: bool,
     window: Option<AnyWindowHandle>,
     document: preferences::Document,
     notice: Option<String>,
@@ -78,38 +80,35 @@ pub(crate) struct Palette {
 }
 
 pub(crate) fn palette(cx: &App) -> Palette {
-    let settings = cx.global::<Settings>();
-    if settings.prefs.mode.dark(settings.system) {
-        Palette {
-            background: 0x111214,
-            surface: 0x1b1d21,
-            text: 0xeef0f4,
-            muted: 0xa8aeb8,
-            border: 0x34373f,
-            selected: 0x384456,
-            hover: 0x2b2e35,
-            error: 0xff8087,
-        }
-    } else {
-        Palette {
-            background: 0xf6f7f9,
-            surface: 0xffffff,
-            text: 0x20242b,
-            muted: 0x626a76,
-            border: 0xd9dde4,
-            selected: 0xd7e6ff,
-            hover: 0xe8ebf0,
-            error: 0xbf303b,
-        }
-    }
+    let (preset, dark) = appearance::current(cx);
+    appearance::palette(preset, dark)
 }
 
 pub(crate) fn terminal_style(cx: &App) -> TerminalStyle {
-    let settings = cx.global::<Settings>();
-    TerminalStyle::new(
-        f32::from(settings.prefs.font_size),
-        settings.prefs.mode.dark(settings.system),
+    let (preset, dark) = appearance::current(cx);
+    TerminalStyle::from_preset(
+        f32::from(cx.global::<Settings>().prefs.font_size),
+        dark,
+        preset,
     )
+}
+
+pub(crate) fn cursor_blinks(cx: &App) -> bool {
+    let s = cx.global::<Settings>();
+    appearance::blink_enabled(
+        s.document.values.terminal_cursor_blink.unwrap_or(true),
+        s.document.values.motion.as_deref(),
+        s.system_reduced_motion,
+    )
+}
+
+#[cfg(feature = "owned-core")]
+pub(crate) fn set_system_motion(reduced: bool, cx: &mut App) {
+    let settings = cx.global_mut::<Settings>();
+    if settings.system_reduced_motion != reduced {
+        settings.system_reduced_motion = reduced;
+        cx.refresh_windows();
+    }
 }
 
 pub(crate) fn confirm_terminal_close(cx: &App) -> bool {
@@ -141,8 +140,10 @@ fn refresh(cx: &mut App) {
         } else {
             gpui_component::ThemeMode::Light
         };
+        let (preset, dark) = appearance::current(cx);
         let size = ui_font_size(cx);
         gpui_component::Theme::change(mode, None, cx);
+        appearance::apply_components(preset, dark, cx);
         cx.global_mut::<gpui_component::Theme>().font_size = px(f32::from(size));
     }
     #[cfg(not(feature = "owned-core"))]
@@ -212,6 +213,7 @@ pub(crate) fn init(_source: &crate::workspace::Source, cx: &mut App) {
         .expect("configured product version");
     cx.set_global(Settings {
         prefs: Preferences::default(),
+        system_reduced_motion: false,
         document: Default::default(),
         notice: None,
         #[cfg(feature = "owned-core")]
@@ -233,6 +235,8 @@ pub(crate) fn init(_source: &crate::workspace::Source, cx: &mut App) {
     } else {
         ("ctrl-,", "ctrl-w")
     };
+    #[cfg(all(feature = "owned-core", any(target_os = "macos", windows)))]
+    appearance::watch_motion(cx);
     cx.bind_keys([
         KeyBinding::new(open_key, OpenSettings, None),
         KeyBinding::new(close_key, CloseSettings, Some("Settings")),
@@ -285,8 +289,13 @@ pub(crate) fn open(cx: &mut App) {
                     focus.focus(window);
                     SettingsView {
                         focus,
+                        show_theme_credits: false,
                         #[cfg(feature = "owned-core")]
-                        tools: cx.global::<Settings>().owner.is_some().then(|| cx.new(tools::Tools::new)),
+                        tools: cx
+                            .global::<Settings>()
+                            .owner
+                            .is_some()
+                            .then(|| cx.new(tools::Tools::new)),
                         #[cfg(feature = "owned-core")]
                         updates: cx
                             .global::<Settings>()
@@ -313,6 +322,7 @@ pub(crate) fn open(cx: &mut App) {
 
 struct SettingsView {
     focus: FocusHandle,
+    show_theme_credits: bool,
     #[cfg(feature = "owned-core")]
     updates: Option<gpui::Entity<crate::updates::UpdatePanel>>,
     #[cfg(feature = "owned-core")]
@@ -353,8 +363,9 @@ fn choice(
         .child(label)
 }
 
-fn row(label: &'static str, controls: impl IntoElement, colors: Palette) -> gpui::Div {
+fn row(label: &'static str, controls: impl IntoElement, colors: Palette) -> impl IntoElement {
     div()
+        .id(label)
         .flex()
         .items_center()
         .justify_between()
@@ -390,6 +401,45 @@ impl Render for SettingsView {
                 Self::change(cx, |v| v.theme = Some(mode));
             }));
         }
+        let values = &cx.global::<Settings>().document.values;
+        let selected = appearance::current(cx).0;
+        let mut themes = div().flex().flex_wrap().gap_1();
+        for (id, preset) in lunport_terminal_replay::colors::presets() {
+            themes = themes.child(choice(
+                &preset.name,
+                std::ptr::eq(selected, preset),
+                colors,
+                move |cx| {
+                    Self::change(cx, |v| v.color_theme = Some(id.into()));
+                },
+            ));
+        }
+        let reduced = values.motion.as_deref() == Some("reduced");
+        let motion = div()
+            .flex()
+            .gap_1()
+            .child(choice("System", !reduced, colors, |cx| {
+                Self::change(cx, |v| v.motion = Some("system".into()))
+            }))
+            .child(choice("Reduced", reduced, colors, |cx| {
+                Self::change(cx, |v| v.motion = Some("reduced".into()))
+            }));
+        let blink = values.terminal_cursor_blink.unwrap_or(true);
+        let cursor = choice(if blink { "On" } else { "Off" }, blink, colors, move |cx| {
+            Self::change(cx, |v| v.terminal_cursor_blink = Some(!blink))
+        });
+        let view = cx.weak_entity();
+        let credits = choice(
+            "Theme credits",
+            self.show_theme_credits,
+            colors,
+            move |cx| {
+                let _ = view.update(cx, |view, cx| {
+                    view.show_theme_credits = !view.show_theme_credits;
+                    cx.notify();
+                });
+            },
+        );
         let ui_size = ui_font_size(cx);
         let mut ui_sizes = div().flex().gap_1();
         for (label, size) in [("13", 13), ("14", 14), ("15", 15), ("16", 16), ("17", 17)] {
@@ -445,8 +495,19 @@ impl Render for SettingsView {
             .child(div().text_lg().child("Appearance"))
             .child(row("Color mode", modes, colors))
             .child(row("Interface text size (px)", ui_sizes, colors))
+            .child(row("Color theme", themes, colors))
+            .child(credits)
+            .when(self.show_theme_credits, |d| {
+                d.child(
+                    div()
+                        .text_sm()
+                        .child(include_str!("../../../src/lib/theme-notices.txt")),
+                )
+            })
+            .child(row("Motion", motion, colors))
             .child(div().mt_4().text_lg().child("Terminal"))
             .child(row("Font size", font, colors))
+            .child(row("Blink cursor", cursor, colors))
             .child(row("Scrollback per new terminal", history, colors))
             .child(row(
                 "Confirm before closing a terminal",

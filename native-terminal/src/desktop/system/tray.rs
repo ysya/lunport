@@ -92,6 +92,14 @@ impl Tray {
                         )));
                         return;
                     }
+                    if let Some(settings) = gtk::Settings::default() {
+                        use gtk::prelude::GtkSettingsExt;
+                        let changed = events.clone();
+                        let _ = events.try_send(super::Event::ReduceMotion(!settings.is_gtk_enable_animations()));
+                        settings.connect_gtk_enable_animations_notify(move |settings| {
+                            let _ = changed.try_send(super::Event::ReduceMotion(!settings.is_gtk_enable_animations()));
+                        });
+                    }
                     let panel = super::panel::Panel::new();
                     let mut present = panel.present();
                     let monitor = events.clone();

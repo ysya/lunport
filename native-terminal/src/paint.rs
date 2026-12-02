@@ -2,7 +2,10 @@ use gpui::{
     App, Bounds, FontStyle, FontWeight, Hsla, Pixels, TextRun, UnderlineStyle, Window, fill, font,
     point, px, rgb, size,
 };
-use lunport_terminal_replay::CellPosition;
+use lunport_terminal_replay::{
+    CellPosition,
+    colors::{Color as RgbColor, Preset, preset},
+};
 use vt100::{Color, Screen};
 
 #[derive(Clone, Copy)]
@@ -58,54 +61,41 @@ impl GridBounds {
     }
 }
 
-pub const BACKGROUND: u32 = 0x101318;
-
-const DARK_ANSI: [u32; 16] = [
-    0x323742, 0xe06c75, 0x98c379, 0xe5c07b, 0x61afef, 0xc678dd, 0x56b6c2, 0xabb2bf, 0x5c6370,
-    0xf28b94, 0xb3d796, 0xf5d79b, 0x8bc6f7, 0xdda0f1, 0x83d0d8, 0xf8fafc,
-];
-
-const LIGHT_ANSI: [u32; 16] = [
-    0x24292f, 0xb42332, 0x246b35, 0x806000, 0x1458b0, 0x8249a5, 0x146c73, 0x57606a, 0x6e7781,
-    0xcf2438, 0x2d7c40, 0x936b00, 0x2671ce, 0x9c55be, 0x1c7d86, 0x8c959f,
-];
-
 #[derive(Clone, Copy)]
 pub struct TerminalStyle {
     pub font_size: f32,
     pub background: u32,
     pub text: u32,
     selection: u32,
-    ansi: &'static [u32; 16],
+    cursor: u32,
+    pub cursor_visible: bool,
+    ansi: &'static [RgbColor; 16],
 }
 
 impl TerminalStyle {
     pub fn new(font_size: f32, dark: bool) -> Self {
-        if dark {
-            Self {
-                font_size,
-                background: BACKGROUND,
-                text: 0xdee3ea,
-                selection: 0x385577,
-                ansi: &DARK_ANSI,
-            }
-        } else {
-            Self {
-                font_size,
-                background: 0xf6f7f9,
-                text: 0x20242b,
-                selection: 0xbdd4fc,
-                ansi: &LIGHT_ANSI,
-            }
+        Self::from_preset(font_size, dark, preset(None))
+    }
+
+    pub fn from_preset(font_size: f32, dark: bool, preset: &'static Preset) -> Self {
+        let colors = preset.surfaces.get(dark);
+        Self {
+            font_size,
+            background: colors.background.0,
+            text: colors.foreground.0,
+            selection: colors.sidebar_accent.0,
+            cursor: colors.primary.0,
+            cursor_visible: true,
+            ansi: preset.ansi.get(dark),
         }
     }
 }
 
-fn color(value: Color, default: u32, palette: &[u32; 16]) -> u32 {
+fn color(value: Color, default: u32, palette: &[RgbColor; 16]) -> u32 {
     match value {
         Color::Default => default,
         Color::Rgb(r, g, b) => u32::from_be_bytes([0, r, g, b]),
-        Color::Idx(n @ 0..=15) => palette[usize::from(n)],
+        Color::Idx(n @ 0..=15) => palette[usize::from(n)].0,
         Color::Idx(n @ 16..=231) => {
             let n = n - 16;
             let levels = [0, 95, 135, 175, 215, 255];
@@ -153,7 +143,7 @@ impl Grid {
     ) -> Self {
         let (rows, cols) = screen.size();
         let mut spans: Vec<Span> = Vec::new();
-        let cursor = if screen.hide_cursor() || screen.scrollback() > 0 {
+        let cursor = if !style.cursor_visible || screen.hide_cursor() || screen.scrollback() > 0 {
             None
         } else {
             Some(screen.cursor_position())
@@ -170,7 +160,8 @@ impl Grid {
                     std::mem::swap(&mut fg, &mut bg);
                 }
                 if cursor == Some((row, col)) {
-                    std::mem::swap(&mut fg, &mut bg);
+                    fg = style.background;
+                    bg = style.cursor;
                 }
                 if selection
                     .as_ref()
@@ -294,6 +285,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn selected_theme_paints_ansi_and_the_cursor_without_changing_remote_cursor_state() {
+        let mut parser = vt100::Parser::new(1.try_into().unwrap(), 6.try_into().unwrap(), 0);
+        parser.process(b"\x1b[31mA");
+        let mut style = TerminalStyle::from_preset(15., true, preset(Some("nord")));
+        let grid = Grid::from_screen(parser.screen(), None, style);
+        assert_eq!(grid.spans[0].style.fg, 0xbf616a);
+        assert_eq!(grid.spans[1].style.bg, 0x88c0d0);
+        assert_eq!(grid.style.background, 0x2e3440);
+        style.cursor_visible = false;
+        assert_eq!(
+            Grid::from_screen(parser.screen(), None, style).spans.len(),
+            1
+        );
+        assert!(!parser.screen().hide_cursor());
+        parser.process(b"\x1b[?25l");
+        style.cursor_visible = true;
+        assert_eq!(
+            Grid::from_screen(parser.screen(), None, style).spans.len(),
+            1
+        );
+    }
+
+    #[test]
     fn native_grid_places_text_after_wide_glyphs_and_honors_ansi_attributes() {
         let mut parser = vt100::Parser::default();
         parser.process("\x1b[?25l\x1b[31;44;1mAB中Z".as_bytes());
@@ -307,7 +321,9 @@ mod tests {
         assert!(
             grid.spans
                 .iter()
-                .all(|s| s.style.fg == DARK_ANSI[1] && s.style.bg == DARK_ANSI[4] && s.style.bold)
+                .all(|s| s.style.fg == preset(None).ansi.dark[1].0
+                    && s.style.bg == preset(None).ansi.dark[4].0
+                    && s.style.bold)
         );
     }
 }

@@ -1,3 +1,5 @@
+pub mod colors;
+
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use std::{num::NonZeroU16, rc::Rc};

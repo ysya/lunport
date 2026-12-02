@@ -151,6 +151,8 @@ pub struct TerminalView {
     focus: FocusHandle,
     geometry: Rc<Cell<Option<GridBounds>>>,
     composition: Composition,
+    cursor_visible: bool,
+    blink: Option<gpui::Task<()>>,
 }
 
 impl TerminalView {
@@ -174,8 +176,35 @@ impl TerminalView {
             focus: cx.focus_handle(),
             geometry: Default::default(),
             composition: Default::default(),
+            cursor_visible: true,
+            blink: None,
         }
     }
+    fn show_cursor(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        if !crate::settings::cursor_blinks(cx)
+            || !window.is_window_active()
+            || !self.focus.is_focused(window)
+            || self.screen.screen().hide_cursor()
+            || self.screen.screen().scrollback() != 0
+            || !self.composition.text.is_empty()
+        {
+            self.blink = None;
+            self.cursor_visible = true;
+        } else if self.blink.is_none() {
+            self.blink = Some(cx.spawn(async |view, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(500))
+                    .await;
+                let _ = view.update(cx, |view, cx| {
+                    view.blink = None;
+                    view.cursor_visible = !view.cursor_visible;
+                    cx.notify();
+                });
+            }));
+        }
+        self.cursor_visible
+    }
+
     pub fn set_remote_grid(&mut self, cols: u16, rows: u16, cx: &mut Context<Self>) {
         self.fixed_grid = true;
         if let (Some(rows), Some(cols)) = (NonZeroU16::new(rows), NonZeroU16::new(cols)) {
@@ -352,11 +381,12 @@ fn shape_preedit(marked: &str, size: Pixels, foreground: u32, window: &Window) -
 }
 
 impl Render for TerminalView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity();
         let geometry = self.geometry.clone();
         let focus = self.focus.clone();
-        let style = crate::settings::terminal_style(cx);
+        let mut style = crate::settings::terminal_style(cx);
+        style.cursor_visible = self.show_cursor(window, cx);
         let grid = Grid::from_screen(self.screen.screen(), self.screen.selection(), style);
         let cursor = self.screen.screen().cursor_position();
         let marked = self.composition.text.clone();

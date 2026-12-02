@@ -8,7 +8,7 @@ use gpui::{
     canvas, div, prelude::*, px, rgb, size,
 };
 use lunport_terminal_replay::{DEMO, MAX_CAPTURE_BYTES, Replay};
-use paint::{BACKGROUND, Grid};
+use paint::Grid;
 use std::{cell::Cell, env, fs::File, io::Read, path::PathBuf, rc::Rc};
 
 actions!(terminal_replay, [Restart, Close, CopySelection]);
@@ -50,6 +50,7 @@ impl Render for Workspace {
             });
         }
 
+        let style = paint::TerminalStyle::new(14., true);
         let mut root = div()
             .flex()
             .flex_col()
@@ -77,11 +78,7 @@ impl Render for Workspace {
                 } else {
                     None
                 };
-                let grid = Grid::from_screen(
-                    pane.screen(),
-                    selection,
-                    paint::TerminalStyle::new(14., true),
-                );
+                let grid = Grid::from_screen(pane.screen(), selection, style);
                 let header = div()
                     .text_xs()
                     .text_color(rgb(0xb4bfcd))
@@ -117,7 +114,7 @@ impl Render for Workspace {
                         .flex_col()
                         .flex_1()
                         .min_w_0()
-                        .bg(rgb(BACKGROUND))
+                        .bg(rgb(style.background))
                         .child(header)
                         .child(
                             div()

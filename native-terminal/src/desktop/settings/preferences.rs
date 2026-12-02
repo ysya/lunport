@@ -237,17 +237,10 @@ pub(super) fn read_transfer(text: &str) -> Result<Values, String> {
             .as_ref()
             .and_then(Option::as_ref)
             .is_some_and(|s| s.len() > 128 || s.chars().any(char::is_control))
-        || values.color_theme.as_deref().is_some_and(|s| {
-            ![
-                "lunport",
-                "nord",
-                "dracula",
-                "catppuccin",
-                "tokyo-night",
-                "solarized",
-            ]
-            .contains(&s)
-        })
+        || values
+            .color_theme
+            .as_deref()
+            .is_some_and(|s| !lunport_terminal_replay::colors::presets().any(|(id, _)| id == s))
         || values
             .motion
             .as_deref()
