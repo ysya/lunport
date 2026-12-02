@@ -5490,6 +5490,8 @@ dependencies = [
  "tokio",
  "tray-icon",
  "vt100",
+ "wayland-client",
+ "wayland-protocols 0.32.13",
  "windows-sys 0.61.2",
  "x11rb",
 ]

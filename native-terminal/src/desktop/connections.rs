@@ -164,7 +164,7 @@ pub(crate) fn open(display: Option<DisplayId>, cx: &mut App) {
                     title: Some("Connections".into()),
                     ..Default::default()
                 }),
-                ..Default::default()
+                ..crate::window_options()
             },
             |window, cx| {
                 settings::watch_window(window);
@@ -182,6 +182,21 @@ pub(crate) fn open(display: Option<DisplayId>, cx: &mut App) {
             let _ = show_workspace(Open::Workspace, display, cx);
         }
     });
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn open_from_shortcut(token: Option<String>, cx: &mut App) {
+    open(None, cx);
+    if let Some(token) = token {
+        cx.defer(move |cx| {
+            if let Some((handle, _)) = cx.global::<Windows>().connections.clone() {
+                let _ = handle.update(cx, |_, window, cx| {
+                    // Minimized windows may not receive another compositor frame until activated.
+                    crate::system::activate_from_portal(token, window, cx);
+                });
+            }
+        });
+    }
 }
 
 pub(crate) fn open_tray_host(id: String, cx: &mut App) {

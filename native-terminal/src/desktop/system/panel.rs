@@ -1,7 +1,7 @@
 //! An AppIndicator can be created even when no desktop panel displays it.
 use gtk::gio::{self, prelude::*};
 use x11rb::{
-    connection::Connection, protocol::xproto::ConnectionExt, rust_connection::RustConnection,
+    protocol::xproto::ConnectionExt, rust_connection::RustConnection,
 };
 
 pub(super) struct Panel {

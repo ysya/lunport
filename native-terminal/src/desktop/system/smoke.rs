@@ -2,17 +2,21 @@ use super::*;
 use std::time::{Duration, Instant};
 
 /// A real native tray, backed by a disposable library and in-memory preferences.
-pub(crate) fn run(test_hotkey: bool, cx: &mut App) {
+pub(crate) fn run(mode: &std::ffi::OsStr, cx: &mut App) {
+    let unbound = mode == "--smoke-system-unbound";
+    let test_hotkey = unbound || mode == "--smoke-system-hotkey";
     let (core, temp) = lunport_service::desktop_core::sync_ui::isolated_sync_smoke().unwrap();
     init(core, cx);
+    let wayland = cx.compositor_name() == "Wayland";
+    let requires_tray = !wayland || !test_hotkey;
     route_event(Event::Menu("connections".into()), cx);
     cx.spawn(async move |cx| {
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + Duration::from_secs(if wayland { 45 } else { 20 });
         let handle = loop {
             let ready = cx.update(|cx| {
                 let system = cx.global::<System>();
-                assert!(system.tray_error.is_none(), "The native tray failed to initialize.");
-                if system.tray_active {
+                assert!(!requires_tray || system.tray_error.is_none(), "The native tray failed to initialize.");
+                if !requires_tray || system.tray_active {
                     cx.windows().first().copied()
                 } else {
                     None
@@ -23,7 +27,35 @@ pub(crate) fn run(test_hotkey: bool, cx: &mut App) {
             cx.background_executor().timer(Duration::from_millis(25)).await;
         };
         cx.update(|cx| {
-            settings::set_os_preferences(true, true, test_hotkey, cx).unwrap();
+            settings::set_os_preferences(requires_tray, true, test_hotkey, cx).unwrap();
+        }).unwrap();
+        if test_hotkey {
+            loop {
+                let (active, error) = cx.update(|cx| {
+                    let system = cx.global::<System>();
+                    (system.shortcut_active, system.shortcut_error.clone())
+                }).unwrap();
+                if unbound && let Some(error) = error.as_ref() {
+                    assert!(wayland && error.contains("Assign Quick Connect"), "{error}");
+                    cx.update(|cx| {
+                        assert!(!active);
+                        handle.update(cx, |_, w, cx| {
+                            assert!(!background(w, cx));
+                            #[cfg(target_os = "linux")]
+                            assert!(wayland::activation::Activation::new(w).is_some());
+                        }).unwrap();
+                        println!("Verified an unassigned Wayland shortcut keeps Connections accessible.");
+                        route_event(Event::Menu("quit".into()), cx);
+                    }).unwrap();
+                    return;
+                }
+                assert!(error.is_none(), "{error:?}");
+                if active { assert!(!unbound); break; }
+                assert!(Instant::now() < deadline, "Global shortcut registration did not finish.");
+                cx.background_executor().timer(Duration::from_millis(25)).await;
+            }
+        }
+        cx.update(|cx| {
             handle.update(cx, |_, window, cx| {
                 assert!(background(window, cx));
                 #[cfg(target_os = "macos")]
@@ -33,7 +65,6 @@ pub(crate) fn run(test_hotkey: bool, cx: &mut App) {
             }).unwrap();
             assert!(cx.global::<System>().hidden.iter().any(|h| h.handle == handle));
             if test_hotkey {
-                assert!(cx.global::<System>().shortcut_active, "Global shortcut registration failed.");
                 println!("Waiting for the global quick-connect shortcut.");
             } else {
                 route_event(Event::Menu("connections".into()), cx);
@@ -54,7 +85,11 @@ pub(crate) fn run(test_hotkey: bool, cx: &mut App) {
             handle.update(cx, |_, window, _| assert!(windows_visible(window))).unwrap();
             settings::set_os_preferences(false, false, false, cx).unwrap();
             handle.update(cx, |_, window, cx| assert!(!background(window, cx))).unwrap();
-            println!("Verified native tray creation, backgrounding and reopening the same Connections window.");
+            if requires_tray {
+                println!("Verified native tray creation, backgrounding and reopening the same Connections window.");
+            } else {
+                println!("Verified reopening the same Connections window through the Wayland shortcut.");
+            }
             route_event(Event::Menu("quit".into()), cx);
         }).unwrap();
         drop(temp);

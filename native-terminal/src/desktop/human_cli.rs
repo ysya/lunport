@@ -88,7 +88,7 @@ fn display(id: u64, prompt: Option<Prompt>, cx: &mut App) {
                 title: Some("Terminal verification".into()),
                 ..Default::default()
             }),
-            ..Default::default()
+            ..crate::window_options()
         },
         move |window, cx| {
             settings::watch_window(window);

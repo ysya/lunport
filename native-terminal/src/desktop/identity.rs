@@ -32,7 +32,7 @@ pub(crate) fn preflight(hidden: bool) -> Result<bool, String> {
                     title: Some("Library migration".into()),
                     ..Default::default()
                 }),
-                ..Default::default()
+                ..crate::window_options()
             },
             |window, cx| {
                 let panel = cx.new(|_| Folders {

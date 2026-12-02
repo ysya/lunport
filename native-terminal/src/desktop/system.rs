@@ -26,9 +26,9 @@ enum Event {
     Menu(String),
     QuickConnect,
     #[cfg(target_os = "linux")]
-    PortalState(u64, Result<bool, String>),
+    PortalState(u64, Result<Option<String>, String>),
     #[cfg(target_os = "linux")]
-    PortalActivated(u64),
+    PortalActivated(u64, Option<String>),
     TrayState(Result<bool, String>),
     #[cfg(target_os = "linux")]
     PanelAvailable(bool),
@@ -49,6 +49,10 @@ struct System {
     shortcut_active: bool,
     #[cfg(target_os = "linux")]
     portal: Option<async_channel::Sender<()>>,
+    #[cfg(target_os = "linux")]
+    activation: Option<wayland::activation::Activation>,
+    #[cfg(target_os = "linux")]
+    portal_trigger: Option<String>,
     #[cfg(target_os = "linux")]
     generation: u64,
     #[cfg(target_os = "linux")]
@@ -114,6 +118,10 @@ pub(crate) fn init(core: Arc<DesktopCore>, cx: &mut App) {
         #[cfg(target_os = "linux")]
         portal: None,
         #[cfg(target_os = "linux")]
+        activation: None,
+        #[cfg(target_os = "linux")]
+        portal_trigger: None,
+        #[cfg(target_os = "linux")]
         generation: 0,
         #[cfg(target_os = "linux")]
         events: send,
@@ -161,6 +169,12 @@ pub(crate) fn init(core: Arc<DesktopCore>, cx: &mut App) {
         }
     })
     .detach();
+    #[cfg(target_os = "linux")]
+    cx.on_app_quit(|cx| {
+        cx.global_mut::<System>().activation.take();
+        async {}
+    })
+    .detach();
     cx.defer(apply_preferences);
 }
 
@@ -170,10 +184,10 @@ fn route_event(event: Event, cx: &mut App) {
             connections::open(None, cx)
         }
         #[cfg(target_os = "linux")]
-        Event::PortalActivated(generation) => {
+        Event::PortalActivated(generation, token) => {
             let system = cx.global::<System>();
             if system.shortcut_active && system.generation == generation {
-                connections::open(None, cx);
+                connections::open_from_shortcut(token, cx);
             }
         }
         #[cfg(target_os = "linux")]
@@ -182,7 +196,8 @@ fn route_event(event: Event, cx: &mut App) {
             if system.generation != generation {
                 return;
             }
-            system.shortcut_active = matches!(result, Ok(true));
+            system.portal_trigger = result.as_ref().ok().cloned().flatten();
+            system.shortcut_active = system.portal_trigger.is_some();
             system.shortcut_error = result
                 .err()
                 .map(|e| format!("Quick-connect shortcut is unavailable: {e}"));
@@ -277,6 +292,7 @@ pub(crate) fn apply_preferences(cx: &mut App) {
                 .detach();
         } else if !hotkey && system.portal.take().is_some() {
             system.generation = system.generation.wrapping_add(1);
+            system.portal_trigger = None;
             system.shortcut_active = false;
             system.shortcut_error = None;
         }
@@ -363,6 +379,17 @@ pub(crate) fn reveal(window: &mut Window, cx: &mut App) {
     window.activate_window();
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn activate_from_portal(token: String, window: &Window, cx: &mut App) {
+    let system = cx.global_mut::<System>();
+    if system.activation.is_none() {
+        system.activation = wayland::activation::Activation::new(window);
+    }
+    if let Some(activation) = system.activation.as_mut() {
+        activation.raise(token, window);
+    }
+}
+
 pub(crate) fn refresh_login(desired: Option<bool>, cx: &mut App) {
     if !lunport_service::app_profile::CURRENT.allows_os_integrations()
         || !cx.has_global::<System>()
@@ -434,6 +461,10 @@ pub(crate) fn controls(cx: &mut App) -> gpui::Div {
         );
     }
     if let Some(system) = cx.try_global::<System>() {
+        #[cfg(target_os = "linux")]
+        if let Some(trigger) = &system.portal_trigger {
+            panel = panel.child(format!("Quick Connect · {trigger}"));
+        }
         if system.tray_created && !system.panel_available {
             panel = panel.child("The desktop panel is not displaying a system tray.");
         }

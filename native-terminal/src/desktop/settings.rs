@@ -280,7 +280,7 @@ pub(crate) fn open(cx: &mut App) {
                     title: Some("Settings".into()),
                     ..Default::default()
                 }),
-                ..Default::default()
+                ..crate::window_options()
             },
             |window, cx| {
                 watch_window(window);

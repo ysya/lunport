@@ -47,7 +47,7 @@ pub(crate) fn run(
                     title: Some("Review saved workspace".into()),
                     ..Default::default()
                 }),
-                ..Default::default()
+                ..crate::window_options()
             },
             |window, cx| {
                 let view = cx.new(|cx| Migration::new(gate, handle, host, window, cx));

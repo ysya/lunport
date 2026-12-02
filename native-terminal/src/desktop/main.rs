@@ -77,7 +77,7 @@ fn run() -> Result<(), String> {
     #[cfg(feature = "owned-core")]
     let mut listener = None;
     #[cfg(all(debug_assertions, feature = "owned-core"))]
-    let system_smoke = matches!(args.as_slice(),[flag] if flag=="--smoke-system" || (cfg!(any(target_os="linux", windows)) && flag=="--smoke-system-hotkey"));
+    let system_smoke = matches!(args.as_slice(),[flag] if flag=="--smoke-system" || (cfg!(any(target_os="linux", windows)) && flag=="--smoke-system-hotkey") || (cfg!(target_os="linux") && flag=="--smoke-system-unbound"));
     let source = match args.as_slice() {
         #[cfg(all(debug_assertions, feature = "owned-core"))]
         _ if system_smoke => Source::Smoke,
@@ -159,7 +159,7 @@ fn run() -> Result<(), String> {
         connections::init(source.clone(), cx);
         #[cfg(all(debug_assertions, feature = "owned-core"))]
         if system_smoke {
-            system::smoke(args[0] == "--smoke-system-hotkey", cx);
+            system::smoke(&args[0], cx);
             return;
         }
         #[cfg(feature = "owned-core")]
@@ -181,6 +181,15 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
+fn window_options() -> gpui::WindowOptions {
+    gpui::WindowOptions {
+        // The Linux bundle installs its desktop entry under the profile's product name.
+        #[cfg(all(target_os = "linux", feature = "owned-core"))]
+        app_id: Some(lunport_service::identity::current().product_name.into()),
+        ..Default::default()
+    }
+}
+
 fn open_workspace(
     source: Source,
     display: Option<DisplayId>,
@@ -197,7 +206,7 @@ fn open_workspace(
                 title: Some("Workspace".into()),
                 ..Default::default()
             }),
-            ..Default::default()
+            ..crate::window_options()
         },
         move |window, cx| {
             settings::watch_window(window);
