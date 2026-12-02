@@ -9,6 +9,8 @@ mod tray;
 mod visibility;
 #[cfg(target_os = "linux")]
 mod wayland;
+#[cfg(target_os = "linux")]
+pub(crate) use wayland::register_portal_identity;
 
 use crate::{connections, settings};
 use global_hotkey::{
@@ -333,6 +335,12 @@ fn restore_hidden(cx: &mut App) {
     let handles = std::mem::take(&mut cx.global_mut::<System>().hidden);
     cx.defer(move |cx| {
         for hidden in handles {
+            #[cfg(target_os = "linux")]
+            if cx.compositor_name() == "Wayland"
+                && connections::restore_wayland_launcher(hidden.handle, cx)
+            {
+                continue;
+            }
             let _ = hidden.handle.update(cx, |_, w, _| {
                 hidden.show(w);
                 w.activate_window();
@@ -362,6 +370,19 @@ pub(crate) fn background(window: &mut Window, cx: &mut App) -> bool {
     cx.global_mut::<System>().hidden.push(hidden);
     connections::sync_focus(cx);
     true
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn is_hidden(handle: gpui::AnyWindowHandle, cx: &App) -> bool {
+    cx.try_global::<System>()
+        .is_some_and(|system| system.hidden.iter().any(|h| h.handle == handle))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn forget_hidden(handle: gpui::AnyWindowHandle, cx: &mut App) {
+    cx.global_mut::<System>()
+        .hidden
+        .retain(|h| h.handle != handle);
 }
 
 pub(crate) fn reveal(window: &mut Window, cx: &mut App) {

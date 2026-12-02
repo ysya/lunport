@@ -7,6 +7,29 @@ use futures_util::{FutureExt, StreamExt, pin_mut, select_biased};
 pub(super) mod activation;
 const ID: &str = "quick-connect";
 
+// GPUI reads portal preferences when creating its platform. Register the shared
+// ashpd connection first so the compositor can retain bindings for this profile.
+pub(crate) fn register_portal_identity() {
+    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        return;
+    }
+    let profile = lunport_service::identity::current();
+    if gtk::gio::DesktopAppInfo::new(&format!("{}.desktop", profile.app_id)).is_none() {
+        return;
+    }
+    let Ok(id) = profile.app_id.parse() else {
+        return;
+    };
+    // GPUI runs ashpd on its foreground/background executors. Initialize its
+    // shared bus there or with async-io, outside of a temporary Tokio runtime.
+    async_io::block_on(async {
+        select_biased! {
+            _ = ashpd::register_host_app(id).fuse() => {},
+            _ = FutureExt::fuse(async_io::Timer::after(std::time::Duration::from_secs(1))) => {},
+        }
+    });
+}
+
 pub(super) async fn listen(generation: u64, events: Sender<Event>, stop: Receiver<()>) {
     let result = register(generation, &events, stop).await;
     let _ = events.try_send(Event::PortalState(generation, result.map(|_| None)));

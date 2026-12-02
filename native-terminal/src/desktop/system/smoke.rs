@@ -56,6 +56,8 @@ pub(crate) fn run(mode: &std::ffi::OsStr, cx: &mut App) {
             }
         }
         cx.update(|cx| {
+            #[cfg(target_os = "linux")]
+            if wayland { connections::smoke_launcher(cx, Some("web-1")).unwrap(); }
             handle.update(cx, |_, window, cx| {
                 assert!(background(window, cx));
                 #[cfg(target_os = "macos")]
@@ -70,14 +72,22 @@ pub(crate) fn run(mode: &std::ffi::OsStr, cx: &mut App) {
                 route_event(Event::Menu("connections".into()), cx);
             }
         }).unwrap();
-        loop {
+        let handle = loop {
             let ready = cx.update(|cx| {
-                cx.windows().contains(&handle) && !cx.global::<System>().hidden.iter().any(|h| h.handle == handle)
+                #[cfg(target_os = "linux")]
+                let handle = if wayland {
+                    let (handle, search) = connections::smoke_launcher(cx, None)?;
+                    assert_eq!(search.as_ref(), "web-1");
+                    handle
+                } else { handle };
+                let restored = cx.windows().contains(&handle) && !cx.global::<System>().hidden.iter().any(|h| h.handle == handle);
+                (restored && (!wayland || !test_hotkey ||
+                    handle.update(cx, |_, window, _| window.is_window_active()).unwrap_or(false))).then_some(handle)
             }).unwrap();
-            if ready { break; }
+            if let Some(handle) = ready { break handle; }
             assert!(Instant::now() < deadline, "The desktop did not restore Connections.");
             cx.background_executor().timer(Duration::from_millis(25)).await;
-        }
+        };
         cx.update(|cx| {
             #[cfg(target_os = "macos")]
             handle.update(cx, |_, window, _| assert!(mac_visible(window))).unwrap();
@@ -88,7 +98,7 @@ pub(crate) fn run(mode: &std::ffi::OsStr, cx: &mut App) {
             if requires_tray {
                 println!("Verified native tray creation, backgrounding and reopening the same Connections window.");
             } else {
-                println!("Verified reopening the same Connections window through the Wayland shortcut.");
+                println!("Verified the Wayland shortcut restored keyboard focus to Connections.");
             }
             route_event(Event::Menu("quit".into()), cx);
         }).unwrap();

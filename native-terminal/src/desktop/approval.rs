@@ -302,6 +302,7 @@ pub(crate) fn open_window(
             ..crate::window_options()
         },
         move |window, cx| {
+            window.set_window_title(title);
             crate::settings::watch_window(window);
             window.on_window_should_close(cx, move |_, _| {
                 let _ = dismiss(&current, None);

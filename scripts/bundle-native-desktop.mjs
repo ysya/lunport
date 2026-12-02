@@ -1,6 +1,6 @@
 // Stage the GPUI executable for the same Tauri bundler and profile as the regular desktop.
 import { execFileSync, spawnSync } from "node:child_process";
-import { copyFileSync, mkdirSync, readFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -59,6 +59,17 @@ const bundleArgs = ["exec", "tauri", "bundle", "--ci", "--config", JSON.stringif
 if (target) bundleArgs.push("--target", target);
 if (debug) bundleArgs.push("--debug");
 if (bundles) bundleArgs.push("--bundles", bundles);
+if (process.platform === "linux") {
+  // The existing menu entry keeps its installed name. Portals look up a desktop
+  // entry by the reverse-DNS application ID registered on the session bus.
+  const id = overlay.identifier ?? base.identifier;
+  const name = overlay.productName ?? base.productName;
+  const entry = join(stage, id + ".desktop");
+  writeFileSync(entry, ["[Desktop Entry]", "Type=Application", `Name=${name}`,
+    `Exec=${bin}`, `Icon=${bin}`, "NoDisplay=true", ""].join("\n"));
+  const files = { [`/usr/share/applications/${id}.desktop`]: entry };
+  bundleArgs.push("--config", JSON.stringify({bundle:{linux:{deb:{files},rpm:{files},appimage:{files}}}}));
+}
 if (process.platform === "win32") {
   const identity = JSON.parse(execFileSync(process.execPath, ["scripts/identity.mjs"], { cwd: root, encoding: "utf8" }));
   const name = identity[production ? "production" : "development"].consoleHelper;

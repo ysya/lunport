@@ -141,13 +141,34 @@ fn active_display(cx: &mut App) -> Option<DisplayId> {
 }
 
 pub(crate) fn open(display: Option<DisplayId>, cx: &mut App) {
+    present(display, None, cx);
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn open_from_shortcut(token: Option<String>, cx: &mut App) {
+    present(None, token, cx);
+}
+
+fn present(display: Option<DisplayId>, token: Option<String>, cx: &mut App) {
     cx.defer(move |cx| {
         if let Some((handle, view)) = cx.global::<Windows>().connections.clone() {
+            #[cfg(target_os = "linux")]
+            if token.is_none()
+                && cx.compositor_name() == "Wayland"
+                && crate::system::is_hidden(handle, cx)
+                && restore_wayland_launcher(handle, cx)
+            {
+                return;
+            }
             if handle
                 .update(cx, |_, w, cx| {
                     view.update(cx, |v, cx| {
                         crate::system::reveal(w, cx);
                         v.search.update(cx, |input, cx| input.focus(w, cx));
+                        #[cfg(target_os = "linux")]
+                        if let Some(token) = token.as_ref() {
+                            crate::system::activate_from_portal(token.clone(), w, cx);
+                        }
                     })
                 })
                 .is_ok_and(|r| r.is_ok())
@@ -156,49 +177,103 @@ pub(crate) fn open(display: Option<DisplayId>, cx: &mut App) {
             }
         }
         let display = display.or_else(|| active_display(cx));
-        let bounds = Bounds::centered(display, size(px(920.), px(680.)), cx);
-        let opened = cx.open_window(
-            WindowOptions {
-                display_id: display,
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(640.), px(500.))),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Connections".into()),
-                    ..Default::default()
-                }),
-                ..crate::window_options()
-            },
-            |window, cx| {
-                settings::watch_window(window);
-                window.on_window_should_close(cx, |window, cx| {
-                    !crate::system::background(window, cx)
+        let bounds =
+            WindowBounds::Windowed(Bounds::centered(display, size(px(920.), px(680.)), cx));
+        if let Some(handle) = new_launcher(display, bounds, None, cx) {
+            #[cfg(target_os = "linux")]
+            if let Some(token) = token {
+                let _ = handle.update(cx, |_, w, cx| {
+                    crate::system::activate_from_portal(token, w, cx)
                 });
-                let view = cx.new(|cx| Connections::new(window, cx));
-                cx.global_mut::<Windows>().connections =
-                    Some((window.window_handle(), view.downgrade()));
-                cx.new(|cx| gpui_component::Root::new(view, window, cx))
-            },
-        );
-        if opened.is_err() {
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = (handle, token);
+        } else {
             eprintln!("Could not open Connections.");
             let _ = show_workspace(Open::Workspace, display, cx);
         }
     });
 }
 
-#[cfg(target_os = "linux")]
-pub(crate) fn open_from_shortcut(token: Option<String>, cx: &mut App) {
-    open(None, cx);
-    if let Some(token) = token {
-        cx.defer(move |cx| {
-            if let Some((handle, _)) = cx.global::<Windows>().connections.clone() {
-                let _ = handle.update(cx, |_, window, cx| {
-                    // Minimized windows may not receive another compositor frame until activated.
-                    crate::system::activate_from_portal(token, window, cx);
-                });
+fn new_launcher(
+    display: Option<DisplayId>,
+    bounds: WindowBounds,
+    search: Option<SharedString>,
+    cx: &mut App,
+) -> Option<AnyWindowHandle> {
+    cx.open_window(
+        WindowOptions {
+            display_id: display,
+            window_bounds: Some(bounds),
+            window_min_size: Some(size(px(640.), px(500.))),
+            titlebar: Some(TitlebarOptions {
+                title: Some("Connections".into()),
+                ..Default::default()
+            }),
+            ..crate::window_options()
+        },
+        |window, cx| {
+            window.set_window_title("Connections");
+            settings::watch_window(window);
+            window.on_window_should_close(cx, |window, cx| !crate::system::background(window, cx));
+            let view = cx.new(|cx| Connections::new(window, cx));
+            if let Some(search) = search {
+                view.read(cx)
+                    .search
+                    .clone()
+                    .update(cx, |input, cx| input.set_value(search, window, cx));
             }
-        });
+            cx.global_mut::<Windows>().connections =
+                Some((window.window_handle(), view.downgrade()));
+            cx.new(|cx| gpui_component::Root::new(view, window, cx))
+        },
+    )
+    .ok()
+    .map(Into::into)
+}
+
+// A v1 Wayland shortcut may carry no activation token. Present a new launcher
+// surface on explicit reopen, keeping its search and all Workspace sessions.
+#[cfg(target_os = "linux")]
+pub(crate) fn restore_wayland_launcher(handle: AnyWindowHandle, cx: &mut App) -> bool {
+    let Some((current, view)) = cx.global::<Windows>().connections.clone() else {
+        return false;
+    };
+    if current != handle {
+        return false;
     }
+    let Some(view) = view.upgrade() else {
+        return false;
+    };
+    let search = view.read(cx).search.read(cx).value();
+    let Ok((display, bounds)) = handle.update(cx, |_, w, cx| {
+        (w.display(cx).map(|d| d.id()), w.window_bounds())
+    }) else {
+        return false;
+    };
+    if new_launcher(display, bounds, Some(search), cx).is_none() {
+        return false;
+    }
+    crate::system::forget_hidden(handle, cx);
+    let _ = handle.update(cx, |_, w, _| w.remove_window());
+    true
+}
+
+#[cfg(all(target_os = "linux", debug_assertions))]
+pub(crate) fn smoke_launcher(
+    cx: &mut App,
+    search: Option<&str>,
+) -> Option<(AnyWindowHandle, SharedString)> {
+    let (handle, view) = cx.global::<Windows>().connections.clone()?;
+    let field = view.upgrade()?.read(cx).search.clone();
+    if let Some(query) = search {
+        handle
+            .update(cx, |_, w, cx| {
+                field.update(cx, |input, cx| input.set_value(query.to_owned(), w, cx))
+            })
+            .ok()?;
+    }
+    Some((handle, field.read(cx).value()))
 }
 
 pub(crate) fn open_tray_host(id: String, cx: &mut App) {

@@ -50,6 +50,7 @@ pub(crate) fn run(
                 ..crate::window_options()
             },
             |window, cx| {
+                window.set_window_title("Review saved workspace");
                 let view = cx.new(|cx| Migration::new(gate, handle, host, window, cx));
                 let weak = view.downgrade();
                 window.on_window_should_close(cx, move |_, cx| {

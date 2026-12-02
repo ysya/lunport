@@ -135,6 +135,8 @@ fn run() -> Result<(), String> {
         }
         _ => return Err(usage().into()),
     };
+    #[cfg(all(target_os = "linux", feature = "owned-core"))]
+    system::register_portal_identity();
     let application = Application::new();
     #[cfg(feature = "owned-core")]
     if matches!(source, Source::Owned { .. }) {
@@ -180,9 +182,8 @@ fn run() -> Result<(), String> {
 
 fn window_options() -> gpui::WindowOptions {
     gpui::WindowOptions {
-        // The Linux bundle installs its desktop entry under the profile's product name.
         #[cfg(all(target_os = "linux", feature = "owned-core"))]
-        app_id: Some(lunport_service::identity::current().product_name.into()),
+        app_id: Some(lunport_service::identity::current().app_id.into()),
         ..Default::default()
     }
 }
@@ -206,6 +207,7 @@ fn open_workspace(
             ..crate::window_options()
         },
         move |window, cx| {
+            window.set_window_title("Workspace");
             settings::watch_window(window);
             let workspace = cx.new(|cx| Workspace::new(source, window, cx));
             if smoke {

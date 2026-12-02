@@ -35,6 +35,7 @@ pub(crate) fn preflight(hidden: bool) -> Result<bool, String> {
                 ..crate::window_options()
             },
             |window, cx| {
+                window.set_window_title("Library migration");
                 let panel = cx.new(|_| Folders {
                     status,
                     busy: false,

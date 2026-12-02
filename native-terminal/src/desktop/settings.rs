@@ -283,6 +283,7 @@ pub(crate) fn open(cx: &mut App) {
                 ..crate::window_options()
             },
             |window, cx| {
+                window.set_window_title("Settings");
                 watch_window(window);
                 let view = cx.new(|cx| {
                     let focus = cx.focus_handle();
