@@ -117,6 +117,12 @@ pub(crate) fn set_system_motion(reduced: bool, cx: &mut App) {
     }
 }
 
+/// GTK's animation setting on Linux, which the desktop portal's own setting adds to.
+#[cfg(all(feature = "owned-core", target_os = "linux"))]
+pub(crate) fn set_toolkit_motion(reduced: bool, cx: &mut App) {
+    appearance::toolkit_motion(reduced, cx);
+}
+
 pub(crate) fn confirm_terminal_close(cx: &App) -> bool {
     cx.global::<Settings>()
         .document
@@ -259,7 +265,10 @@ pub(crate) fn init(_source: &crate::workspace::Source, cx: &mut App) {
     } else {
         ("ctrl-,", "ctrl-w")
     };
-    #[cfg(all(feature = "owned-core", any(target_os = "macos", windows)))]
+    #[cfg(all(
+        feature = "owned-core",
+        any(target_os = "macos", target_os = "linux", windows)
+    ))]
     appearance::watch_motion(cx);
     cx.bind_keys([
         KeyBinding::new(open_key, OpenSettings, None),

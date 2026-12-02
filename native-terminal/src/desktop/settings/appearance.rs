@@ -111,6 +111,84 @@ pub(super) fn watch_motion(cx: &mut App) {
     .detach();
 }
 
+/// What GTK and the desktop portal last reported on Linux. Either one asking for less motion is enough.
+#[cfg(any(test, all(feature = "owned-core", target_os = "linux")))]
+#[derive(Clone, Copy, Default)]
+struct LinuxMotion {
+    toolkit: bool,
+    portal: bool,
+}
+
+#[cfg(any(test, all(feature = "owned-core", target_os = "linux")))]
+impl LinuxMotion {
+    fn reduced(self) -> bool {
+        self.toolkit || self.portal
+    }
+}
+
+/// The portal's `reduced-motion` setting: 1 asks for reduced motion and 0 states no preference. A desktop
+/// without the setting, and a value this version does not know, count as no preference.
+#[cfg(any(test, all(feature = "owned-core", target_os = "linux")))]
+fn portal_reduced(value: Option<u32>) -> bool {
+    value == Some(1)
+}
+
+#[cfg(all(feature = "owned-core", target_os = "linux"))]
+impl gpui::Global for LinuxMotion {}
+
+#[cfg(all(feature = "owned-core", target_os = "linux"))]
+fn report_motion(cx: &mut App, change: impl FnOnce(&mut LinuxMotion)) {
+    let mut motion = cx.try_global::<LinuxMotion>().copied().unwrap_or_default();
+    change(&mut motion);
+    cx.set_global(motion);
+    super::set_system_motion(motion.reduced(), cx);
+}
+
+/// GTK's `gtk-enable-animations`, which follows the GNOME `enable-animations` setting.
+#[cfg(all(feature = "owned-core", target_os = "linux"))]
+pub(super) fn toolkit_motion(reduced: bool, cx: &mut App) {
+    report_motion(cx, |motion| motion.toolkit = reduced);
+}
+
+/// Follows `reduced-motion` in the desktop portal's `org.freedesktop.appearance` settings.
+#[cfg(all(feature = "owned-core", target_os = "linux"))]
+pub(super) fn watch_motion(cx: &mut App) {
+    use ashpd::desktop::settings::Settings as Portal;
+    use futures_util::StreamExt;
+    const NAMESPACE: &str = "org.freedesktop.appearance";
+    const KEY: &str = "reduced-motion";
+    cx.spawn(async |cx| {
+        let Ok(portal) = Portal::new().await else {
+            return;
+        };
+        // Listen before the first read so a change between the two is not missed.
+        let changes = portal
+            .receive_setting_changed_with_args::<u32>(NAMESPACE, KEY)
+            .await;
+        let current = portal.read::<u32>(NAMESPACE, KEY).await.ok();
+        if cx
+            .update(|cx| report_motion(cx, |motion| motion.portal = portal_reduced(current)))
+            .is_err()
+        {
+            return;
+        }
+        let Ok(changes) = changes else {
+            return;
+        };
+        futures_util::pin_mut!(changes);
+        while let Some(value) = changes.next().await {
+            let reduced = portal_reduced(value.ok());
+            if cx
+                .update(|cx| report_motion(cx, |motion| motion.portal = reduced))
+                .is_err()
+            {
+                break;
+            }
+        }
+    })
+    .detach();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -144,5 +222,22 @@ mod tests {
         assert!(!blink_enabled(false, Some("system"), false));
         assert!(!blink_enabled(true, Some("reduced"), false));
         assert!(!blink_enabled(true, Some("system"), true));
+    }
+
+    #[test]
+    fn linux_reduces_motion_when_the_portal_or_the_toolkit_asks_for_it() {
+        assert!(portal_reduced(Some(1)));
+        for no_preference in [None, Some(0), Some(2), Some(u32::MAX)] {
+            assert!(!portal_reduced(no_preference));
+        }
+        let mut motion = LinuxMotion::default();
+        assert!(!motion.reduced());
+        motion.portal = portal_reduced(Some(1));
+        assert!(motion.reduced());
+        motion.toolkit = true;
+        motion.portal = portal_reduced(Some(0));
+        assert!(motion.reduced());
+        motion.toolkit = false;
+        assert!(!motion.reduced());
     }
 }

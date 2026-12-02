@@ -235,7 +235,7 @@ fn route_event(event: Event, cx: &mut App) {
             update_tray_state(cx);
         }
         #[cfg(target_os = "linux")]
-        Event::ReduceMotion(reduced) => crate::settings::set_system_motion(reduced, cx),
+        Event::ReduceMotion(reduced) => crate::settings::set_toolkit_motion(reduced, cx),
         #[cfg(target_os = "linux")]
         Event::PanelAvailable(available) => {
             cx.global_mut::<System>().panel_available = available;
