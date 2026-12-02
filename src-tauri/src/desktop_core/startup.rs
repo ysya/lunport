@@ -19,6 +19,8 @@ pub enum Launch {
 pub struct RecordsMigration {
     owner: Arc<DesktopCore>,
     worker: Mutex<Option<mpsc::Receiver<Wake>>>,
+    /// Where an earlier build kept PostgreSQL connections for this profile; none for a disposable owner.
+    earlier_connections: Option<PathBuf>,
 }
 
 pub struct Review {
@@ -91,7 +93,14 @@ impl RecordsMigration {
         Self {
             owner,
             worker: Mutex::new(Some(worker)),
+            earlier_connections: None,
         }
+    }
+
+    /// Import the connections an earlier build kept in `dir` once the library opens.
+    pub(super) fn importing_earlier_connections(mut self, dir: PathBuf) -> Self {
+        self.earlier_connections = Some(dir);
+        self
     }
 
     fn with_gate<T>(&self, op: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
@@ -232,6 +241,9 @@ impl RecordsMigration {
         }
         self.owner.load_account_keys(hidden)?;
         DesktopCore::start_worker(&self.owner, worker.take().unwrap())?;
+        if let Some(dir) = &self.earlier_connections {
+            super::earlier_connections::start(&self.owner, dir.clone(), hidden);
+        }
         Ok(self.owner.clone())
     }
 }

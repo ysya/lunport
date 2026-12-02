@@ -131,6 +131,21 @@ impl Workspace {
         }
         list = list.child(heading("Databases"));
         #[cfg(feature = "owned-core")]
+        if let Source::Owned { core, .. } = &self.source
+            && let Some(notice) =
+                lunport_service::desktop_core::earlier_connections::earlier_connections_notice(
+                    core.earlier_connections(),
+                )
+        {
+            list = list.child(
+                div()
+                    .px_2()
+                    .text_sm()
+                    .text_color(rgb(colors.muted))
+                    .child(notice),
+            );
+        }
+        #[cfg(feature = "owned-core")]
         if self.records.as_ref().is_some_and(|s| !s.account_locked) {
             list = list.child(button(
                 colors,

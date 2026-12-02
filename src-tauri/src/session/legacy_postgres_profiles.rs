@@ -507,15 +507,48 @@ pub(crate) fn window_shown() {
 /// round, the window first shown after a hidden start), one run at a time (the earlier build's lock keeps other processes out), and ends
 /// once a run finds no file. It neither holds up nor fails the start.
 pub(crate) fn start(app: &tauri::AppHandle) {
+    let (library, importing) = (app.clone(), app.clone());
+    start_in(
+        || fsutil::app_data_root().ok().map(|root| folder(&root)),
+        move || super::tunnels::snapshot(&library),
+        move |dir| import_in_app(&importing, dir),
+    );
+}
+
+/// The earlier build's folder in the app's data folder `root`.
+pub(crate) fn folder(root: &Path) -> std::path::PathBuf {
+    root.join(DIR_NAME)
+}
+
+/// `start` for an owner of the library other than the WebView app: the import's thread over the folder `dir`, where `library` reads the
+/// library as it is now and `run` is one run of the import (`import`) with that owner's own save and password store.
+pub(crate) fn start_owned(
+    dir: std::path::PathBuf,
+    library: impl Fn() -> Result<SyncStateV3, String> + Send + 'static,
+    run: impl Fn(&Path) -> Imported + Send + 'static,
+) {
+    start_in(|| Some(dir), library, run);
+}
+
+/// What the import's thread last found of the earlier build's file, in this run of the app.
+pub(crate) fn status() -> EarlierConnectionsStatus {
+    RUNS.status()
+}
+
+/// Starts the import's thread unless one was started before in this run of the app. `dir` is asked for the earlier build's folder only
+/// then; without a folder no thread starts.
+fn start_in(
+    dir: impl FnOnce() -> Option<std::path::PathBuf>,
+    library: impl Fn() -> Result<SyncStateV3, String> + Send + 'static,
+    run: impl Fn(&Path) -> Imported + Send + 'static,
+) {
     let (runs, requests) = mpsc::sync_channel(1);
     if RUNS.sender.set(runs).is_err() {
         return;
     }
-    let Ok(root) = fsutil::app_data_root() else {
+    let Some(dir) = dir() else {
         return;
     };
-    let dir = root.join(DIR_NAME);
-    let app = app.clone();
     RUNS.pending.store(true, Ordering::SeqCst);
     let spawned = std::thread::Builder::new().name("legacy-postgres-import".into()).spawn(move || {
         let mut last = None;
@@ -524,10 +557,10 @@ pub(crate) fn start(app: &tauri::AppHandle) {
                 RUNS.set_status(EarlierConnectionsStatus::None);
                 break;
             }
-            let ready = super::tunnels::snapshot(&app).map(|state| may_save(&state, RUNS.round_completed.load(Ordering::SeqCst)));
+            let ready = library().map(|state| may_save(&state, RUNS.round_completed.load(Ordering::SeqCst)));
             RUNS.set_status(match ready {
                 Ok(true) => {
-                    let imported = import_in_app(&app, &dir);
+                    let imported = run(&dir);
                     if printed(last.as_ref(), &imported) {
                         eprintln!("{}", summary(&imported));
                     }
@@ -555,7 +588,7 @@ pub(crate) fn start(app: &tauri::AppHandle) {
 #[tauri::command]
 pub fn databases_earlier_connections(window: tauri::WebviewWindow) -> Result<EarlierConnectionsStatus, String> {
     crate::desktop_windows::management_window(window.label(), "Database management")?;
-    Ok(RUNS.status())
+    Ok(status())
 }
 
 #[cfg(test)]

@@ -15,6 +15,7 @@ pub mod activity;
 pub mod ai;
 pub mod cloud;
 pub mod database_editor;
+pub mod earlier_connections;
 pub mod groups;
 pub(crate) mod database_routes;
 #[cfg(all(test, unix))]
@@ -103,7 +104,8 @@ impl DesktopCore {
         let ssh = crate::fsutil::ssh_dir().map_err(|e| e.to_string())?;
         let probe = record_runtime::probe_startup(&path, &engine::default_device_name());
         let (owner, rx) = Self::unstarted(lock, path, ssh, None, Arc::new(OsKeychain), probe)?;
-        let gate = startup::RecordsMigration::new(owner, rx);
+        let gate = startup::RecordsMigration::new(owner, rx)
+            .importing_earlier_connections(earlier_connections::folder(&root));
         if gate.status().is_ok_and(|status| status.ready()) {
             Ok(startup::Launch::Ready(gate.enter_with_access(hidden)?))
         } else if hidden {
@@ -134,6 +136,7 @@ impl DesktopCore {
     pub fn set_focused(&self, focused: bool) {
         self.runtime.set_focused(focused, SystemClock.now_ms());
         if focused {
+            earlier_connections::shown();
             self.wake_implicit();
         }
     }
