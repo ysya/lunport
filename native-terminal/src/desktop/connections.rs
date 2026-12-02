@@ -320,6 +320,7 @@ fn show_workspace(action: Open, display: Option<DisplayId>, cx: &mut App) -> Res
 struct Entries {
     catalog: Catalog,
     keys: Vec<(String, String)>,
+    tags: Vec<(String, Vec<String>)>,
     editable: bool,
 }
 impl Entries {
@@ -329,6 +330,12 @@ impl Entries {
                 let snapshot = core.snapshot()?;
                 Ok(Self {
                     catalog: crate::workspace::owned::catalog(&snapshot),
+                    tags: snapshot
+                        .hosts
+                        .iter()
+                        .filter(|host| !host.details.tags.is_empty())
+                        .map(|host| (host.id.clone(), host.details.tags.clone()))
+                        .collect(),
                     editable: !snapshot.account_locked,
                     keys: snapshot.keys.into_iter().map(|k| (k.id, k.name)).collect(),
                 })
@@ -336,6 +343,7 @@ impl Entries {
             Source::Backend(path) => Ok(Self {
                 catalog: backend::catalog(path)?,
                 keys: Vec::new(),
+                tags: Vec::new(),
                 editable: false,
             }),
             Source::Smoke => Ok(Self {
@@ -348,9 +356,25 @@ impl Entries {
                     databases: vec![databases::smoke_database()],
                 },
                 keys: Vec::new(),
+                tags: Vec::new(),
                 editable: false,
             }),
         }
+    }
+
+    fn tags(&self, host_id: &str) -> &[String] {
+        self.tags
+            .iter()
+            .find(|(id, _)| id == host_id)
+            .map_or(&[], |(_, tags)| tags)
+    }
+
+    /// A host is found by its name, address or tags.
+    fn host_matches(&self, query: &str, host: &Host) -> bool {
+        matches_text(
+            query,
+            &[&host.name, &host.address, &self.tags(&host.id).join(" ")],
+        )
     }
 }
 
@@ -459,12 +483,7 @@ impl Connections {
     fn first(&self, cx: &App) -> Option<Open> {
         let rows = self.entries.as_ref()?;
         let q = self.query(cx);
-        if let Some(host) = rows
-            .catalog
-            .hosts
-            .iter()
-            .find(|h| matches_text(&q, &[&h.name, &h.address]))
-        {
+        if let Some(host) = rows.catalog.hosts.iter().find(|h| rows.host_matches(&q, h)) {
             return Some(Open::Host(host.id.clone(), false));
         }
         if let Some(db) = rows
@@ -544,7 +563,7 @@ impl Render for Connections {
                     .text_color(rgb(colors.muted))
                     .child(label)
             };
-            let row = |name: &str, detail: &str| {
+            let row = |name: &str, detail: &str, tags: Option<gpui::Div>| {
                 div()
                     .flex()
                     .items_center()
@@ -565,20 +584,22 @@ impl Render for Connections {
                                         .text_color(rgb(colors.muted))
                                         .child(detail.to_owned()),
                                 )
-                            }),
+                            })
+                            .children(tags),
                     )
             };
             let hosts = entries
                 .catalog
                 .hosts
                 .iter()
-                .filter(|h| matches_text(&q, &[&h.name, &h.address]));
+                .filter(|h| entries.host_matches(&q, h));
             for (index, host) in hosts.enumerate() {
                 if index == 0 {
                     list = list.child(heading("SSH hosts"));
                 }
                 count += 1;
-                let mut line = row(&host.name, &host.address)
+                let tags = crate::workspace::owned::tag_row(entries.tags(&host.id), cx);
+                let mut line = row(&host.name, &host.address, tags)
                     .child(self.action(
                         SharedString::from(format!("ssh-{}", host.id)),
                         "SSH",
@@ -615,6 +636,7 @@ impl Render for Connections {
                 let mut line = row(
                     &db.name,
                     &format!("{} · {} · {}", db.kind, db.target, db.route),
+                    None,
                 )
                 .child(self.action(
                     SharedString::from(format!("open-db-{}", db.id)),
@@ -642,7 +664,7 @@ impl Render for Connections {
                     list = list.child(heading("SSH keys"));
                 }
                 count += 1;
-                let mut line = row(name, "");
+                let mut line = row(name, "", None);
                 if entries.editable {
                     line = line.child(self.action(
                         SharedString::from(format!("key-{id}")),

@@ -62,6 +62,22 @@ impl Workspace {
         cx.notify();
     }
 
+    /// A host's tags under its row, while the list shows tags.
+    pub(super) fn host_tags(
+        &self,
+        row: gpui::Stateful<gpui::Div>,
+        host_id: &str,
+        cx: &App,
+    ) -> gpui::Stateful<gpui::Div> {
+        let tags = self
+            .records
+            .as_ref()
+            .and_then(|snapshot| snapshot.hosts.iter().find(|host| host.id == host_id))
+            .map(|host| host.details.tags.as_slice())
+            .unwrap_or_default();
+        row.children(tag_row(tags, cx))
+    }
+
     pub(super) fn host_edit_action(
         &self,
         row: gpui::Div,
@@ -313,6 +329,31 @@ impl Workspace {
             .child(div().flex_1().min_h_0().child(view))
             .into_any_element()
     }
+}
+
+/// The tags of one host as a wrapping row of labels. None when the list hides tags or the host has none.
+pub(crate) fn tag_row(tags: &[String], cx: &App) -> Option<gpui::Div> {
+    if tags.is_empty() || !crate::settings::show_host_tags(cx) {
+        return None;
+    }
+    let colors = crate::settings::palette(cx);
+    Some(
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_1()
+            .pt_1()
+            .children(tags.iter().map(|tag| {
+                div()
+                    .px_1()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(rgb(colors.border))
+                    .text_xs()
+                    .text_color(rgb(colors.muted))
+                    .child(tag.clone())
+            })),
+    )
 }
 
 pub(crate) fn catalog(snapshot: &LibrarySnapshot) -> backend::Catalog {

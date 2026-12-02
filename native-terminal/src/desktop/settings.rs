@@ -125,6 +125,15 @@ pub(crate) fn confirm_terminal_close(cx: &App) -> bool {
         .unwrap_or(true)
 }
 
+#[cfg(feature = "owned-core")]
+pub(crate) fn show_host_tags(cx: &App) -> bool {
+    cx.global::<Settings>()
+        .document
+        .values
+        .show_host_tags
+        .unwrap_or(true)
+}
+
 fn ui_font_size(cx: &App) -> u8 {
     cx.global::<Settings>()
         .document
@@ -431,6 +440,10 @@ impl Render for SettingsView {
             .child(choice("Reduced", reduced, colors, |cx| {
                 Self::change(cx, |v| v.motion = Some("reduced".into()))
             }));
+        let tags = values.show_host_tags.unwrap_or(true);
+        let host_tags = choice(if tags { "On" } else { "Off" }, tags, colors, move |cx| {
+            Self::change(cx, |v| v.show_host_tags = Some(!tags))
+        });
         let blink = values.terminal_cursor_blink.unwrap_or(true);
         let cursor = choice(if blink { "On" } else { "Off" }, blink, colors, move |cx| {
             Self::change(cx, |v| v.terminal_cursor_blink = Some(!blink))
@@ -512,6 +525,7 @@ impl Render for SettingsView {
                 )
             })
             .child(row("Motion", motion, colors))
+            .child(row("Show tags in host list", host_tags, colors))
             .child(div().mt_4().text_lg().child("Terminal"))
             .child(row("Font size", font, colors))
             .child(row("Blink cursor", cursor, colors))

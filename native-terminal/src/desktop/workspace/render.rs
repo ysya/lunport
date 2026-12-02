@@ -95,6 +95,8 @@ impl Workspace {
                 .on_click(
                     cx.listener(move |this, _, window, cx| this.open_shell(&shell_id, window, cx)),
                 );
+            #[cfg(feature = "owned-core")]
+            let host_action = self.host_tags(host_action, &host.id, cx);
             let row = div().flex().items_center().child(host_action).child(button(
                 colors,
                 SharedString::from(format!("tmux-{}", host.id)),
