@@ -369,6 +369,25 @@ pub(super) fn adopt_saved_databases(
     }
     Ok(next)
 }
+/// Reconcile a password edit once the projected Catalog confirms its database was removed.
+fn retire_deleted_database_edit(replica: &mut super::replica::Replica, opaque: &str) {
+    let conflicted = replica.conflicts.remove(opaque).is_some();
+    let Some(pending) = replica.pending.get(opaque) else { return };
+    let current = replica.current.get(opaque);
+    let revision = current.map_or("0", |base| base.version.revision.as_str());
+    // Preserve receipts and retryable operations. An older expected revision can no longer commit.
+    if pending.claimed.is_some()
+        || pending.sent.as_ref().is_some_and(|sent| sent.envelope.header.expected_revision == revision)
+    {
+        return;
+    }
+    if conflicted || pending.latest.envelope.header.expected_revision != revision
+        || current.is_some_and(|base| base.version.envelope.header.deleted)
+    {
+        replica.pending.remove(opaque);
+    }
+}
+
 /// A deleted host or database also removes its secret. Endpoint edits retain ciphertext but cannot use it.
 pub(super) fn capture_removed(
     state: &SyncStateV3,
@@ -419,21 +438,36 @@ pub(super) fn capture_removed_settled(
         .map(|(_, row)| row.identity.id.clone())
         .collect();
     let mut next = state.clone();
-    for (_, row) in rows {
+    for (opaque, row) in rows {
+        if row.identity.scope.is_none() {
+            if !databases::deleted_in_library(state, &row.identity.id) {
+                continue;
+            }
+            let editing = replica.pending.contains_key(&opaque) || replica.conflicts.contains_key(&opaque);
+            if !editing && matches!(row.data, Data::Deleted) {
+                continue;
+            }
+            if editing {
+                let ledger = state.local.central_projection.as_ref().ok_or_else(invalid)?;
+                if !ledger.catalog.databases.iter().any(|db| db.id == row.identity.id)
+                    && super::projection_capture::catalog_settled(state, keys)?
+                {
+                    let replica = next.local.central.as_mut().and_then(|o| o.replica.as_mut()).ok_or_else(invalid)?;
+                    retire_deleted_database_edit(replica, &opaque);
+                }
+            }
+            next = enqueue(&next, keys, signer, row.identity, Data::Deleted)?;
+            continue;
+        }
         if matches!(row.data, Data::Deleted) {
             continue;
         }
-        // A database's password can arrive before the Catalog that names its database, so only the database's tombstone removes it.
-        let live = if row.identity.scope.is_none() {
-            !databases::deleted_in_library(state, &row.identity.id)
-        } else {
-            match repo::get_host(state, &row.identity.id) {
-                Ok(host) => Some(host.host.scope) == row.identity.scope,
-                Err(repo::RepositoryError::Validation(
-                    crate::sync::records_v3::RecordValidationError::HostNotFound(_),
-                )) => false,
-                Err(_) => return Err(invalid()),
-            }
+        let live = match repo::get_host(state, &row.identity.id) {
+            Ok(host) => Some(host.host.scope) == row.identity.scope,
+            Err(repo::RepositoryError::Validation(
+                crate::sync::records_v3::RecordValidationError::HostNotFound(_),
+            )) => false,
+            Err(_) => return Err(invalid()),
         };
         if !live {
             next = enqueue(&next, keys, signer, row.identity, Data::Deleted)?;

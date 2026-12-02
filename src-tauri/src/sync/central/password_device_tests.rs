@@ -389,6 +389,56 @@ fn deleting_a_database_removes_its_password_everywhere() {
         });
     });
 }
+fn check_deletion_racing_password_save(save_published_first: bool, existing_password: bool) {
+    let service = Service::automatic();
+    super::super::api::with_test_transport(&service.origin, &service.server.url(), || {
+        let first = device("db-password-source");
+        let peer = device("db-password-receiver");
+        join(&service, &first);
+        put_database(&first, DB, Some(postgres(DB)));
+        let binding = DatabaseBinding::of(&postgres(DB)).unwrap();
+        if existing_password {
+            passwords::change_database(&first.env(), DB, Some((&binding, DB_PASSWORD))).unwrap();
+        }
+        settle(&first);
+        join(&service, &peer);
+        settle(&first);
+        settle(&peer);
+        let (first, peer) = (&*first, &*peer);
+        put_database(first, DB, None);
+        passwords::change_database(&peer.env(), DB, Some((&binding, KEYCHAIN_PASSWORD))).unwrap();
+        let (early, late) = if save_published_first { (peer, first) } else { (first, peer) };
+        for device in [early, late, early, late, early] {
+            settle(device);
+        }
+        for device in [first, peer] {
+            let state = record_runtime::snapshot(&device.env()).unwrap().0;
+            assert!(databases::library_database(&state, DB).is_none());
+            let context = central_local::Context::load(&device.env(), &state).unwrap();
+            let id = super::super::payload::Identity { kind: "password".into(), id: DB.into(), scope: None }.opaque(context.keys()).unwrap();
+            let replica = state.local.central.as_ref().unwrap().replica.as_ref().unwrap();
+            assert!(replica.current[&id].version.envelope.header.deleted, "both devices must see the published password removal");
+            assert!(!replica.pending.contains_key(&id), "the concurrent edit must settle");
+            assert!(!replica.conflicts.contains_key(&id), "a deleted database must not retain a password conflict");
+        }
+    });
+}
+
+#[test]
+fn database_deletion_converges_after_a_concurrent_password_save() {
+    check_deletion_racing_password_save(true, true);
+}
+
+#[test]
+fn database_deletion_converges_before_a_concurrent_password_save() {
+    check_deletion_racing_password_save(false, true);
+}
+
+#[test]
+fn database_deletion_converges_with_a_first_password_saved_offline() {
+    check_deletion_racing_password_save(false, false);
+}
+
 #[test]
 fn a_forgotten_database_password_empties_an_older_keychain_copy_on_another_device() {
     let service = Service::automatic();

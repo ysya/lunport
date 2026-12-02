@@ -93,7 +93,7 @@ struct Rider<'a> {
     needs: u32,
 }
 /// Rebuilds the account rows of one kind of Catalog rider from the Catalog's entries, `rows` being their `(wire id, payload)` as the
-/// kind's `catalog_rows` gives them: the kind's earlier rows go, each entry becomes a row numbered after the earlier row of its id,
+/// kind's `catalog_rows` gives them: the kind's earlier live rows are replaced, each entry becomes a row numbered after the earlier row of its id,
 /// and the copy this device kept alone of an entry goes with it. A copy of something the Catalog holds no entry for stays, for the
 /// publish step to move in. A Catalog that holds any entry raises the state `version` to what the rows need.
 fn replace_rows(
@@ -106,13 +106,25 @@ fn replace_rows(
 ) -> Result<(), AppError> {
     let is_id = rider.is_id;
     let of_kind = |row: &LocalRecord| row.record.kind == RecordKind::Meta && is_id(&row.record.id);
-    let previous: BTreeMap<_, _> = account.records.iter().filter(|(_, row)| of_kind(row)).map(|(key, row)| (key.clone(), row.clone())).collect();
+    let mut previous: BTreeMap<_, _> = account.records.iter().filter(|(_, row)| of_kind(row)).map(|(key, row)| (key.clone(), row.clone())).collect();
     account.records.retain(|_, row| !of_kind(row));
     let any = !rows.is_empty();
     for (id, payload) in rows {
         let key = record_key(RecordKind::Meta, &id);
-        account.records.insert(key.clone(), fresh(previous.get(&key), RecordKind::Meta, &id, payload, receipt, observed)?);
+        account.records.insert(key.clone(), fresh(previous.remove(&key).as_ref(), RecordKind::Meta, &id, payload, receipt, observed)?);
         rider.kept.remove(&key);
+    }
+    // Keep evidence that this device saw a database removed. An unknown database may still arrive after its password.
+    for (key, old) in previous {
+        if crate::sync::databases::is_id(&old.record.id) {
+            let removed = if old.record.deleted && !old.dirty {
+                old
+            } else {
+                let deletion = Receipt { deleted: true, ..receipt.clone() };
+                fresh(Some(&old), RecordKind::Meta, &old.record.id, serde_json::Value::Null, &deletion, observed)?
+            };
+            account.records.insert(key, removed);
+        }
     }
     if any {
         *version = (*version).max(rider.needs);
@@ -1061,10 +1073,8 @@ pub(super) mod tests {
         assert_eq!(built.databases, vec![second.clone()], "a tombstone removes it from the next Catalog");
         let gone = project_delta(&with, &Catalog::default());
         assert!(saved(&gone).is_empty());
-        assert!(
-            !gone.account.as_ref().unwrap().records.contains_key(&record_key(RecordKind::Meta, &databases::wire_id(&first.id))),
-            "a Catalog without them removes the rows, tombstones included"
-        );
+        assert!(databases::deleted_in_library(&gone, &first.id));
+        assert!(databases::deleted_in_library(&gone, &second.id));
     }
 
     /// A Catalog that holds a database reached through a host raises the state to the route version through both projections, and the
