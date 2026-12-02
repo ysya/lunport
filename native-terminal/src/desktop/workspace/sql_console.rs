@@ -1,6 +1,7 @@
 //! A direct PostgreSQL console backed by the workspace's owned session.
 use gpui::{ClipboardItem, Context, ElementId, Entity, Window, div, prelude::*, px};
 use gpui_component::{
+    Selectable,
     button::Button,
     input::{Input, InputState},
 };
@@ -12,7 +13,12 @@ use lunport_service::desktop_core::{
     },
 };
 use std::sync::Arc;
-use tokio::runtime::Handle;
+use tokio::{runtime::Handle, sync::watch};
+
+mod batch;
+mod execution;
+mod statements;
+use execution::ResultTab;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Phase {
@@ -52,7 +58,9 @@ pub(super) struct SqlConsole {
     prompt_task: Option<gpui::Task<()>>,
     connection_info: Option<String>,
     status: String,
-    grid: Option<Grid>,
+    results: Vec<ResultTab>,
+    selected: usize,
+    cancel_request: Option<watch::Sender<u64>>,
     catalog: Vec<CatalogRow>,
     open_task: Option<tokio::task::AbortHandle>,
     generation: u64,
@@ -60,7 +68,10 @@ pub(super) struct SqlConsole {
 
 impl SqlConsole {
     pub(super) fn working(&self) -> bool {
-        matches!(self.phase, Phase::Connecting | Phase::Running | Phase::Schema)
+        matches!(
+            self.phase,
+            Phase::Connecting | Phase::Running | Phase::Schema
+        )
     }
 
     pub(super) fn new(
@@ -71,6 +82,7 @@ impl SqlConsole {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        execution::bind_keys(cx);
         let editor = cx.new(|cx| {
             InputState::new(window, cx)
                 .multi_line(true)
@@ -91,7 +103,9 @@ impl SqlConsole {
             prompt_task: None,
             connection_info: None,
             status: String::new(),
-            grid: None,
+            results: Vec::new(),
+            selected: 0,
+            cancel_request: None,
             catalog: Vec::new(),
             open_task: None,
             generation: 0,
@@ -122,7 +136,8 @@ impl SqlConsole {
         self.status = "Connecting…".into();
         self.connection_info = None;
         self.approval = None;
-        self.grid = None;
+        self.results.clear();
+        self.cancel_request = None;
         self.catalog.clear();
         let (core, id, db) = (self.core.clone(), self.id.clone(), self.database.clone());
         let (events, mut receive) = tokio::sync::watch::channel(None);
@@ -216,6 +231,7 @@ impl SqlConsole {
                 let _ = view.update(cx, |this, cx| {
                     if this.generation == generation {
                         this.phase = Phase::Closed;
+                        this.cancel_request = None;
                         this.connection_info = None;
                         this.status = reason;
                         cx.notify();
@@ -234,6 +250,8 @@ impl SqlConsole {
         }
         self.core.sql().close(&self.id);
         self.phase = Phase::Closed;
+        self.cancel_request = None;
+        self.results.clear();
         self.prompt_task = None;
         self.approval = None;
         self.connection_info = None;
@@ -251,88 +269,14 @@ impl SqlConsole {
         self.connect(SqlRequest::Password(password), cx);
     }
 
-    fn run(&mut self, cx: &mut Context<Self>) {
-        let sql = self.editor.read(cx).value().to_string();
-        self.run_statement(sql, cx);
-    }
-
-    fn run_statement(&mut self, sql: String, cx: &mut Context<Self>) {
-        if self.phase != Phase::Ready || sql.trim().is_empty() {
-            return;
-        }
-        self.phase = Phase::Running;
-        self.status = "Running…".into();
-        self.grid = None;
-        let (core, id, generation) = (self.core.clone(), self.id.clone(), self.generation);
-        let job = self
-            .runtime
-            .spawn(async move { core.sql().run(&id, &sql).await });
-        cx.spawn(async move |view, cx| {
-            let answer = job.await.map_err(|e| e.to_string()).and_then(|r| r);
-            let _ = view.update(cx, |this, cx| {
-                if this.generation != generation || this.phase != Phase::Running {
-                    return;
-                }
-                this.phase = Phase::Ready;
-                this.status = match answer {
-                    Ok(ConsoleRun::Rows {
-                        columns,
-                        first_page,
-                        result_id,
-                        row_count,
-                        truncated,
-                        elapsed_ms,
-                    }) => {
-                        this.grid = Some(Grid {
-                            columns,
-                            page_size: first_page.len() as u32,
-                            first_column: 0,
-                            selected_row: None,
-                            rows: first_page,
-                            result_id,
-                            count: row_count,
-                            offset: 0,
-                        });
-                        let limit = if truncated.is_some() {
-                            " · Result truncated"
-                        } else {
-                            ""
-                        };
-                        format!("{row_count} rows · {elapsed_ms} ms{limit}")
-                    }
-                    Ok(ConsoleRun::Done {
-                        command_tag,
-                        elapsed_ms,
-                    }) => format!("{command_tag} · {elapsed_ms} ms"),
-                    Ok(ConsoleRun::Failed {
-                        message, sqlstate, ..
-                    }) => match sqlstate {
-                        Some(code) => format!("{code} · {message}"),
-                        None => message,
-                    },
-                    Ok(ConsoleRun::Canceled { elapsed_ms }) => {
-                        format!("Canceled · {elapsed_ms} ms")
-                    }
-                    Err(e) => e,
-                };
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
     fn displayed(&self, generation: u64, result: u32) -> bool {
         self.generation == generation
             && self.phase == Phase::Ready
-            && self
-                .grid
-                .as_ref()
-                .is_some_and(|grid| grid.result_id == result)
+            && self.grid().is_some_and(|grid| grid.result_id == result)
     }
 
     fn export(&mut self, format: ExportFormat, cx: &mut Context<Self>) {
-        let Some(result) = self.grid.as_ref().map(|grid| grid.result_id) else {
+        let Some(result) = self.grid().map(|grid| grid.result_id) else {
             return;
         };
         let generation = self.generation;
@@ -390,24 +334,6 @@ impl SqlConsole {
         .detach();
     }
 
-    fn cancel(&mut self, cx: &mut Context<Self>) {
-        let (core, id, generation) = (self.core.clone(), self.id.clone(), self.generation);
-        let job = self
-            .runtime
-            .spawn(async move { core.sql().cancel(&id).await });
-        cx.spawn(async move |view, cx| {
-            if let Err(e) = job.await.map_err(|e| e.to_string()).and_then(|r| r) {
-                let _ = view.update(cx, |this, cx| {
-                    if this.generation == generation && this.phase == Phase::Running {
-                        this.status = e;
-                        cx.notify();
-                    }
-                });
-            }
-        })
-        .detach();
-    }
-
     fn read_schema(&mut self, cx: &mut Context<Self>) {
         if self.phase != Phase::Ready {
             return;
@@ -446,7 +372,7 @@ impl SqlConsole {
     }
 
     fn page(&mut self, forward: bool, cx: &mut Context<Self>) {
-        let Some(grid) = self.grid.as_mut() else {
+        let Some(grid) = self.grid() else {
             return;
         };
         let offset = if forward {
@@ -459,6 +385,7 @@ impl SqlConsole {
         }
         match self.core.sql().page(&self.id, grid.result_id, offset) {
             Ok(rows) => {
+                let Some(grid) = self.grid_mut() else { return };
                 grid.offset = offset;
                 grid.rows = rows;
                 grid.selected_row = None;
@@ -486,8 +413,18 @@ impl Render for SqlConsole {
             Phase::Ready => {
                 bar = bar
                     .child(
-                        button("run-sql", "Run")
-                            .on_click(cx.listener(|this, _, _, cx| this.run(cx))),
+                        button("run-sql", "Run selection or current")
+                            .tooltip(execution::RUN_HINT)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.run(false, window, cx)),
+                            ),
+                    )
+                    .child(
+                        button("run-all-sql", "Run all")
+                            .tooltip(execution::ALL_HINT)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.run(true, window, cx)),
+                            ),
                     )
                     .child(
                         button("sql-schema", "Schema")
@@ -529,6 +466,7 @@ impl Render for SqlConsole {
             Phase::Running => {
                 bar = bar.child(
                     button("cancel-sql", "Cancel query")
+                        .tooltip("Escape")
                         .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
                 )
             }
@@ -546,7 +484,8 @@ impl Render for SqlConsole {
                     .on_click(cx.listener(|this, _, window, cx| this.disconnect(window, cx))),
             );
         }
-        let mut body = div()
+        let mut body = self
+            .console_element(cx)
             .flex()
             .flex_col()
             .size_full()
@@ -554,10 +493,13 @@ impl Render for SqlConsole {
             .p_3()
             .when_some(self.connection_info.clone(), |view, text| view.child(text))
             .when_some(self.approval.clone(), |view, approval| view.child(approval))
-            .child(Input::new(&self.editor))
+            .child(self.editor_element(cx))
             .child(bar)
             .child(div().text_sm().child(self.status.clone()));
-        if let Some(grid) = &self.grid {
+        if !self.results.is_empty() {
+            body = body.child(self.result_tabs(cx));
+        }
+        if let Some(grid) = self.grid() {
             let mut controls = div().flex().flex_wrap().items_center().gap_2();
             if self.phase == Phase::Ready {
                 controls =
@@ -629,8 +571,7 @@ impl Render for SqlConsole {
                             .on_click(cx.listener(
                                 move |this, _, _, cx| {
                                     if let Some(grid) = this
-                                        .grid
-                                        .as_mut()
+                                        .grid_mut()
                                         .filter(|g| (g.result_id, g.offset) == displayed_page)
                                     {
                                         grid.selected_row = if grid.selected_row == Some(index) {
@@ -670,7 +611,7 @@ impl Render for SqlConsole {
                         name.name.escape_debug(),
                         name.type_name.escape_debug()
                     ));
-                    if let Some(value) = value {
+                    if value.is_some() {
                         field = field.child(
                             Button::new(ElementId::NamedInteger(
                                 "copy-field".into(),
@@ -681,8 +622,7 @@ impl Render for SqlConsole {
                             .on_click(cx.listener(
                                 move |this, _, _, cx| {
                                     if let Some(Some(value)) = this
-                                        .grid
-                                        .as_ref()
+                                        .grid()
                                         .filter(|g| (g.result_id, g.offset) == displayed_page)
                                         .and_then(|g| g.rows.get(index))
                                         .and_then(|r| r.get(column))
@@ -716,7 +656,7 @@ impl Render for SqlConsole {
                     controls =
                         controls.child(button("earlier-columns", "Earlier columns").on_click(
                             cx.listener(|this, _, _, cx| {
-                                if let Some(grid) = &mut this.grid {
+                                if let Some(grid) = this.grid_mut() {
                                     grid.first_column = grid.first_column.saturating_sub(32);
                                 }
                                 cx.notify();
@@ -726,7 +666,7 @@ impl Render for SqlConsole {
                 if grid.first_column + 32 < grid.columns.len() {
                     controls = controls.child(button("later-columns", "Later columns").on_click(
                         cx.listener(|this, _, _, cx| {
-                            if let Some(grid) = &mut this.grid {
+                            if let Some(grid) = this.grid_mut() {
                                 grid.first_column += 32;
                             }
                             cx.notify();
@@ -755,13 +695,17 @@ impl Render for SqlConsole {
                                             ))
                                             .compact()
                                             .label("Preview")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                            .on_click(cx.listener(move |this, _, window, cx| {
                                                 if let Some(sql) = this
                                                     .catalog
                                                     .get(index)
                                                     .and_then(|row| row.preview.clone())
                                                 {
-                                                    this.run_statement(sql, cx);
+                                                    this.start_batch(
+                                                        vec![(None, sql.into())],
+                                                        window,
+                                                        cx,
+                                                    );
                                                 }
                                             })),
                                         );

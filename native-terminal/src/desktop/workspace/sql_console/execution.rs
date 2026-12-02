@@ -1,0 +1,388 @@
+use super::*;
+use gpui::{App, EntityInputHandler, Focusable, Global, KeyBinding, actions};
+use gpui_component::RopeExt;
+use lunport_service::desktop_core::sql::Truncation;
+
+actions!(native_sql, [RunCurrent, RunAll, CancelQuery]);
+struct SqlKeys;
+impl Global for SqlKeys {}
+
+#[cfg(target_os = "macos")]
+const KEYS: (&str, &str) = ("cmd-enter", "cmd-shift-enter");
+#[cfg(not(target_os = "macos"))]
+const KEYS: (&str, &str) = ("ctrl-enter", "ctrl-shift-enter");
+pub(super) const RUN_HINT: &str = if cfg!(target_os = "macos") {
+    "⌘ Enter"
+} else {
+    "Ctrl Enter"
+};
+pub(super) const ALL_HINT: &str = if cfg!(target_os = "macos") {
+    "⇧ ⌘ Enter"
+} else {
+    "Ctrl Shift Enter"
+};
+
+pub(super) fn bind_keys(cx: &mut App) {
+    if cx.has_global::<SqlKeys>() {
+        return;
+    }
+    cx.set_global(SqlKeys);
+    cx.bind_keys(bindings());
+}
+
+fn bindings() -> [KeyBinding; 4] {
+    [
+        KeyBinding::new(KEYS.0, RunCurrent, Some("SqlEditor > Input")),
+        KeyBinding::new(KEYS.1, RunAll, Some("SqlEditor > Input")),
+        KeyBinding::new("escape", CancelQuery, Some("RunningSqlConsole")),
+        KeyBinding::new(
+            "escape",
+            CancelQuery,
+            Some("RunningSqlConsole > SqlEditor > Input"),
+        ),
+    ]
+}
+
+pub(super) struct ResultTab {
+    sql: Arc<str>,
+    start: Option<usize>,
+    message: Option<String>,
+    error_at: Option<u32>,
+    grid: Option<Grid>,
+}
+
+impl ResultTab {
+    fn answer(&mut self, answer: Result<ConsoleRun, String>) -> bool {
+        let stopped = !matches!(
+            &answer,
+            Ok(ConsoleRun::Rows { .. } | ConsoleRun::Done { .. })
+        );
+        self.message = Some(match answer {
+            Ok(ConsoleRun::Rows {
+                columns,
+                first_page,
+                result_id,
+                row_count,
+                truncated,
+                elapsed_ms,
+            }) => {
+                self.grid = Some(Grid {
+                    columns,
+                    page_size: first_page.len() as u32,
+                    first_column: 0,
+                    selected_row: None,
+                    rows: first_page,
+                    result_id,
+                    count: row_count,
+                    offset: 0,
+                });
+                let limit = match truncated {
+                    Some(Truncation::Rows) => " · Row limit reached",
+                    Some(Truncation::Bytes) => " · Result size limit reached",
+                    Some(Truncation::Kept) => " · Console result storage limit reached",
+                    None => "",
+                };
+                format!("{row_count} rows · {elapsed_ms} ms{limit}")
+            }
+            Ok(ConsoleRun::Done {
+                command_tag,
+                elapsed_ms,
+            }) => format!("{command_tag} · {elapsed_ms} ms"),
+            Ok(ConsoleRun::Failed {
+                message,
+                sqlstate,
+                position,
+                ..
+            }) => {
+                self.error_at = position;
+                match sqlstate {
+                    Some(code) => format!("{code} · {message}"),
+                    None => message,
+                }
+            }
+            Ok(ConsoleRun::Canceled { elapsed_ms }) => format!("Canceled · {elapsed_ms} ms"),
+            Err(message) => message,
+        });
+        stopped
+    }
+}
+
+impl SqlConsole {
+    pub(super) fn grid(&self) -> Option<&Grid> {
+        self.results.get(self.selected)?.grid.as_ref()
+    }
+
+    pub(super) fn grid_mut(&mut self) -> Option<&mut Grid> {
+        self.results.get_mut(self.selected)?.grid.as_mut()
+    }
+
+    pub(super) fn console_element(&self, cx: &mut Context<Self>) -> gpui::Div {
+        div()
+            .key_context(if self.phase == Phase::Running {
+                "RunningSqlConsole"
+            } else {
+                "SqlConsole"
+            })
+            .on_action(cx.listener(|this, _: &CancelQuery, window, cx| {
+                if this
+                    .editor
+                    .update(cx, |e, cx| e.marked_text_range(window, cx).is_some())
+                {
+                    cx.propagate();
+                } else {
+                    this.cancel(cx);
+                }
+            }))
+    }
+
+    pub(super) fn editor_element(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .key_context("SqlEditor")
+            .on_action(cx.listener(|this, _: &RunCurrent, window, cx| this.run(false, window, cx)))
+            .on_action(cx.listener(|this, _: &RunAll, window, cx| this.run(true, window, cx)))
+            .child(Input::new(&self.editor))
+    }
+
+    pub(super) fn run(&mut self, all: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.phase != Phase::Ready {
+            return;
+        }
+        let Some((text, range)) = self.editor.update(cx, |e, cx| {
+            if e.marked_text_range(window, cx).is_some() {
+                return None;
+            }
+            let range = e.selected_text_range(true, window, cx)?.range;
+            let from = e.text().offset_utf16_to_offset(range.start);
+            let to = e.text().offset_utf16_to_offset(range.end);
+            Some((e.value(), from..to))
+        }) else {
+            return;
+        };
+        match statements::to_run(&text, range, all) {
+            Ok(ranges) => self.start_batch(
+                ranges
+                    .into_iter()
+                    .map(|r| (Some(r.start), Arc::from(&text[r])))
+                    .collect(),
+                window,
+                cx,
+            ),
+            Err(message) => {
+                self.status = message.into();
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn start_batch(
+        &mut self,
+        statements: Vec<(Option<usize>, Arc<str>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.phase != Phase::Ready || statements.is_empty() {
+            return;
+        }
+        self.phase = Phase::Running;
+        self.selected = 0;
+        self.status = format!("Running 1 of {}…", statements.len());
+        self.results = statements
+            .iter()
+            .map(|(start, sql)| ResultTab {
+                sql: sql.clone(),
+                start: *start,
+                message: None,
+                error_at: None,
+                grid: None,
+            })
+            .collect();
+        let (request, requests) = watch::channel(0);
+        self.cancel_request = Some(request);
+        let (send, events) = async_channel::bounded(1);
+        let core = self.core.clone();
+        let id = self.id.clone();
+        let document = self.tab_id.clone();
+        let generation = self.generation;
+        let job = self.runtime.spawn(async move {
+            batch::execute(
+                statements.into_iter().map(|(_, sql)| sql).collect(),
+                |sql, fresh| {
+                    let (service, id, document) = (core.sql(), id.as_str(), document.as_str());
+                    async move {
+                        service
+                            .run_for_document(id, &sql, fresh, Some(document))
+                            .await
+                    }
+                },
+                || core.sql().cancel(&id),
+                requests,
+                send,
+            )
+            .await;
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            let mut completed = 0;
+            while let Ok(event) = events.recv().await {
+                let current = view.update_in(cx, |this, window, cx| {
+                    if this.generation != generation || this.phase != Phase::Running {
+                        return false;
+                    }
+                    match event {
+                        batch::Event::CancelError(error) => this.status = error,
+                        batch::Event::Answer(index, answer) => {
+                            completed = index + 1;
+                            let stopped = this.results[index].answer(answer);
+                            if stopped {
+                                this.selected = index;
+                                if this.editor.read(cx).focus_handle(cx).is_focused(window) {
+                                    this.place_error(index, window, cx);
+                                }
+                            } else if completed < this.results.len() {
+                                this.status =
+                                    format!("Running {} of {}…", completed + 1, this.results.len());
+                            }
+                        }
+                    }
+                    cx.notify();
+                    true
+                });
+                if !matches!(current, Ok(true)) {
+                    return;
+                }
+            }
+            let outcome = job.await;
+            let _ = view.update(cx, |this, cx| {
+                if this.generation != generation || this.phase != Phase::Running {
+                    return;
+                }
+                this.phase = Phase::Ready;
+                this.cancel_request = None;
+                this.status = match outcome {
+                    Err(e) => e.to_string(),
+                    Ok(()) if completed < this.results.len() => format!(
+                        "Stopped · {} of {} statements ran",
+                        completed,
+                        this.results.len()
+                    ),
+                    Ok(()) => String::new(),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn place_error(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let result = &self.results[index];
+        let (Some(start), Some(position)) = (result.start, result.error_at) else {
+            return;
+        };
+        self.editor.update(cx, |editor, cx| {
+            let text = editor.value();
+            if text.get(start..start + result.sql.len()) != Some(&*result.sql) {
+                return;
+            }
+            let offset = result
+                .sql
+                .char_indices()
+                .nth(position.saturating_sub(1) as usize)
+                .map_or(result.sql.len(), |(i, _)| i);
+            editor.set_cursor_position(
+                editor.text().offset_to_position(start + offset),
+                window,
+                cx,
+            );
+        });
+    }
+
+    pub(super) fn cancel(&mut self, cx: &mut Context<Self>) {
+        if let Some(request) = &self.cancel_request {
+            request.send_modify(|count| *count = count.saturating_add(1));
+            self.status = "Canceling…".into();
+            cx.notify();
+        }
+    }
+
+    pub(super) fn result_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut view = div().flex().flex_col().gap_1();
+        if self.results.len() > 1 {
+            let mut tabs = div()
+                .id("sql-result-tabs")
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .max_h(px(90.))
+                .overflow_y_scroll();
+            for index in 0..self.results.len() {
+                tabs = tabs.child(
+                    Button::new(ElementId::NamedInteger("sql-result".into(), index as u64))
+                        .compact()
+                        .label(format!("Result {}", index + 1))
+                        .selected(index == self.selected)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.selected = index;
+                            cx.notify();
+                        })),
+                );
+            }
+            view = view.child(tabs);
+        }
+        if let Some(tab) = self.results.get(self.selected) {
+            let excerpt: String = tab.sql.chars().take(100).collect();
+            let message = tab
+                .message
+                .as_deref()
+                .unwrap_or(if self.phase == Phase::Running {
+                    "Pending"
+                } else {
+                    "Not run"
+                });
+            view = view
+                .child(div().text_sm().truncate().child(excerpt))
+                .child(div().text_sm().child(message.to_owned()));
+        }
+        view
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{KeyContext, Keymap, Keystroke};
+
+    #[test]
+    fn keyboard_actions_require_this_editor_and_cancel_requires_a_run() {
+        let keys = Keymap::new(Vec::from(bindings()));
+        let action = |key: &str, contexts: &[&str]| {
+            let stack: Vec<_> = contexts
+                .iter()
+                .map(|s| KeyContext::parse(s).unwrap())
+                .collect();
+            let (matches, _) = keys.bindings_for_input(&[Keystroke::parse(key).unwrap()], &stack);
+            matches.first().map(|b| b.action().name().to_owned())
+        };
+        let editor = ["Workspace", "SqlConsole", "SqlEditor", "Input"];
+        let running = ["Workspace", "RunningSqlConsole", "SqlEditor", "Input"];
+        assert_eq!(
+            action(KEYS.0, &editor),
+            Some(gpui::Action::name(&RunCurrent).to_owned())
+        );
+        assert_eq!(
+            action(KEYS.1, &editor),
+            Some(gpui::Action::name(&RunAll).to_owned())
+        );
+        assert_eq!(
+            action("escape", &running),
+            Some(gpui::Action::name(&CancelQuery).to_owned())
+        );
+        assert_eq!(
+            action("escape", &["Workspace", "RunningSqlConsole", "Button"]),
+            Some(gpui::Action::name(&CancelQuery).to_owned())
+        );
+        assert!(action("escape", &editor).is_none());
+        assert!(action("enter", &editor).is_none());
+        assert!(action(KEYS.0, &["Workspace", "Input"]).is_none());
+        assert!(action(KEYS.1, &["Workspace", "SqlEditor"]).is_none());
+    }
+}

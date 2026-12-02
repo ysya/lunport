@@ -386,10 +386,21 @@ impl SqlService {
     }
 
     pub async fn run(&self, id: &str, sql: &str) -> Result<ConsoleRun, String> {
+        self.run_for_document(id, sql, true, None).await
+    }
+
+    /// Execute one human console statement, retaining earlier results of the same batch.
+    pub async fn run_for_document(
+        &self,
+        id: &str,
+        sql: &str,
+        fresh: bool,
+        document: Option<&str>,
+    ) -> Result<ConsoleRun, String> {
         self.consoles
             .get(id)?
             .connection
-            .run_for_document(sql, true, None)
+            .run_for_document(sql, fresh, document)
             .await
     }
 
@@ -699,6 +710,39 @@ mod tests {
             query.await.unwrap().unwrap(),
             ConsoleRun::Canceled { .. }
         ));
+        assert!(matches!(
+            sql.run_for_document("tab", "select 1 as name$tag$; select 2", true, Some("editor"))
+                .await
+                .unwrap(),
+            ConsoleRun::Failed { sqlstate: Some(code), .. } if code == "42601"
+        ));
+        let batch_row = |answer| match answer {
+            ConsoleRun::Rows { result_id, .. } => result_id,
+            _ => panic!("expected a retained batch result"),
+        };
+        let first = batch_row(
+            sql.run_for_document("tab", "select 1", true, Some("editor"))
+                .await
+                .unwrap(),
+        );
+        let second = batch_row(
+            sql.run_for_document("tab", "select 2", false, Some("editor"))
+                .await
+                .unwrap(),
+        );
+        let preview = batch_row(
+            sql.run_for_document("tab", "select 3", true, Some("preview"))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(sql.page("tab", first, 0).unwrap()[0][0].as_deref(), Some("1"));
+        assert_eq!(sql.page("tab", second, 0).unwrap()[0][0].as_deref(), Some("2"));
+        sql.run_for_document("tab", "select 4", true, Some("editor"))
+            .await
+            .unwrap();
+        assert!(sql.page("tab", first, 0).is_err());
+        assert!(sql.page("tab", second, 0).is_err());
+        assert!(sql.page("tab", preview, 0).is_ok());
         let ended = sql.ended("tab").unwrap();
         sql.close("tab");
         assert!(!ended.await.is_empty());
