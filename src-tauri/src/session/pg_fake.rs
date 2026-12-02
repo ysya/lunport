@@ -94,14 +94,23 @@ pub(crate) fn data_row(values: &[Option<&str>]) -> Vec<u8> {
 
 /// An ErrorResponse body with severity, SQLSTATE, message and, when given, the error position.
 pub(crate) fn error_response(sqlstate: &str, message: &str, position: Option<u32>) -> Vec<u8> {
+    error_response_of("ERROR", sqlstate, message, position)
+}
+
+/// An ErrorResponse body of severity `FATAL`, which the server sends as it ends the connection.
+pub(crate) fn fatal_response(sqlstate: &str, message: &str) -> Vec<u8> {
+    error_response_of("FATAL", sqlstate, message, None)
+}
+
+fn error_response_of(severity: &str, sqlstate: &str, message: &str, position: Option<u32>) -> Vec<u8> {
     let mut body = Vec::new();
     let mut field = |code: u8, text: &str| {
         body.push(code);
         body.extend_from_slice(text.as_bytes());
         body.push(0);
     };
-    field(b'S', "ERROR");
-    field(b'V', "ERROR");
+    field(b'S', severity);
+    field(b'V', severity);
     field(b'C', sqlstate);
     field(b'M', message);
     if let Some(position) = position {
@@ -172,4 +181,46 @@ pub(crate) async fn expect_query(peer: &mut DuplexStream) -> String {
             other => batch.push(other),
         }
     }
+}
+
+/// Reads frames until a simple Query (`Q`) arrives and returns its SQL, as `expect_query` does, but fails the test when a Parse comes
+/// first: what the client sends must arrive in the order the test names. It answers a Close batch that comes first.
+pub(crate) async fn expect_query_next(peer: &mut DuplexStream) -> String {
+    let mut batch = Vec::new();
+    loop {
+        let (kind, body) = read_frame(peer).await;
+        match kind {
+            b'Q' => {
+                let sql = body.strip_suffix(&[0]).unwrap_or(&body);
+                return String::from_utf8_lossy(sql).into_owned();
+            }
+            b'P' => panic!("a statement was prepared where a query was expected"),
+            b'S' => {
+                if batch.contains(&b'C') {
+                    answer_close(peer).await;
+                }
+                batch.clear();
+            }
+            other => batch.push(other),
+        }
+    }
+}
+
+/// Waits for the batch `Client::execute` sends for a prepared statement (Bind, Execute, Sync) and answers BindComplete,
+/// CommandComplete with `tag`, then ReadyForQuery.
+pub(crate) async fn answer_execute(peer: &mut DuplexStream, tag: &str) {
+    loop {
+        if read_frame(peer).await.0 == b'S' {
+            break;
+        }
+    }
+    peer.write_all(&frame(b'2', &[])).await.unwrap();
+    answer_command(peer, tag).await;
+}
+
+/// Answers a simple query that returns no rows, such as `BEGIN` or `COMMIT`: CommandComplete with `tag`, then ReadyForQuery (which
+/// `tokio-postgres` reads without looking at the transaction status).
+pub(crate) async fn answer_command(peer: &mut DuplexStream, tag: &str) {
+    peer.write_all(&frame(b'C', format!("{tag}\0").as_bytes())).await.unwrap();
+    peer.write_all(&frame(b'Z', b"I")).await.unwrap();
 }

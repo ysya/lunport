@@ -10,7 +10,7 @@ import { TaskDialogBody, TaskDialogContent } from "@/components/app/TaskDialog";
 import { recordsFilesCancel, recordsFilesList, recordsFilesTransfer, type RecordHostView, type RemoteFileEntry, type RemoteListing } from "@/lib/records";
 import { errorMessage } from "@/lib/utils";
 import { revealHidden } from "@/lib/reveal-hidden";
-import { useUiStore } from "@/stores/ui";
+import { showSettings } from "@/lib/desktop-windows";
 
 type Progress = { id: string; bytes: number; total: number | null };
 type Active = { id: string; direction: "upload" | "download"; name: string; bytes: number; total: number | null };
@@ -43,8 +43,6 @@ export function HostFiles({ host, open, onOpenChange }: { host: RecordHostView; 
   const [active, setActive] = useState<Active | null>(null);
   const [dragging, setDragging] = useState(false);
   const busy = useRef(false);
-  const setSettingsOpen = useUiStore((state) => state.setSettingsOpen);
-  const setSettingsCategory = useUiStore((state) => state.setSettingsCategory);
   const uploadRef = useRef<(filePath: string) => Promise<void>>(async () => {});
 
   useEffect(() => {
@@ -185,7 +183,7 @@ export function HostFiles({ host, open, onOpenChange }: { host: RecordHostView; 
         {error && <div role="alert" className="app-error whitespace-pre-wrap"><p>{revealHidden(error)}</p>{!listing && <Button size="sm" variant="outline" className="mt-2" onClick={() => { setPath("."); setRefresh((value) => value + 1); }}>Back to home folder</Button>}</div>}
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
           <span>Single files only. Downloads never replace an existing local file.</span>
-          <Button size="sm" variant="link" disabled={!!active} onClick={() => { onOpenChange(false); setSettingsCategory("ai"); setSettingsOpen(true); }}>Change transfer limit</Button>
+          <Button size="sm" variant="link" disabled={!!active} onClick={() => { onOpenChange(false); showSettings("connection"); }}>Change transfer limit</Button>
         </div>
       </TaskDialogBody>
     </TaskDialogContent>

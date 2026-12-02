@@ -70,6 +70,15 @@ pub fn public_candidate(
     keys: &VaultKeys,
     signer: &DeviceKeys,
 ) -> Result<SyncStateV3, AppError> {
+    public_candidate_settled(state, keys, signer).map(|(candidate, _)| candidate)
+}
+
+/// `public_candidate`, with the ids of the databases whose password row is settled (`passwords::capture_removed_settled`).
+pub(super) fn public_candidate_settled(
+    state: &SyncStateV3,
+    keys: &VaultKeys,
+    signer: &DeviceKeys,
+) -> Result<(SyncStateV3, Vec<String>), AppError> {
     let ledger = state
         .local
         .central_projection
@@ -140,9 +149,9 @@ pub fn public_candidate(
         }
     }
     replica.validate(&chain)?;
-    let candidate = super::passwords::capture_removed(&candidate, keys, signer)?;
+    let (candidate, settled) = super::passwords::capture_removed_settled(&candidate, keys, signer)?;
     records_v3::validate_state(&candidate).map_err(|_| invalid())?;
-    Ok(candidate)
+    Ok((candidate, settled))
 }
 
 #[cfg(test)]

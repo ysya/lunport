@@ -83,3 +83,97 @@ describe("terminal workspace", () => {
     expect(useTerminalStore.getState().tabs).toEqual([]);
   });
 });
+
+describe("docked SSH sessions", () => {
+  it("preserves the selected database when a terminal is docked, maximized, redocked, and hidden", () => {
+    const store = useTerminalStore.getState();
+    const databaseId = store.open(database);
+    const sshId = store.open(input, "dock");
+    expect(useTerminalStore.getState()).toMatchObject({ activeId: databaseId, dockedId: sshId, dockMaximized: false });
+
+    store.setDockMaximized(true);
+    expect(useTerminalStore.getState()).toMatchObject({ activeId: databaseId, dockedId: sshId, dockMaximized: true });
+    store.setDockMaximized(false);
+    expect(useTerminalStore.getState()).toMatchObject({ activeId: databaseId, dockedId: sshId, dockMaximized: false });
+
+    store.hideDock();
+    expect(useTerminalStore.getState()).toMatchObject({ activeId: databaseId, dockedId: null });
+    expect(useTerminalStore.getState().tabs.map((tab) => tab.id)).toEqual([databaseId, sshId]);
+  });
+
+  it("moves the dock to an already attached tmux workspace and clears it when the session closes", () => {
+    const store = useTerminalStore.getState();
+    const first = store.open({ ...input, mode: "tmux" });
+    const databaseId = store.open(database);
+    const second = store.open({ ...input, mode: "tmux" }, "dock");
+    const session = { id: "$1", name: "build", created: "1740000000", server: "427:1740000000", destroyUnattached: false };
+    store.claimTmuxSession(first, session);
+    store.claimTmuxSession(second, session);
+    expect(useTerminalStore.getState()).toMatchObject({ activeId: databaseId, dockedId: first });
+    expect(useTerminalStore.getState().tabs.map((tab) => tab.id)).toEqual([first, databaseId]);
+
+    store.close(first);
+    expect(useTerminalStore.getState()).toMatchObject({ activeId: databaseId, dockedId: null });
+  });
+
+  it("keeps the dock when another database is activated, back at its docked size", () => {
+    const store = useTerminalStore.getState();
+    const firstDatabase = store.open(database);
+    const sshId = store.open(input, "dock");
+    const secondDatabase = store.open(database);
+    expect(useTerminalStore.getState()).toMatchObject({ activeId: secondDatabase, dockedId: sshId });
+    store.setDockMaximized(true);
+    store.activate(firstDatabase);
+    expect(useTerminalStore.getState()).toMatchObject({ activeId: firstDatabase, dockedId: sshId, dockMaximized: false });
+  });
+
+  it("disconnecting the docked terminal clears the dock and keeps the database selected", () => {
+    const store = useTerminalStore.getState();
+    const databaseId = store.open(database);
+    const sshId = store.open(input, "dock");
+    store.setDockMaximized(true);
+    store.close(sshId);
+    expect(useTerminalStore.getState()).toMatchObject({ activeId: databaseId, dockedId: null, dockMaximized: false });
+    expect(useTerminalStore.getState().tabs.map((tab) => tab.id)).toEqual([databaseId]);
+  });
+
+  it("closing the active database leaves the dock on its terminal, which still exists", () => {
+    const store = useTerminalStore.getState();
+    const databaseId = store.open(database);
+    const sshId = store.open(input, "dock");
+    store.close(databaseId);
+    const state = useTerminalStore.getState();
+    expect(state.dockedId).toBe(sshId);
+    expect(state.tabs.some((tab) => tab.id === state.dockedId)).toBe(true);
+  });
+
+  it("opens a terminal as an ordinary tab unless it is docked under an active database", () => {
+    const store = useTerminalStore.getState();
+    const plain = store.open(input, "dock");
+    expect(useTerminalStore.getState()).toMatchObject({ activeId: plain, dockedId: null });
+    const databaseId = store.open(database);
+    const ordinary = store.open(input);
+    expect(useTerminalStore.getState()).toMatchObject({ activeId: ordinary, dockedId: null });
+    store.activate(databaseId);
+    const dockedDatabase = store.open(database, "dock");
+    expect(useTerminalStore.getState()).toMatchObject({ activeId: dockedDatabase, dockedId: null });
+  });
+
+  it("shows only a terminal in the dock, and maximizes only an open dock", () => {
+    const store = useTerminalStore.getState();
+    const databaseId = store.open(database);
+    store.setDockMaximized(true);
+    expect(useTerminalStore.getState().dockMaximized).toBe(false);
+    store.showDock(databaseId); store.showDock("missing");
+    expect(useTerminalStore.getState().dockedId).toBeNull();
+  });
+
+  it("reset clears the dock", () => {
+    const store = useTerminalStore.getState();
+    store.open(database);
+    store.open(input, "dock");
+    store.setDockMaximized(true);
+    store.reset();
+    expect(useTerminalStore.getState()).toMatchObject({ tabs: [], activeId: null, dockedId: null, dockMaximized: false });
+  });
+});

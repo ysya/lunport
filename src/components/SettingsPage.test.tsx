@@ -8,14 +8,18 @@ import { recordOverview } from "./records/fixtures";
 import { SettingsPage } from "./SettingsPage";
 
 // Server rendering normally reads Zustand's initial snapshot; these cases exercise the current page state.
+const platform = vi.hoisted(() => ({ name: "macos" }));
 vi.mock("@/stores/ui", async load => {
   const original = await load<typeof import("@/stores/ui")>();
   return { ...original, useUiStore: Object.assign(<T,>(selector: (state: ReturnType<typeof original.useUiStore.getState>) => T) => selector(original.useUiStore.getState()), original.useUiStore) };
 });
 vi.mock("@/lib/queries", async load => ({
-  ...await load<typeof import("@/lib/queries")>(), usePlatform: () => ({ data: "macos" }),
+  ...await load<typeof import("@/lib/queries")>(), usePlatform: () => ({ data: platform.name }),
 }));
-afterEach(() => useUiStore.setState({ settingsOpen: false, settingsCategory: "general" }));
+afterEach(() => {
+  platform.name = "macos";
+  useUiStore.setState({ settingsOpen: false, settingsCategory: "general" });
+});
 
 describe("Settings page", () => {
   it("shows an accessible page with a return action instead of a modal", () => {
@@ -37,5 +41,16 @@ describe("Settings page", () => {
     back!.props.onClick!();
     expect(useUiStore.getState()).toMatchObject({ settingsOpen: false, settingsCategory: "appearance" });
     expect(renderHook(new QueryClient(), () => SettingsPage({ recordOverview: recordOverview() }))).toBeNull();
+  });
+
+  it.each(["macos", "windows", "linux"])("uses native window controls for standalone Settings on %s", (name) => {
+    platform.name = name;
+    const html = renderToStaticMarkup(<QueryClientProvider client={new QueryClient()}><SettingsPage onCloseWindow={vi.fn()} /></QueryClientProvider>);
+    expect(html).toContain('<h1 id="settings-page-title" class="sr-only">Settings</h1>');
+    expect(html).toContain('aria-labelledby="settings-page-title"');
+    expect(html).toContain('aria-label="Search settings"');
+    expect(html).not.toContain('aria-label="Close Settings"');
+    expect(html).not.toContain('aria-label="Back to workspace"');
+    expect(html.includes('class="settings-window-drag-region"')).toBe(name === "macos");
   });
 });

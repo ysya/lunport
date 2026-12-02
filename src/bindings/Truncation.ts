@@ -3,4 +3,4 @@
 /**
  * Which limit cut a result short.
  */
-export type Truncation = "rows" | "bytes";
+export type Truncation = "rows" | "bytes" | "kept";

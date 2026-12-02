@@ -132,14 +132,8 @@ fn owner(app: &AppHandle, cancel: &CancelToken, id: &str) -> super::auth_window:
     }
 }
 
-fn main_only(window: &WebviewWindow) -> Result<(), AppError> {
-    if window.label() == "main" {
-        Ok(())
-    } else {
-        Err(AppError::Other(
-            "Files are available in the main window only.".into(),
-        ))
-    }
+fn management_only(window: &WebviewWindow) -> Result<(), AppError> {
+    crate::desktop_windows::management_window(window.label(), "Files").map_err(AppError::Other)
 }
 
 #[tauri::command]
@@ -149,7 +143,7 @@ pub async fn records_files_list(
     host_id: String,
     path: String,
 ) -> Result<RemoteListing, AppError> {
-    main_only(&window)?;
+    management_only(&window)?;
     if !safe_path(&path) {
         return Err(AppError::Other("Invalid remote folder path.".into()));
     }
@@ -276,7 +270,7 @@ pub async fn records_files_transfer(
     remote_path: String,
     overwrite: bool,
 ) -> Result<u64, AppError> {
-    main_only(&window)?;
+    management_only(&window)?;
     let local = local_file(&local_path)
         .map_err(AppError::Other)?
         .to_path_buf();
@@ -439,7 +433,7 @@ pub fn records_files_cancel(
     app: AppHandle,
     id: String,
 ) -> Result<(), AppError> {
-    main_only(&window)?;
+    management_only(&window)?;
     app.state::<AppState>().session.files.cancel(&id);
     Ok(())
 }

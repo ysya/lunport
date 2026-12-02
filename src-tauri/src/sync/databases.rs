@@ -1,13 +1,14 @@
-//! Saved databases in the library: the Cloud SQL for PostgreSQL instances a person connects to. One `Meta` record each, `database:<id>`, in
-//! the envelope tunnel rules use.
+//! Saved databases in the library: the Cloud SQL for PostgreSQL instances, PostgreSQL and MySQL servers and SQLite files a person
+//! connects to. One `Meta` record each, `database:<id>`, in the envelope tunnel rules use.
 //!
 //! They are stored the way search scopes and grant memory are (`pam_records`). In a library that uses central sync
 //! (`transports::central_library`) a database is the library's: an account row, written dirty until the capture publishes it in the
 //! Catalog (`databases`), rebuilt from the Catalog by both projections. Otherwise (no account, or the older chain-mode account) it stays on
 //! this device in `local.databases`, and a library that uses central sync reads its own rows only; a publish step moves the databases a
 //! device kept alone into the library once it uses central sync (`publish_local`), as it moves routes. Either way the records need
-//! `STATE_VERSION`, which an older Lunport refuses to open, and `ROUTE_STATE_VERSION` once one is reached through a host of the library
-//! (`via_host`), which a Lunport that knows only `STATE_VERSION` cannot read.
+//! `STATE_VERSION`, which an older Lunport refuses to open, `ROUTE_STATE_VERSION` once one is reached through a host of the library
+//! (`via_host`), which a Lunport that knows only `STATE_VERSION` cannot read, and `SOURCE_STATE_VERSION` once one is a server or a file
+//! rather than a Cloud SQL instance (`SavedDatabase::kind`), which a Lunport that knows only `ROUTE_STATE_VERSION` cannot read.
 //!
 //! A justification is never stored on a database record: every write leaves it out (`payload_of`), and a Catalog that carries one is
 //! refused, as one with such a route is. The justification of a grant request goes to the entitlement's grant memory (`pam_records`),
@@ -29,16 +30,80 @@ pub const PREFIX: &str = "database:";
 pub const STATE_VERSION: u32 = records_v3::DATABASE_STATE_VERSION;
 /// The local state version once a saved database, local or the library's, is reached through a host (`SavedDatabase::route_host`).
 pub const ROUTE_STATE_VERSION: u32 = records_v3::DATABASE_ROUTE_STATE_VERSION;
+/// The local state version once a saved database, local or the library's, is a server or a file rather than a Cloud SQL instance.
+pub const SOURCE_STATE_VERSION: u32 = records_v3::DATABASE_SOURCE_STATE_VERSION;
+/// The largest CA certificate bundle a server carries, in bytes.
+pub const MAX_CA_PEM_BYTES: usize = 8 * 1024;
 /// The most saved databases one library holds, as many as it holds tunnels and routes.
 pub const MAX_DATABASES: usize = 256;
 
-/// The database engine of an instance. One so far.
+/// The database engine. A Cloud SQL instance runs PostgreSQL.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(test, ts(export, export_to = "../../src/bindings/"))]
 pub enum DatabaseEngine {
     Postgres,
+    Mysql,
+    Sqlite,
+}
+
+/// How a connection to a server uses TLS, from none at all to a certificate checked against the host name. Each mode is stricter than
+/// the one before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../../src/bindings/"))]
+pub enum TlsMode {
+    Disable,
+    Prefer,
+    Require,
+    VerifyCa,
+    VerifyFull,
+}
+
+/// A PostgreSQL or MySQL server a database is on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../../src/bindings/"))]
+pub struct ServerTarget {
+    /// The server's host name or address.
+    pub host: String,
+    pub port: u16,
+    /// The database user to sign in as.
+    pub user: String,
+    pub tls: TlsMode,
+    /// The CA certificates, as PEM, that the server's certificate is checked against; `None` for the system's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub ca_pem: Option<String>,
+    /// PostgreSQL connection options sent at startup, such as `-c search_path=app`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub options: Option<String>,
+}
+
+/// A SQLite file a database is.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../../src/bindings/"))]
+pub struct FileTarget {
+    /// The file's absolute path.
+    pub path: String,
+}
+
+/// What a saved database is, as its fields say (`SavedDatabase::kind`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../../src/bindings/"))]
+pub enum DatabaseKind {
+    CloudSql,
+    Postgres,
+    Mysql,
+    Sqlite,
 }
 
 /// What a database is used for, which decides how carefully Lunport treats a connection to it.
@@ -64,8 +129,8 @@ pub enum DatabaseNetwork {
     Private,
 }
 
-/// A Cloud SQL instance a person connects to: where it lives, which account signs in and whether a Privileged Access Manager grant is
-/// needed first.
+/// A database a person connects to: a Cloud SQL instance (where it lives, which account signs in and whether a Privileged Access Manager
+/// grant is needed first), a PostgreSQL or MySQL server (`server`) or a SQLite file (`file`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -74,11 +139,11 @@ pub struct SavedDatabase {
     pub id: String,
     pub name: String,
     pub engine: DatabaseEngine,
-    /// The Google Cloud project that holds the instance.
+    /// The Google Cloud project that holds the instance; empty for a server or a file.
     pub project: String,
-    /// The region of the instance, such as `asia-east1`.
+    /// The region of the instance, such as `asia-east1`; empty for a server or a file.
     pub region: String,
-    /// The Cloud SQL instance name.
+    /// The Cloud SQL instance name; empty for a server or a file.
     pub instance: String,
     pub environment: DatabaseEnvironment,
     pub network: DatabaseNetwork,
@@ -89,7 +154,7 @@ pub struct SavedDatabase {
     /// The Google account whose gcloud credentials are used; `None` for gcloud's active account.
     #[serde(default)]
     pub account: Option<String>,
-    /// The database to open on the instance, such as `postgres`.
+    /// The database to open, such as `postgres`; may be empty for a MySQL server, and is empty for a SQLite file.
     pub default_database: String,
     /// Require an in-flight Privileged Access Manager grant before connecting.
     #[serde(default)]
@@ -97,9 +162,32 @@ pub struct SavedDatabase {
     /// The port on 127.0.0.1 where this device offers the database to local clients; `None` offers none.
     #[serde(default)]
     pub local_port: Option<u16>,
+    /// The PostgreSQL or MySQL server the database is on; `None`, and left out of the record, for any other database.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub server: Option<ServerTarget>,
+    /// The SQLite file the database is; `None`, and left out of the record, for any other database.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub file: Option<FileTarget>,
 }
 
 impl SavedDatabase {
+    /// What the database is: a SQLite file when it has a `file`, a MySQL or PostgreSQL server when it has a `server` (MySQL for the
+    /// `Mysql` engine), else a Cloud SQL instance. `validate` refuses a record whose engine, server and file disagree.
+    pub fn kind(&self) -> DatabaseKind {
+        match (&self.file, &self.server) {
+            (Some(_), _) => DatabaseKind::Sqlite,
+            (None, Some(_)) if self.engine == DatabaseEngine::Mysql => DatabaseKind::Mysql,
+            (None, Some(_)) => DatabaseKind::Postgres,
+            (None, None) => DatabaseKind::CloudSql,
+        }
+    }
+
+    pub fn is_cloud_sql(&self) -> bool {
+        self.kind() == DatabaseKind::CloudSql
+    }
+
     /// One sentence about the first field that is not acceptable, else `Ok`.
     pub fn validate(&self) -> Result<(), String> {
         if !records_v3::is_host_id(&self.id) {
@@ -107,6 +195,17 @@ impl SavedDatabase {
         }
         if self.name.trim().is_empty() || self.name.chars().count() > 128 || self.name.chars().any(char::is_control) {
             return Err("Enter a database name (up to 128 characters).".into());
+        }
+        match self.kind() {
+            DatabaseKind::CloudSql => self.validate_cloud_sql(),
+            DatabaseKind::Postgres | DatabaseKind::Mysql => self.validate_server(),
+            DatabaseKind::Sqlite => self.validate_file(),
+        }
+    }
+
+    fn validate_cloud_sql(&self) -> Result<(), String> {
+        if self.engine != DatabaseEngine::Postgres {
+            return Err("A Cloud SQL instance runs PostgreSQL.".into());
         }
         if !transports::is_project(&self.project) {
             return Err("Enter a Google Cloud project id.".into());
@@ -117,12 +216,7 @@ impl SavedDatabase {
         if !is_instance_name(&self.instance) {
             return Err("Enter the Cloud SQL instance name.".into());
         }
-        // Over the public IP with no host, or over the private IP through a host of the library.
-        let routed = match self.network {
-            DatabaseNetwork::Public => self.via_host.is_none(),
-            DatabaseNetwork::Private => self.via_host.as_deref().is_some_and(records_v3::is_host_id),
-        };
-        if !routed {
+        if !self.routed() {
             return Err("Invalid database route.".into());
         }
         if self.account.as_deref().is_some_and(|account| !transports::is_email(account)) {
@@ -138,6 +232,98 @@ impl SavedDatabase {
             return Err("Choose a local port from 1024 to 65535.".into());
         }
         Ok(())
+    }
+
+    /// A PostgreSQL or MySQL server: the engine `kind` names, none of Cloud SQL's fields, the route as for Cloud SQL, and the server.
+    fn validate_server(&self) -> Result<(), String> {
+        let mysql = self.kind() == DatabaseKind::Mysql;
+        if self.engine == DatabaseEngine::Sqlite {
+            return Err("A SQLite database is a file, not a server.".into());
+        }
+        self.validate_no_cloud_sql_fields(if mysql { "MySQL connection" } else { "PostgreSQL connection" })?;
+        if !self.routed() {
+            return Err("Invalid database route.".into());
+        }
+        let server = self.server.as_ref().expect("a server kind has a server");
+        if !is_host_name(&server.host) {
+            return Err("Enter the server's host name or address.".into());
+        }
+        if server.port == 0 {
+            return Err("Enter the server's port, from 1 to 65535.".into());
+        }
+        if server.user.is_empty() || server.user.chars().count() > 128 || server.user.chars().any(char::is_control) {
+            return Err("Enter the database user (up to 128 characters).".into());
+        }
+        if server.ca_pem.as_deref().is_some_and(|pem| !is_ca_pem(pem)) {
+            return Err("Paste the CA certificate as PEM (8 KiB at most).".into());
+        }
+        if let Some(options) = &server.options {
+            if mysql {
+                return Err("A MySQL connection takes no connection options.".into());
+            }
+            if options.trim().is_empty() || options.chars().count() > 1024 || options.chars().any(char::is_control) {
+                return Err("Enter the connection options (up to 1024 characters).".into());
+            }
+        }
+        let database = &self.default_database;
+        if mysql {
+            if database.chars().count() > 64 || database.chars().any(char::is_control) {
+                return Err("Enter the database to open (up to 64 characters), or leave it empty.".into());
+            }
+        } else if database.trim().is_empty() || database.chars().count() > 63 || database.chars().any(char::is_control) {
+            return Err("Enter the database to open, such as postgres.".into());
+        }
+        Ok(())
+    }
+
+    /// A SQLite file: the `Sqlite` engine, no server, none of Cloud SQL's fields, opened on this device and by its absolute path.
+    fn validate_file(&self) -> Result<(), String> {
+        if self.engine != DatabaseEngine::Sqlite {
+            return Err("Choose SQLite for a database file.".into());
+        }
+        if self.server.is_some() {
+            return Err("Choose a server or a file, not both.".into());
+        }
+        self.validate_no_cloud_sql_fields("SQLite file")?;
+        if self.network != DatabaseNetwork::Public || self.via_host.is_some() {
+            return Err("A SQLite file is opened on this device, not through a host.".into());
+        }
+        if !self.default_database.is_empty() {
+            return Err("A SQLite file has no database to open by name.".into());
+        }
+        let path = &self.file.as_ref().expect("a file kind has a file").path;
+        if !is_absolute_path(path) || path.chars().count() > 4096 || path.chars().any(char::is_control) {
+            return Err("Enter the file's absolute path.".into());
+        }
+        Ok(())
+    }
+
+    /// A server or a file names no Google Cloud project, region, instance or account, needs no grant and offers no local port.
+    fn validate_no_cloud_sql_fields(&self, what: &str) -> Result<(), String> {
+        let refusal = if !self.project.is_empty() {
+            "has no Google Cloud project"
+        } else if !self.region.is_empty() {
+            "has no Cloud SQL region"
+        } else if !self.instance.is_empty() {
+            "has no Cloud SQL instance"
+        } else if self.account.is_some() {
+            "has no Google account"
+        } else if self.pam.is_some() {
+            "needs no Privileged Access Manager grant"
+        } else if self.local_port.is_some() {
+            "has no local port"
+        } else {
+            return Ok(());
+        };
+        Err(format!("A {what} {refusal}."))
+    }
+
+    /// Over the public IP with no host, or over the private IP through a host of the library.
+    fn routed(&self) -> bool {
+        match self.network {
+            DatabaseNetwork::Public => self.via_host.is_none(),
+            DatabaseNetwork::Private => self.via_host.as_deref().is_some_and(records_v3::is_host_id),
+        }
     }
 
     /// What Cloud SQL calls the instance: `project:region:instance`.
@@ -158,14 +344,58 @@ impl SavedDatabase {
     }
 }
 
-/// The local state version `databases` need: `ROUTE_STATE_VERSION` when one is reached through a host (`route_host`), else
-/// `STATE_VERSION`.
+/// The local state version `databases` need: `SOURCE_STATE_VERSION` when one is not a Cloud SQL instance (`kind`), else
+/// `ROUTE_STATE_VERSION` when one is reached through a host (`route_host`), else `STATE_VERSION`.
 pub fn version_for<'a>(databases: impl IntoIterator<Item = &'a SavedDatabase>) -> u32 {
-    if databases.into_iter().any(|database| database.route_host().is_some()) {
+    let databases: Vec<&SavedDatabase> = databases.into_iter().collect();
+    if databases.iter().any(|database| !database.is_cloud_sql()) {
+        SOURCE_STATE_VERSION
+    } else if databases.iter().any(|database| database.route_host().is_some()) {
         ROUTE_STATE_VERSION
     } else {
         STATE_VERSION
     }
+}
+
+/// A server's host name or address: 1–253 characters, no whitespace, control character or comma (no list of hosts), and not a socket
+/// directory (a leading `/`).
+pub(crate) fn is_host_name(text: &str) -> bool {
+    (1..=253).contains(&text.chars().count())
+        && !text.starts_with('/')
+        && !text.chars().any(|c| c.is_whitespace() || c.is_control() || c == ',')
+}
+
+/// CA certificates as PEM: at most `MAX_CA_PEM_BYTES`, one or more `CERTIFICATE` blocks of base64, and nothing else but ASCII
+/// whitespace.
+pub(crate) fn is_ca_pem(text: &str) -> bool {
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+    if text.len() > MAX_CA_PEM_BYTES {
+        return false;
+    }
+    let mut rest = text.trim_ascii_start();
+    let mut blocks = 0;
+    while !rest.is_empty() {
+        let Some((body, after)) = rest.strip_prefix(BEGIN).and_then(|block| block.split_once(END)) else {
+            return false;
+        };
+        let body = body.trim_ascii();
+        if body.is_empty() || !body.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=') || c.is_ascii_whitespace()) {
+            return false;
+        }
+        blocks += 1;
+        rest = after.trim_ascii_start();
+    }
+    blocks > 0
+}
+
+/// An absolute path on any platform a library syncs to, since every device checks the record: `/…`, a drive (`C:\…` or `C:/…`), or a
+/// network share (`\\server\…`).
+fn is_absolute_path(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    text.starts_with('/')
+        || text.starts_with(r"\\")
+        || (bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'\\' | b'/'))
 }
 
 /// A Cloud SQL instance name: 1–98 characters, lowercase letters, digits and dashes, starting with a letter, not ending with a dash.
@@ -236,6 +466,26 @@ pub struct Stored {
 /// The account's rows of saved databases, tombstones included, whether or not the library uses central sync now.
 fn library_rows(state: &SyncStateV3) -> impl Iterator<Item = &LocalRecord> {
     state.account.iter().flat_map(|account| account.records.values()).filter(|row| row.record.kind == RecordKind::Meta && is_id(&row.record.id))
+}
+
+/// The account's row of the database `id`, a tombstone included.
+fn library_row<'a>(state: &'a SyncStateV3, id: &str) -> Option<&'a LocalRecord> {
+    let wire = wire_id(id);
+    library_rows(state).find(|row| row.record.id == wire)
+}
+
+/// The live saved database `id` as the library's account rows hold it; `None` for one that is this device's own, deleted or unknown.
+/// A library that does not use central sync now holds none: its databases are kept on this device.
+pub(crate) fn library_database(state: &SyncStateV3, id: &str) -> Option<SavedDatabase> {
+    if !transports::central_library(state) {
+        return None;
+    }
+    decode(&library_row(state, id)?.record)
+}
+
+/// Whether the library's account rows hold a tombstone for the database `id`.
+pub(crate) fn deleted_in_library(state: &SyncStateV3, id: &str) -> bool {
+    library_row(state, id).is_some_and(|row| row.record.deleted)
 }
 
 /// The rows saved databases live in now: the account's in a library that uses central sync, else this device's own.
@@ -320,8 +570,9 @@ fn write(state: &SyncStateV3, wire: &str, payload: Option<serde_json::Value>, no
 /// relies on. A new database is refused past `MAX_DATABASES`. In a library that uses central sync the database is the library's: a
 /// library whose writes are blocked refuses it (`RepositoryError::ReadOnlyAccount`), the account's row is written (a removal is a dirty
 /// tombstone) and a save must leave the Catalog room (`RepositoryError::NoRoom`). Otherwise the database is kept on this device. The
-/// version is raised to `STATE_VERSION`, or to `ROUTE_STATE_VERSION` once a database is reached through a host; removing a database that
-/// is not there changes nothing. A justification the saved database carries is not stored (`without_justification`).
+/// version is raised to `STATE_VERSION`, to `ROUTE_STATE_VERSION` once a database is reached through a host, or to
+/// `SOURCE_STATE_VERSION` once a database is a server or a file; removing a database that is not there changes nothing. A justification
+/// the saved database carries is not stored (`without_justification`).
 pub fn set(state: &SyncStateV3, id: &str, expected: Option<&SavedDatabase>, database: Option<SavedDatabase>, now: u64) -> Result<SyncStateV3, RepositoryError> {
     let wire = wire_id(id);
     if !is_id(&wire) {
@@ -351,8 +602,8 @@ pub fn set(state: &SyncStateV3, id: &str, expected: Option<&SavedDatabase>, data
         None => None,
     };
     let next = write(state, &wire, payload, now)?;
-    if database.is_some() && central {
-        transports::ensure_room(&next, "database", id)?;
+    if database.is_some() {
+        transports::ensure_room(state, &next, "database", id)?;
     }
     Ok(next)
 }
@@ -377,7 +628,7 @@ pub(crate) fn publish_local(state: &SyncStateV3, now: u64) -> Result<Option<Sync
             continue;
         }
         let moved = write(&next, &row.record.id, Some(payload_of(&database)), now).map_err(transports::refusal)?;
-        match transports::ensure_room(&moved, "database", &database.id) {
+        match transports::ensure_room(&next, &moved, "database", &database.id) {
             Ok(()) => next = moved,
             Err(RepositoryError::NoRoom) => {}
             Err(other) => return Err(transports::refusal(other)),
@@ -453,15 +704,14 @@ pub(crate) fn catalog_rows(catalog: &Catalog) -> Vec<(String, serde_json::Value)
     catalog.databases.iter().map(|database| (wire_id(&database.id), payload_of(database))).collect()
 }
 
-/// Whether the Catalog's databases are well-formed: at most `MAX_DATABASES`, each valid, ids unique, and none with the justification of
+/// Whether the Catalog's database entries are well-formed: each valid, ids unique, and none with the justification of
 /// a grant request. A justification is never stored on a database record (it goes to the entitlement's grant memory, which syncs in a
 /// library that uses central sync), so a Catalog that carries one is refused when built and read.
 pub(crate) fn valid_catalog(catalog: &Catalog) -> bool {
     let mut ids = BTreeSet::new();
-    catalog.databases.len() <= MAX_DATABASES
-        && catalog.databases.iter().all(|database| {
-            database.validate().is_ok() && database.pam.as_ref().is_none_or(|pam| pam.justification.is_none()) && ids.insert(&database.id)
-        })
+    catalog.databases.iter().all(|database| {
+        database.validate().is_ok() && database.pam.as_ref().is_none_or(|pam| pam.justification.is_none()) && ids.insert(&database.id)
+    })
 }
 
 #[cfg(test)]

@@ -287,7 +287,7 @@ fn active_account() -> Option<String> {
 /// The Access tab's overview, read now.
 #[tauri::command]
 pub async fn gcp_pam_overview(app: tauri::AppHandle, window: tauri::WebviewWindow) -> Result<PamOverview, String> {
-    commands::main_only(&window)?;
+    commands::management_only(&window)?;
     tauri::async_runtime::spawn_blocking(move || {
         let (routes, added, memories) = saved(&app)?;
         let gcp = app.state::<AppState>().gcp.clone();
@@ -302,7 +302,7 @@ pub async fn gcp_pam_overview(app: tauri::AppHandle, window: tauri::WebviewWindo
 /// library for that entitlement.
 #[tauri::command]
 pub async fn gcp_pam_request(app: tauri::AppHandle, window: tauri::WebviewWindow, account: Option<String>, name: String, justification: String, duration_secs: u32) -> Result<PamStatusView, String> {
-    commands::main_only(&window)?;
+    commands::management_only(&window)?;
     checked_account(account.as_deref())?;
     let justification = commands::checked_request(&justification, duration_secs)?;
     tauri::async_runtime::spawn_blocking(move || {
@@ -329,7 +329,7 @@ pub async fn gcp_pam_request(app: tauri::AppHandle, window: tauri::WebviewWindow
 /// Adds a search scope: a parent, a location and an account (none: gcloud's active account).
 #[tauri::command]
 pub async fn gcp_pam_scope_save(app: tauri::AppHandle, window: tauri::WebviewWindow, parent: String, location: String, account: Option<String>) -> Result<RecordOverview, String> {
-    commands::main_only(&window)?;
+    commands::management_only(&window)?;
     let id = crate::sync::record_commands::new_host_id().map_err(|error| error.to_string())?;
     let scope = PamScope { id, parent: parent.trim().to_string(), location: location.trim().to_string(), account: account.map(|account| account.trim().to_string()).filter(|account| !account.is_empty()) };
     scope.validate()?;
@@ -339,7 +339,7 @@ pub async fn gcp_pam_scope_save(app: tauri::AppHandle, window: tauri::WebviewWin
 /// Removes the search scope `id`.
 #[tauri::command]
 pub async fn gcp_pam_scope_remove(app: tauri::AppHandle, window: tauri::WebviewWindow, id: String) -> Result<RecordOverview, String> {
-    commands::main_only(&window)?;
+    commands::management_only(&window)?;
     edit_scopes(app, move |state, now| pam_records::remove_scope(state, &id, now)).await
 }
 
@@ -359,7 +359,7 @@ async fn edit_scopes(
 /// The entitlement ids `account` may request in `project`'s `location` (the host editor's suggestions); none when Google cannot say.
 #[tauri::command]
 pub async fn gcp_pam_suggestions(app: tauri::AppHandle, window: tauri::WebviewWindow, account: Option<String>, project: String, location: String) -> Result<Vec<String>, String> {
-    commands::main_only(&window)?;
+    commands::management_only(&window)?;
     checked_account(account.as_deref())?;
     if !pam::is_project_id(&project) || !pam::is_resource_id(&location) {
         return Ok(vec![]);

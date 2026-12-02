@@ -1,4 +1,4 @@
-//! SSH passwords use their own authenticated ciphertext rows, never public host payloads.
+//! Saved SSH passwords and databases' sign-in passwords use their own authenticated ciphertext rows, never public payloads.
 //! No password material is Debug/Serialize or returned by a native command.
 use super::{
     crypto::{self, DeviceKeys, VaultKeys},
@@ -8,6 +8,7 @@ use super::{
 use crate::{
     error::AppError,
     sync::{
+        databases::{self, DatabaseKind, SavedDatabase, ServerTarget, TlsMode},
         env::{Keychain, SyncEnv},
         record_import::central_local::{self, Context, Invocation},
         record_repository::{self as repo, HostView, RecordRevision},
@@ -18,12 +19,70 @@ use crate::{
 use serde::{Deserialize, Deserializer, Serialize};
 use zeroize::Zeroizing;
 
+/// What an SSH password was saved for: the host's address and the user signed in as.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Binding {
+pub struct HostBinding {
     hostname: String,
     port: u16,
     user: String,
+}
+/// What a database's sign-in password was saved for: the server, the user, the route and the CA, and the TLS mode it was saved under.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DatabaseBinding {
+    /// `postgres` or `mysql`.
+    pub kind: String,
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    /// The library host the database is reached through; written as `null` when it is reached directly.
+    pub via_host: Option<String>,
+    /// The lowercase hex SHA-256 of the record's `ca_pem` bytes; written as `null` when it has none.
+    pub ca_sha256: Option<String>,
+    pub tls: TlsMode,
+}
+impl DatabaseBinding {
+    /// `None` for a database that is not a PostgreSQL or MySQL server.
+    pub(crate) fn of(db: &SavedDatabase) -> Option<DatabaseBinding> {
+        let kind = match db.kind() {
+            DatabaseKind::Postgres => "postgres",
+            DatabaseKind::Mysql => "mysql",
+            DatabaseKind::CloudSql | DatabaseKind::Sqlite => return None,
+        };
+        let ServerTarget { host, port, user, tls, ca_pem, .. } = db.server.as_ref()?;
+        Some(DatabaseBinding {
+            kind: kind.into(),
+            host: host.clone(),
+            port: *port,
+            user: user.clone(),
+            via_host: db.via_host.clone(),
+            ca_sha256: ca_pem.as_deref().map(|pem| crypto::hash(pem.as_bytes())),
+            tls: *tls,
+        })
+    }
+    /// The JSON text of `[kind, host, port, user, via_host, ca_sha256]`, which a keychain entry for the database holds.
+    pub(crate) fn key(&self) -> String {
+        serde_json::to_string(&(&self.kind, &self.host, self.port, &self.user, &self.via_host, &self.ca_sha256))
+            .unwrap_or_default()
+    }
+    fn valid(&self) -> bool {
+        let text = |s: &str| !s.is_empty() && s.len() <= 1024 && !s.chars().any(char::is_control);
+        matches!(self.kind.as_str(), "postgres" | "mysql")
+            && text(&self.host)
+            && self.port != 0
+            && text(&self.user)
+            && self.via_host.as_deref().is_none_or(|id| super::wire::hex(id, 16))
+            && self.ca_sha256.as_deref().is_none_or(|digest| super::wire::hex(digest, 64))
+    }
+}
+/// A host's binding or a database's. Their fields differ, so a record holding one never parses as the other.
+/// Only the binding is untagged: untagged deserialising buffers its input, and a password must stay outside that buffer.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Binding {
+    Host(HostBinding),
+    Database(DatabaseBinding),
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -39,24 +98,36 @@ fn secret<'de, D: Deserializer<'de>>(d: D) -> Result<Zeroizing<String>, D::Error
 }
 impl Material {
     pub fn validate(&self) -> Result<(), AppError> {
-        if self.value.is_empty()
-            || self.value.len() > 16 * 1024
-            || !super::wire::hex(&self.nonce, 32)
-            || self.binding.hostname.is_empty()
-            || self.binding.hostname.len() > 1024
-            || self.binding.hostname.chars().any(char::is_control)
-            || self.binding.port == 0
-            || self.binding.user.is_empty()
-            || self.binding.user.len() > 1024
-            || self
-                .binding
-                .user
-                .chars()
-                .any(|c| c.is_whitespace() || c.is_control())
-        {
+        if self.value.is_empty() || !super::wire::hex(&self.nonce, 32) {
             return Err(invalid());
         }
+        match &self.binding {
+            Binding::Host(binding) => {
+                if self.value.len() > 16 * 1024
+                    || binding.hostname.is_empty()
+                    || binding.hostname.len() > 1024
+                    || binding.hostname.chars().any(char::is_control)
+                    || binding.port == 0
+                    || binding.user.is_empty()
+                    || binding.user.len() > 1024
+                    || binding
+                        .user
+                        .chars()
+                        .any(|c| c.is_whitespace() || c.is_control())
+                {
+                    return Err(invalid());
+                }
+            }
+            Binding::Database(binding) => {
+                if self.value.len() > 1024 || self.value.chars().any(char::is_control) || !binding.valid() {
+                    return Err(invalid());
+                }
+            }
+        }
         Ok(())
+    }
+    pub(crate) fn binding(&self) -> &Binding {
+        &self.binding
     }
     pub(super) fn outgoing(&self) -> impl Serialize + '_ {
         #[derive(Serialize)]
@@ -72,7 +143,7 @@ impl Material {
         }
     }
 }
-fn binding(host: &HostView) -> Result<Binding, AppError> {
+fn binding(host: &HostView) -> Result<HostBinding, AppError> {
     if host.group_error.is_some() {
         return Err(invalid());
     }
@@ -82,7 +153,7 @@ fn binding(host: &HostView) -> Result<Binding, AppError> {
     } else {
         p.user.clone()
     };
-    Ok(Binding {
+    Ok(HostBinding {
         hostname: p.hostname.clone(),
         port: p.port,
         user,
@@ -168,6 +239,17 @@ pub(super) fn enqueue(
     replica.enqueue(&chain, keys, signer, revision, header, &bytes)?;
     Ok(next)
 }
+/// Whether the library holds a password row under `id`, published or waiting to be, a removal included.
+fn has_row(state: &SyncStateV3, keys: &VaultKeys, id: &Identity) -> Result<bool, AppError> {
+    let opaque = id.opaque(keys)?;
+    let replica = state
+        .local
+        .central
+        .as_ref()
+        .and_then(|o| o.replica.as_ref())
+        .ok_or_else(invalid)?;
+    Ok(replica.current.contains_key(&opaque) || replica.pending.contains_key(&opaque))
+}
 /// Adopt only bound local slots or legacy credentials for a locally approved exact identity.
 /// Existing wire identities, including tombstones, permanently take precedence over legacy slots.
 pub(super) fn adopt_saved(
@@ -186,14 +268,7 @@ pub(super) fn adopt_saved(
             continue;
         }
         let id = identity(&host);
-        let opaque = id.opaque(keys)?;
-        let replica = next
-            .local
-            .central
-            .as_ref()
-            .and_then(|o| o.replica.as_ref())
-            .ok_or_else(invalid)?;
-        if replica.current.contains_key(&opaque) || replica.pending.contains_key(&opaque) {
+        if has_row(&next, keys, &id)? {
             continue;
         }
         let bound = binding(&host)?;
@@ -226,7 +301,7 @@ pub(super) fn adopt_saved(
         if let Some(value) = saved.filter(|s| !s.is_empty()) {
             let value=Zeroizing::new(value);
             let material = Material {
-                binding: bound,
+                binding: Binding::Host(bound),
                 nonce: crypto::random_id(16)?,
                 value,
             };
@@ -236,12 +311,98 @@ pub(super) fn adopt_saved(
     }
     Ok(next)
 }
-/// A deleted host also removes its secret. Endpoint edits retain ciphertext but cannot use it.
+/// Uploads the keychain password of each library database that has no password record yet, a removal included, when the entry's
+/// binding key equals the record's and its TLS mode is no stricter than the record's. At most 32 a round. Nothing while the Catalog this
+/// device pulled is not settled (`projection_capture::catalog_settled`): its rows may still hold a database that Catalog deleted.
+pub(super) fn adopt_saved_databases(
+    env: &SyncEnv,
+    state: &SyncStateV3,
+    keys: &VaultKeys,
+    signer: &DeviceKeys,
+) -> Result<SyncStateV3, AppError> {
+    if !super::projection_capture::catalog_settled(state, keys)? {
+        return Ok(state.clone());
+    }
+    let mut next = state.clone();
+    let mut captured = 0;
+    // A database this device keeps for itself is not the library's: `view` answers the library's databases only while it syncs.
+    for stored in databases::view(state) {
+        if captured == 32 {
+            break;
+        }
+        if !stored.synced || stored.blocked {
+            continue;
+        }
+        let Some(binding) = DatabaseBinding::of(&stored.database) else {
+            continue;
+        };
+        let id = database_identity(&stored.database.id);
+        if has_row(&next, keys, &id)? {
+            continue;
+        }
+        // Adopting is opportunistic: an entry that cannot be read without interaction now is tried again in a later round.
+        let (key, tls, value) = match crate::session::database_secrets::keychain_login_noninteractive(env.keychain, &stored.database.id) {
+            Ok(Some(entry)) => entry,
+            Ok(None) => continue,
+            Err(_) => {
+                // Said once a run, without the keychain's error text.
+                if !env.runtime.database_keychain_unreadable.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    eprintln!("[sync] saved database passwords could not be read from the keychain in the background; they stay on this device until a password is used or saved again");
+                }
+                continue;
+            }
+        };
+        // A password saved to be sent over a stricter TLS mode than the record's is not uploaded for the record to send it with less.
+        if key != binding.key() || tls > binding.tls {
+            continue;
+        }
+        let material = Material {
+            binding: Binding::Database(binding),
+            nonce: crypto::random_id(16)?,
+            value,
+        };
+        if material.validate().is_err() {
+            continue;
+        }
+        next = enqueue(&next, keys, signer, id, Data::Password(material))?;
+        captured += 1;
+    }
+    Ok(next)
+}
+/// Reconcile a password edit once the projected Catalog confirms its database was removed.
+fn retire_deleted_database_edit(replica: &mut super::replica::Replica, opaque: &str) {
+    let conflicted = replica.conflicts.remove(opaque).is_some();
+    let Some(pending) = replica.pending.get(opaque) else { return };
+    let current = replica.current.get(opaque);
+    let revision = current.map_or("0", |base| base.version.revision.as_str());
+    // Preserve receipts and retryable operations. An older expected revision can no longer commit.
+    if pending.claimed.is_some()
+        || pending.sent.as_ref().is_some_and(|sent| sent.envelope.header.expected_revision == revision)
+    {
+        return;
+    }
+    if conflicted || pending.latest.envelope.header.expected_revision != revision
+        || current.is_some_and(|base| base.version.envelope.header.deleted)
+    {
+        replica.pending.remove(opaque);
+    }
+}
+
+/// A deleted host or database also removes its secret. Endpoint edits retain ciphertext but cannot use it.
 pub(super) fn capture_removed(
     state: &SyncStateV3,
     keys: &VaultKeys,
     signer: &DeviceKeys,
 ) -> Result<SyncStateV3, AppError> {
+    capture_removed_settled(state, keys, signer).map(|(next, _)| next)
+}
+/// `capture_removed`, with the ids of the databases whose password row is settled in `state`: published, a removal included, with no
+/// change of this device waiting and no conflict (`empty_keychain_copies`).
+pub(super) fn capture_removed_settled(
+    state: &SyncStateV3,
+    keys: &VaultKeys,
+    signer: &DeviceKeys,
+) -> Result<(SyncStateV3, Vec<String>), AppError> {
     let owner = state.local.central.as_ref().ok_or_else(invalid)?;
     let replica = owner.replica.as_ref().ok_or_else(invalid)?;
     let mut rows = std::collections::BTreeMap::new();
@@ -266,8 +427,38 @@ pub(super) fn capture_removed(
             );
         }
     }
+    let settled = rows
+        .iter()
+        .filter(|(opaque, row)| {
+            row.identity.scope.is_none()
+                && replica.current.contains_key(*opaque)
+                && !replica.pending.contains_key(*opaque)
+                && !replica.conflicts.contains_key(*opaque)
+        })
+        .map(|(_, row)| row.identity.id.clone())
+        .collect();
     let mut next = state.clone();
-    for (_, row) in rows {
+    for (opaque, row) in rows {
+        if row.identity.scope.is_none() {
+            if !databases::deleted_in_library(state, &row.identity.id) {
+                continue;
+            }
+            let editing = replica.pending.contains_key(&opaque) || replica.conflicts.contains_key(&opaque);
+            if !editing && matches!(row.data, Data::Deleted) {
+                continue;
+            }
+            if editing {
+                let ledger = state.local.central_projection.as_ref().ok_or_else(invalid)?;
+                if !ledger.catalog.databases.iter().any(|db| db.id == row.identity.id)
+                    && super::projection_capture::catalog_settled(state, keys)?
+                {
+                    let replica = next.local.central.as_mut().and_then(|o| o.replica.as_mut()).ok_or_else(invalid)?;
+                    retire_deleted_database_edit(replica, &opaque);
+                }
+            }
+            next = enqueue(&next, keys, signer, row.identity, Data::Deleted)?;
+            continue;
+        }
         if matches!(row.data, Data::Deleted) {
             continue;
         }
@@ -282,7 +473,23 @@ pub(super) fn capture_removed(
             next = enqueue(&next, keys, signer, row.identity, Data::Deleted)?;
         }
     }
-    Ok(next)
+    Ok((next, settled))
+}
+/// Empties this device's keychain entry of each database in `settled` (`capture_removed_settled`) when it holds something, without
+/// interaction: once the library holds a database's password, or its removal, as the other devices have it, an older copy here must not
+/// become its password again. At most once per database in a run of the app (`done`). A keychain that cannot be read or written is left
+/// as it is and the database counts as done all the same; using the database's password empties it later (`LibraryLogins::clean_up`).
+pub(super) fn empty_keychain_copies(keychain: &dyn Keychain, done: &std::sync::Mutex<std::collections::BTreeSet<String>>, settled: &[String]) {
+    for id in settled {
+        if !done.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id.clone()) {
+            continue;
+        }
+        let account = crate::session::database_secrets::login_account(id);
+        let held = keychain.get_noninteractive(&account).ok().flatten().map(Zeroizing::new);
+        if held.is_some_and(|text| !text.is_empty()) {
+            let _ = keychain.set_noninteractive(&account, "");
+        }
+    }
 }
 /// Native editor mutation. The submitted password is never an ordinary record DTO.
 pub(crate) fn change(
@@ -307,7 +514,7 @@ pub(crate) fn change(
     }
     if let Some(value) = value {
         Material {
-            binding: binding(&host)?,
+            binding: Binding::Host(binding(&host)?),
             nonce: "0".repeat(32),
             value: Zeroizing::new(value.into()),
         }
@@ -319,24 +526,15 @@ pub(crate) fn change(
         .as_ref()
         .is_some_and(|o| o.control.cutover)
     {
-        let context = Context::load(env, &state)?;
         let data = match value {
             Some(value) => Data::Password(Material {
-                binding: binding(&host)?,
+                binding: Binding::Host(binding(&host)?),
                 nonce: crypto::random_id(16)?,
                 value: Zeroizing::new(value.into()),
             }),
             None => Data::Deleted,
         };
-        let candidate = enqueue(
-            &state,
-            context.keys(),
-            context.signer(),
-            identity(&host),
-            data,
-        )?;
-        context.verify(env, &state)?;
-        record_runtime::commit_candidate(env, generation, candidate)?;
+        publish(env, &state, generation, identity(&host), |_| Ok(Some(data)))?;
     } else {
         let slot = local_slot(env, &state, &host)?;
         match value {
@@ -360,54 +558,178 @@ pub(crate) fn read(env: &SyncEnv, id: &str) -> Result<Option<Zeroizing<String>>,
     let _life = env.runtime.lifecycle.lock().unwrap();
     let (state, generation) = record_runtime::snapshot(env)?;
     let host = repo::get_host(&state, id).map_err(|_| invalid())?;
-    let Some(owner) = state.local.central.as_ref().filter(|o| o.control.cutover) else {
+    if !state.local.central.as_ref().is_some_and(|o| o.control.cutover) {
         let value = match env.keychain.get(&local_slot(env, &state, &host)?)? {
             Some(value) => Some(value),
             None => env.keychain.get(&crate::secrets::host_account(id))?,
         };
         return Ok(value.filter(|s| !s.is_empty()).map(Zeroizing::new));
-    };
-    let context = Context::load(env, &state)?;
-    let expected = identity(&host);
-    let opaque = expected.opaque(context.keys())?;
-    let replica = owner.replica.as_ref().ok_or_else(invalid)?;
-    if replica.conflicts.contains_key(&opaque) {
-        return Ok(None);
     }
-    let admitted = if let Some(pending) = replica.pending.get(&opaque) {
-        Some(open(
-            &state,
-            context.keys(),
-            &pending.latest.envelope,
-            &pending.latest.content_hash,
-        )?)
-    } else if let Some(base) = replica.current.get(&opaque) {
-        Some(open(
-            &state,
-            context.keys(),
-            &base.version.envelope,
-            &base.content_hash,
-        )?)
-    } else {
-        None
-    };
-    let value = match admitted {
-        Some(row) if row.identity == expected => match row.data {
-            Data::Password(material) if material.binding == binding(&host)? => Some(material.value),
+    let context = Context::load(env, &state)?;
+    let value = match latest(&state, context.keys(), &identity(&host))? {
+        Latest::Conflict => return Ok(None),
+        Latest::Row { row, .. } => match row.data {
+            Data::Password(material) if material.binding == Binding::Host(binding(&host)?) => {
+                Some(material.value)
+            }
             _ => None,
         },
-        Some(_) => return Err(invalid()),
-        None => env
+        Latest::Absent => env
             .keychain
             .get(&local_slot(env, &state, &host)?)?
             .filter(|s| !s.is_empty())
             .map(Zeroizing::new),
     };
+    confirm(env, &context, state, generation)?;
+    Ok(value)
+}
+/// The latest record the library holds under `expected`: this device's pending change, else the published record.
+enum Latest {
+    Absent,
+    Conflict,
+    /// `settled`: the published record, with no change of this device waiting to be.
+    Row { row: payload::Admitted, settled: bool },
+}
+fn latest(state: &SyncStateV3, keys: &VaultKeys, expected: &Identity) -> Result<Latest, AppError> {
+    let opaque = expected.opaque(keys)?;
+    let owner = state.local.central.as_ref().ok_or_else(invalid)?;
+    let replica = owner.replica.as_ref().ok_or_else(invalid)?;
+    if replica.conflicts.contains_key(&opaque) {
+        return Ok(Latest::Conflict);
+    }
+    let (row, settled) = if let Some(pending) = replica.pending.get(&opaque) {
+        (open(state, keys, &pending.latest.envelope, &pending.latest.content_hash)?, false)
+    } else if let Some(base) = replica.current.get(&opaque) {
+        (open(state, keys, &base.version.envelope, &base.content_hash)?, true)
+    } else {
+        return Ok(Latest::Absent);
+    };
+    if row.identity != *expected {
+        return Err(invalid());
+    }
+    Ok(Latest::Row { row, settled })
+}
+/// What was read from `state` stands only while the library and the runtime still hold `state` at `generation`.
+fn confirm(env: &SyncEnv, context: &Context, state: SyncStateV3, generation: u64) -> Result<(), AppError> {
     context.verify(env, &state)?;
     if record_runtime::snapshot(env)? != (state, generation) {
         return Err(crate::sync::runtime::superseded());
     }
-    Ok(value)
+    Ok(())
+}
+/// Writes the operation `data` chooses for `id` (`None`: nothing to write) to the library, as of `state` at `generation`.
+/// The caller holds the lifecycle and publication locks.
+fn publish(
+    env: &SyncEnv,
+    state: &SyncStateV3,
+    generation: u64,
+    id: Identity,
+    data: impl FnOnce(&Context) -> Result<Option<Data>, AppError>,
+) -> Result<(), AppError> {
+    let context = Context::load(env, state)?;
+    let Some(data) = data(&context)? else {
+        return Ok(());
+    };
+    let candidate = enqueue(state, context.keys(), context.signer(), id, data)?;
+    context.verify(env, state)?;
+    record_runtime::commit_candidate(env, generation, candidate)?;
+    Ok(())
+}
+/// A database's password record: named by the database's id, without a host's scope.
+fn database_identity(id: &str) -> Identity {
+    Identity {
+        kind: "password".into(),
+        id: id.into(),
+        scope: None,
+    }
+}
+/// What the library holds as the saved sign-in password of a database. No `Debug`.
+pub(crate) enum DatabaseLogin {
+    /// The library never held one.
+    Absent,
+    /// A record says it was removed.
+    Removed,
+    /// Two devices changed it; neither is used until the person chooses.
+    Conflict,
+    /// `settled`: the record is published and no change of this device waits to be.
+    Saved { binding: DatabaseBinding, nonce: String, value: Zeroizing<String>, settled: bool },
+}
+/// Reads the password the library holds for the database `id`, which the library must hold (`databases::library_database`).
+/// Fails when the library cannot be opened (locked, signed out). The binding is returned as recorded, for the caller to compare.
+pub(crate) fn read_database(env: &SyncEnv, id: &str) -> Result<DatabaseLogin, AppError> {
+    let _life = env.runtime.lifecycle.lock().unwrap();
+    let (state, generation) = record_runtime::snapshot(env)?;
+    databases::library_database(&state, id).ok_or_else(invalid)?;
+    let context = Context::load(env, &state)?;
+    let login = match latest(&state, context.keys(), &database_identity(id))? {
+        Latest::Absent => DatabaseLogin::Absent,
+        Latest::Conflict => DatabaseLogin::Conflict,
+        Latest::Row { row, settled } => match row.data {
+            Data::Deleted => DatabaseLogin::Removed,
+            Data::Password(Material {
+                binding: Binding::Database(binding),
+                nonce,
+                value,
+            }) => DatabaseLogin::Saved {
+                binding,
+                nonce,
+                value,
+                settled,
+            },
+            _ => return Err(invalid()),
+        },
+    };
+    confirm(env, &context, state, generation)?;
+    Ok(login)
+}
+/// Saves (`Some`) or removes (`None`) the password the library holds for the database `id`. A save must name the settings the
+/// library's record of the database has (`DatabaseBinding::of`), else it is superseded, as is a save for a database the library does
+/// not hold; removing the password of such a database changes nothing, and so does removing one already removed.
+pub(crate) fn change_database(
+    env: &SyncEnv,
+    id: &str,
+    value: Option<(&DatabaseBinding, &str)>,
+) -> Result<(), AppError> {
+    let _life = env.runtime.lifecycle.lock().unwrap();
+    let _publication = env.runtime.format_publication.lock().unwrap();
+    record_runtime::writes_allowed(&env.runtime.core.lock().unwrap())?;
+    let (state, generation) = record_runtime::snapshot(env)?;
+    let Some(database) = databases::library_database(&state, id) else {
+        return match value {
+            Some(_) => Err(crate::sync::runtime::superseded()),
+            None => Ok(()),
+        };
+    };
+    let expected = database_identity(id);
+    let data = match value {
+        Some((binding, value)) => {
+            if DatabaseBinding::of(&database).as_ref() != Some(binding) {
+                return Err(crate::sync::runtime::superseded());
+            }
+            let material = Material {
+                binding: Binding::Database(binding.clone()),
+                nonce: crypto::random_id(16)?,
+                value: Zeroizing::new(value.into()),
+            };
+            material.validate()?;
+            Some(Data::Password(material))
+        }
+        None => None,
+    };
+    publish(env, &state, generation, expected.clone(), |context| {
+        Ok(match data {
+            Some(data) => Some(data),
+            None => match latest(&state, context.keys(), &expected)? {
+                Latest::Row { row, .. } if matches!(row.data, Data::Deleted) => None,
+                _ => Some(Data::Deleted),
+            },
+        })
+    })?;
+    drop(_publication);
+    drop(_life);
+    env.events.status();
+    env.events.wake();
+    Ok(())
 }
 
 #[tauri::command]

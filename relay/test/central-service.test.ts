@@ -43,6 +43,7 @@ import { REGISTRY_WITNESS } from "../src/security/floor";
 import { freezeCanonical, type SignedFreeze } from "../src/v2/migration-freeze";
 import { migrationCanonical, type SignedMigration } from "../src/v2/migration";
 import { envelopeDigest } from "../src/v2/store";
+import { expectHistoryUsage } from "./helpers/history-usage";
 import { canonical } from "../src/v2/protocol";
 import { unlockCanonical, unlockDigest, type SignedUnlock } from "../src/v2/unlock";
 const origin = "https://relay.test";
@@ -622,6 +623,49 @@ describe("central device authorization and durable data", () => {
       first.header.operation_id,
     );
     expect((await vault.push(s.actor, [reused])).status).toBe(409);
+    await expectHistoryUsage(vault);
+  });
+  it("backfills retained history and admits a push up to the exact byte limit after upgrade", async () => {
+    const s = await setup();
+    const vault = env.VAULT.getByName(s.actor.account + ":" + s.vault);
+    const first = await Promise.all(
+      Array.from({ length: 32 }, () => record(s.trusted, s.vault)),
+    );
+    const next = await record(s.trusted, s.vault);
+    const initial = await vault.push(s.actor, first);
+    expect(initial.status).toBe(200);
+    await initial.json();
+    const limit = 32 * 1024 * 1024 - 256 * 1024;
+    await runInDurableObject(vault, (_instance, ctx) => {
+      const sql = ctx.storage.sql;
+      // Model the previous schema with retained envelope data just below capacity.
+      sql.exec("DROP TRIGGER IF EXISTS history_usage_insert");
+      sql.exec("DROP TRIGGER IF EXISTS history_usage_delete");
+      sql.exec("DROP TABLE IF EXISTS history_usage");
+      const used = first.reduce((sum, row) => sum + JSON.stringify(row).length, 0);
+      const remaining = limit - used - JSON.stringify(next).length;
+      // JSON whitespace changes the stored length while preserving every signed record.
+      const chunk = " ".repeat(1024 * 1024);
+      for (let offset = 0; offset < remaining; offset += chunk.length) {
+        sql.exec(
+          "UPDATE versions SET envelope=envelope || ? WHERE seq=?",
+          chunk.slice(0, remaining - offset),
+          1 + offset / chunk.length,
+        );
+      }
+    });
+    await evictDurableObject(vault);
+    const admitted = await vault.push(s.actor, [next]);
+    expect(admitted.status).toBe(200);
+    const reply = await admitted.json();
+    await evictDurableObject(vault);
+    const retry = await vault.push(s.actor, [next]);
+    expect(retry.status).toBe(200);
+    expect(await retry.json()).toEqual(reply);
+    const over = await vault.push(s.actor, [await record(s.trusted, s.vault)]);
+    expect(over.status).toBe(413);
+    expect(await over.json()).toEqual({ error: "vault_capacity" });
+    await expectHistoryUsage(vault);
   });
   it("persists encrypted SSH password updates and deletion with exact retries across storage reloads", async () => {
     const s = await setup();

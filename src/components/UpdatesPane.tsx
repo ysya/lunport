@@ -25,20 +25,17 @@ import {
 import { UpdateProgress } from "@/components/UpdateProgress";
 import { useIsDevelopment } from "@/lib/queries";
 import { normalizeUpdateChannel } from "@/lib/settings-logic";
+import { showSettings } from "@/lib/desktop-windows";
+import { runUpdateAction } from "@/lib/desktop-updater";
 import {
-  checkForUpdates,
-  installAvailableUpdate,
-  restartAfterUpdate,
   updateInProgress,
   useUpdaterState,
   type UpdaterState,
 } from "@/lib/updater";
 import { useSettingsStore } from "@/stores/settings";
-import { useUiStore } from "@/stores/ui";
 
 export function openUpdates() {
-  useUiStore.getState().setSettingsCategory("updates");
-  useUiStore.getState().setSettingsOpen(true);
+  showSettings("updates");
 }
 
 /** A quiet, persistent entry point for automatic discovery. Updating never opens a toast or window. */
@@ -112,9 +109,9 @@ export function UpdatesPane() {
       <UpdateStatusCard
         state={state}
         allowed={allowed}
-        onCheck={() => void checkForUpdates({ silent: false })}
-        onInstall={() => void installAvailableUpdate()}
-        onRestart={() => void restartAfterUpdate()}
+        onCheck={() => runUpdateAction({ kind: "check" })}
+        onInstall={() => { if (state.version) runUpdateAction({ kind: "install", version: state.version, channel: state.channel }); }}
+        onRestart={() => runUpdateAction({ kind: "restart" })}
       />
       <Section title="Update preferences">
         <SettingsGroup>
@@ -124,7 +121,7 @@ export function UpdatesPane() {
               disabled={!allowed || updateInProgress(state.phase)}
               onValueChange={(value) => {
                 setChannel(normalizeUpdateChannel(value));
-                void checkForUpdates({ silent: false });
+                runUpdateAction({ kind: "check" });
               }}
             >
               <SelectTrigger id="set-update-channel" className="h-8 w-24">

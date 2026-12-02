@@ -14,8 +14,9 @@ use crate::session::protocol::{AiAsker, QuestionKind};
 use crate::session::testing::{FakeOwner, Gate};
 use crate::ssh::forward::{ForwardKind, ForwardSpec, ForwardStatus, Forwarder};
 use crate::ssh::{DisconnectReason, ExecResult, Pty, Session, SessionError, ShellChannel};
-use crate::sync::databases::tests::{state, ROUTE_HOST};
+use crate::sync::databases::tests::{mysql, postgres, sqlite, state, ROUTE_HOST};
 use crate::sync::databases::{DatabaseEnvironment, DatabaseNetwork};
+use crate::sync::record_repository as repo;
 use crate::sync::records_v3::{HostPayload, HostScope};
 use crate::sync::transports::PamCheck;
 use futures_util::FutureExt;
@@ -35,7 +36,7 @@ const OPERATE: &str = "projects/acme-prod-123456/locations/global/entitlements/p
 const PUBLIC_IP: &str = "203.0.113.10";
 const PRIVATE_IP: &str = "198.51.100.10";
 /// The port the forwards of the scripted sessions listen on.
-const FORWARD_PORT: u16 = 40123;
+pub(crate) const FORWARD_PORT: u16 = 40123;
 
 /// Google's PAM as the tests script it: the grants the account holds on prod-operate. A requested grant is active at once, dated by the
 /// test's clock.
@@ -193,7 +194,7 @@ impl Owner for Shared {
 
 /// What a test sees of a scripted session to a host of the library once the upstream owns the session: whether its connection is up,
 /// whether the upstream closed it, the forwards it was asked for, and what the status of its forward says.
-struct HostEnd {
+pub(crate) struct HostEnd {
     alive: AtomicBool,
     closed: AtomicBool,
     forwards: Mutex<Vec<ForwardSpec>>,
@@ -210,20 +211,20 @@ struct HostEnd {
 }
 
 impl HostEnd {
-    fn closed(&self) -> bool {
+    pub(crate) fn closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
     }
 
-    fn stopped(&self) -> bool {
+    pub(crate) fn stopped(&self) -> bool {
         self.stopped.load(Ordering::SeqCst)
     }
 
-    fn forwards(&self) -> Vec<ForwardSpec> {
+    pub(crate) fn forwards(&self) -> Vec<ForwardSpec> {
         self.forwards.lock().unwrap().clone()
     }
 
     /// The connection to the host is lost, as when the host goes away.
-    fn lose(&self) {
+    pub(crate) fn lose(&self) {
         self.alive.store(false, Ordering::SeqCst);
     }
 }
@@ -280,7 +281,7 @@ impl Forwarder for ScriptedForward {
 
 /// The way to the library's hosts as the tests script it: every open is recorded with the host it names, and answered with the next
 /// failure scripted, else with a new scripted session that lives until it is closed or lost.
-struct FakeLink {
+pub(crate) struct FakeLink {
     opened: Mutex<Vec<String>>,
     /// The AI client each open was asked in the name of, in order (`None`: the person's).
     askers: Mutex<Vec<Option<AiAsker>>>,
@@ -295,10 +296,12 @@ struct FakeLink {
     refusal: Mutex<Option<SessionError>>,
     /// The far ends of the sessions it opened, in order.
     ends: Mutex<Vec<Arc<HostEnd>>>,
+    /// The port the forwards of the next sessions report.
+    port: Mutex<u16>,
 }
 
 impl FakeLink {
-    fn new() -> FakeLink {
+    pub(crate) fn new() -> FakeLink {
         FakeLink {
             opened: Mutex::default(),
             askers: Mutex::default(),
@@ -308,17 +311,33 @@ impl FakeLink {
             asks: Mutex::default(),
             refusal: Mutex::default(),
             ends: Mutex::default(),
+            port: Mutex::new(FORWARD_PORT),
         }
     }
 
+    /// Has the forwards of the next sessions report `port` instead of `FORWARD_PORT`.
+    pub(crate) fn forwarding_from(&self, port: u16) {
+        *self.port.lock().unwrap() = port;
+    }
+
     /// The hosts it opened a session to, by their ids, in order.
-    fn opened(&self) -> Vec<String> {
+    pub(crate) fn opened(&self) -> Vec<String> {
         self.opened.lock().unwrap().clone()
     }
 
     /// The far end of the session it opened `index`th, counted from 0.
-    fn end(&self, index: usize) -> Arc<HostEnd> {
+    pub(crate) fn end(&self, index: usize) -> Arc<HostEnd> {
         Arc::clone(&self.ends.lock().unwrap()[index])
+    }
+
+    /// Has each open ask its owner a `kind` question before it answers.
+    pub(crate) fn asking(&self, kind: QuestionKind) {
+        *self.asks.lock().unwrap() = Some(kind);
+    }
+
+    /// Has each open cancel the connection it is for before it answers.
+    pub(crate) fn cancelling(&self) {
+        self.cancels.store(true, Ordering::SeqCst);
     }
 }
 
@@ -347,7 +366,7 @@ impl HostLink for FakeLink {
             running: AtomicBool::new(true),
             stopped: AtomicBool::new(false),
             forward_error: Mutex::default(),
-            port: Mutex::new(FORWARD_PORT),
+            port: Mutex::new(*self.port.lock().unwrap()),
             refusal: Mutex::new(self.refusal.lock().unwrap().clone()),
         });
         self.ends.lock().unwrap().push(Arc::clone(&end));
@@ -357,7 +376,7 @@ impl HostLink for FakeLink {
 
 /// Whether `done` holds within two seconds, looked at every 10 ms: a path closes its session, and stops a forward it no longer keeps, on a
 /// thread of its own.
-fn soon(done: impl Fn() -> bool) -> bool {
+pub(crate) fn soon(done: impl Fn() -> bool) -> bool {
     let end = Instant::now() + Duration::from_secs(2);
     loop {
         if done() {
@@ -371,7 +390,7 @@ fn soon(done: impl Fn() -> bool) -> bool {
 }
 
 /// The library of the tests: `web-1`, saved as the host `ROUTE_HOST`, which `routed()` databases are reached through.
-fn library() -> SyncStateV3 {
+pub(crate) fn library() -> SyncStateV3 {
     let web: HostPayload = serde_json::from_value(json!({"schema": 2, "alias": "web-1", "hostname": "fixture.invalid", "auth": "password"})).unwrap();
     repo::create_host(&state(), ROUTE_HOST, HostScope::Local, web, 1).unwrap()
 }
@@ -506,7 +525,7 @@ fn the_instances_name() -> ServerName<'static> {
 
 /// The database user a connection got ready as, or why it could not.
 fn user(prepared: Result<Prepared, NotReady>) -> Result<String, NotReady> {
-    prepared.map(|prepared| prepared.iam_user)
+    prepared.map(|prepared| prepared.user)
 }
 
 #[test]
@@ -1103,12 +1122,12 @@ fn a_connection_dials_the_material_its_preparing_got() {
     // Saved without an account: gcloud's active account signs in.
     let active = SavedDatabase { account: None, ..orders() };
     let frank = upstream.prepare(&active, &cancel).unwrap();
-    assert_eq!(frank.iam_user, IAM_USER);
+    assert_eq!(frank.user, IAM_USER);
     // Before that connection dials, the person makes ops@example.com gcloud's active account, and another connection gets ready as ops.
     *cloud.active.lock().unwrap() = Some("ops@example.com".into());
     *cloud.admin.account.lock().unwrap() = "ops@example.com".into();
     let ops = upstream.prepare(&active, &cancel).unwrap();
-    assert_eq!(ops.iam_user, "ops@example.com");
+    assert_eq!(ops.user, "ops@example.com");
     assert_ne!(ops.material, frank.material);
     // The first connection would sign in as frank@example.com with ops@example.com's certificate: it dials nothing and is told to
     // connect again, and the material of the second stays.
@@ -1203,6 +1222,29 @@ fn a_database_without_a_grant_check_is_refused_before_the_person_is_asked() {
     assert_eq!(upstream.request_grant(&orders(), &CancelToken::default()), Err("This database requires no grant.".to_string()));
     assert!(cloud.owner.asked().is_empty());
     assert_eq!(cloud.looked(), 0);
+}
+
+#[test]
+fn cloud_sql_upstream_refuses_another_source() {
+    let cloud = Cloud::new(FakeOwner::typing(&[ANSWER]));
+    let upstream = cloud.upstream();
+    let claude = AiAsker { client: "Claude".into(), unreviewed: None, grant: None };
+    let cancel = CancelToken::default();
+    let through_web = SavedDatabase { network: DatabaseNetwork::Private, via_host: Some(ROUTE_HOST.into()), ..postgres(ID) };
+    let refused = NotReady::Failed("This is not a Cloud SQL database.".into());
+    for source in [postgres(ID), through_web, mysql(ID), sqlite(ID)] {
+        assert_eq!(user(upstream.prepare(&source, &cancel)), Err(refused.clone()), "{source:?}");
+        assert_eq!(user(upstream.prepare_for_ai(&source, &cancel, &claude)), Err(refused.clone()));
+        assert_eq!(upstream.warm(&source, &cancel, Some(&claude), &|step| panic!("no step begins: {step:?}")), Err(refused.clone()));
+        assert_eq!(upstream.refresh_quietly(&source, &cancel), Err(refused.clone()));
+        assert_eq!(upstream.request_grant(&source, &cancel), Err("This is not a Cloud SQL database.".to_string()));
+        assert_eq!(upstream.instance_address(ID), None, "nothing is kept for it");
+    }
+    // Google, the person and the library's hosts were never asked anything.
+    assert_eq!((cloud.admin.settings.load(Ordering::SeqCst), cloud.certificates()), (0, 0), "the Cloud SQL Admin API saw no call");
+    assert_eq!((cloud.looked(), cloud.pam.created.load(Ordering::SeqCst)), (0, 0));
+    assert!(cloud.owner.asked().is_empty());
+    assert!(cloud.link.opened().is_empty());
 }
 
 /// The person at the Request-a-grant window, who answers once `followers` more requests wait behind the question.

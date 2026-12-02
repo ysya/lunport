@@ -274,19 +274,21 @@ pub(crate) fn present(app: &tauri::AppHandle) {
     };
     if let Some(window) = window {
         if built || new_head {
-            crate::prompt_window::show(&window);
+            crate::window_placement::show_prompt(&window);
         }
     }
     let _ = app.emit_to(HOSTKEY_WINDOW, HOSTKEY_EVENT, &pending);
 }
 
 #[tauri::command]
-pub fn hostkey_pending(state: tauri::State<crate::state::AppState>) -> Vec<HostKeyRequest> {
-    state.session.host_keys.pending()
+pub fn hostkey_pending(window: tauri::WebviewWindow, state: tauri::State<crate::state::AppState>) -> Result<Vec<HostKeyRequest>, AppError> {
+    crate::desktop_windows::require_window(window.label(), HOSTKEY_WINDOW)?;
+    Ok(state.session.host_keys.pending())
 }
 
 #[tauri::command]
-pub fn hostkey_resolve(state: tauri::State<crate::state::AppState>, request_id: String, answer: HostKeyAnswer) -> Result<(), AppError> {
+pub fn hostkey_resolve(window: tauri::WebviewWindow, state: tauri::State<crate::state::AppState>, request_id: String, answer: HostKeyAnswer) -> Result<(), AppError> {
+    crate::desktop_windows::require_window(window.label(), HOSTKEY_WINDOW)?;
     state.session.host_keys.resolve(&request_id, answer)
 }
 

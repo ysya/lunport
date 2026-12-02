@@ -2,10 +2,12 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { DatabaseAccess, DatabaseRow, DatabasesPanel, RouteGrant, StopDatabaseDialog, openDatabaseConsole } from "./DatabasesPanel";
+import { DatabaseAccess, DatabaseRow, DatabasesPanel, RouteGrant, StopDatabaseDialog, databaseSearchText, openDatabaseConsole, saveWithLogin, shownDatabase } from "./DatabasesPanel";
 import { useTerminalStore } from "@/stores/terminals";
 import { toast } from "sonner";
 import { EnvironmentBadge } from "./DatabaseBadges";
+import { ServerDatabaseDetails } from "./ServerDatabaseDetails";
+import { ServerDatabaseRow, UnsupportedDatabaseRow, onRow, onRowTwice } from "./ServerDatabaseRow";
 import { LibraryNavigation, type WorkspacePanel } from "./LibraryNavigation";
 import { hostPayload, hostTransport, hostView, recordOverview } from "./fixtures";
 import { DISABLED, buttonTag, buttonsIn, elementsOf, text, textIn } from "@/components/keychain/test-markup";
@@ -18,7 +20,7 @@ import { useNow } from "@/lib/use-now";
 import { mcpStatusKey } from "@/lib/mcp";
 import type { McpStatus } from "@/bindings/McpStatus";
 import type { RecordOverview } from "@/lib/records";
-import { databasesKey, type DatabasePhase, type DatabaseStep, type DatabaseView, type SavedDatabase } from "@/lib/databases";
+import { databasesKey, earlierConnectionsNotice, earlierConnectionsQuery, forgetLogin, type DatabasePhase, type DatabaseStep, type DatabaseView, type SavedDatabase } from "@/lib/databases";
 import { gcloudAccountsKey, pamStatusQuery, type GcloudAccountsView, type PamStatusView } from "@/lib/transports";
 
 const ui = vi.hoisted(() => ({ librarySidebarCollapsed: false }));
@@ -68,12 +70,21 @@ beforeEach(() => {
 });
 afterEach(() => vi.restoreAllMocks());
 
-/** The panel over `rows` (none: the list is still loading), as a server render draws it: the grants its rows read are not read yet. */
-function render(rows?: DatabaseView[], overview = recordOverview(), ai?: McpStatus) {
+/**
+ * The database whose details the tests open: the first one the list of `client` can select, as a click on its name would. A server render
+ * cannot click, and the page opens no details by itself.
+ */
+const opened = (client: QueryClient) => client.getQueryData<DatabaseView[]>(databasesKey)?.find((row) => !row.removed)?.database.id ?? null;
+
+/**
+ * The panel over `rows` (none: the list is still loading), as a server render draws it: the grants its rows read are not read yet.
+ * `details` is the database whose details are open, the first one unless it is given; null leaves the page as it opens.
+ */
+function render(rows?: DatabaseView[], overview = recordOverview(), ai?: McpStatus, details?: string | null) {
   const client = new QueryClient();
   if (rows) client.setQueryData(databasesKey, rows);
   if (ai) client.setQueryData(mcpStatusKey, ai);
-  return renderToStaticMarkup(<QueryClientProvider client={client}><DatabasesPanel overview={overview} createIapHost={vi.fn()} /></QueryClientProvider>);
+  return renderToStaticMarkup(<QueryClientProvider client={client}><DatabasesPanel overview={overview} createIapHost={vi.fn()} initialDetailsId={details === undefined ? opened(client) : details} /></QueryClientProvider>);
 }
 
 /**
@@ -89,11 +100,14 @@ async function renderWithGrants(rows: DatabaseView[], answer: PamStatusView | Er
   // A mounting row reads again whatever the last read found; this one draws what that read left, even a failure.
   const client = new QueryClient({ defaultOptions: { queries: { retryOnMount: false } } });
   client.setQueryData(databasesKey, rows);
-  const draw = () => renderToStaticMarkup(<QueryClientProvider client={client}><DatabasesPanel overview={recordOverview()} createIapHost={vi.fn()} /></QueryClientProvider>);
+  const draw = () => renderToStaticMarkup(<QueryClientProvider client={client}><DatabasesPanel overview={recordOverview()} createIapHost={vi.fn()} initialDetailsId={opened(client)} /></QueryClientProvider>);
   draw();
   await Promise.all(grantQueries(client).map((query) => query.fetch().catch(() => undefined)));
   return { client, html: draw() };
 }
+
+/** A pointer event whose target is inside an element that matches `inside`, or inside none of a row's own controls. */
+const clickOn = (inside: string | null) => ({ target: { closest: (selector: string) => inside !== null && selector.split(", ").includes(inside) ? {} : null } });
 
 /** The opening tag of the icon button labelled `label`. */
 function iconButton(html: string, label: string): string {
@@ -109,27 +123,50 @@ const grantLineTag = (html: string) => html.match(/<span class="mt-1 flex[^"]*"[
 const classesOf = (html: string) => new Set((html.match(/class="([^"]*)"/)?.[1] ?? "").split(/\s+/));
 
 describe("the Databases page", () => {
-  it("keeps per-database AI SQL access beside the selected database even without a local port", () => {
+  it("summarizes direct SQL and links to Settings even without a local port", () => {
     const ai: McpStatus = {
       enabled: true, bridge_active: true, approval_mode: "auto_log", max_transfer_mib: 1024,
       noninteractive_credentials_supported: false, noninteractive_credentials_notice: "", audit_error: null,
       allowed_hosts: [], allowed_groups: [], allowed_databases: [ORDERS.id], pending: [], recent: [], executable: "lunport", last_client_at_ms: null,
     };
     const html = render([row({}, { local_port: null, pam: null })], recordOverview(), ai);
-    expect(html).toContain('aria-label="AI SQL access"');
-    expect(html).toContain('aria-label="Allow AI SQL access to Orders"');
-    expect(html).toContain("Every write asks for confirmation");
-    expect(html).toContain("No local port is shared");
+    expect(text(html)).toContain("Direct SQL Allowed");
+    expect(text(html)).toContain("Local port No port configured");
+    expect(text(html)).toContain("Manage AI access");
+    expect(html).not.toContain('role="switch"');
+    const blocked = text(render([row({ blocked: true }, { pam: null })], recordOverview(), ai));
+    expect(blocked).toContain("Direct SQL Allowed");
+    expect(blocked).toContain("Local port Needs sync review to start");
   });
   it("shows the selected database in a separate details area", () => {
     const html = render([row({}, { pam: null })]);
     expect(html).toContain('aria-label="Database details"');
     expect(html).toContain('id="database-details-00000000000000a1-panel"');
-    expect(html).toContain('tabindex="-1"');
-    expect(buttonTag(html, "Orders")).toContain('aria-expanded="true"');
+    expect(buttonTag(html, "Orders")).toContain('aria-pressed="true"');
     expect(buttonTag(html, "Orders")).toContain('aria-controls="database-details-00000000000000a1-panel"');
     expect(text(html)).toContain("Connection URL");
     expect(text(html)).toContain("Copy password");
+  });
+
+  it("opens the details of the database the person chose, and of none by itself", () => {
+    const [first, second] = [row({}, { pam: null }), row({}, { id: "00000000000000a2", name: "Scratch", pam: null })];
+    const id = (shown: DatabaseView | null) => shown?.database.id ?? null;
+    expect(shownDatabase([first, second], null)).toBeNull();
+    expect(id(shownDatabase([first, second], second.database.id))).toBe(second.database.id);
+    // One that is gone or filtered out closes the details: no other database takes its place.
+    expect(shownDatabase([first], second.database.id)).toBeNull();
+    expect(shownDatabase([], first.database.id)).toBeNull();
+    // The page as it opens shows the list alone.
+    const html = render([first, second], recordOverview(), undefined, null);
+    expect(html).not.toContain('aria-label="Database details"');
+    expect(buttonTag(html, "Orders")).toContain('aria-pressed="false"');
+    expect(buttonTag(html, "Scratch")).toContain('aria-pressed="false"');
+    // A chosen one opens in the pane the Hosts and Keys pages use, after the page it stands over.
+    const chosen = render([first, second], recordOverview(), undefined, second.database.id);
+    expect(chosen.indexOf('class="library-host-preview')).toBeGreaterThan(chosen.indexOf("</table>"));
+    expect(buttonTag(chosen, "Orders")).toContain('aria-pressed="false"');
+    expect(buttonTag(chosen, "Scratch")).toContain('aria-pressed="true"');
+    expect(chosen).toContain('id="database-details-00000000000000a2-panel"');
   });
 
   it("keeps grant actions with the selected connection details", () => {
@@ -151,8 +188,8 @@ describe("the Databases page", () => {
   it("renders_a_prod_database_with_its_badge_route_and_grant_line", async () => {
     const { html } = await renderWithGrants([row()]);
     const shown = text(html);
-    expect(shown).toContain("Cloud SQL 1");
-    expect(shown).toContain("Cloud SQL connections that Lunport signs in to for your other apps.");
+    expect(shown).toContain("Databases 1");
+    expect(shown).toContain("Databases you open in Lunport's console, and Cloud SQL connections Lunport signs in to for your other apps.");
     expect(shown).toMatch(/Orders\s+PROD/);
     expect(shown).toContain("PostgreSQL · acme-prod-123456 · asia-east1 · orders-pg");
     expect(shown).toContain("127.0.0.1:6543");
@@ -167,13 +204,15 @@ describe("the Databases page", () => {
     expect(html).toContain('id="new-database-button"');
     expect(buttonTag(html, "New database")).not.toContain(DISABLED);
     expect(html).toContain('id="databases-search"');
-    expect(html).toContain('placeholder="Search databases or projects…"');
-    expect(text(html)).toMatch(/Database\s+Local address\s+Status\s+Actions/);
+    expect(html).toContain('placeholder="Search databases…"');
+    // One Connection column serves both kinds: there is no column a PostgreSQL connection leaves empty.
+    expect(text(html)).toMatch(/Database\s+Connection\s+Actions/);
+    expect(text(html)).not.toMatch(/Local address/);
   });
 
   it("loads_before_it_lists_and_explains_an_empty_list", () => {
     expect(text(render())).toContain("Loading databases…");
-    expect(text(render([]))).toContain("Your Cloud SQL databases, within reach");
+    expect(text(render([]))).toContain("Your databases, within reach");
     expect(render([])).toContain('id="new-database-button"');
   });
 
@@ -250,26 +289,26 @@ describe("the Databases page", () => {
 
   it("the_library_navigation_lists_databases_after_tunnels", () => {
     const navigation = (panel: WorkspacePanel) => renderToStaticMarkup(
-      <LibraryNavigation overview={recordOverview()} panel={panel} navigate={vi.fn()} changeFilter={vi.fn()} />,
+      <LibraryNavigation collapsed={false} overview={recordOverview()} panel={panel} navigate={vi.fn()} changeFilter={vi.fn()} />,
     );
     const html = navigation("hosts");
     const library = html.slice(html.indexOf('aria-label="Workspace sections"'), html.indexOf('aria-label="Cloud providers"'));
-    const order = ["Hosts (1)", "Keys (0)", "AI activity", "Tunnels", "Cloud SQL"].map((label) => library.indexOf(`aria-label="${label}"`));
+    const order = ["Hosts (1)", "Keys (0)", "AI activity", "Tunnels", "Databases"].map((label) => library.indexOf(`aria-label="${label}"`));
     expect(order.every((at) => at >= 0), "every row is there").toBe(true);
     expect(order, "in this order").toEqual([...order].sort((a, b) => a - b));
     // It shows no count, as Tunnels shows none, and is the current page only on its own page.
-    expect(html).not.toContain('aria-label="Cloud SQL (');
-    expect(html).not.toContain('aria-current="page" aria-label="Cloud SQL"');
-    expect(navigation("databases")).toContain('aria-current="page" aria-label="Cloud SQL"');
+    expect(html).not.toContain('aria-label="Databases (');
+    expect(html).not.toContain('aria-current="page" aria-label="Databases"');
+    expect(navigation("databases")).toContain('aria-current="page" aria-label="Databases"');
     expect(navigation("databases")).not.toContain('aria-current="page" aria-label="Tunnels"');
   });
 
-  it("groups tunnels and Cloud SQL as connections", () => {
+  it("groups tunnels and databases as connections", () => {
     const html = renderToStaticMarkup(
-      <LibraryNavigation overview={recordOverview()} panel="databases" navigate={vi.fn()} changeFilter={vi.fn()} />,
+      <LibraryNavigation collapsed={false} overview={recordOverview()} panel="databases" navigate={vi.fn()} changeFilter={vi.fn()} />,
     );
     expect(text(html)).toContain("Connections");
-    expect(html).toContain('aria-current="page" aria-label="Cloud SQL"');
+    expect(html).toContain('aria-current="page" aria-label="Databases"');
   });
 
   it("a_grant_ending_within_five_minutes_warns_without_a_request_button", async () => {
@@ -369,7 +408,7 @@ describe("the Databases page", () => {
   it("a_failed_database_says_why_under_failed_and_can_be_started_again", () => {
     const sentence = "Port 6543 is already in use on this computer.";
     const html = render([row({ live: live("error", { error: sentence }) }, { pam: null })]);
-    expect(text(html)).toMatch(/Failed\s+Port 6543 is already in use on this computer\./);
+    expect(text(html)).toMatch(/Failed\s+127\.0\.0\.1:6543\s+Port 6543 is already in use on this computer\./);
     expect(html).toContain(">Retry</button>");
     expect(buttonTag(html, "Retry")).not.toContain(DISABLED);
     // It stays editable and deletable: nothing runs.
@@ -447,7 +486,7 @@ describe("the grant of the host a database is reached through", () => {
     });
     const client = new QueryClient({ defaultOptions: { queries: { retryOnMount: false } } });
     client.setQueryData(databasesKey, rows);
-    const draw = () => renderToStaticMarkup(<QueryClientProvider client={client}><DatabasesPanel overview={overview} createIapHost={vi.fn()} /></QueryClientProvider>);
+    const draw = () => renderToStaticMarkup(<QueryClientProvider client={client}><DatabasesPanel overview={overview} createIapHost={vi.fn()} initialDetailsId={opened(client)} /></QueryClientProvider>);
     draw();
     await Promise.all(client.getQueryCache().findAll({ queryKey: ["gcp", "pam-status"] }).map((query) => query.fetch().catch(() => undefined)));
     return { client, html: draw() };
@@ -575,7 +614,7 @@ describe("the grant of the host a database is reached through", () => {
     invoke.mockResolvedValue(undefined);
     const client = new QueryClient();
     client.setQueryData(databasesKey, [through()]);
-    const tree = renderHook(client, () => DatabasesPanel({ overview: library(), createIapHost: vi.fn() }));
+    const tree = renderHook(client, () => DatabasesPanel({ overview: library(), createIapHost: vi.fn(), initialDetailsId: opened(client) }));
     const props = elementsOf(tree, RouteGrant)[0].props as unknown as { hostId: string; alias: string; request: () => void };
     expect(props).toMatchObject({ hostId: WEB, alias: "web-1" });
     const invalidated = vi.spyOn(client, "invalidateQueries");
@@ -591,7 +630,7 @@ describe("the grant of the host a database is reached through", () => {
     invoke.mockRejectedValue(sentence);
     const client = new QueryClient();
     client.setQueryData(databasesKey, [through()]);
-    const tree = renderHook(client, () => DatabasesPanel({ overview: library(), createIapHost: vi.fn() }));
+    const tree = renderHook(client, () => DatabasesPanel({ overview: library(), createIapHost: vi.fn(), initialDetailsId: opened(client) }));
     const props = elementsOf(tree, RouteGrant)[0].props as unknown as { request: () => void };
     const invalidated = vi.spyOn(client, "invalidateQueries");
     props.request();
@@ -658,7 +697,7 @@ describe("the route of a database on its row", () => {
   it("hands_each_row_the_alias_of_its_host_and_none_for_one_that_is_gone_or_public", () => {
     const client = new QueryClient();
     client.setQueryData(databasesKey, [through(), through({}, GONE), row({}, { id: "00000000000000a2", name: "Analytics", pam: null })]);
-    const tree = renderHook(client, () => DatabasesPanel({ overview: library, createIapHost: vi.fn() }));
+    const tree = renderHook(client, () => DatabasesPanel({ overview: library, createIapHost: vi.fn(), initialDetailsId: opened(client) }));
     expect(elementsOf(tree, DatabaseRow).map((element) => (element.props as unknown as { hostAlias: string | null }).hostAlias)).toEqual(["web-1", null, null]);
   });
 
@@ -773,7 +812,7 @@ describe("stopping a database", () => {
   const panel = (rows: DatabaseView[]) => {
     const client = new QueryClient();
     client.setQueryData(databasesKey, rows);
-    return renderHook(client, () => DatabasesPanel({ overview: recordOverview(), createIapHost: vi.fn() }));
+    return renderHook(client, () => DatabasesPanel({ overview: recordOverview(), createIapHost: vi.fn(), initialDetailsId: opened(client) }));
   };
   const toggleOf = (tree: ReactNode) => (elementsOf(tree, DatabaseRow)[0].props as unknown as { toggle: () => void }).toggle;
 
@@ -819,56 +858,78 @@ describe("stopping a database", () => {
   });
 });
 
-describe("the connection details beside the list", () => {
-  const labelOf = (button: { props: unknown }) => (button.props as { "aria-label"?: string })["aria-label"];
+describe("the connection details in the details pane", () => {
   const noDetails = { pam: null };
   const shared = (name: string, id: string, patch: Partial<DatabaseView> = {}, database: Partial<SavedDatabase> = {}) => row(patch, { id, name, ...noDetails, ...database });
 
-  it("shows the first database's details and lets the person close them", () => {
+  it("shows the chosen database's details and lets the person close them", () => {
     const html = render([row({}, noDetails)]);
-    const toggle = iconButton(html, "Connection details for Orders");
-    expect(toggle).toContain('aria-expanded="true"');
-    expect(toggle).not.toContain(DISABLED);
+    const name = buttonTag(html, "Orders");
+    expect(name).toContain('aria-pressed="true"');
+    expect(name).not.toContain(DISABLED);
     expect(html).toContain('aria-label="Database details"');
     expect(text(html)).toMatch(/Copy URL.*Copy password.*Rotate password/);
-    expect(iconButton(html, "Close database details")).not.toContain(DISABLED);
+    // The pane has one Close of its own; the details hold none.
+    expect(iconButton(html, "Close details")).not.toContain(DISABLED);
+    expect(html).not.toContain("Close database details");
     expect(invoke).not.toHaveBeenCalled();
   });
 
-  it("the_details_button_controls_the_selected_panel", () => {
-    const toggle = (open: boolean) => iconButton(renderToStaticMarkup(<table><tbody>{DatabaseRow({ row: row({}, noDetails), hostAlias: null, busy: false, toggle: vi.fn(), details: { open, toggle: vi.fn() } })}</tbody></table>), "Connection details for Orders");
+  it("the_row_name_controls_the_selected_panel", () => {
+    const name = (open: boolean) => buttonTag(renderToStaticMarkup(<table><tbody>{DatabaseRow({ row: row({}, noDetails), hostAlias: null, busy: false, toggle: vi.fn(), details: { open, select: vi.fn() } })}</tbody></table>), "Orders");
     // Closed or open, it names the entire selected panel with that id.
-    for (const open of [false, true]) expect(toggle(open), String(open)).toContain('aria-controls="database-details-00000000000000a1-panel"');
+    for (const open of [false, true]) expect(name(open), String(open)).toContain('aria-controls="database-details-00000000000000a1-panel"');
     const client = new QueryClient();
     const card = renderToStaticMarkup(<QueryClientProvider client={client}><DatabaseAccess row={row({ live: live("running") }, noDetails)} route={PUBLIC_ROUTE} /></QueryClientProvider>);
-    expect(render([row({}, noDetails)])).toContain(`id="${toggle(true).match(/aria-controls="([^"]*)"/)?.[1]}"`);
-    // The card is labelled for what it holds: not with the name of the button that opens it.
+    expect(render([row({}, noDetails)])).toContain(`id="${name(true).match(/aria-controls="([^"]*)"/)?.[1]}"`);
+    // The card is labelled for what it holds.
     expect(card).toContain('aria-label="Local connection to Orders"');
-    expect(card).not.toContain("Connection details for Orders");
-    // Each database's toggle controls its own card.
-    expect(iconButton(render([row({}, { id: "00000000000000a2", name: "Analytics", pam: null })]), "Connection details for Analytics")).toContain('aria-controls="database-details-00000000000000a2-panel"');
+    // Each database's name controls its own details.
+    expect(buttonTag(render([row({}, { id: "00000000000000a2", name: "Analytics", pam: null })]), "Analytics")).toContain('aria-controls="database-details-00000000000000a2-panel"');
   });
 
-  it("the_details_button_follows_whether_the_details_are_open_and_presses_through", () => {
-    const [toggle, details] = [vi.fn(), vi.fn()];
-    const drawn = (open: boolean) => DatabaseRow({ row: row({}, noDetails), hostAlias: null, busy: false, toggle, details: { open, toggle: details } });
+  it("the_row_follows_whether_its_details_are_open_and_a_click_anywhere_on_it_opens_them", () => {
+    const [toggle, select] = [vi.fn(), vi.fn()];
+    const drawn = (open: boolean) => DatabaseRow({ row: row({}, noDetails), hostAlias: null, busy: false, toggle, details: { open, select } });
     const html = (open: boolean) => renderToStaticMarkup(<table><tbody>{drawn(open)}</tbody></table>);
-    expect(iconButton(html(false), "Connection details for Orders")).toContain('aria-expanded="false"');
-    expect(iconButton(html(true), "Connection details for Orders")).toContain('aria-expanded="true"');
-    // Selection highlights the row while the details appear beside the list.
-    expect(html(false).match(/<tr class="([^"]*)"/)?.[1].split(/\s+/)).toContain("border-b");
-    expect(html(true).match(/<tr class="([^"]*)"/)?.[1].split(/\s+/)).toContain("bg-primary/5");
-    buttonsIn(drawn(false)).find((button) => labelOf(button) === "Connection details for Orders")!.props.onClick!();
-    expect(details).toHaveBeenCalledTimes(1);
+    expect(buttonTag(html(false), "Orders")).toContain('aria-pressed="false"');
+    expect(buttonTag(html(true), "Orders")).toContain('aria-pressed="true"');
+    // The row shows that it can be chosen, and the open one is marked as the selected key's row is.
+    expect(html(false)).toMatch(/<tr class="[^"]*\bis-selectable\b[^"]*" data-selected="false"/);
+    expect(html(true)).toMatch(/<tr class="[^"]*" data-selected="true"/);
+    // The row and its name open the details: no button of its own does, and nothing says the row unfolds.
+    expect(html(true)).not.toContain("Connection details for");
+    expect(html(true)).not.toContain('aria-expanded="');
+    buttonsIn(drawn(false)).find((button) => textIn(button) === "Orders")!.props.onClick!();
+    expect(select).toHaveBeenCalledTimes(1);
+    const tr = drawn(false).props as unknown as { onClick: (event: unknown) => void };
+    tr.onClick(clickOn(null));
+    expect(select).toHaveBeenCalledTimes(2);
+    // A click on one of the row's own buttons is that button's alone.
+    tr.onClick(clickOn("button"));
+    expect(select).toHaveBeenCalledTimes(2);
     // It starts, stops and asks for no grant.
     expect(toggle).not.toHaveBeenCalled();
   });
 
-  it("a_row_given_no_details_has_no_details_button", () => {
+  it("a_double_click_on_a_row_opens_the_database_but_not_among_its_buttons", () => {
+    const [select, open] = [vi.fn(), vi.fn()];
+    const tr = ServerDatabaseRow({ row: row({}, noDetails), hostAlias: null, details: { open: false, select }, openConsole: open }).props as unknown as { onDoubleClick: (event: unknown) => void };
+    tr.onDoubleClick(clickOn(null));
+    // The name is part of the row for a double click, as a host's card is.
+    tr.onDoubleClick(clickOn("button"));
+    expect(open).toHaveBeenCalledTimes(2);
+    tr.onDoubleClick(clickOn("[data-row-actions]"));
+    expect(open).toHaveBeenCalledTimes(2);
+    // A kind Lunport cannot open has nothing to open, and a row without something to run does nothing.
+    expect((UnsupportedDatabaseRow({ row: row({}, noDetails), details: { open: false, select } }).props as { onDoubleClick?: unknown }).onDoubleClick).toBeUndefined();
+    expect(() => { onRow()(clickOn(null) as never); onRowTwice()(clickOn(null) as never); }).not.toThrow();
+  });
+
+  it("a_row_given_no_details_cannot_be_chosen", () => {
     const html = renderToStaticMarkup(<table><tbody>{DatabaseRow({ row: row({}, noDetails), hostAlias: null, busy: false, toggle: vi.fn() })}</tbody></table>);
-    expect(html).not.toContain("Connection details");
-    // The shared Button's class names carry `aria-expanded:` variants, so only the attribute itself says a button opens something.
-    expect(html).not.toContain('aria-expanded="');
+    expect(html.match(/<tr class="([^"]*)"/)?.[1].split(/\s+/)).not.toContain("is-selectable");
+    expect(html).toContain('data-selected="false"');
   });
 
   it("every_saved_database_can_be_inspected_even_without_a_local_port", () => {
@@ -879,16 +940,15 @@ describe("the connection details beside the list", () => {
       // Another device cleared its port while this one's went on running: the port that runs has details.
       shared("Moved", "00000000000000a4", { live: live("running") }, { local_port: null }),
     ]);
-    expect(html).toContain('aria-label="Connection details for Orders"');
-    expect(html).toContain('aria-label="Connection details for Scratch"');
-    expect(html).not.toContain('aria-label="Connection details for Old"');
-    expect(html).toContain('aria-label="Connection details for Moved"');
+    for (const name of ["Orders", "Scratch", "Moved"]) expect(buttonTag(html, name), name).toContain("aria-pressed=");
+    expect(() => buttonTag(html, "Old")).toThrow("no Old button");
   });
 
-  it("names_each_details_button_by_its_database_with_hidden_characters_as_codes", () => {
+  it("names_each_row_by_its_database_with_hidden_characters_as_codes", () => {
     const html = render([shared("Ord\u202eers", "00000000000000a1"), shared("Analytics", "00000000000000a2")]);
-    expect(html).toContain('aria-label="Connection details for Ord⟨U+202E⟩ers"');
-    expect(html).toContain('aria-label="Connection details for Analytics"');
+    expect(html).toContain(">Ord⟨U+202E⟩ers</button>");
+    expect(html).toContain('aria-label="Open Ord⟨U+202E⟩ers"');
+    expect(html).toContain(">Analytics</button>");
     expect(html).not.toContain("\u202e");
   });
 
@@ -931,7 +991,7 @@ describe("the connection details beside the list", () => {
 describe("opening the editor from the page", () => {
   it("a row name selects its details and editing lives in those details", () => {
     const [toggle, details] = [vi.fn(), vi.fn(), vi.fn()];
-    const buttons = buttonsIn(DatabaseRow({ row: row({}, { pam: null }), hostAlias: null, busy: false, toggle, details: { open: false, toggle: details } }));
+    const buttons = buttonsIn(DatabaseRow({ row: row({}, { pam: null }), hostAlias: null, busy: false, toggle, details: { open: false, select: details } }));
     buttons.find((button) => textIn(button) === "Orders")!.props.onClick!();
     expect(details).toHaveBeenCalledTimes(1);
     expect(toggle).not.toHaveBeenCalled();
@@ -956,18 +1016,18 @@ describe("opening the editor from the page", () => {
   it("the_header_opens_the_editor_and_nothing_is_open_until_it_is_asked", () => {
     const client = new QueryClient();
     client.setQueryData(databasesKey, [row()]);
-    const tree = renderHook(client, () => DatabasesPanel({ overview: recordOverview(), createIapHost: vi.fn() }));
+    const tree = renderHook(client, () => DatabasesPanel({ overview: recordOverview(), createIapHost: vi.fn(), initialDetailsId: opened(client) }));
     const header = elementsOf(tree, PageHeader)[0].props as unknown as { actions: ReactNode };
     expect(buttonsIn(header.actions).find((button) => textIn(button) === "New database")?.props.onClick).toBeTypeOf("function");
     expect((elementsOf(tree, Dialog)[0].props as unknown as { open: boolean }).open).toBe(false);
     expect(elementsOf(tree, DatabaseRow)).toHaveLength(1);
-    expect(typeof (elementsOf(tree, DatabaseRow)[0].props as unknown as { details: { toggle: unknown } }).details.toggle).toBe("function");
+    expect(typeof (elementsOf(tree, DatabaseRow)[0].props as unknown as { details: { select: unknown } }).details.select).toBe("function");
   });
 
   it("closing_the_dialog_with_changes_asks_with_the_words_the_tunnels_page_uses", () => {
     const client = new QueryClient();
     client.setQueryData(databasesKey, [row()]);
-    const tree = renderHook(client, () => DatabasesPanel({ overview: recordOverview(), createIapHost: vi.fn() }));
+    const tree = renderHook(client, () => DatabasesPanel({ overview: recordOverview(), createIapHost: vi.fn(), initialDetailsId: opened(client) }));
     // The delete confirmation is the other one; the dialog that asks about discarding is closed until a changed dialog is closed.
     const asking = elementsOf(tree, AlertDialog).filter((dialog) => textIn(dialog).includes("Discard database changes?"));
     expect(asking).toHaveLength(1);
@@ -979,6 +1039,42 @@ describe("opening the editor from the page", () => {
     expect(textIn(asking[0])).toContain("Keep editing");
     // Escape, a click outside and the X all go to the same place as Cancel: the editor dialog's own close handler.
     expect(typeof (elementsOf(tree, Dialog)[0].props as unknown as { onOpenChange: unknown }).onOpenChange).toBe("function");
+  });
+});
+
+describe("saving a PostgreSQL connection with its password", () => {
+  const SERVER: SavedDatabase = {
+    ...ORDERS, id: "", project: "", region: "", instance: "", account: null, pam: null, local_port: null, environment: "dev",
+    server: { host: "db.example.com", port: 5432, user: "app", tls: "prefer" },
+  };
+  const SAVED_ID = "00000000000000c1";
+  beforeEach(() => invoke.mockReset());
+
+  it("keeps the password under the id the save answered, and only when one was typed", async () => {
+    invoke.mockImplementation(async (command) => (command === "databases_save" ? { ...SERVER, id: SAVED_ID } : undefined));
+    expect(await saveWithLogin(SERVER, null, null)).toEqual({ saved: { ...SERVER, id: SAVED_ID }, lost: null });
+    expect(invoke.mock.calls.map(([command]) => command)).toEqual(["databases_save"]);
+    invoke.mockClear();
+    expect((await saveWithLogin(SERVER, null, { password: "s3cret-Pa55", save: true })).lost).toBeNull();
+    expect(invoke.mock.calls.map(([command]) => command)).toEqual(["databases_save", "databases_set_login"]);
+    expect(lastInvoke("databases_set_login")).toEqual({ id: SAVED_ID, password: "s3cret-Pa55", save: true });
+    expect(JSON.stringify(lastInvoke("databases_save"))).not.toContain("s3cret-Pa55");
+  });
+
+  it("a password that could not be kept leaves the database saved and says so", async () => {
+    invoke.mockImplementation(async (command) => {
+      if (command === "databases_save") return { ...SERVER, id: SAVED_ID };
+      throw "The keychain is locked.";
+    });
+    expect(await saveWithLogin(SERVER, null, { password: "s3cret-Pa55", save: false })).toEqual({
+      saved: { ...SERVER, id: SAVED_ID },
+      lost: "The database was saved, but its password was not: The keychain is locked.",
+    });
+    // A save that fails fails as it is, and keeps no password.
+    invoke.mockReset();
+    invoke.mockRejectedValueOnce("Enter the server's host name or address.");
+    await expect(saveWithLogin(SERVER, null, { password: "s3cret-Pa55", save: true })).rejects.toBe("Enter the server's host name or address.");
+    expect(invoke.mock.calls.map(([command]) => command)).toEqual(["databases_save"]);
   });
 });
 
@@ -1009,12 +1105,25 @@ describe("opening a console from a database row", () => {
   beforeEach(() => useTerminalStore.getState().reset());
   afterEach(() => useTerminalStore.getState().reset());
 
-  it("open_console_shows_on_every_row_that_is_not_removed", () => {
+  it("open_shows_on_every_row_that_is_not_removed", () => {
     for (const phase of ["stopped", "starting", "running", "stopping", "error"] as const) {
-      expect(buttonTag(drawRow(row({ live: live(phase) })), "Open console"), phase).not.toContain(DISABLED);
+      expect(buttonTag(drawRow(row({ live: live(phase) })), "Open"), phase).not.toContain(DISABLED);
     }
-    expect(buttonTag(drawRow(row({ live: live("stopped") }, { local_port: null })), "Open console")).not.toContain(DISABLED);
-    expect(drawRow(row({ removed: true, live: live("running") }))).not.toContain("Open console");
+    const unshared = drawRow(row({ live: live("stopped") }, { local_port: null }));
+    expect(buttonTag(unshared, "Open")).toContain('aria-label="Open Orders"');
+    expect(buttonTag(unshared, "Open")).not.toContain(DISABLED);
+    expect(drawRow(row({ removed: true, live: live("running") }))).not.toMatch(/>Open<\/button>/);
+  });
+
+  it("the_connection_column_says_what_the_port_does_beside_its_address", () => {
+    expect(text(drawRow(row({ live: live("running", { connections: 2 }) })))).toMatch(/Running\s+127\.0\.0\.1:6543\s+2 active connections\s+Synced database/);
+    expect(text(drawRow(row({ synced: false })))).toMatch(/Stopped\s+127\.0\.0\.1:6543\s+On this computer/);
+    // A database that offers no port has nothing running or stopped: the column says only that it is not shared.
+    const unshared = text(drawRow(row({}, { local_port: null })));
+    expect(unshared).toMatch(/Not shared\s+Synced database/);
+    expect(unshared).not.toContain("Stopped");
+    // One that still runs here although its record is gone says so where the others say that they sync.
+    expect(text(drawRow(row({ removed: true, live: live("running") })))).toMatch(/Running\s+127\.0\.0\.1:6543\s+\d+ active connections?\s+Removed elsewhere/);
   });
 
   it("opens_a_locked_tab_in_the_row_environment_with_the_instance_and_project_as_its_address", () => {
@@ -1031,5 +1140,190 @@ describe("opening a console from a database row", () => {
     openDatabaseConsole(row());
     expect(toast.error).toHaveBeenCalledWith("Close a tab before opening another (maximum 8).");
     expect(useTerminalStore.getState().tabs).toHaveLength(8);
+  });
+});
+
+describe("PostgreSQL servers and other kinds on the page", () => {
+  const WEB = "00000000000000b1";
+  const SERVER: SavedDatabase = {
+    ...ORDERS, id: "00000000000000c1", name: "Shop", project: "", region: "", instance: "", account: null, pam: null, local_port: null,
+    environment: "dev", default_database: "orders", server: { host: "db.example.com", port: 5432, user: "app", tls: "prefer" },
+  };
+  const THROUGH: SavedDatabase = { ...SERVER, id: "00000000000000c2", name: "Shop prod", environment: "prod", network: "private", via_host: WEB };
+  const SQLITE: SavedDatabase = { ...SERVER, id: "00000000000000c3", name: "Local cache", engine: "sqlite", server: undefined, file: { path: "/data/cache.db" } };
+  const MYSQL: SavedDatabase = { ...SERVER, id: "00000000000000c4", name: "Legacy shop", engine: "mysql", server: { ...SERVER.server!, port: 3306 } };
+  const library = recordOverview({ hosts: [hostView({ id: WEB, payload: hostPayload({ alias: "web-1" }) })] });
+  const ai = (allowed: string[]): McpStatus => ({
+    enabled: true, bridge_active: true, approval_mode: "auto_log", max_transfer_mib: 1024,
+    noninteractive_credentials_supported: false, noninteractive_credentials_notice: "", audit_error: null,
+    allowed_hosts: [], allowed_groups: [], allowed_databases: allowed, pending: [], recent: [], executable: "lunport", last_client_at_ms: null,
+  });
+  const drawRow = (view: DatabaseView, overview = library) => render([view], overview).split("<aside")[0];
+  beforeEach(() => useTerminalStore.getState().reset());
+  afterEach(() => useTerminalStore.getState().reset());
+
+  it("the line beside the search is the same whatever kinds the list holds", () => {
+    const synced = recordOverview({ hosts: library.hosts, account: { chain_id: "c".repeat(32), device_name: "laptop" } });
+    const line = "Databases sync · Local ports start separately on each device";
+    expect(text(render([row({}, SERVER), row({}, { pam: null })], synced))).toContain(line);
+    expect(text(render([row({}, SERVER)], synced))).toContain(line);
+    expect(text(render([row({}, { pam: null })], synced))).toContain(line);
+    // It promises nothing of passwords: a PostgreSQL connection's details say whether its password syncs, and a port's never does.
+    expect(text(render([row({}, SERVER)], synced)).split("Database details")[0]).not.toMatch(/passwords? sync|Passwords stay/i);
+    // Without an account nothing syncs, whatever the list holds.
+    expect(text(render([row({}, SERVER)], library))).toContain("Databases sync when you connect an account");
+  });
+
+  it("says nothing of earlier connections until the import reports that some wait", () => {
+    const client = new QueryClient();
+    client.setQueryData(databasesKey, [row({}, SERVER)]);
+    const draw = () => renderToStaticMarkup(<QueryClientProvider client={client}><DatabasesPanel overview={library} createIapHost={vi.fn()} initialDetailsId={opened(client)} /></QueryClientProvider>);
+    expect(draw()).not.toContain('role="status"');
+    for (const status of ["waiting_for_sync", "left"] as const) {
+      client.setQueryData(earlierConnectionsQuery.queryKey, status);
+      const notice = draw().match(/<p role="status"[^>]*>([^<]*)<\/p>/)?.[1];
+      expect(notice, status).toBe(earlierConnectionsNotice(status));
+    }
+    client.setQueryData(earlierConnectionsQuery.queryKey, "none");
+    expect(draw()).not.toContain('role="status"');
+  });
+
+  it("sidebar says Databases", () => {
+    const html = renderToStaticMarkup(<LibraryNavigation collapsed={false} overview={recordOverview()} panel="databases" navigate={vi.fn()} changeFilter={vi.fn()} />);
+    expect(html).toContain('aria-label="Databases"');
+    expect(html).not.toContain("Cloud SQL");
+    const page = text(render([row({}, { pam: null })]));
+    expect(page).toContain("Databases 1");
+    expect(page).toContain("Databases you open in Lunport's console, and Cloud SQL connections Lunport signs in to for your other apps.");
+  });
+
+  it("a server row has no Start", () => {
+    const html = drawRow(row({}, SERVER));
+    expect(html).not.toMatch(/>(Start|Stop|Retry)<\/button>/);
+    expect(buttonTag(html, "Open")).toContain('aria-label="Open Shop"');
+    expect(html).not.toContain("Connection details for");
+    // No local port and no status: nothing runs for it.
+    expect(text(html)).not.toMatch(/Stopped|Not shared|127\.0\.0\.1/);
+  });
+
+  it("a server row shows its address and kind", () => {
+    const direct = text(drawRow(row({}, SERVER)));
+    expect(direct).toMatch(/Shop\s+DEV\s+PostgreSQL/);
+    expect(direct).toContain("app@db.example.com:5432 · orders");
+    expect(direct).not.toContain("via");
+    // Its Connection column says how it is encrypted and whether it syncs, in place of a port it has not got.
+    expect(direct).toMatch(/Encryption: Prefer\s+Synced database/);
+    expect(direct).not.toContain("—");
+    expect(text(drawRow(row({ synced: false }, { ...SERVER, server: { ...SERVER.server!, tls: "verify_full" } })))).toMatch(/Encryption: Verify full\s+On this computer/);
+    const through = text(drawRow(row({}, THROUGH)));
+    expect(through).toMatch(/Shop prod\s+PROD\s+PostgreSQL/);
+    expect(through).toContain("app@db.example.com:5432 · orders · via web-1");
+    // A host that is not in the library is unavailable, in words.
+    expect(text(drawRow(row({}, THROUGH), recordOverview({ hosts: [] })))).toContain("Host unavailable");
+  });
+
+  it("a Cloud SQL row gains its kind badge and nothing else", () => {
+    expect(text(drawRow(row({}, { pam: null })))).toMatch(/Orders\s+PROD\s+Cloud SQL/);
+  });
+
+  it("a kind Lunport cannot open yet can be selected and deleted only", () => {
+    for (const database of [SQLITE, MYSQL]) {
+      const html = render([row({}, database)], library);
+      const [list, details] = html.split("<aside");
+      expect(text(list), database.engine).toContain("Lunport cannot open this kind of database yet.");
+      expect(text(list), database.engine).toContain(database.engine === "sqlite" ? "SQLite" : "MySQL / MariaDB");
+      expect(list, database.engine).not.toMatch(/>(Open|Start)<\/button>/);
+      expect(text(list), database.engine).not.toContain("Encryption:");
+      expect(buttonTag(list, database.name), database.engine).toContain("aria-pressed=");
+      expect(buttonTag(details, "Delete"), database.engine).toContain(`aria-label="Delete ${database.name}"`);
+      expect(details, database.engine).not.toMatch(/>(Edit|Copy URL|Open)<\/button>/);
+      expect(details, database.engine).not.toContain("Manage AI access");
+    }
+  });
+
+  it("the details of a selected server are its own, with nothing of a local port", () => {
+    const html = render([row({}, THROUGH)], library, ai([]));
+    const details = text(html.slice(html.indexOf('aria-label="Database details"')));
+    expect(details).toContain("Lunport → web-1 → db.example.com:5432");
+    expect(details).toContain("postgresql://app@db.example.com:5432/orders");
+    // AI access is granted in Settings; the details lead there.
+    expect(details).toContain("Manage AI access");
+    expect(html.slice(html.indexOf('aria-label="Database details"'))).not.toContain('role="switch"');
+    expect(details).toContain("Create tunnel…");
+    expect(details).not.toMatch(/Start this database|No local port is shared|Copy password|Rotate password|Write lock/);
+  });
+
+  it("the AI access of a selected server leads to Settings, with no local port and what read-only means once granted", () => {
+    const sentence = "Read queries run in read-only transactions. That stops a statement's own writes, but not everything a statement can do, so use a database user that can only read.";
+    const detailsOf = (html: string) => html.slice(html.indexOf('aria-label="Database details"'));
+    const granted = text(detailsOf(render([row({}, SERVER)], library, ai([SERVER.id]))));
+    expect(granted).toContain("Manage AI access");
+    expect(granted).toContain("Direct SQL Allowed");
+    expect(granted).not.toContain("Local port");
+    expect(granted).toContain(sentence);
+    expect(detailsOf(render([row({}, SERVER)], library, ai([SERVER.id])))).not.toContain('role="switch"');
+    expect(text(detailsOf(render([row({}, SERVER)], library, ai([]))))).not.toContain(sentence);
+    // A Cloud SQL database keeps its local port line and has no such sentence.
+    const cloud = text(detailsOf(render([row({}, { pam: null })], library, ai([ORDERS.id]))));
+    expect(cloud).toContain("Local port Allowed");
+    expect(cloud).not.toContain(sentence);
+  });
+
+  it("a selected server asks for nothing that only Cloud SQL has", async () => {
+    invoke.mockImplementation(async (command: string) => {
+      if (command === "databases_login_state") return "none";
+      if (command === "transports_pam_status") return status({});
+      if (command === "mcp_status") return ai([]);
+      throw new Error(`unexpected command ${command}`);
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, retryOnMount: false } } });
+    client.setQueryData(databasesKey, [row({}, THROUGH)]);
+    const overview = recordOverview({ hosts: [hostView({ id: WEB, payload: hostPayload({ alias: "web-1" }) })], transports: [hostTransport({ pam: PAM }, WEB)] });
+    const draw = () => renderToStaticMarkup(<QueryClientProvider client={client}><DatabasesPanel overview={overview} createIapHost={vi.fn()} initialDetailsId={opened(client)} /></QueryClientProvider>);
+    draw();
+    await Promise.all(client.getQueryCache().getAll().filter((query) => query.state.data === undefined).map((query) => query.fetch().catch(() => undefined)));
+    draw();
+    const commands = invoke.mock.calls.map(([command]) => command);
+    expect(commands).toContain("databases_login_state");
+    expect(commands.filter((command) => /start|password|unlock|lock_writes|databases_pam_status|databases_request_grant/.test(command))).toEqual([]);
+  });
+
+  it("opens a server's console read-only by transaction, named by its address", () => {
+    openDatabaseConsole(row({}, THROUGH));
+    expect(useTerminalStore.getState().tabs[0]).toMatchObject({
+      kind: "database", databaseId: THROUGH.id, name: "Shop prod", address: "db.example.com:5432", environment: "prod", readOnly: "transaction",
+    });
+  });
+
+  it("finds a database by its kind and its server's host", () => {
+    expect(databaseSearchText(row({}, SERVER))).toContain("postgresql");
+    expect(databaseSearchText(row({}, SERVER))).toContain("db.example.com");
+    expect(databaseSearchText(row({}, { pam: null }))).toMatch(/cloud sql.*acme-prod-123456.*orders-pg/);
+  });
+});
+
+describe("changes to a server database from its details", () => {
+  const SERVER: SavedDatabase = {
+    ...ORDERS, id: "00000000000000c1", name: "Shop", project: "", region: "", instance: "", account: null, pam: null, local_port: null,
+    environment: "dev", default_database: "orders", server: { host: "db.example.com", port: 5432, user: "app", tls: "prefer" },
+  };
+
+  it("a forget that fails is said on the page, which reads the list again", async () => {
+    invoke.mockRejectedValue("The keychain is locked.");
+    const client = new QueryClient();
+    client.setQueryData(databasesKey, [row({}, SERVER)]);
+    const tree = renderHook(client, () => DatabasesPanel({ overview: recordOverview(), createIapHost: vi.fn(), initialDetailsId: opened(client) }));
+    const details = elementsOf(tree, ServerDatabaseDetails)[0].props as unknown as { run: (work: () => Promise<void>) => void };
+    const invalidated = vi.spyOn(client, "invalidateQueries");
+    details.run(() => forgetLogin(SERVER.id));
+    expect(invoke.mock.calls).toEqual([["databases_forget_login", { id: SERVER.id }]]);
+    // The page's own runner: its failure goes to the page's alert, as every other change's does.
+    await vi.waitFor(() => expect(invalidated).toHaveBeenCalledWith({ queryKey: databasesKey, refetchType: "all" }));
+  });
+
+  it("a server row held by a sync review says so", () => {
+    const html = render([row({ blocked: true }, SERVER)]).split("<aside")[0];
+    expect(text(html)).toContain("Sync review needed");
+    expect(text(render([row({}, SERVER)]).split("<aside")[0])).not.toContain("Sync review needed");
   });
 });

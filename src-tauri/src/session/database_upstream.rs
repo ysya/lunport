@@ -20,7 +20,7 @@ use super::auth_window::{NativeOwner, TauriAuthSurface};
 use super::broker::Broker;
 use super::connect::CancelToken;
 use super::database_access::{fetch_material, grant_state, obtain_grant, Grace, GrantState};
-use super::database_path::{BrokerLink, HostLink, HostPath};
+use super::database_path::{host_alias, open_host, BrokerLink, HostLink, HostPath};
 use super::database_ports::{locked, BoxStream, Dialling, NotReady, Prepared, Upstream};
 use super::databases::DatabaseStep;
 use super::grants::GrantGates;
@@ -31,18 +31,14 @@ use crate::gcp::cloudsql::SqlAdmin;
 use crate::gcp::cloudsql_tls::{self, client_config, server_name, ServerIdentity};
 use crate::gcp::rest::GcpClient;
 use crate::ssh::forward;
-use crate::ssh::HopRef;
 use crate::state::AppState;
 use crate::sync::databases::SavedDatabase;
-use crate::sync::record_repository as repo;
 use crate::sync::records_v3::SyncStateV3;
 
 /// How long before a client certificate stops being useful a connection gets a new one.
 pub const REFRESH_AHEAD: Duration = Duration::from_secs(4 * 60);
 /// How long a check that a grant is held is trusted at most.
 const GRANT_RECHECK: Duration = Duration::from_secs(5 * 60);
-/// What a connection is refused with when the port stopped while its session to the host opened.
-const CANCELLED: &str = "The connection was cancelled.";
 /// Why a connection through a host could not get its forward when the database stopped meanwhile and took the session along.
 const PATH_CLOSED: &str = "The connection to the host closed. Connect again.";
 /// Why a quiet refresh through a host gets no material: its session to the host ended, and a refresh opens none.
@@ -51,6 +47,8 @@ const NO_LIVE_PATH: &str = "The connection through the host ended. Reconnect to 
 const NO_CERTIFICATE: &str = "no certificate is ready for it. Connect again.";
 /// What a connection through a host fails with when the forward it would dial does not run.
 const PATH_NOT_OPEN: &str = "the connection through the host is not open. Connect again.";
+/// What a database that is a server or a file rather than a Cloud SQL instance is refused with.
+const NOT_CLOUD_SQL: &str = "This is not a Cloud SQL database.";
 
 /// Makes the owner that asks the person on behalf of a connection that `cancel` cancels, in the name of the AI client whose request starts
 /// the database (`None`: the person's start, and an app's connection).
@@ -207,20 +205,16 @@ struct Dial {
     name: ServerName<'static>,
 }
 
+/// Refuses `db` with `NOT_CLOUD_SQL` unless it is a Cloud SQL instance, before Google, a host or the person is asked anything.
+fn cloud_sql(db: &SavedDatabase) -> Result<(), NotReady> {
+    if db.is_cloud_sql() {
+        Ok(())
+    } else {
+        Err(NotReady::Failed(NOT_CLOUD_SQL.to_string()))
+    }
+}
+
 impl CloudSqlUpstream {
-    /// Prepare a short-lived AI database session while attributing native grant and host questions to its client.
-    pub(crate) fn prepare_for_ai(&self, db: &SavedDatabase, cancel: &CancelToken, ai: &AiAsker) -> Result<Prepared, NotReady> {
-        self.ready(db, cancel, Asking::Person(Some(ai)), &|_| {})
-    }
-
-    /// Gets `db`'s connection material anew, as `prepare` does, but asks nobody: a grant that must be asked for is refused
-    /// (`NotReady::Refused`), and a session to the host `db` is reached through is used only while it lives, never opened. A console's
-    /// Cancel calls it when the material it would dial with is gone (a certificate past its use, or one a grant's end took along), so that
-    /// no window opens for a cancel request. It blocks as `prepare` does, so it runs on a blocking thread.
-    pub(crate) fn refresh_quietly(&self, db: &SavedDatabase, cancel: &CancelToken) -> Result<(), NotReady> {
-        self.ready(db, cancel, Asking::Nobody, &|_| {}).map(drop)
-    }
-
     /// The owner the questions of a connection that `cancel` cancels are put to.
     fn owner(&self, cancel: &CancelToken, asking: Asking<'_>) -> Box<dyn Owner + Send> {
         match asking {
@@ -334,6 +328,7 @@ impl CloudSqlUpstream {
     /// sentence of why not. Blocks until then (for as long as the person takes to answer, and then for the request), so it runs on a
     /// blocking thread.
     pub(crate) fn request_grant(&self, db: &SavedDatabase, cancel: &CancelToken) -> Result<(), String> {
+        cloud_sql(db).map_err(|refused| refused.sentence().to_string())?;
         self.ask_for_grant(db, cancel, Asking::Person(None))
     }
 
@@ -429,22 +424,11 @@ impl CloudSqlUpstream {
     /// `route.opening`.
     fn open_path(&self, db: &SavedDatabase, route: &Route, host: &str, cancel: &CancelToken, ai: Option<&AiAsker>, step: &(dyn Fn(DatabaseStep) + Sync)) -> Result<String, NotReady> {
         let library = (self.library)().map_err(NotReady::Failed)?;
-        let Ok(view) = repo::get_host(&library, host) else {
-            return Err(NotReady::Failed(format!(
-                "{} connects through a host that is no longer in your library. Choose another host in its settings.",
-                label(&db.name)
-            )));
-        };
-        let alias = view.host.payload.alias;
+        let alias = host_alias(&library, db, host)?;
         let owner = (self.make_owner)(cancel, ai);
-        let opened = self.link.open(host, &Stepping { inner: owner.as_ref(), step }, cancel, ai);
-        if cancel.is_cancelled() {
-            // A session that opened anyway goes with a path of its own, which closes it.
-            drop(opened.map(|session| HostPath::new(session, alias)));
-            return Err(NotReady::Failed(CANCELLED.to_string()));
-        }
-        let session = opened.map_err(|sentence| NotReady::Failed(format!("Could not connect through {}: {sentence}", label(&alias))))?;
-        *locked(&route.path) = Some(HostPath::new(session, alias.clone()));
+        let path = open_host(self.link.as_ref(), host, alias, owner.as_ref(), cancel, ai, step)?;
+        let alias = path.alias().to_string();
+        *locked(&route.path) = Some(path);
         Ok(alias)
     }
 
@@ -494,51 +478,8 @@ impl CloudSqlUpstream {
             if let Some((_opening, alias)) = through {
                 self.forward(db, &route, &alias, ip)?;
             }
-            return Ok(Prepared { iam_user, material });
+            return Ok(Prepared { user: iam_user, material, password: None });
         }
-    }
-}
-
-/// The owner a database's warm-up opens the session to its host with: while the host's login asks for its Privileged Access Manager grant,
-/// the warm-up is at `DatabaseStep::Grant`, and back at `DatabaseStep::Connect` once the question is answered. Everything else goes to the
-/// owner it wraps as it came.
-struct Stepping<'a> {
-    inner: &'a dyn Owner,
-    step: &'a (dyn Fn(DatabaseStep) + Sync),
-}
-
-impl Stepping<'_> {
-    /// Asks the question `kind` with `ask`, at the grant step while it is a grant question.
-    fn asking(&self, kind: QuestionKind, ask: impl FnOnce() -> Reply) -> Reply {
-        if kind != QuestionKind::Grant {
-            return ask();
-        }
-        (self.step)(DatabaseStep::Grant);
-        let reply = ask();
-        (self.step)(DatabaseStep::Connect);
-        reply
-    }
-}
-
-impl Owner for Stepping<'_> {
-    fn ask(&self, kind: QuestionKind, text: &str, echo: bool, deadline: Option<Instant>) -> Reply {
-        self.asking(kind, || self.inner.ask(kind, text, echo, deadline))
-    }
-
-    fn ask_at(&self, hop: &HopRef, kind: QuestionKind, text: &str, echo: bool, deadline: Option<Instant>) -> Reply {
-        self.asking(kind, || self.inner.ask_at(hop, kind, text, echo, deadline))
-    }
-
-    fn answered_elsewhere(&self, kind: QuestionKind, reply: &Reply) {
-        self.inner.answered_elsewhere(kind, reply);
-    }
-
-    fn host_key_notice(&self, text: &str) {
-        self.inner.host_key_notice(text);
-    }
-
-    fn banner(&self, text: &str) {
-        self.inner.banner(text);
     }
 }
 
@@ -595,11 +536,28 @@ fn transport_error(kind: io::ErrorKind) -> bool {
 impl Upstream for CloudSqlUpstream {
     /// An app's connection gets the way ready as Start does, telling nobody its steps.
     fn prepare(&self, db: &SavedDatabase, cancel: &CancelToken) -> Result<Prepared, NotReady> {
+        cloud_sql(db)?;
         self.ready(db, cancel, Asking::Person(None), &|_| {})
     }
 
     fn warm(&self, db: &SavedDatabase, cancel: &CancelToken, ai: Option<&AiAsker>, step: &(dyn Fn(DatabaseStep) + Sync)) -> Result<(), NotReady> {
+        cloud_sql(db)?;
         self.ready(db, cancel, Asking::Person(ai), step).map(drop)
+    }
+
+    /// Prepare a short-lived AI database session while attributing native grant and host questions to its client.
+    fn prepare_for_ai(&self, db: &SavedDatabase, cancel: &CancelToken, ai: &AiAsker) -> Result<Prepared, NotReady> {
+        cloud_sql(db)?;
+        self.ready(db, cancel, Asking::Person(Some(ai)), &|_| {})
+    }
+
+    /// Gets `db`'s connection material anew, as `prepare` does, but asks nobody: a grant that must be asked for is refused
+    /// (`NotReady::Refused`), and a session to the host `db` is reached through is used only while it lives, never opened. A console's
+    /// Cancel calls it when the material it would dial with is gone (a certificate past its use, or one a grant's end took along), so that
+    /// no window opens for a cancel request. It blocks as `prepare` does, so it runs on a blocking thread.
+    fn refresh_quietly(&self, db: &SavedDatabase, cancel: &CancelToken) -> Result<(), NotReady> {
+        cloud_sql(db)?;
+        self.ready(db, cancel, Asking::Nobody, &|_| {}).map(drop)
     }
 
     /// The address the kept material dials, on Cloud SQL's port: the instance's public one, or its private one for a database reached
@@ -665,4 +623,4 @@ impl Upstream for CloudSqlUpstream {
 
 #[cfg(test)]
 #[path = "database_upstream_tests.rs"]
-mod tests;
+pub(crate) mod tests;

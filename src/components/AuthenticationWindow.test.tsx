@@ -93,6 +93,29 @@ describe("the Request-a-grant window", () => {
   });
 });
 
+describe("a database server's password question", () => {
+  const database: AuthRequest = {
+    ...grant, kind: "password", grant: null, text: "Password for app on Orders (db.example.com:5432)", echo: false,
+    sign_in_to: "database", database: { name: "Orders", address: "db.example.com:5432", via: null },
+  };
+  it("is titled as a database sign-in, not an SSH login", () => {
+    const html = render({ request: database, answer: "" });
+    expect(html).toContain("Database sign-in");
+    expect(html).not.toContain("SSH authentication");
+    expect(html).toContain("Password for app on Orders (db.example.com:5432)");
+  });
+  it("names the database and its address, and says how long the password is kept", () => {
+    const html = render({ request: database, answer: "" });
+    expect(html).toContain(">Orders</p>");
+    expect(html).toContain(">db.example.com:5432</p>");
+    expect(html).not.toContain("Server context: Unknown");
+    expect(html).not.toContain("host’s settings");
+    expect(html).toContain("Lunport keeps this password until it quits. To save it, edit the database.");
+    const through = render({ request: { ...database, database: { ...database.database!, via: "web-1" } }, answer: "" });
+    expect(through).toContain(">db.example.com:5432 via web-1</p>");
+  });
+});
+
 describe("a question an AI client's request asks", () => {
   const password = { ...grant, kind: "password", grant: null, text: "deploy@web's password: ", echo: false };
   it("names the AI client on the grant form, and in Auto-log says its commands then run without review", () => {

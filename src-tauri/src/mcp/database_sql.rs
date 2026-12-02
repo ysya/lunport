@@ -1,4 +1,5 @@
-//! AI SQL sessions use a short-lived Cloud SQL TLS stream. No local database port or port password is exposed.
+//! AI SQL sessions use a short-lived connection: a Cloud SQL TLS stream, or the connection to a PostgreSQL server, directly or through a
+//! host. No local database port or port password is exposed.
 
 use super::*;
 use crate::session::connect::CancelToken;
@@ -38,7 +39,7 @@ fn permitted(
             .allowed_databases
             .contains(&permissions::database_key(state, &db.id))
     {
-        return Err("This database is not allowed for AI SQL access.".into());
+        return Err("This database is not allowed for direct SQL: turn on its Direct SQL grant in Settings → AI access.".into());
     }
     if let Some(host) = db.route_host() {
         permissions::ensure_record(policy, state, host)?;
@@ -81,6 +82,7 @@ pub(super) fn run(
         .map_err(|_| "Provide database and one SQL statement only.".to_string())?;
     let db = chosen(records, &input.database)?;
     permitted(policy, records, &db)?;
+    supported(&db)?;
     database_query::validate_sql(&input.sql).map_err(|e| e.to_string())?;
     let runtime = &app.state::<AppState>().mcp;
     let at_ms = unix_ms();
@@ -108,18 +110,7 @@ pub(super) fn run(
                 "query_database"
             }
             .into(),
-            settings: vec![
-                ("Saved database ID".into(), db.id.clone()),
-                ("Instance".into(), db.connection_name()),
-                ("PostgreSQL database".into(), db.default_database.clone()),
-                ("Environment".into(), format!("{:?}", db.environment)),
-                (
-                    "Route".into(),
-                    db.route_host()
-                        .map(|id| format!("Host {id}"))
-                        .unwrap_or_else(|| "Public IP".into()),
-                ),
-            ],
+            settings: approval_rows(records, &db),
         }),
         ..Default::default()
     };
@@ -193,21 +184,107 @@ pub(super) fn run(
             move || current_database(&check_app, &check_db),
         ))
     })();
-    let mut audit = McpAuditEntry {
+    let mut audit = activity_entry(records, &db, context, input.sql, policy.approval_mode, at_ms, review);
+    record_outcome(&mut audit, mode, &run_result, decision, cancel.is_cancelled());
+    let audit_error = runtime.record_deployment(audit);
+    run_result
+        .map(|result| {
+            let mut value = serde_json::to_value(result).expect("SQL result serializes");
+            if let Some(error) = audit_error {
+                value["audit_error"] = json!(error);
+            }
+            value
+        })
+        .map_err(|error| error.to_string())
+}
+
+/// What a database of a kind AI SQL cannot run on yet is refused with, before any window.
+const NOT_YET: &str = "Lunport cannot open this kind of database yet.";
+
+/// Refuses a database of a kind Lunport cannot run AI SQL on yet (MySQL, SQLite), before the person is asked to approve anything.
+fn supported(db: &databases::SavedDatabase) -> Result<(), String> {
+    match db.kind() {
+        databases::DatabaseKind::CloudSql | databases::DatabaseKind::Postgres => Ok(()),
+        databases::DatabaseKind::Mysql | databases::DatabaseKind::Sqlite => Err(NOT_YET.into()),
+    }
+}
+
+/// The alias of the host `db` is reached through, as the library shows it; `None` for a database reached directly or a host the
+/// library no longer holds.
+fn route_alias(records: &SyncStateV3, db: &databases::SavedDatabase) -> Option<String> {
+    let id = db.route_host()?;
+    crate::sync::record_repository::get_host(records, id).ok().map(|host| host.effective_payload.alias)
+}
+
+/// The rows the approval window shows for a statement on `db`: its saved id and environment, and where it is. A Cloud SQL instance is
+/// named by its connection name and reached on its public IP or through a host by id; a server by its address, the database and user
+/// it signs in to and its TLS mode, and the host it is reached through, when there is one, by alias and id as the create and update
+/// windows name it.
+fn approval_rows(records: &SyncStateV3, db: &databases::SavedDatabase) -> Vec<(String, String)> {
+    let id = ("Saved database ID".to_string(), db.id.clone());
+    let environment = ("Environment".to_string(), format!("{:?}", db.environment));
+    match (db.kind(), &db.server) {
+        (databases::DatabaseKind::CloudSql, _) => vec![
+            id,
+            ("Instance".into(), db.connection_name()),
+            ("PostgreSQL database".into(), db.default_database.clone()),
+            environment,
+            (
+                "Route".into(),
+                db.route_host()
+                    .map(|id| format!("Host {id}"))
+                    .unwrap_or_else(|| "Public IP".into()),
+            ),
+        ],
+        (_, Some(server)) => {
+            let mut rows = vec![
+                id,
+                ("Server".into(), super::databases::server_address(server)),
+                ("Database".into(), db.default_database.clone()),
+                ("User".into(), server.user.clone()),
+                ("Encryption".into(), tls_words(server.tls).into()),
+                environment,
+            ];
+            if db.route_host().is_some() {
+                rows.push(("Route".into(), super::databases::route_row(records, db)));
+            }
+            rows
+        }
+        // A kind `supported` refuses before any window.
+        (_, None) => vec![id, environment],
+    }
+}
+
+/// A server's TLS mode as the approval window words it.
+fn tls_words(tls: databases::TlsMode) -> &'static str {
+    match tls {
+        databases::TlsMode::Disable => "Off",
+        databases::TlsMode::Prefer => "Prefer",
+        databases::TlsMode::Require => "Require",
+        databases::TlsMode::VerifyCa => "Verify CA",
+        databases::TlsMode::VerifyFull => "Verify full",
+    }
+}
+
+/// The activity entry of a statement on `db`, before its outcome: the SQL, the review, the database by its saved name and the host it
+/// is reached through. It holds no result row and no password.
+fn activity_entry(
+    records: &SyncStateV3,
+    db: &databases::SavedDatabase,
+    context: RequestContext,
+    sql: String,
+    approval_mode: ApprovalMode,
+    at_ms: u64,
+    review: Option<McpReview>,
+) -> McpAuditEntry {
+    McpAuditEntry {
         id: context.id,
         client: "mcp".into(),
         database: Some(db.name.clone()),
         host_id: db.route_host().map(str::to_owned),
-        alias: db
-            .route_host()
-            .and_then(|id| {
-                crate::sync::record_repository::get_host(records, id)
-                    .ok()
-                    .map(|host| host.host.payload.alias)
-            })
-            .unwrap_or_default(),
-        command: input.sql,
-        mode: policy.approval_mode,
+        alias: route_alias(records, db).unwrap_or_default(),
+        command: sql,
+        mode: approval_mode,
         requested_by: context.requested_by,
         requester_id: context.requester_id,
         client_info: context.client_info,
@@ -215,8 +292,18 @@ pub(super) fn run(
         completed_at_ms: unix_ms(),
         review,
         ..Default::default()
-    };
-    match &run_result {
+    }
+}
+
+/// Records how the statement turned out on `audit`: the outcome and the row count, or why it stopped.
+fn record_outcome(
+    audit: &mut McpAuditEntry,
+    mode: SqlMode,
+    run_result: &Result<database_query::SqlResult, SqlError>,
+    decision: Option<ApprovalDecision>,
+    cancelled: bool,
+) {
+    match run_result {
         Ok(result) => {
             audit.outcome = if mode == SqlMode::Write {
                 "database_executed"
@@ -236,31 +323,16 @@ pub(super) fn run(
                 _ => "database_not_queried",
             }
             .into();
-            audit.stop = Some(activity::stop_for(
-                &error.to_string(),
-                decision,
-                None,
-                cancel.is_cancelled(),
-            ));
+            audit.stop = Some(activity::stop_for(&error.to_string(), decision, None, cancelled));
         }
     }
-    let audit_error = runtime.record_deployment(audit);
-    run_result
-        .map(|result| {
-            let mut value = serde_json::to_value(result).expect("SQL result serializes");
-            if let Some(error) = audit_error {
-                value["audit_error"] = json!(error);
-            }
-            value
-        })
-        .map_err(|error| error.to_string())
 }
 
 pub(super) fn tool_definitions() -> Vec<Value> {
     let input = json!({"type":"object","properties":{"database":{"type":"string","description":"Saved database ID or exact unambiguous name."},"sql":{"type":"string","maxLength":16384,"description":"One PostgreSQL statement; SQL text appears in local review and audit."}},"required":["database","sql"],"additionalProperties":false});
     vec![
-        json!({"name":"query_database","title":"Query Cloud SQL","description":"Run one SQL statement on a short-lived IAM-authenticated Cloud SQL connection. The server locks this session read-only in every environment. Ask mode requires local approval; Auto-log records it without per-query approval. Results are limited to 100 rows and 256 KiB. Never opens or uses the local database port.","inputSchema":input.clone(),"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":false,"openWorldHint":true}}),
-        json!({"name":"execute_database","title":"Write to Cloud SQL","description":"Run one SQL statement on a short-lived IAM-authenticated Cloud SQL connection. Always requires local approval, including Auto-log; production additionally requests system authorization where available. If the reply is lost, the outcome is uncertain and the write is never retried automatically.","inputSchema":input,"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":false,"openWorldHint":true}}),
+        json!({"name":"query_database","title":"Query a database","description":"Run one SQL statement on a short-lived connection to a saved database. On Cloud SQL the server locks the session read-only; on a PostgreSQL server it runs in a read-only transaction, which stops the statement's own writes but not everything a statement can do (such as a function that opens its own connection), so that server's database user should be one that can only read. Ask mode requires local approval; Auto-log records it without per-query approval. Results are limited to 100 rows and 256 KiB. Never opens or uses the local database port.","inputSchema":input.clone(),"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":false,"openWorldHint":true}}),
+        json!({"name":"execute_database","title":"Write to a database","description":"Run one SQL statement on a short-lived connection to a saved database. Always requires local approval, including Auto-log; production additionally requests system authorization where available. If the reply is lost, the outcome is uncertain and the write is never retried automatically.","inputSchema":input,"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":false,"openWorldHint":true}}),
     ]
 }
 
@@ -287,7 +359,172 @@ mod tests {
             default_database: "postgres".into(),
             pam: None,
             local_port: None,
+            server: None,
+            file: None,
         }
+    }
+
+    /// A library with the host `web-1`, saved as an AI client saves one: the library and the host's id.
+    fn library_with_web_1() -> (crate::sync::testkit::TestDevice, SyncStateV3, String) {
+        let d = crate::sync::testkit::TestDevice::new("database-sql", &crate::sync::testkit::TestClock::new());
+        let record_runtime::StartupProbe::Records { mut state, .. } = record_runtime::probe_startup(&d.env().state_path, "database-sql") else {
+            panic!("fresh records")
+        };
+        state.relay_url = crate::sync::testkit::RELAY_URL.into();
+        record_runtime::activate_probe(&mut d.runtime.core.lock().unwrap(), record_runtime::StartupProbe::Records { state, fresh: false })
+            .unwrap();
+        let runtime = McpRuntime::default();
+        *runtime.policy.lock().unwrap() = McpPolicy { enabled: true, ..Default::default() };
+        let input = json!({"alias": "web-1", "hostname": "web-1.example.com", "user": "deploy"});
+        let value = management::create(&d.env(), &runtime, &input, RequestContext::default(), &CancelToken::default(), &|_| ApprovalDecision::Allow)
+            .unwrap();
+        let id = value["host"]["id"].as_str().unwrap().to_string();
+        let records = record_runtime::snapshot(&d.env()).unwrap().0;
+        (d, records, id)
+    }
+
+    /// The PostgreSQL server `orders` on `db.example.com`, signed in to as `app`, reached through the host `via` or directly.
+    fn server_database(via: Option<&str>, tls: databases::TlsMode) -> databases::SavedDatabase {
+        databases::SavedDatabase {
+            project: String::new(),
+            region: String::new(),
+            instance: String::new(),
+            network: if via.is_some() { DatabaseNetwork::Private } else { DatabaseNetwork::Public },
+            via_host: via.map(str::to_owned),
+            account: None,
+            default_database: "orders".into(),
+            server: Some(databases::ServerTarget {
+                host: "db.example.com".into(),
+                port: 5432,
+                user: "app".into(),
+                tls,
+                ca_pem: None,
+                options: None,
+            }),
+            ..database()
+        }
+    }
+
+    fn rows(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs.iter().map(|(label, value)| (label.to_string(), value.to_string())).collect()
+    }
+
+    #[test]
+    fn approval_rows_for_a_postgres_source() {
+        let (_device, records, web_1) = library_with_web_1();
+        assert_eq!(
+            approval_rows(&records, &server_database(Some(&web_1), databases::TlsMode::VerifyFull)),
+            rows(&[
+                ("Saved database ID", "00000000000000b1"),
+                ("Server", "db.example.com:5432"),
+                ("Database", "orders"),
+                ("User", "app"),
+                ("Encryption", "Verify full"),
+                ("Environment", "Dev"),
+                ("Route", &format!("Through web-1 ({web_1})")),
+            ])
+        );
+        // An IPv6 literal is written in brackets.
+        let mut ipv6 = server_database(Some(&web_1), databases::TlsMode::VerifyFull);
+        ipv6.server.as_mut().unwrap().host = "2001:db8::1".into();
+        assert_eq!(approval_rows(&records, &ipv6)[1], ("Server".to_string(), "[2001:db8::1]:5432".to_string()));
+        // A server reached directly has no route row.
+        for (tls, words) in [
+            (databases::TlsMode::Disable, "Off"),
+            (databases::TlsMode::Prefer, "Prefer"),
+            (databases::TlsMode::Require, "Require"),
+            (databases::TlsMode::VerifyCa, "Verify CA"),
+        ] {
+            assert_eq!(
+                approval_rows(&records, &server_database(None, tls)),
+                rows(&[
+                    ("Saved database ID", "00000000000000b1"),
+                    ("Server", "db.example.com:5432"),
+                    ("Database", "orders"),
+                    ("User", "app"),
+                    ("Encryption", words),
+                    ("Environment", "Dev"),
+                ])
+            );
+        }
+        // Cloud SQL's rows stay as they were.
+        assert_eq!(
+            approval_rows(&records, &database()),
+            rows(&[
+                ("Saved database ID", "00000000000000b1"),
+                ("Instance", "acme-dev-654321:asia-east1:orders-pg"),
+                ("PostgreSQL database", "postgres"),
+                ("Environment", "Dev"),
+                ("Route", "Public IP"),
+            ])
+        );
+    }
+
+    #[test]
+    fn the_query_tool_says_what_a_read_only_transaction_stops() {
+        let tools = tool_definitions();
+        let query = tools.iter().find(|tool| tool["name"] == "query_database").unwrap();
+        let description = query["description"].as_str().unwrap();
+        assert!(
+            description.contains("on a PostgreSQL server it runs in a read-only transaction, which stops the statement's own writes but not everything a statement can do (such as a function that opens its own connection), so that server's database user should be one that can only read."),
+            "{description}"
+        );
+        assert!(!description.contains("privileged"), "{description}");
+    }
+
+    #[test]
+    fn an_unsupported_kind_is_refused_before_any_window() {
+        let mysql = databases::SavedDatabase { engine: DatabaseEngine::Mysql, ..server_database(None, databases::TlsMode::Require) };
+        let sqlite = databases::SavedDatabase {
+            engine: DatabaseEngine::Sqlite,
+            server: None,
+            file: Some(databases::FileTarget { path: "/data/orders.db".into() }),
+            ..server_database(None, databases::TlsMode::Require)
+        };
+        for db in [&mysql, &sqlite] {
+            assert_eq!(supported(db), Err("Lunport cannot open this kind of database yet.".to_string()));
+        }
+        assert_eq!(supported(&database()), Ok(()));
+        assert_eq!(supported(&server_database(None, databases::TlsMode::Require)), Ok(()));
+        // Nothing in the window of such a record reads as a Cloud SQL instance.
+        let (_device, records, _) = library_with_web_1();
+        let shown = approval_rows(&records, &sqlite);
+        assert!(shown.iter().all(|(label, value)| label != "Instance" && value != "::"), "{shown:?}");
+    }
+
+    #[test]
+    fn activity_entry_names_a_postgres_source() {
+        let (_device, records, web_1) = library_with_web_1();
+        let db = server_database(Some(&web_1), databases::TlsMode::Require);
+        let context = RequestContext { id: "request-1".into(), requested_by: vec!["Claude".into()], ..Default::default() };
+        let sql = "SELECT secret FROM vault";
+        let mut entry = activity_entry(&records, &db, context, sql.into(), ApprovalMode::AutoLog, 1_000, Some(McpReview::AutoLog));
+        let result = Ok(database_query::SqlResult {
+            columns: vec!["secret".into()],
+            column_types: vec!["text".into()],
+            rows: vec![vec![Some("row-value-hunter2".into())], vec![None]],
+            truncated: false,
+            affected_rows: None,
+        });
+        record_outcome(&mut entry, SqlMode::Read, &result, None, false);
+        assert_eq!(entry.command, sql);
+        assert_eq!(entry.review, Some(McpReview::AutoLog));
+        assert_eq!(entry.outcome, "database_queried");
+        assert_eq!(entry.rows_returned, Some(2));
+        assert_eq!(entry.database.as_deref(), Some("orders"));
+        assert_eq!(entry.host_id.as_deref(), Some(web_1.as_str()));
+        assert_eq!(entry.alias, "web-1");
+        let text = serde_json::to_string(&entry).unwrap();
+        assert!(!text.contains("row-value-hunter2"), "no result row: {text}");
+        assert!(!text.contains("hunter2"), "no password: {text}");
+        assert!(!text.contains("acme-dev-654321"), "a server is named by its saved name, not a Cloud SQL connection name: {text}");
+
+        // A lost commit is recorded as an uncertain write.
+        let mut entry = activity_entry(&records, &db, RequestContext::default(), "UPDATE items SET checked = true".into(), ApprovalMode::Ask, 1_000, Some(McpReview::Approved));
+        let lost = Err(SqlError::Uncertain("The database did not answer the commit before the timeout.".into()));
+        record_outcome(&mut entry, SqlMode::Write, &lost, Some(ApprovalDecision::Allow), false);
+        assert_eq!(entry.outcome, "database_write_uncertain");
+        assert_eq!(entry.rows_affected, None);
     }
 
     #[test]
@@ -298,7 +535,10 @@ mod tests {
             enabled: true,
             ..Default::default()
         };
-        assert!(permitted(&policy, &state, &db).is_err());
+        assert_eq!(
+            permitted(&policy, &state, &db).unwrap_err(),
+            "This database is not allowed for direct SQL: turn on its Direct SQL grant in Settings → AI access."
+        );
         policy
             .allowed_databases
             .insert(permissions::database_key(&state, &db.id));

@@ -1,14 +1,10 @@
 .databases-panel { container-type: inline-size; min-width: 0; padding: 1.4rem var(--page-inset) 2rem; }
-.database-workspace { display: grid; gap: 1rem; min-width: 0; }
 .database-list { container-type: inline-size; min-width: 0; }
-.database-detail { min-width: 0; align-self: start; scroll-margin-top: 1rem; border: 1px solid var(--border); border-radius: var(--radius-lg); padding: 1rem; }
-.database-address-compact { display: none; }
-@container (min-width: 1100px) {
-  .database-workspace.has-details { grid-template-columns: minmax(0, 1.35fr) minmax(24rem, .9fr); }
-  .database-detail { position: sticky; top: 1rem; max-height: calc(100vh - 8rem); overflow-y: auto; }
-}
+/* A row is one target, as a key's row is: a click anywhere on it opens its details, and the open one is marked as the selected key is. */
+.database-row:hover { background: color-mix(in srgb, var(--muted) 20%, transparent); }
+.database-row.is-selectable { cursor: pointer; }
+.database-row[data-selected="true"] { background: var(--library-selected); }
+.database-row[data-selected="true"] > td:first-child { box-shadow: inset 2px 0 var(--primary); }
 @container (max-width: 720px) {
-  .database-address-column { display: none; }
-  .database-address-compact { display: block; }
   .databases-panel td { padding-left: .65rem; padding-right: .65rem; }
 }

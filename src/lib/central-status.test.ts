@@ -7,6 +7,9 @@ describe("central sync status",()=>{
     expect(syncSummary(base)).toMatchObject({text:"Automatic encrypted sync",ready:true});
     expect(syncSummary({...base,configured:false})).toMatchObject({text:"Local library · Sync is optional",ready:false});
   });
+  it("shows a pending first sign-in before a workspace is configured", () => {
+    expect(syncSummary({ ...base, configured: false, login_pending: true }).text).toContain("Waiting for browser sign-in");
+  });
   it("prioritizes revoked access, history review and locked devices over an old ready phase",()=>{
     for(const patch of [{phase:"revoked"},{needs_recovery:true},{replacement_pending:true},{needs_reconciliation:true},{phase:"awaiting_approval"}])
       expect(syncSummary({...base,...patch} as CentralStatus).ready).toBe(false);

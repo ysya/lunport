@@ -18,6 +18,7 @@ import {
 import { rekeyCanonical, verifyRekey, wrapsDigest } from "../src/v2/rekey";
 import { verifyControl, type ControlProof } from "../src/v2/store";
 import type { Principal } from "../src/v2/auth";
+import { expectHistoryUsage } from "./helpers/history-usage";
 const random = () =>
   Array.from(crypto.getRandomValues(new Uint8Array(32)), (v) =>
     v.toString(16).padStart(2, "0"),
@@ -475,6 +476,7 @@ describe("signed full-history rekey", () => {
       }
     });
     expect(failed).toBe(true);
+    await expectHistoryUsage(s.child);
     expect(
       ((await (await s.child.pull(s.actor, 0)).json()) as any).records,
     ).toEqual(fixture.source_rows);
@@ -488,5 +490,6 @@ describe("signed full-history rekey", () => {
       (await s.child.commitRekey(s.actor, fixture.manifest.body.rotation_id))
         .status,
     ).toBe(200);
+    await expectHistoryUsage(s.child);
   });
 });

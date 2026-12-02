@@ -100,6 +100,17 @@ fn a_full_catalog_refuses_one_more_tunnel_in_central_mode() {
         "without central sync there is no Catalog to fit"
     );
 }
+#[test]
+fn shortening_a_tunnel_name_can_repair_an_already_oversized_catalog() {
+    use crate::sync::transports::tests::central_with_host;
+    let original = rule(A);
+    let mut state = set(&central_with_host(A), None, A, None, Some(original.clone()), 1).unwrap();
+    state.local.group_order = (0..3900).map(|n| format!("{n:016x}")).collect();
+    let shorter = TunnelRule { name: "Database".into(), ..original.clone() };
+    let repaired = set(&state, None, A, Some(&original), Some(shorter.clone()), 2).unwrap();
+    assert_eq!(set(&repaired, None, A, Some(&shorter), Some(original), 3).unwrap_err(), RepositoryError::NoRoom);
+}
+
 /// A tunnel's save is refused when the Catalog would not fit after it, though it fits before: the room check measures the state the
 /// save makes, not the one it starts from.
 #[test]

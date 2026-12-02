@@ -47,9 +47,9 @@ impl Prepared {
 }
 /// The state version of an initial projection's candidate: central sync's, unless it holds what routes need, then the version of the
 /// library's route rows: the account's rows themselves, the routes this device keeps for the publish step to turn into such rows,
-/// or what its grant requests taught it. Saved databases, the library's or this device's own, need the newest version: the route
-/// version once one is reached through a host, else the version of saved databases (`databases::state_version`). The initial
-/// publication requires exactly this version.
+/// or what its grant requests taught it. Saved databases, the library's or this device's own, need the newest version: the source
+/// version once one is a server or a file, else the route version once one is reached through a host, else the version of saved
+/// databases (`databases::state_version`). The initial publication requires exactly this version.
 pub(in crate::sync) fn candidate_version(candidate: &SyncStateV3) -> u32 {
     if crate::sync::databases::has_data(candidate) {
         crate::sync::databases::state_version(candidate)

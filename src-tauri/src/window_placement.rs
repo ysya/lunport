@@ -1,5 +1,4 @@
-//! Position independent approval windows without tying their lifetime to the main
-//! window: CLI/agent requests must still work while the workspace is hidden.
+use tauri::window::Monitor;
 use tauri::{Manager, PhysicalPosition, PhysicalSize, WebviewWindow};
 
 #[derive(Clone, Copy)]
@@ -43,8 +42,12 @@ fn coordinate_scale(backing_scale: f64) -> f64 {
     }
 }
 
-fn place(window: &WebviewWindow) -> tauri::Result<()> {
-    let main = window.app_handle().get_webview_window("main");
+fn place_prompt(window: &WebviewWindow) -> tauri::Result<()> {
+    let app = window.app_handle();
+    let main = app
+        .get_webview_window(crate::desktop_windows::CONNECTIONS)
+        .filter(|candidate| candidate.is_focused().unwrap_or(false))
+        .or_else(|| app.get_webview_window("main"));
     let monitor = main
         .as_ref()
         .and_then(|main| main.current_monitor().ok().flatten())
@@ -53,22 +56,45 @@ fn place(window: &WebviewWindow) -> tauri::Result<()> {
     let Some(monitor) = monitor else {
         return window.center();
     };
+    place_on_monitor(window, &monitor, main.as_ref())
+}
+
+pub(crate) fn center_on_same_monitor(
+    window: &WebviewWindow,
+    source: &WebviewWindow,
+) -> tauri::Result<()> {
+    let Some(monitor) = source.current_monitor()? else {
+        return Ok(());
+    };
+    if window.current_monitor()?.is_some_and(|current| {
+        current.position() == monitor.position() && current.scale_factor() == monitor.scale_factor()
+    }) {
+        return Ok(());
+    }
+    place_on_monitor(window, &monitor, None)
+}
+
+fn place_on_monitor(
+    window: &WebviewWindow,
+    monitor: &Monitor,
+    anchor: Option<&WebviewWindow>,
+) -> tauri::Result<()> {
     let work = monitor.work_area();
     let work = Rect::from_physical(
         work.position,
         work.size,
         coordinate_scale(monitor.scale_factor()),
     );
-    let anchor = main.as_ref().and_then(|main| {
+    let anchor = anchor.and_then(|window| {
         // Minimized Windows windows can report the sentinel position -32000.
         // Hidden workspace windows still retain a useful position.
-        if main.is_minimized().unwrap_or(false) {
+        if window.is_minimized().unwrap_or(false) {
             return None;
         }
         Some(Rect::from_physical(
-            main.outer_position().ok()?,
-            main.outer_size().ok()?,
-            coordinate_scale(main.scale_factor().ok()?),
+            window.outer_position().ok()?,
+            window.outer_size().ok()?,
+            coordinate_scale(window.scale_factor().ok()?),
         ))
     });
     let size = window
@@ -85,8 +111,8 @@ fn place(window: &WebviewWindow) -> tauri::Result<()> {
 
 /// Called only for a newly shown question, never on background queue updates:
 /// don't move the prompt or steal focus while the person is typing an answer.
-pub(crate) fn show(window: &WebviewWindow) {
-    if let Err(error) = place(window) {
+pub(crate) fn show_prompt(window: &WebviewWindow) {
+    if let Err(error) = place_prompt(window) {
         eprintln!(
             "[window] cannot position {} prompt: {error}",
             window.label()
@@ -180,6 +206,20 @@ mod tests {
         assert_eq!(
             centered_position(None, WORK, (480.0, 348.0)),
             (720.0, 358.5)
+        );
+    }
+
+    #[test]
+    fn workspace_centers_in_the_connections_work_area_on_a_retina_screen_to_the_left() {
+        let work = Rect::from_physical(
+            PhysicalPosition::new(-2784, 50),
+            PhysicalSize::new(2784, 1700),
+            2.0,
+        );
+        let workspace = PhysicalSize::new(1100, 720).to_logical::<f64>(1.0);
+        assert_eq!(
+            centered_position(None, work, (workspace.width, workspace.height)),
+            (-1246.0, 90.0)
         );
     }
 

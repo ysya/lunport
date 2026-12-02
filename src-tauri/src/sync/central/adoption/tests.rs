@@ -2782,6 +2782,38 @@ fn a_replacement_carries_the_replaced_librarys_database_to_its_route_hosts_new_i
     });
 }
 
+/// A database's password is not carried into the merged library: the merge succeeds and sends no password record for it.
+#[test]
+fn a_replacement_does_not_carry_a_databases_password_into_the_merged_library() {
+    use crate::sync::{
+        central::passwords::{self, DatabaseBinding},
+        databases::{self, tests::postgres},
+    };
+    const DB: &str = "00000000000000d1";
+    let f = replacement_fixture_with(false, |env| {
+        crate::sync::record_commands::edit_records(env, |s, now| {
+            databases::set(s, DB, None, Some(postgres(DB)), now).map_err(|e| AppError::Other(e.to_string()))
+        })
+        .unwrap();
+        let binding = DatabaseBinding::of(&postgres(DB)).unwrap();
+        passwords::change_database(env, DB, Some((&binding, "synthetic database password"))).unwrap();
+    });
+    let s = service(&f);
+    api::with_test_transport(&f.origin, &s.server.url(), || {
+        let env = f.peer.env();
+        let (scope, ticket) = prepared(&f);
+        migration_flow::confirm(&env, &scope, &ticket).unwrap();
+        finish(&f, &scope);
+        let rows = s.rows.lock().unwrap();
+        assert!(rows.len() > f.rows.len(), "the merge sent this device's records");
+        assert!(
+            rows[f.rows.len()..].iter().all(|row| row.envelope.header.kind != "password"),
+            "no password record was sent"
+        );
+        crate::sync::records_v3::validate_state(&record_runtime::snapshot(&env).unwrap().0).unwrap();
+    });
+}
+
 /// The id of the live host called `alias` in one of `state`'s collections: where an adoption or a replacement merges this device's
 /// hosts, under the ids the merge writes for them.
 fn merged_host_id(state: &SyncStateV3, alias: &str) -> String {

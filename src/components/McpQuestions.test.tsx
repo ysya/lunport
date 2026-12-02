@@ -228,6 +228,8 @@ describe("AI database proposals", () => {
     ["update_database", "Change this database?", "Review what would change before saving. Saving does not start the database or connect. The MCP client cannot approve this request.", "Save database", SAVE_NOTE],
     ["delete_database", "Delete this database?", "The saved database is removed from this library, with its port password on this computer. The MCP client cannot approve this request.", "Delete database",
       "Devices that run this database keep it running until it is stopped there. Requests expire after 120 seconds."],
+    ["delete_server_database", "Delete this database?", "The saved connection is removed from this library, with its saved sign-in password. The MCP client cannot approve this request.", "Delete database",
+      "Requests expire after 120 seconds."],
     ["start_database", "Start this database?", "Lunport will open this database's local port, requesting the grants it needs and connecting through its host. Apps still need the port password, which the MCP client never gets. The MCP client cannot approve this request.", "Start database",
       "Requests expire after 120 seconds; a changed database requires fresh approval."],
   ])("words a %s request and names the database instead of a host", (kind, title, description, button, note) => {
@@ -254,6 +256,12 @@ describe("AI database proposals", () => {
     expect(disabled(renderReview({ request: proposal(kind, rows), armed: false }), button)).toBe(true);
     expect(disabled(renderReview({ request: proposal(kind, rows), expired: true }), button)).toBe(true);
     expect(text(renderReview({ request: proposal(kind, rows), expired: true }))).toContain("This request expired.");
+  });
+
+  it("words the deletion of a connection without a local port without a port or devices that run it", () => {
+    const page = text(renderReview({ request: proposal("delete_server_database", [["Name", "orders-pg"], ["Type", "PostgreSQL"]]) }));
+    expect(page).not.toContain("port password");
+    expect(page).not.toContain("keep it running");
   });
 
   it("names the database the same way whether or not it goes through a host", () => {

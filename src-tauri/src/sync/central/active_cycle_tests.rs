@@ -976,8 +976,59 @@ fn a_database_saved_on_this_device_moves_into_the_library_once() {
     assert_eq!(f.batches.lock().unwrap().len(), pushed, "published once");
 }
 
+/// Another device imported a PostgreSQL connection an earlier build kept, and the library holds it. Until a round has completed here, this
+/// device's rows do not hold it; once one has, the import's save finds that record and saves no second one.
+#[test]
+fn a_completed_round_brings_the_database_another_device_saved_so_the_import_saves_no_second_one() {
+    use crate::session::legacy_postgres_profiles::find_or_set;
+    use crate::sync::databases::{self, tests::database, SavedDatabase, ServerTarget, TlsMode};
+    let f = fixture();
+    round::sync_once(&f.d.env()).unwrap();
+    let theirs = SavedDatabase {
+        project: String::new(),
+        region: String::new(),
+        instance: String::new(),
+        account: None,
+        default_database: "orders".into(),
+        local_port: None,
+        server: Some(ServerTarget {
+            host: "db.example.com".into(),
+            port: 5432,
+            user: "app".into(),
+            tls: TlsMode::VerifyFull,
+            ca_pem: None,
+            options: None,
+        }),
+        ..database("00000000000000d1")
+    };
+    remote_catalog(&f, |catalog| catalog.databases.push(theirs.clone()));
+    assert!(databases::view(&state(&f.d)).is_empty(), "no round has read the other device's record yet");
+    let report = round::sync_once(&f.d.env()).unwrap();
+    assert!(report.completed, "the round pulled everything and pushed nothing");
+    let before = state(&f.d);
+    assert_eq!(databases::view(&before).into_iter().map(|row| row.database).collect::<Vec<_>>(), [theirs.clone()]);
+    let ours = SavedDatabase { id: "00000000000000d2".into(), ..theirs.clone() };
+    let (next, found) = find_or_set(&before, ours.clone(), 1_000).unwrap();
+    assert_eq!(found, theirs, "the import takes the other device's record");
+    assert!(next == before, "and saves nothing");
+    crate::sync::record_commands::edit_records(&f.d.env(), |state, now| {
+        find_or_set(state, ours.clone(), now).map(|(next, _)| next).map_err(|e| crate::error::AppError::Other(e.to_string()))
+    })
+    .unwrap();
+    assert_eq!(databases::view(&state(&f.d)).len(), 1);
+}
+
+/// A round that stops before it has pulled anything, here one held back by the cooldown a failed round leaves, has not completed.
+#[test]
+fn a_round_held_back_by_a_cooldown_has_not_completed() {
+    let f = fixture();
+    assert!(round::sync_once(&f.d.env()).unwrap().completed);
+    f.d.runtime.core.lock().unwrap().central_poll.retry_at = Some(std::time::Instant::now() + Duration::from_secs(90));
+    assert!(!round::sync_once(&f.d.env()).unwrap().completed);
+}
+
 /// The library's databases are edited and removed through the same round: an edit is a dirty row and a removal a dirty tombstone, the
-/// capture publishes a Catalog with the edit and without the removed database, and the delta that reads it back leaves no tombstone.
+/// capture publishes a Catalog with the edit and without the removed database, and the delta that reads it back keeps a settled deletion for late password edits.
 #[test]
 fn an_edited_and_a_removed_database_reach_the_catalog_in_one_round() {
     use crate::sync::databases::{self, tests::database, SavedDatabase};
@@ -1006,7 +1057,8 @@ fn an_edited_and_a_removed_database_reach_the_catalog_in_one_round() {
     let after = state(&f.d);
     assert_eq!(after.local.central_projection.as_ref().unwrap().catalog.databases, vec![renamed.clone()]);
     assert_eq!(databases::view(&after).into_iter().map(|row| row.database).collect::<Vec<_>>(), vec![renamed]);
-    assert!(!after.account.as_ref().unwrap().records.contains_key(&tombstone), "read back, the removal is no row at all");
+    let deletion = &after.account.as_ref().unwrap().records[&tombstone];
+    assert!(deletion.record.deleted && !deletion.dirty && deletion.record.payload.is_null());
     let pushed = f.batches.lock().unwrap().len();
     round::sync_once(&f.d.env()).unwrap();
     assert_eq!(f.batches.lock().unwrap().len(), pushed, "published once");

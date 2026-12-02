@@ -13,6 +13,7 @@ const FAULT_FILE: &str = "LUNPORT_TEST_COREAUDIO_FILE";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Surface {
     Main,
+    Desktop(crate::desktop_windows::DesktopWindow),
     Authentication,
     HostKey,
     Diagnostics,
@@ -31,7 +32,9 @@ struct Queue {
 
 impl Queue {
     fn push(&mut self, surface: Surface) -> bool {
-        if self.current.as_ref() != Some(&surface) && !self.pending.contains(&surface) {
+        // An action can arrive after the running presentation drained its queue.
+        let followup = matches!(surface, Surface::Desktop(_));
+        if (followup || self.current.as_ref() != Some(&surface)) && !self.pending.contains(&surface) {
             self.pending.push_back(surface);
         }
         if self.running {
@@ -95,6 +98,7 @@ pub(crate) fn request(app: &tauri::AppHandle, surface: Surface) {
         queue.pending.clear();
         drop(queue);
         deny_interactions(app);
+        app.state::<crate::desktop_windows::DesktopWindows>().discard_unpresented();
         // Queue a native alert without waiting on the event thread.
         let message = format!("Cannot start the window health check: {error}. Open Lunport again to retry. Existing SSH sessions keep running.");
         let _ = app.run_on_main_thread(move || {
@@ -158,6 +162,7 @@ fn worker(app: &tauri::AppHandle) {
                                 // Do not leave an invisible security prompt waiting or turn a
                                 // failed health check into an implicit approval.
                                 deny_interactions(app);
+                                app.state::<crate::desktop_windows::DesktopWindows>().discard_unpresented();
                                 app.state::<HealthState>()
                                     .0
                                     .lock()
@@ -187,6 +192,12 @@ fn still_needed(app: &tauri::AppHandle, surface: &Surface) -> bool {
 fn present(app: &tauri::AppHandle, surface: Surface) {
     match surface {
         Surface::Main => crate::show_main_window_now(app),
+        Surface::Desktop(window) => {
+            if let Err(error) = crate::desktop_windows::present(app, window) {
+                app.state::<crate::desktop_windows::DesktopWindows>().discard_pending(window);
+                native_dialog(app, "Lunport — Window unavailable", &error, &["OK"]);
+            }
+        }
         Surface::Authentication => crate::session::auth_window::present(app),
         Surface::HostKey => crate::session::hostkey_window::present(app),
         Surface::Reload(label) => {

@@ -126,9 +126,11 @@ pub(super) fn history(
             }
         })
         .ok_or_else(invalid)?;
-    let original = package
+    let mut original = package
         .structured_history(read.keys(), &BTreeMap::new())?
         .into_rows();
+    // A database's password, which has no scope, stays out of the merged library.
+    original.retain(|(id, _)| !(id.kind == "password" && id.scope.is_none()));
     let owned = owned_collections(&original, operation)?;
     let owned_rules = owned_tunnels(&original, operation)?;
     let mut host_scopes: BTreeMap<String, std::collections::BTreeSet<HostScope>> =

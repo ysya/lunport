@@ -20,6 +20,7 @@
   transition: width var(--motion-layout) var(--ease-enter);
 }
 .library-shell[data-sidebar-collapsed="true"] .library-sidebar { width: var(--navigation-rail-width); }
+.library-sidebar[hidden] { display: none; }
 .library-sidebar-header {
   display: flex;
   min-height: 3.2rem;
@@ -53,6 +54,10 @@
   border-bottom: 1px solid var(--library-line);
   background: var(--card);
 }
+/* With the sidebar hidden under a database tab, the title bar keeps clear of the macOS window controls. */
+.library-shell.is-macos[data-database-workspace="true"] .library-titlebar { padding-inline-start: calc(var(--navigation-rail-width) + 0.5rem); }
+.workspace-hosts-button { flex-shrink: 0; }
+.workspace-hosts-count { min-width: 1.1rem; padding: 0 0.2rem; border-radius: 0.3rem; background: var(--muted); font-size: 0.7rem; text-align: center; font-variant-numeric: tabular-nums; }
 .library-titlebar-actions { display: flex; flex-shrink: 0; align-items: center; gap: 0.25rem; }
 .library-titlebar-actions [aria-current="page"] { color: var(--primary); background: var(--library-selected); }
 .library-app-name {
@@ -801,7 +806,9 @@
   padding: 0;
   overflow: hidden;
 }
-.library-editor-dialog.library-editor-drawer {
+/* The host editor and the database editor: a dialog that stands at the window's right edge, as tall as the window. */
+.library-editor-dialog.library-editor-drawer,
+[data-slot="dialog-content"].app-task-dialog.library-editor-drawer {
   inset: 0 0 0 auto;
   width: min(32rem, 100%);
   max-width: 100%;
@@ -813,7 +820,8 @@
   box-shadow: -12px 0 32px rgb(0 0 0 / 0.18);
   animation: library-editor-open var(--motion-content) var(--ease-enter) both;
 }
-.library-editor-drawer[data-state="closed"] {
+.library-editor-drawer[data-state="closed"],
+[data-slot="dialog-content"].app-task-dialog.library-editor-drawer[data-state="closed"] {
   animation: library-editor-close var(--motion-content) var(--ease-enter) both;
 }
 @keyframes library-editor-open {
@@ -825,7 +833,8 @@
   to { transform: translateX(100%); }
 }
 @media (prefers-reduced-motion: reduce) {
-  .library-editor-dialog.library-editor-drawer { animation-duration: 1ms; }
+  .library-editor-dialog.library-editor-drawer,
+  [data-slot="dialog-content"].app-task-dialog.library-editor-drawer { animation-duration: 1ms; }
 }
 .library-sync-review {
   display: flex;
@@ -1081,4 +1090,8 @@
   .library-nav-item {
     transition: none;
   }
+}
+
+.is-macos .session-window-header {
+  padding-inline-start: calc(var(--navigation-rail-width) + 0.5rem);
 }

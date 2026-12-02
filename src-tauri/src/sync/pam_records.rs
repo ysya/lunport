@@ -14,10 +14,7 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::central::{
-    self,
-    payload::{catalog_fits, Catalog},
-};
+use super::central::{self, payload::Catalog};
 use super::record::{record_key, LocalRecord, Record, RecordKind};
 use super::record_repository as repo;
 use super::records_v3::{self, SyncStateV3};
@@ -31,8 +28,6 @@ pub const STATE_VERSION: u32 = records_v3::PAM_STATE_VERSION;
 /// The most search scopes and grant memories one library holds. The Catalog enforces both.
 pub const MAX_SCOPES: usize = 64;
 pub const MAX_REQUESTS: usize = 32;
-/// The refusal of a scope save that would leave the Catalog too large for one sync record.
-pub const NO_SCOPE_ROOM: &str = "This library has no room for more search scopes: together with routes, tunnels and databases they would exceed what one sync record holds. Remove a scope, a route, a tunnel or a database, then try again.";
 /// What a scope save says of a library whose writes are blocked, as a route save does.
 const SYNC_PAUSED: &str = transports::SYNC_PAUSED;
 
@@ -239,19 +234,13 @@ fn write(state: &SyncStateV3, wire: &str, payload: Option<serde_json::Value>, no
     Ok(next)
 }
 
-/// Whether the Catalog `state` would publish fits in one sync record (only asked in a library that uses central sync).
-fn fits(state: &SyncStateV3) -> Result<bool, String> {
-    let catalog = central::catalog_of(state, &Catalog::default()).map_err(|error| error.to_string())?;
-    Ok(catalog_fits(&catalog))
-}
-
 /// A library whose writes are blocked refuses these writes, as it refuses a route's.
 fn blocked(state: &SyncStateV3) -> bool {
     transports::central_library(state) && records_v3::account_writes_blocked(state)
 }
 
 /// Saves a new search scope. One scope per parent, location and account; at most `MAX_SCOPES`; in a library that uses central sync the
-/// Catalog must keep room for it (`NO_SCOPE_ROOM`), and a library whose writes are blocked refuses it.
+/// Catalog must keep room for it, and a library whose writes are blocked refuses it.
 pub fn save_scope(state: &SyncStateV3, scope: PamScope, now: u64) -> Result<SyncStateV3, String> {
     scope.validate()?;
     if blocked(state) {
@@ -265,9 +254,7 @@ pub fn save_scope(state: &SyncStateV3, scope: PamScope, now: u64) -> Result<Sync
         return Err(format!("A library holds at most {MAX_SCOPES} search scopes."));
     }
     let next = write(state, &scope_wire_id(&scope.id), Some(scope_payload(&scope)), now)?;
-    if transports::central_library(&next) && !fits(&next)? {
-        return Err(NO_SCOPE_ROOM.into());
-    }
+    transports::ensure_room(state, &next, "pam_scope", &scope.id).map_err(transports::refusal)?;
     Ok(next)
 }
 
@@ -312,7 +299,7 @@ pub fn remember(state: &SyncStateV3, name: &str, justification: &str, duration_s
         next = write(&next, &oldest, None, now).ok()?;
     }
     if transports::central_library(&next) {
-        while !fits(&next).ok()? {
+        while !central::catalog_edit_fits(None, &next).ok()? {
             let oldest = oldest_other(&next)?;
             next = write(&next, &oldest, None, now).ok()?;
         }
@@ -342,7 +329,7 @@ pub(crate) fn publish_local(state: &SyncStateV3, now: u64) -> Result<Option<Sync
             continue;
         };
         let moved = write(&next, &row.record.id, Some(payload), now)?;
-        if fits(&moved)? {
+        if central::catalog_edit_fits(None, &moved).map_err(|error| error.to_string())? {
             next = moved;
         } else if is_request_id(&row.record.id) {
             next.local.pam_records.remove(key);
@@ -409,15 +396,13 @@ pub(crate) fn catalog_rows(catalog: &Catalog) -> Vec<(String, serde_json::Value)
         .collect()
 }
 
-/// Whether the Catalog's lists are well-formed: within their limits, each item valid, scope ids and places unique, one memory per
+/// Whether the Catalog's entries are well-formed: each item valid, scope ids and places unique, one memory per
 /// entitlement.
 pub(crate) fn valid_catalog(catalog: &Catalog) -> bool {
     let mut ids = std::collections::BTreeSet::new();
     let mut places = std::collections::BTreeSet::new();
     let mut names = std::collections::BTreeSet::new();
-    catalog.pam_scopes.len() <= MAX_SCOPES
-        && catalog.pam_requests.len() <= MAX_REQUESTS
-        && catalog.pam_scopes.iter().all(|scope| scope.validate().is_ok() && ids.insert(&scope.id) && places.insert(scope.place()))
+    catalog.pam_scopes.iter().all(|scope| scope.validate().is_ok() && ids.insert(&scope.id) && places.insert(scope.place()))
         && catalog.pam_requests.iter().all(|memory| memory.validate().is_ok() && names.insert(&memory.name))
 }
 

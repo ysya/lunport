@@ -2,23 +2,25 @@
 import type { DatabaseEngine } from "./DatabaseEngine";
 import type { DatabaseEnvironment } from "./DatabaseEnvironment";
 import type { DatabaseNetwork } from "./DatabaseNetwork";
+import type { FileTarget } from "./FileTarget";
 import type { PamCheck } from "./PamCheck";
+import type { ServerTarget } from "./ServerTarget";
 
 /**
- * A Cloud SQL instance a person connects to: where it lives, which account signs in and whether a Privileged Access Manager grant is
- * needed first.
+ * A database a person connects to: a Cloud SQL instance (where it lives, which account signs in and whether a Privileged Access Manager
+ * grant is needed first), a PostgreSQL or MySQL server (`server`) or a SQLite file (`file`).
  */
 export type SavedDatabase = { id: string, name: string, engine: DatabaseEngine,
 /**
- * The Google Cloud project that holds the instance.
+ * The Google Cloud project that holds the instance; empty for a server or a file.
  */
 project: string,
 /**
- * The region of the instance, such as `asia-east1`.
+ * The region of the instance, such as `asia-east1`; empty for a server or a file.
  */
 region: string,
 /**
- * The Cloud SQL instance name.
+ * The Cloud SQL instance name; empty for a server or a file.
  */
 instance: string, environment: DatabaseEnvironment, network: DatabaseNetwork,
 /**
@@ -30,7 +32,7 @@ via_host?: string,
  */
 account: string | null,
 /**
- * The database to open on the instance, such as `postgres`.
+ * The database to open, such as `postgres`; may be empty for a MySQL server, and is empty for a SQLite file.
  */
 default_database: string,
 /**
@@ -40,4 +42,12 @@ pam: PamCheck | null,
 /**
  * The port on 127.0.0.1 where this device offers the database to local clients; `None` offers none.
  */
-local_port: number | null, };
+local_port: number | null,
+/**
+ * The PostgreSQL or MySQL server the database is on; `None`, and left out of the record, for any other database.
+ */
+server?: ServerTarget,
+/**
+ * The SQLite file the database is; `None`, and left out of the record, for any other database.
+ */
+file?: FileTarget, };

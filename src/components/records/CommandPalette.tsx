@@ -1,6 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
-import { ArrowUpRight, Server, SquareTerminal } from "lucide-react";
+import { useQuery } from "@tanstack/react-query";
+import { databaseKind, databasesQuery } from "@/lib/databases";
+import { ArrowUpRight, Database, PanelBottom, Server, SquareTerminal, Terminal } from "lucide-react";
 import {
   Command,
   CommandDialog,
@@ -11,17 +13,20 @@ import {
   CommandList,
 } from "@/components/ui/command";
 import { useUiStore } from "@/stores/ui";
+import { showSettings } from "@/lib/desktop-windows";
 import { revealHidden } from "@/lib/reveal-hidden";
 import type { RecordHostView, RecordOverview } from "@/lib/records";
 import { readTmuxWorkspace, type TmuxWorkspaceLocation } from "@/lib/tmux-workspace-state";
 import { selectHost } from "./editor";
 import { connectSavedHost } from "./operations";
+import { EnvironmentBadge } from "./DatabaseBadges";
+import { openDatabaseConsole } from "./DatabasesPanel";
 import { readinessLabel } from "./HostList";
 import { recordHostSearchText } from "./group-tree";
 import { useSettingsStore } from "@/stores/settings";
 import { recentHostKey } from "./library-view";
 import { isImeKey } from "@/lib/ime";
-import { useTerminalStore } from "@/stores/terminals";
+import { useTerminalStore, type DatabaseTab, type TerminalTab } from "@/stores/terminals";
 
 export function RecordsCommandPalette({
   overview,
@@ -30,7 +35,9 @@ export function RecordsCommandPalette({
   editorBusy,
   edit,
   create,
-  connectHost,
+  hostsOnly = false,
+  workspaceOnly = false,
+  onClose,
 }: {
   overview: RecordOverview;
   terminalId: string | null;
@@ -38,13 +45,30 @@ export function RecordsCommandPalette({
   editorBusy: boolean;
   edit: (id: string) => void;
   create: () => void;
-  connectHost?: (id: string) => Promise<void>;
+  /** The Hosts picker: hosts and open SSH sessions only. A host chosen while a database tab is active opens docked under it. */
+  hostsOnly?: boolean;
+  workspaceOnly?: boolean;
+  onClose?: () => void;
 }) {
   const open = useUiStore((state) => state.paletteOpen);
   const setOpen = useUiStore((state) => state.setPaletteOpen);
-  const setSettingsOpen = useUiStore((state) => state.setSettingsOpen);
-  const setSettingsCategory = useUiStore((state) => state.setSettingsCategory);
+  const changeOpen = useCallback((next: boolean) => {
+    setOpen(next);
+    if (!next) onClose?.();
+  }, [onClose, setOpen]);
+  const tabs = useTerminalStore((state) => state.tabs);
+  const activeId = useTerminalStore((state) => state.activeId);
+  const databaseActive = tabs.some((tab) => tab.id === activeId && tab.kind === "database");
+  const dock = hostsOnly && databaseActive;
+  const canDock = workspaceOnly && databaseActive;
+  const liveSessions = hostsOnly || workspaceOnly ? tabs.filter((tab): tab is TerminalTab => tab.kind === "terminal" && (tab.state === "open" || tab.state === "connecting")) : [];
+  const consoles = workspaceOnly ? tabs.filter((tab): tab is DatabaseTab => tab.kind === "database" && (tab.state === "open" || tab.state === "connecting")) : [];
+  const { data: databases = [] } = useQuery({ ...databasesQuery, enabled: open && workspaceOnly });
+  const savedDatabases = workspaceOnly ? databases.filter((row) => !row.removed
+    && ["postgres", "cloud_sql"].includes(databaseKind(row.database))
+    && !consoles.some((tab) => tab.databaseId === row.database.id)) : [];
   const [busy, setBusy] = useState(false);
+  const [search, setSearch] = useState("");
   const inFlight = useRef(false);
   const list = useRef<HTMLDivElement>(null);
   const recent = useSettingsStore((state) => state.recentConnections);
@@ -71,20 +95,19 @@ export function RecordsCommandPalette({
         !event.altKey
       ) {
         event.preventDefault();
-        setOpen(!useUiStore.getState().paletteOpen);
+        changeOpen(!useUiStore.getState().paletteOpen);
       }
     };
     window.addEventListener("keydown", keydown);
     return () => window.removeEventListener("keydown", keydown);
-  }, [setOpen]);
-  const connect = async (id: string, tmux?: { resume?: TmuxWorkspaceLocation }) => {
+  }, [changeOpen]);
+  const connect = async (id: string, tmux?: { resume?: TmuxWorkspaceLocation }, below = dock) => {
     if (inFlight.current || editorBusy) return;
     inFlight.current = true;
     setBusy(true);
     try {
-      if (connectHost && !tmux) await connectHost(id);
-      else await connectSavedHost(overview, id, terminalId, newTab, tmux);
-      setOpen(false);
+      await connectSavedHost(overview, id, terminalId, newTab, tmux, below ? "dock" : workspaceOnly ? "workspace" : undefined);
+      changeOpen(false);
     } catch (error) {
       toast.error("Could not connect", {
         description: revealHidden(String(error)),
@@ -108,7 +131,7 @@ export function RecordsCommandPalette({
             onSelect={() => {
               if (ready) void connect(host.id);
               else {
-                setOpen(false);
+                changeOpen(false);
                 edit(host.id);
               }
             }}
@@ -131,21 +154,36 @@ export function RecordsCommandPalette({
   return (
     <CommandDialog
       open={open}
-      onOpenChange={setOpen}
-      title="Quick connect"
-      description="Press Enter to connect or resume a tmux workspace. Shift Enter opens the tmux picker for a host. Command or Control Enter edits the host."
+      onOpenChange={changeOpen}
+      title={hostsOnly ? "Hosts" : "Quick connect"}
+      description={workspaceOnly
+        ? "Press Enter to open a connection or switch to an open session. Alt Enter opens SSH below the current database."
+        : hostsOnly
+          ? "Press Enter to connect or open a running session. Shift Enter opens the tmux picker for a host. Command or Control Enter edits the host."
+          : "Press Enter to connect or resume a tmux workspace. Shift Enter opens the tmux picker for a host. Command or Control Enter edits the host."}
     >
       <Command
         onKeyDownCapture={(event) => {
           if (isImeKey(event) || event.key !== "Enter" || busy || editorBusy) return;
           const editHost = event.metaKey || event.ctrlKey;
           const openTmux = event.shiftKey && !event.altKey && !editHost;
-          if (!editHost && !openTmux) return;
+          const openBelow = canDock && event.altKey && !event.shiftKey && !editHost;
+          if (!editHost && !openTmux && !openBelow) return;
           const selected = list.current?.querySelector<HTMLElement>(
             '[cmdk-item][aria-selected="true"]',
           );
           const id = selected?.dataset.hostId;
-          if (!id) return;
+          const sessionId = selected?.dataset.sshSession;
+          if (openBelow && (sessionId || (id && selected?.dataset.tmuxReady === "true"))) {
+            event.preventDefault();
+            event.stopPropagation();
+            if (sessionId) {
+              useTerminalStore.getState().showDock(sessionId);
+              changeOpen(false);
+            } else if (id) void connect(id, undefined, true);
+            return;
+          }
+          if (!id || openBelow) return;
           if (openTmux && selected?.dataset.tmuxResume === "true") return;
           event.preventDefault();
           event.stopPropagation();
@@ -153,13 +191,50 @@ export function RecordsCommandPalette({
             if (selected?.dataset.tmuxReady === "true") void connect(id, {});
             return;
           }
-          setOpen(false);
+          changeOpen(false);
           edit(id);
         }}
       >
-        <CommandInput placeholder="Search hosts, tmux sessions, or settings…" />
+        <CommandInput onValueChange={setSearch} placeholder={workspaceOnly ? "Search hosts, databases, or open sessions…" : hostsOnly ? "Search hosts or SSH sessions…" : "Search hosts, tmux sessions, or settings…"} />
         <CommandList ref={list}>
-          <CommandEmpty>No matching hosts, tmux workspaces, or commands.</CommandEmpty>
+          <CommandEmpty>{workspaceOnly ? "No matching connections or commands." : hostsOnly ? "No matching hosts or SSH sessions." : "No matching hosts, tmux workspaces, or commands."}</CommandEmpty>
+          {liveSessions.length > 0 && <CommandGroup heading="Open SSH sessions">
+            {liveSessions.map((tab) => {
+              const host = "id" in tab.host ? selectHost(overview.hosts, tab.host.id) : null;
+              const label = tab.tmuxSession ? `${tab.name} / ${tab.tmuxSession.name}` : tab.name;
+              return <CommandItem
+                key={tab.id}
+                data-host-id={host?.id}
+                data-ssh-session={tab.id}
+                data-tmux-ready={host?.readiness.kind === "ready" && !host.group_error}
+                data-tmux-resume={tab.mode === "tmux" || undefined}
+                value={`${label} ${tab.address} SSH ${tab.mode ?? ""} ${tab.id}`}
+                keywords={host ? [recordHostSearchText(overview, host)] : undefined}
+                disabled={busy || editorBusy}
+                onSelect={() => {
+                  const sessions = useTerminalStore.getState();
+                  if (dock) sessions.showDock(tab.id);
+                  else sessions.activate(tab.id);
+                  changeOpen(false);
+                }}
+              >
+                {tab.mode === "tmux" ? <SquareTerminal /> : <Terminal />}
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate font-medium">{revealHidden(label)}</span>
+                  <span className="block truncate font-mono text-xs text-muted-foreground">{revealHidden(tab.address)}</span>
+                </span>
+                <span className="text-xs text-muted-foreground">{tab.state === "open" ? "Connected" : "Connecting…"}</span>
+              </CommandItem>;
+            })}
+          </CommandGroup>}
+          {consoles.length > 0 && <CommandGroup heading="Open databases">
+            {consoles.map((tab) => <CommandItem key={tab.id} value={`${tab.name} ${tab.address} ${tab.environment} ${tab.id}`}
+              onSelect={() => { useTerminalStore.getState().activate(tab.id); changeOpen(false); }}>
+              <Database />
+              <span className="min-w-0 flex-1 truncate font-medium">{revealHidden(tab.name)}</span>
+              <EnvironmentBadge environment={tab.environment} />
+            </CommandItem>)}
+          </CommandGroup>}
           {hostGroup("Recent", recentHosts)}
           {recentTmux.length > 0 && <CommandGroup heading="Recent tmux workspaces">
             {recentTmux.map(({ host, workspace }) => {
@@ -180,37 +255,58 @@ export function RecordsCommandPalette({
             })}
           </CommandGroup>}
           {hostGroup("All hosts", available.filter((host) => !recentIds.has(host.id)))}
+          {savedDatabases.length > 0 && <CommandGroup heading="Saved databases">
+            {savedDatabases.map((row) => {
+              const database = row.database;
+              return <CommandItem key={database.id} value={`${database.name} ${database.server?.host ?? ""} ${database.instance} ${database.project} ${row.environment} ${database.id}`}
+                onSelect={() => { if (openDatabaseConsole(row, { reuse: true })) changeOpen(false); }}>
+                <Database />
+                <span className="min-w-0 flex-1 truncate font-medium">{revealHidden(database.name)}</span>
+                <EnvironmentBadge environment={row.environment} />
+              </CommandItem>;
+            })}
+          </CommandGroup>}
+          {canDock && search.trim() && <CommandGroup heading="Open below the database">
+            {available.filter((host) => host.readiness.kind === "ready" && !host.group_error).map((host) => <CommandItem key={host.id}
+              value={`Open ${host.payload.alias} below · ${recordHostSearchText(overview, host)}`}
+              onSelect={() => void connect(host.id, undefined, true)} disabled={busy || editorBusy}>
+              <PanelBottom /><span>Open {revealHidden(host.payload.alias)} below</span>
+            </CommandItem>)}
+          </CommandGroup>}
           <CommandGroup heading="Workspace">
             <CommandItem
               disabled={busy || editorBusy}
               onSelect={() => {
-                setOpen(false);
+                changeOpen(false);
                 create();
               }}
             >
               New host
             </CommandItem>
-            <CommandItem
-              onSelect={() => {
-                setOpen(false);
-                setSettingsCategory("general");
-                setSettingsOpen(true);
-              }}
-            >
-              Settings
-            </CommandItem>
-            <CommandItem
-              onSelect={() => {
-                setOpen(false);
-                setSettingsCategory("ai");
-                setSettingsOpen(true);
-              }}
-            >
-              AI access (MCP)
-            </CommandItem>
+            {!hostsOnly && <>
+              <CommandItem
+                onSelect={() => {
+                  changeOpen(false);
+                  showSettings();
+                }}
+              >
+                Settings
+              </CommandItem>
+              <CommandItem
+                onSelect={() => {
+                  changeOpen(false);
+                  showSettings("ai");
+                }}
+              >
+                AI access (MCP)
+              </CommandItem>
+            </>}
           </CommandGroup>
         </CommandList>
-        <p className="border-t px-3 py-2 text-xs text-muted-foreground"><kbd>Shift</kbd> + <kbd>Enter</kbd> to connect with tmux</p>
+        <p className="flex flex-wrap gap-x-4 border-t px-3 py-2 text-xs text-muted-foreground">
+          <span><kbd>Shift</kbd> + <kbd>Enter</kbd> to connect with tmux</span>
+          {canDock && <span><kbd>Alt</kbd> + <kbd>Enter</kbd> to open SSH below</span>}
+        </p>
       </Command>
     </CommandDialog>
   );

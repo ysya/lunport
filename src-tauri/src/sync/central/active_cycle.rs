@@ -98,6 +98,8 @@ pub(super) fn with_budget(
             // Complete authenticated history first; private dependencies can span several pages.
             let _ = active_dispatch::apply::once(env)?;
             report.more = false;
+            // Every version is pulled and read into this device's rows, and nothing is left to push.
+            report.completed = true;
             return Ok(());
         };
         let reply = operation.push(env, budget)?;

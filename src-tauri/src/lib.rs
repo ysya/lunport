@@ -10,6 +10,7 @@ pub use sync::central::controller::enabled as central_sync_available;
 mod config;
 mod connect;
 mod connection_probe;
+mod desktop_windows;
 mod diagnostics;
 mod error;
 mod fsutil;
@@ -26,7 +27,6 @@ pub mod mcp;
 mod mcp_setup;
 mod os_auth;
 mod process;
-mod prompt_window;
 mod quick_connect;
 mod secrets;
 mod session;
@@ -36,6 +36,7 @@ mod state;
 mod tray;
 mod updater_channel;
 pub mod vault;
+mod window_placement;
 
 use connect::connect_list_terminals;
 use known_hosts::{known_hosts_list, known_hosts_remove};
@@ -112,36 +113,55 @@ pub(crate) fn show_main_window(app: &tauri::AppHandle) {
 }
 
 pub(crate) fn show_main_window_now(app: &tauri::AppHandle) {
-    if app.get_webview_window("main").is_none() {
-        let Some(config) = app.config().app.windows.iter().find(|w| w.label == "main") else { return; };
-        let built = tauri::WebviewWindowBuilder::from_config(app, config).and_then(|window| {
-            // A blocked start must not create the data root, where the WebView keeps its data on Windows and Linux, nor the macOS
-            // WebKit store that has still to move: its window is private, and what WebView2 must keep goes elsewhere.
-            if identity_migration::blocks_startup() {
-                window.incognito(true).data_directory(identity_migration::blocked_webview_directory()).build()
-            } else {
-                window.build()
-            }
-        });
-        if let Err(error) = built {
-            diagnostics::tauri_error("main_window_create_failed", &error);
-            #[cfg(windows)]
-            diagnostics::show_startup_failure();
-            eprintln!("[window] cannot create main window: {error}");
-            return;
-        }
-    }
-    if let Some(window) = app.get_webview_window("main") {
+    if let Some(window) = main_window(app) {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
     }
 }
 
+/// Initialize the Workspace without making it visible. It owns backend preference sync and update checks.
+pub(crate) fn main_window(app: &tauri::AppHandle) -> Option<tauri::WebviewWindow> {
+    if let Some(window) = app.get_webview_window(desktop_windows::WORKSPACE) {
+        return Some(window);
+    }
+    let config = app.config().app.windows.iter().find(|w| w.label == desktop_windows::WORKSPACE)?;
+    let built = tauri::WebviewWindowBuilder::from_config(app, config).and_then(|window| {
+        let window = window.visible(false);
+        // The blocked startup view must remain private and leave the migrating data root alone.
+        if identity_migration::blocks_startup() {
+            window.incognito(true).data_directory(identity_migration::blocked_webview_directory()).build()
+        } else {
+            window.build()
+        }
+    });
+    match built {
+        Ok(window) => Some(window),
+        Err(error) => {
+            diagnostics::tauri_error("main_window_create_failed", &error);
+            #[cfg(windows)]
+            diagnostics::show_startup_failure();
+            eprintln!("[window] cannot create main window: {error}");
+            None
+        }
+    }
+}
+
 /// Only native user activation clears the hidden-host credential gate.
+fn show_window_by_user(app: &tauri::AppHandle, show: fn(&tauri::AppHandle)) {
+    let hidden = app.state::<state::AppState>().background_credentials_only.swap(false, std::sync::atomic::Ordering::SeqCst);
+    show(app);
+    if hidden {
+        session::legacy_postgres_profiles::window_shown();
+    }
+}
+
 pub(crate) fn show_main_window_by_user(app: &tauri::AppHandle) {
-    app.state::<state::AppState>().background_credentials_only.store(false, std::sync::atomic::Ordering::SeqCst);
-    show_main_window(app);
+    show_window_by_user(app, show_main_window);
+}
+
+pub(crate) fn show_default_window_by_user(app: &tauri::AppHandle) {
+    show_window_by_user(app, desktop_windows::show_default_window);
 }
 
 /// What a second launch does in the running Lunport. `args` are the second process's
@@ -169,7 +189,7 @@ fn on_second_launch(app: &tauri::AppHandle, args: Vec<String>, _cwd: String) {
     }
     // A blocked start has no broker to start: whoever launched again sees why.
     if second_launch_shows_window(&args) || identity_migration::blocks_startup() {
-        show_main_window_by_user(app);
+        show_default_window_by_user(app);
     } else {
         session::app::start(app);
     }
@@ -250,6 +270,7 @@ fn run_app(host: bool, start_hidden: bool) {
         .manage(state::AppState::default())
         .manage(tray::TrayState::default())
         .manage(quick_connect::QuickConnect::default())
+        .manage(desktop_windows::DesktopWindows::default())
         .setup(move |app| {
             if blocked {
                 diagnostics::stage(diagnostics::Stage::Window);
@@ -269,6 +290,9 @@ fn run_app(host: bool, start_hidden: bool) {
             }
             diagnostics::stage(diagnostics::Stage::Sync);
             sync::engine::initialize(app.handle())?;
+            // The PostgreSQL connections an earlier build kept in a file of its own become saved databases, on a thread of their own:
+            // the import neither holds up nor fails the start, and what it cannot do now it does after a later sync round or start.
+            session::legacy_postgres_profiles::start(app.handle());
             diagnostics::stage(diagnostics::Stage::Mcp);
             mcp::initialize(app.handle(), host)?;
             // The session broker that `lunport connect` talks to: a failure is recorded, it does not stop the app.
@@ -285,7 +309,7 @@ fn run_app(host: bool, start_hidden: bool) {
                 }
                 #[cfg(windows)]
                 diagnostics::stage(diagnostics::Stage::Window);
-                show_main_window(app.handle());
+                desktop_windows::show_default_window(app.handle());
             }
             diagnostics::stage(diagnostics::Stage::Ready);
             Ok(())
@@ -315,25 +339,42 @@ fn run_app(host: bool, start_hidden: bool) {
             }
             // 視窗在前景時以一般間隔輪詢、回到前景立刻同步一輪(同步退避期間要等退避結束);不在前景時省 relay 的配額。
             if let tauri::WindowEvent::Focused(focused) = event {
-                sync::engine::window_focused(window.app_handle(), *focused);
+                let any_focused = *focused || window.app_handle().webview_windows().values().any(|candidate| {
+                    candidate.label() != window.label() && candidate.is_focused().unwrap_or(false)
+                });
+                sync::engine::window_focused(window.app_handle(), any_focused);
             }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == desktop_windows::SETTINGS {
+                    api.prevent_close();
+                    desktop_windows::close_settings(window);
+                    return;
+                }
                 let state = window.app_handle().state::<state::AppState>();
                 // Open sessions keep the app running too: quitting would end them.
-                if session::app::hides_on_close(
+                let keep_running = session::app::hides_on_close(
                     state.close_to_tray.load(std::sync::atomic::Ordering::Relaxed),
                     state.mcp.keep_alive.load(std::sync::atomic::Ordering::Relaxed),
                     session::app::has_sessions(window.app_handle()),
-                ) {
-                    // Hide to tray instead of quitting; the tray "Open Lunport" item
-                    // (show + set_focus) brings it back.
+                );
+                if keep_running || desktop_windows::other_window_visible(window) {
+                    // Keep the WebView alive for its sessions and unsaved work.
+                    // The other window or the tray can bring it back.
                     api.prevent_close();
                     let _ = window.hide();
+                } else {
+                    desktop_windows::close_hidden_peer(window);
                 }
             }
         })
         .invoke_handler(tauri::generate_handler![
             app_platform,
+            desktop_windows::app_open_desktop_window,
+            desktop_windows::app_take_desktop_actions,
+            desktop_windows::app_settings_updater_action,
+            desktop_windows::app_take_settings_updater_actions,
+            desktop_windows::app_publish_settings_updater_state,
+            desktop_windows::app_read_settings_updater_state,
             diagnostics::app_open_diagnostics,
             app_is_development,
             #[cfg(target_os = "macos")]
@@ -436,9 +477,17 @@ fn run_app(host: bool, start_hidden: bool) {
             session::databases::databases_request_grant,
             session::databases::databases_request_route_grant,
             session::databases::databases_list_instances,
+            session::databases::databases_parse_url,
+            session::database_test::databases_test,
+            session::database_test::databases_cancel_test,
+            session::database_secrets::databases_login_state,
+            session::database_secrets::databases_set_login,
+            session::database_secrets::databases_forget_login,
+            session::legacy_postgres_profiles::databases_earlier_connections,
             session::database_console::database_console_open,
             session::database_console::database_console_close,
             session::database_console::database_console_run,
+            session::database_console::database_console_discard_document,
             session::database_console::database_console_page,
             session::database_console::database_console_cancel,
             session::database_console::database_console_schema,
@@ -498,10 +547,9 @@ fn run_app(host: bool, start_hidden: bool) {
         }
     };
     application.run(|app, event| match event {
-            // macOS: clicking Lunport in the Dock or opening it from Finder while it runs starts
-            // no second process; it sends Reopen. Bring back the window, even a hidden one.
+            // Let macOS activate an already visible window. When all windows are hidden, return to Connections.
             #[cfg(target_os = "macos")]
-            tauri::RunEvent::Reopen { .. } => show_main_window_by_user(app),
+            tauri::RunEvent::Reopen { has_visible_windows, .. } if !has_visible_windows => show_default_window_by_user(app),
             tauri::RunEvent::Exit => {
                 diagnostics::stage(diagnostics::Stage::Exit);
                 // Quitting ends every session; each terminal is told why.

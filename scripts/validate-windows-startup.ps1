@@ -12,7 +12,8 @@ if (-not (Test-Path $seed)) { throw 'The native sync test did not export its fix
 # package, which is the main binary name (src-tauri/src/identity.rs).
 $production = Get-Content -Raw (Join-Path $PSScriptRoot '..\src-tauri\tauri.conf.json') | ConvertFrom-Json
 $development = Get-Content -Raw (Join-Path $PSScriptRoot '..\src-tauri\tauri.dev.conf.json') | ConvertFrom-Json
-$title = $development.app.windows[0].title
+$workspaceTitle = $development.app.windows[0].title
+$connectionsTitle = "$($development.productName) — Connections"
 $profileDirectory = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) $development.identifier
 $statePath = Join-Path $profileDirectory 'sync-state.json'
 if (Test-Path $statePath) { throw 'Refusing to replace an existing Development workspace.' }
@@ -24,7 +25,7 @@ try {
     $env:TAURI_CONFIG = @{
         identifier = $development.identifier
         productName = $development.productName
-        app = @{ windows = @(@{ label = 'main'; title = $title; width = 1100; height = 720; visible = $false }) }
+        app = @{ windows = @(@{ label = 'main'; title = $workspaceTitle; width = 1100; height = 720; visible = $false }) }
     } | ConvertTo-Json -Depth 5 -Compress
     cargo build --locked --profile ci --features development-profile
     if ($LASTEXITCODE -ne 0) { throw 'Development GUI build failed.' }
@@ -69,14 +70,14 @@ try {
                 throw 'Startup diagnostics recorded a native initialization failure.'
             }
             $setupReady = [bool]($events | Where-Object { $_.event -eq 'startup_stage' -and $_.stage -eq 'ready' })
-            if ($setupReady -and $process.MainWindowHandle -ne [IntPtr]::Zero -and $process.MainWindowTitle -eq $title) {
+            if ($setupReady -and $process.MainWindowHandle -ne [IntPtr]::Zero -and $process.MainWindowTitle -eq $connectionsTitle) {
                 $ready = $true
                 break
             }
         }
         Start-Sleep -Milliseconds 200
     }
-    if (-not $ready) { throw 'Development GUI did not expose its real WebView2 window after setup.' }
+    if (-not $ready) { throw "Expected the Connections window after setup; observed title '$($process.MainWindowTitle)', HWND $($process.MainWindowHandle)." }
     # Keep it alive through background status publication and the initial credential failure.
     Start-Sleep -Seconds 3
     $process.Refresh()

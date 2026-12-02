@@ -484,3 +484,38 @@ fn a_rotated_large_outbox_checks_its_exact_durable_batch_before_transport() {
     .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
+/// A push that holds a password stops before anything is sent to a sync server that does not announce password sync, says why,
+/// and keeps the change.
+#[test]
+fn a_push_holding_a_password_waits_for_a_server_that_syncs_passwords() {
+    use crate::sync::{
+        central::passwords::{self, DatabaseBinding},
+        databases::{self, tests::postgres},
+    };
+    const DB: &str = "00000000000000d1";
+    let (d, _) = fixture();
+    crate::sync::record_commands::edit_records(&d.env(), |s, now| {
+        databases::set(s, DB, None, Some(postgres(DB)), now).map_err(|e| AppError::Other(e.to_string()))
+    })
+    .unwrap();
+    let binding = DatabaseBinding::of(&postgres(DB)).unwrap();
+    passwords::change_database(&d.env(), DB, Some((&binding, "synthetic database password"))).unwrap();
+    let operation = prepare(&d.env(), None).unwrap().operation.unwrap();
+    assert!(operation.records.iter().any(|row| row.header.kind == "password"));
+    let mut server = mockito::Server::new();
+    server.mock("GET", "/v1/info").with_header("content-type", "application/json")
+        .with_body(serde_json::json!({"protocol":2,"features":["account-unlock-v1","central-accounts","anchored-membership","exact-revision","operation-receipts","paged-history","signed-rekey","paired-checkpoints","recovery-history","recovery-source-proofs"],
+            "oidc":{"issuer":"https://identity.test","client_id":"native","scopes":[],"audience":"api"}}).to_string()).create();
+    let records = server.mock("POST", mockito::Matcher::Any).expect(0).create();
+    let origin = state(&d).local.central.unwrap().control.profile.origin;
+    let refused = super::super::api::with_test_transport(&origin, &server.url(), || {
+        operation.push(&d.env(), &super::super::request_budget::Budget::new())
+    })
+    .err()
+    .unwrap();
+    assert_eq!(refused.to_string(), "Update your sync server to enable encrypted password sync. Local changes are retained.");
+    records.assert();
+    let keys = central_local::Context::load(&d.env(), &state(&d)).unwrap();
+    let id = super::super::payload::Identity { kind: "password".into(), id: DB.into(), scope: None }.opaque(keys.keys()).unwrap();
+    assert!(state(&d).local.central.unwrap().replica.unwrap().pending.contains_key(&id), "the change is kept");
+}

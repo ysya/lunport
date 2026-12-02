@@ -572,7 +572,7 @@ pub async fn tunnels_list(
     app: tauri::AppHandle,
     window: tauri::WebviewWindow,
 ) -> Result<Vec<TunnelView>, String> {
-    main_only(&window, "Tunnel")?;
+    crate::desktop_windows::management_window(window.label(), "Tunnel management")?;
     tauri::async_runtime::spawn_blocking(move || {
         Ok(app
             .state::<AppState>()
@@ -622,7 +622,7 @@ pub async fn tunnels_save(
     mut rule: TunnelRule,
     expected: Option<TunnelRule>,
 ) -> Result<(), String> {
-    main_only(&window, "Tunnel")?;
+    crate::desktop_windows::management_window(window.label(), "Tunnel management")?;
     if rule.id.is_empty() {
         let mut bytes = [0u8; 8];
         getrandom::fill(&mut bytes)
@@ -639,7 +639,7 @@ pub async fn tunnels_delete(
     window: tauri::WebviewWindow,
     expected: TunnelRule,
 ) -> Result<(), String> {
-    main_only(&window, "Tunnel")?;
+    crate::desktop_windows::management_window(window.label(), "Tunnel management")?;
     tauri::async_runtime::spawn_blocking(move || {
         edit(&app, &expected.id.clone(), Some(expected), None)
     })
@@ -711,7 +711,7 @@ pub async fn tunnels_start(
     window: tauri::WebviewWindow,
     expected: TunnelRule,
 ) -> Result<(), String> {
-    main_only(&window, "Tunnel")?;
+    crate::desktop_windows::management_window(window.label(), "Tunnel management")?;
     tauri::async_runtime::spawn_blocking(move || {
         let work: Work = Box::new(|rule, entry, connector, owner, account, needs_grant| {
             run(rule, entry, connector, owner, &Watch::of_a_person(account, needs_grant))
@@ -727,7 +727,7 @@ pub fn tunnels_stop(
     window: tauri::WebviewWindow,
     id: String,
 ) -> Result<(), String> {
-    main_only(&window, "Tunnel")?;
+    crate::desktop_windows::management_window(window.label(), "Tunnel management")?;
     app.state::<AppState>().session.tunnels.stop(&id);
     Ok(())
 }

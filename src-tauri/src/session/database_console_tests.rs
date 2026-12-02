@@ -6,9 +6,11 @@ use tokio::sync::{mpsc, oneshot};
 
 fn login(read_only: ReadOnlyMode) -> ConsoleLogin {
     ConsoleLogin {
-        iam_user: "frank@example.com".into(),
+        user: "frank@example.com".into(),
+        password: None,
         database: "orders".into(),
         read_only,
+        options: None,
     }
 }
 
@@ -103,8 +105,9 @@ async fn open_locks_the_session_and_checks_the_lock() {
         opened,
         ConsoleOpened {
             read_only: ReadOnlyMode::Locked,
-            iam_user: "frank@example.com".into(),
+            user: "frank@example.com".into(),
             server_version: "16.4".into(),
+            tls: None,
         }
     );
     let json = serde_json::to_value(ConsoleOpen::Opened(opened)).unwrap();
@@ -321,6 +324,58 @@ async fn fresh_drops_earlier_results() {
         "This result is no longer kept. Run the statement again."
     );
     assert_eq!(console.page(second, 0).unwrap(), one_row());
+    fake.await.unwrap();
+}
+
+#[tokio::test]
+async fn refreshing_or_discarding_a_document_only_releases_its_results() {
+    let (console, _ended, mut peer) = opened(unreachable_dial()).await;
+    let fake = tokio::spawn(async move {
+        for _ in 0..5 {
+            answer_statement(&mut peer, "SELECT 1", &[("?column?", 23)], &one_row()).await;
+        }
+        peer
+    });
+    let mut ids = Vec::new();
+    for (document, fresh) in [(Some("query"), true), (Some("query"), false), (Some("table"), true), (None, true), (Some("query"), true)] {
+        let ConsoleRun::Rows { result_id, .. } = console.run_for_document("SELECT 1", fresh, document).await.unwrap() else {
+            panic!("not rows");
+        };
+        ids.push(result_id);
+        if ids.len() == 3 {
+            assert_eq!(console.page(ids[0], 0).unwrap(), one_row());
+            assert_eq!(console.page(ids[1], 0).unwrap(), one_row());
+        }
+    }
+
+    let [first, second, table, default, latest] = ids[..] else {
+        panic!("expected five results");
+    };
+    assert_eq!(console.page(first, 0).unwrap_err(), RESULT_GONE);
+    assert_eq!(console.page(second, 0).unwrap_err(), RESULT_GONE);
+    assert_eq!(console.page(table, 0).unwrap(), one_row());
+    assert_eq!(console.page(default, 0).unwrap(), one_row());
+    assert_eq!(console.page(latest, 0).unwrap(), one_row());
+    let row_bytes = CELL_OVERHEAD + 1;
+    assert_eq!(console.inner.results.lock().unwrap().bytes, 3 * row_bytes);
+
+    // A document nothing was kept for releases nothing.
+    console.discard_document(Some("unknown"));
+    assert_eq!(console.inner.results.lock().unwrap().bytes, 3 * row_bytes);
+
+    console.discard_document(Some("table"));
+    console.discard_document(Some("table"));
+    assert_eq!(console.page(table, 0).unwrap_err(), RESULT_GONE);
+    assert_eq!(console.kept(latest).unwrap().1, one_row());
+    assert_eq!(console.page(default, 0).unwrap(), one_row());
+    assert_eq!(console.inner.results.lock().unwrap().bytes, 2 * row_bytes);
+
+    // The default document is a document of its own: discarding it leaves the named ones.
+    console.discard_document(None);
+    console.discard_document(None);
+    assert_eq!(console.page(default, 0).unwrap_err(), RESULT_GONE);
+    assert_eq!(console.page(latest, 0).unwrap(), one_row());
+    assert_eq!(console.inner.results.lock().unwrap().bytes, row_bytes);
     fake.await.unwrap();
 }
 
@@ -1360,7 +1415,44 @@ async fn a_later_result_gets_what_is_left_of_the_session_room() {
     match console.run("SELECT payload FROM archive", false).await.unwrap() {
         ConsoleRun::Rows { row_count, truncated, .. } => {
             assert_eq!(row_count as usize, fits);
-            assert_eq!(truncated, Some(Truncation::Bytes));
+            assert_eq!(truncated, Some(Truncation::Kept), "cut short by the room the session's kept results leave");
+        }
+        other => panic!("{other:?}"),
+    }
+    fake.await.unwrap();
+}
+
+#[tokio::test]
+async fn documents_share_the_session_result_room() {
+    let (console, _ended, mut peer) = opened(unreachable_dial()).await;
+    let row = WIDE + CELL_OVERHEAD;
+    // Each document keeps one result that keeps all its rows; together they leave less than one result's room.
+    let each = MAX_RESULT_BYTES / row;
+    let earlier = MAX_KEPT_BYTES / (each * row);
+    let left = MAX_KEPT_BYTES - earlier * each * row;
+    let fits = left.min(MAX_RESULT_BYTES) / row;
+    assert!(fits < each, "the session room must cut the last result shorter than one result's room does");
+    let fake = tokio::spawn(async move {
+        for _ in 0..earlier {
+            answer_wide(&mut peer, "SELECT payload FROM events", each, WIDE).await;
+        }
+        answer_wide(&mut peer, "SELECT payload FROM archive", each, WIDE).await;
+        peer
+    });
+    for index in 0..earlier {
+        let document = format!("events-{index}");
+        match console.run_for_document("SELECT payload FROM events", true, Some(&document)).await.unwrap() {
+            ConsoleRun::Rows { row_count, truncated, .. } => {
+                assert_eq!(row_count as usize, each);
+                assert_eq!(truncated, None);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    match console.run_for_document("SELECT payload FROM archive", true, Some("archive")).await.unwrap() {
+        ConsoleRun::Rows { row_count, truncated, .. } => {
+            assert_eq!(row_count as usize, fits);
+            assert_eq!(truncated, Some(Truncation::Kept), "cut short by the room the session's kept results leave");
         }
         other => panic!("{other:?}"),
     }
@@ -1432,6 +1524,8 @@ fn only_a_copy_through_the_client_is_told_apart() {
         "COPY t TO STDIN",
         "COPY public.\"orders\" TO STDOUT",
         "COPY public.from TO STDOUT",
+        ";COPY t TO STDOUT",
+        "; ; copy t from stdin",
     ] {
         assert!(copies_through_the_client(sql), "{sql}");
     }
@@ -1451,6 +1545,7 @@ fn only_a_copy_through_the_client_is_told_apart() {
         "SELECT \"COPY\" FROM t",
         "PREPARE copy_rows AS SELECT $1",
         "copying",
+        ";SELECT 1",
         "",
     ] {
         assert!(!copies_through_the_client(sql), "{sql}");
@@ -1470,4 +1565,928 @@ async fn a_refused_copy_that_starts_a_run_drops_earlier_results() {
     assert!(matches!(console.run("COPY t TO STDOUT", true).await.unwrap(), ConsoleRun::Failed { .. }));
     assert_eq!(console.page(result_id, 0).unwrap_err(), "This result is no longer kept. Run the statement again.");
     fake.await.unwrap();
+}
+
+// ---- Read-only by transaction, on a database that is not Cloud SQL ----
+
+const PASSWORD: &str = "s3cr3t-Pw";
+
+/// How a console on a PostgreSQL server signs in: as `app`, with nothing about read-only.
+fn server_login(password: Option<&str>, options: Option<&str>) -> ConsoleLogin {
+    ConsoleLogin {
+        user: "app".into(),
+        password: password.map(|password| Zeroizing::new(password.to_string())),
+        database: "orders".into(),
+        read_only: ReadOnlyMode::Transaction,
+        options: options.map(str::to_string),
+    }
+}
+
+/// Opens a console in `Transaction` mode on a fresh duplex and hands back the fake's end and the start-up message.
+async fn opened_in_transaction_mode(dial: CancelDial, login: ConsoleLogin) -> (Arc<ConsoleConnection>, ConsoleOpened, DuplexStream, String) {
+    let (client, mut peer) = tokio::io::duplex(64 * 1024);
+    let (open, startup) = tokio::join!(ConsoleConnection::open(Box::new(client), login, dial), accept_startup(&mut peer));
+    let (console, opened, _ended) = open.unwrap();
+    (Arc::new(console), opened, peer, startup)
+}
+
+/// Expects `BEGIN READ ONLY` as the next thing sent, and answers it.
+async fn answer_begin(peer: &mut DuplexStream) {
+    assert_eq!(expect_query_next(peer).await, "BEGIN READ ONLY");
+    answer_command(peer, "BEGIN").await;
+}
+
+/// Expects `command` (`COMMIT` or `ROLLBACK`) as the next thing sent, and answers it.
+async fn answer_end(peer: &mut DuplexStream, command: &str) {
+    assert_eq!(expect_query_next(peer).await, command);
+    answer_command(peer, command).await;
+}
+
+#[tokio::test]
+async fn transaction_mode_wraps_each_statement() {
+    let (console, _, mut peer, _) = opened_in_transaction_mode(unreachable_dial(), server_login(None, None)).await;
+    let fake = tokio::spawn(async move {
+        for _ in 0..2 {
+            answer_begin(&mut peer).await;
+            // The prepare comes inside the transaction, then the statement, then the end of the transaction.
+            answer_prepare(&mut peer, &[("id", 23)]).await;
+            assert_eq!(expect_query_next(&mut peer).await, "SELECT id FROM orders");
+            peer.write_all(&rows_answer(&[("id", 23)], &one_row(), "SELECT 1")).await.unwrap();
+            answer_end(&mut peer, "COMMIT").await;
+        }
+        answer_begin(&mut peer).await;
+        answer_prepare(&mut peer, &[]).await;
+        assert_eq!(expect_query_next(&mut peer).await, "SET LOCAL statement_timeout = 1000");
+        answer_command(&mut peer, "SET").await;
+        answer_end(&mut peer, "COMMIT").await;
+        peer
+    });
+    for _ in 0..2 {
+        let ConsoleRun::Rows { first_page, .. } = console.run("SELECT id FROM orders", true).await.unwrap() else {
+            panic!("not rows");
+        };
+        assert_eq!(first_page, one_row());
+    }
+    match console.run("SET LOCAL statement_timeout = 1000", true).await.unwrap() {
+        ConsoleRun::Done { command_tag, .. } => assert_eq!(command_tag, "SET", "the statement's own tag, not COMMIT's"),
+        other => panic!("{other:?}"),
+    }
+    fake.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_statement_rolls_back() {
+    let (console, _, mut peer, _) = opened_in_transaction_mode(unreachable_dial(), server_login(None, None)).await;
+    let fake = tokio::spawn(async move {
+        answer_begin(&mut peer).await;
+        answer_prepare(&mut peer, &[("id", 23)]).await;
+        assert_eq!(expect_query_next(&mut peer).await, "SELECT id FROM orders");
+        let failure = error_response("22012", "division by zero", None);
+        peer.write_all(&frame(b'E', &failure)).await.unwrap();
+        peer.write_all(&frame(b'Z', b"E")).await.unwrap();
+        answer_end(&mut peer, "ROLLBACK").await;
+        // A statement the server refuses to prepare rolls back too.
+        answer_begin(&mut peer).await;
+        loop {
+            if read_frame(&mut peer).await.0 == b'S' {
+                break;
+            }
+        }
+        let refusal = error_response("42P01", "relation \"nowhere\" does not exist", Some(15));
+        peer.write_all(&frame(b'E', &refusal)).await.unwrap();
+        peer.write_all(&frame(b'Z', b"E")).await.unwrap();
+        answer_end(&mut peer, "ROLLBACK").await;
+        peer
+    });
+    match console.run("SELECT id FROM orders", true).await.unwrap() {
+        ConsoleRun::Failed { message, sqlstate, .. } => {
+            assert_eq!(message, "division by zero");
+            assert_eq!(sqlstate.as_deref(), Some("22012"));
+        }
+        other => panic!("{other:?}"),
+    }
+    match console.run("SELECT * FROM nowhere", true).await.unwrap() {
+        ConsoleRun::Failed { sqlstate, position, .. } => {
+            assert_eq!(sqlstate.as_deref(), Some("42P01"));
+            assert_eq!(position, Some(15));
+        }
+        other => panic!("{other:?}"),
+    }
+    fake.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_refused_begin_sends_nothing_more() {
+    let (console, _, mut peer, _) = opened_in_transaction_mode(unreachable_dial(), server_login(None, None)).await;
+    let fake = tokio::spawn(async move {
+        assert_eq!(expect_query_next(&mut peer).await, "BEGIN READ ONLY");
+        let refusal = error_response("57P03", "the database system is starting up", None);
+        peer.write_all(&frame(b'E', &refusal)).await.unwrap();
+        peer.write_all(&frame(b'Z', b"I")).await.unwrap();
+        // The next thing sent is the next statement's transaction.
+        answer_begin(&mut peer).await;
+        peer
+    });
+    match console.run("SELECT id FROM orders", true).await.unwrap() {
+        ConsoleRun::Failed { message, sqlstate, .. } => {
+            assert_eq!(message, "the database system is starting up");
+            assert_eq!(sqlstate.as_deref(), Some("57P03"));
+        }
+        other => panic!("{other:?}"),
+    }
+    let next = tokio::spawn({
+        let console = console.clone();
+        async move { console.run("SELECT 1", true).await }
+    });
+    let _peer = fake.await.unwrap();
+    next.abort();
+}
+
+#[tokio::test]
+async fn a_pooler_that_takes_no_prepared_statements_is_named() {
+    let (console, _, mut peer, _) = opened_in_transaction_mode(unreachable_dial(), server_login(None, None)).await;
+    let fake = tokio::spawn(async move {
+        answer_begin(&mut peer).await;
+        loop {
+            if read_frame(&mut peer).await.0 == b'S' {
+                break;
+            }
+        }
+        let refusal = error_response("0A000", "Prepared statements are not supported in transaction mode", None);
+        peer.write_all(&frame(b'E', &refusal)).await.unwrap();
+        peer.write_all(&frame(b'Z', b"E")).await.unwrap();
+        answer_end(&mut peer, "ROLLBACK").await;
+        peer
+    });
+    match console.run("SELECT id FROM orders", true).await.unwrap() {
+        ConsoleRun::Failed { message, sqlstate, .. } => {
+            assert_eq!(
+                message,
+                "Prepared statements are not supported in transaction mode. This server does not take prepared statements, as a pooler in \
+                 transaction mode may not. Use its session-mode or direct connection string."
+            );
+            assert_eq!(sqlstate.as_deref(), Some("0A000"));
+        }
+        other => panic!("{other:?}"),
+    }
+    fake.await.unwrap();
+}
+
+#[tokio::test]
+async fn another_unsupported_feature_keeps_the_servers_message() {
+    let (console, _, mut peer, _) = opened_in_transaction_mode(unreachable_dial(), server_login(None, None)).await;
+    let fake = tokio::spawn(async move {
+        answer_begin(&mut peer).await;
+        loop {
+            if read_frame(&mut peer).await.0 == b'S' {
+                break;
+            }
+        }
+        let refusal = error_response("0A000", "cannot use a window function here", None);
+        peer.write_all(&frame(b'E', &refusal)).await.unwrap();
+        peer.write_all(&frame(b'Z', b"E")).await.unwrap();
+        answer_end(&mut peer, "ROLLBACK").await;
+        peer
+    });
+    match console.run("SELECT id FROM orders", true).await.unwrap() {
+        ConsoleRun::Failed { message, .. } => assert_eq!(message, "cannot use a window function here"),
+        other => panic!("{other:?}"),
+    }
+    fake.await.unwrap();
+}
+
+#[tokio::test]
+async fn transaction_commands_are_refused_unsent() {
+    let (console, _, mut peer, _) = opened_in_transaction_mode(unreachable_dial(), server_login(None, None)).await;
+    for sql in [
+        "BEGIN",
+        "begin isolation level serializable",
+        "  /* x */ begin",
+        "-- a note\nStart Transaction read write",
+        "Commit",
+        "END",
+        "rollback to savepoint a",
+        "ABORT",
+        "savepoint a",
+        "RELEASE SAVEPOINT a",
+        "PREPARE TRANSACTION 'x'",
+        "prepare totals AS SELECT 1",
+        "COMMIT PREPARED 'x'",
+        "SET TRANSACTION READ WRITE",
+        "set session characteristics as transaction read write",
+        ";commit",
+        "; prepare transaction 'x'",
+        "SET transaction_read_only = off",
+        "RESET transaction_read_only",
+    ] {
+        match console.run(sql, true).await.unwrap() {
+            ConsoleRun::Failed { message, sqlstate, position, elapsed_ms } => {
+                assert_eq!(message, TRANSACTION_COMMANDS, "{sql}");
+                assert_eq!((sqlstate, position, elapsed_ms), (None, None, 0), "{sql}");
+            }
+            other => panic!("{sql}: {other:?}"),
+        }
+    }
+    assert_eq!(console.read_rows("COMMIT").await.unwrap_err(), TRANSACTION_COMMANDS);
+    // Nothing of the above was sent: the next thing on the wire is the transaction of `select 1`.
+    let fake = tokio::spawn(async move {
+        answer_begin(&mut peer).await;
+        answer_prepare(&mut peer, &[("?column?", 23)]).await;
+        assert_eq!(expect_query_next(&mut peer).await, "select 1");
+        peer.write_all(&rows_answer(&[("?column?", 23)], &one_row(), "SELECT 1")).await.unwrap();
+        answer_end(&mut peer, "COMMIT").await;
+        peer
+    });
+    assert!(matches!(console.run("select 1", true).await.unwrap(), ConsoleRun::Rows { .. }));
+    fake.await.unwrap();
+}
+
+#[test]
+fn only_transaction_commands_are_told_apart() {
+    for sql in [
+        "BEGIN",
+        "  /* x */ begin",
+        "/* a /* nested */ note */ COMMIT",
+        "Commit;",
+        "end",
+        "START TRANSACTION",
+        "set Transaction snapshot 'x'",
+        ";commit",
+        "; prepare transaction 'x'",
+        ";; /* x */ ; begin",
+        "SET LOCAL TRANSACTION READ WRITE",
+        "SET SESSION TRANSACTION READ WRITE",
+        "SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE",
+        "SET transaction_read_only = off",
+        "set local Transaction_Read_Only to off",
+        "SET SESSION transaction_read_only = off",
+        "RESET transaction_read_only",
+    ] {
+        assert!(is_transaction_command(sql), "{sql}");
+    }
+    for sql in [
+        "select beginning_balance from t",
+        "beginning_balance",
+        "endpoint",
+        "committed",
+        "SET LOCAL statement_timeout = 1000",
+        "SET LOCAL statement_timeout = 30000",
+        "SET default_transaction_read_only = off",
+        "SET LOCAL search_path TO app",
+        "RESET ALL",
+        "RESET search_path",
+        ";select 1",
+        "SET search_path TO app",
+        "SET SESSION search_path TO app",
+        "SHOW transaction_read_only",
+        "select 'begin'",
+        "-- begin\nselect 1",
+        "\"begin\"",
+        "(select 1)",
+        "",
+    ] {
+        assert!(!is_transaction_command(sql), "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn cloud_sql_sessions_take_transaction_words_to_the_server() {
+    let (console, _ended, mut peer) = opened(unreachable_dial()).await;
+    let fake = tokio::spawn(async move {
+        answer_prepare(&mut peer, &[]).await;
+        assert_eq!(expect_query(&mut peer).await, "BEGIN");
+        answer_command(&mut peer, "BEGIN").await;
+        peer
+    });
+    assert!(matches!(console.run("BEGIN", true).await.unwrap(), ConsoleRun::Done { .. }));
+    fake.await.unwrap();
+}
+
+#[tokio::test]
+async fn schema_read_rolls_back() {
+    let (console, _, mut peer, _) = opened_in_transaction_mode(unreachable_dial(), server_login(None, None)).await;
+    let fake = tokio::spawn(async move {
+        let mut read = Vec::new();
+        for _ in 0..2 {
+            answer_begin(&mut peer).await;
+            read.push(expect_query_next(&mut peer).await);
+            peer.write_all(&rows_answer(&[], &[], "SELECT 0")).await.unwrap();
+            answer_end(&mut peer, "ROLLBACK").await;
+        }
+        (peer, read)
+    });
+    let tree = crate::session::database_console_schema::read_schema(&console).await.unwrap();
+    assert!(tree.schemas.is_empty());
+    let (_peer, read) = fake.await.unwrap();
+    assert!(read.iter().all(|sql| sql.to_ascii_lowercase().contains("select")), "{read:?}");
+}
+
+#[tokio::test]
+async fn no_startup_options_for_a_postgres_source() {
+    let (console, opened, mut peer, startup) = opened_in_transaction_mode(unreachable_dial(), server_login(None, None)).await;
+    assert!(!startup.contains("options"), "{startup}");
+    assert!(!startup.contains("read_only"), "{startup}");
+    assert!(startup.contains("user\0app\0"), "{startup}");
+    assert!(startup.contains("database\0orders\0"), "{startup}");
+    assert!(startup.contains("Lunport Console"), "{startup}");
+    assert_eq!(
+        opened,
+        ConsoleOpened { read_only: ReadOnlyMode::Transaction, user: "app".into(), server_version: "16.4".into(), tls: None }
+    );
+    assert_eq!(serde_json::to_value(&opened).unwrap()["read_only"], "transaction");
+    // Nothing was asked to confirm: the first thing sent after the sign-in is a statement's transaction.
+    let fake = tokio::spawn(async move {
+        answer_begin(&mut peer).await;
+        peer
+    });
+    let next = tokio::spawn({
+        let console = console.clone();
+        async move { console.run("SELECT 1", true).await }
+    });
+    let _peer = fake.await.unwrap();
+    next.abort();
+}
+
+#[tokio::test]
+async fn record_options_are_sent() {
+    let (_console, _, _peer, startup) =
+        opened_in_transaction_mode(unreachable_dial(), server_login(None, Some("-c search_path=app"))).await;
+    assert!(startup.contains("options\0-c search_path=app\0"), "{startup}");
+    assert!(!startup.contains("read_only"), "{startup}");
+}
+
+#[tokio::test]
+async fn a_cancelled_statement_in_transaction_mode_rolls_back() {
+    let (dial, mut dials) = cancel_line();
+    let (console, _, mut peer, _) = opened_in_transaction_mode(dial, server_login(None, None)).await;
+    let (running_tx, running_rx) = oneshot::channel();
+    let fake = tokio::spawn(async move {
+        answer_begin(&mut peer).await;
+        answer_prepare(&mut peer, &[("id", 23)]).await;
+        assert_eq!(expect_query_next(&mut peer).await, "SELECT id FROM events");
+        let mut answer = frame(b'T', &row_description(&[("id", 23)]));
+        answer.extend(frame(b'D', &data_row(&[Some("1")])));
+        peer.write_all(&answer).await.unwrap();
+        running_tx.send(()).unwrap();
+        // The cancel request comes on a second connection.
+        let mut cancel = dials.recv().await.unwrap();
+        assert_eq!(read_cancel_request(&mut cancel).await, (7, 11));
+        drop(cancel);
+        let canceled = error_response("57014", "canceling statement due to user request", None);
+        peer.write_all(&frame(b'E', &canceled)).await.unwrap();
+        peer.write_all(&frame(b'Z', b"E")).await.unwrap();
+        answer_end(&mut peer, "ROLLBACK").await;
+        peer
+    });
+    let running = tokio::spawn({
+        let console = console.clone();
+        async move { console.run("SELECT id FROM events", true).await }
+    });
+    running_rx.await.unwrap();
+    console.cancel().await.unwrap();
+    assert!(matches!(running.await.unwrap().unwrap(), ConsoleRun::Canceled { .. }));
+    fake.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_result_cut_short_ends_its_transaction_once_the_cancel_closed() {
+    let (dial, mut dials) = cancel_line();
+    let (console, _, mut peer, _) = opened_in_transaction_mode(dial, server_login(None, None)).await;
+    let rows: Vec<Vec<Option<String>>> = (0..MAX_RESULT_ROWS + 5).map(|index| vec![Some(index.to_string())]).collect();
+    let fake = tokio::spawn(async move {
+        answer_begin(&mut peer).await;
+        answer_prepare(&mut peer, &[("id", 23)]).await;
+        assert_eq!(expect_query_next(&mut peer).await, "SELECT id FROM events");
+        let mut answer = frame(b'T', &row_description(&[("id", 23)]));
+        for row in &rows {
+            answer.extend(frame(b'D', &data_row(&[row[0].as_deref()])));
+        }
+        peer.write_all(&answer).await.unwrap();
+        // Past the row limit the client sends a cancel request; the statement stops.
+        let mut cancel = dials.recv().await.unwrap();
+        assert_eq!(read_cancel_request(&mut cancel).await, (7, 11));
+        let canceled = error_response("57014", "canceling statement due to user request", None);
+        peer.write_all(&frame(b'E', &canceled)).await.unwrap();
+        peer.write_all(&frame(b'Z', b"E")).await.unwrap();
+        // The transaction ends only once the cancel connection closed.
+        let ending = tokio::time::timeout(Duration::from_millis(200), read_frame(&mut peer)).await;
+        assert!(ending.is_err(), "nothing is sent while the cancel connection is open");
+        drop(cancel);
+        answer_end(&mut peer, "ROLLBACK").await;
+        peer
+    });
+    let ConsoleRun::Rows { row_count, truncated, .. } = console.run("SELECT id FROM events", true).await.unwrap() else {
+        panic!("not rows");
+    };
+    assert_eq!(row_count as usize, MAX_RESULT_ROWS);
+    assert_eq!(truncated, Some(Truncation::Rows));
+    fake.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_lost_connection_in_transaction_mode_says_the_database() {
+    let (client, mut peer) = tokio::io::duplex(64 * 1024);
+    let (open, ()) = tokio::join!(ConsoleConnection::open(Box::new(client), server_login(None, None), unreachable_dial()), async {
+        read_startup(&mut peer).await;
+        // A message the start-up does not expect.
+        peer.write_all(&frame(b'D', &data_row(&[Some("1")]))).await.unwrap();
+    });
+    match open {
+        Err(OpenError::Failed(message)) => assert_eq!(message, "The connection to the database was lost."),
+        other => panic!("{:?}", other.map(|(_, opened, _)| opened)),
+    }
+}
+
+#[test]
+fn the_mode_follows_the_kind() {
+    use crate::sync::databases::tests::{database, postgres};
+    let cloud_sql = database("00000000000000c1");
+    assert_eq!(console_mode(&cloud_sql, ReadOnlyMode::Locked), Ok(ReadOnlyMode::Locked));
+    assert_eq!(console_mode(&cloud_sql, ReadOnlyMode::NotLocked), Ok(ReadOnlyMode::NotLocked));
+    assert_eq!(console_mode(&cloud_sql, ReadOnlyMode::Transaction), Err(CLOUD_SQL_MODES.to_string()));
+    let server = postgres("00000000000000d1");
+    for asked in [ReadOnlyMode::Locked, ReadOnlyMode::NotLocked, ReadOnlyMode::Transaction] {
+        assert_eq!(console_mode(&server, asked), Ok(ReadOnlyMode::Transaction));
+    }
+}
+
+/// An upstream of one scripted server: its connection is the client end of a duplex the test answers, and it records the databases
+/// whose password was refused, with the sign-in that was refused. With `saved_refused` it answers that the refused password was the saved
+/// one.
+struct OneServer {
+    client: Mutex<Option<DuplexStream>>,
+    tls: Option<TlsState>,
+    refused: Mutex<Vec<(String, u64)>>,
+    dialled: Mutex<Vec<Option<u64>>>,
+    saved_refused: bool,
+}
+
+impl OneServer {
+    fn new(tls: Option<TlsState>) -> (Arc<OneServer>, DuplexStream) {
+        OneServer::refusing_saved(tls, false)
+    }
+
+    fn refusing_saved(tls: Option<TlsState>, saved_refused: bool) -> (Arc<OneServer>, DuplexStream) {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let one = OneServer { client: Mutex::new(Some(client)), tls, refused: Mutex::default(), dialled: Mutex::default(), saved_refused };
+        (Arc::new(one), server)
+    }
+}
+
+impl Upstream for OneServer {
+    fn prepare(&self, _: &crate::sync::databases::SavedDatabase, _: &CancelToken) -> Result<Prepared, NotReady> {
+        Err(NotReady::Failed("No preparation is scripted.".into()))
+    }
+
+    fn connect(&self, _: &str, material: Option<u64>) -> Dialling {
+        self.dialled.lock().unwrap().push(material);
+        let client = self.client.lock().unwrap().take();
+        Dialling {
+            material,
+            stream: async move { client.map(|client| Box::new(client) as BoxStream).ok_or_else(|| io::Error::other("dialled once")) }.boxed(),
+        }
+    }
+
+    fn forget(&self, _: &str, _: u64) {}
+
+    fn release(&self, _: &str) {}
+
+    fn tls_state(&self, _: &str) -> Option<TlsState> {
+        self.tls
+    }
+
+    fn wrong_password(&self, db: &crate::sync::databases::SavedDatabase, material: u64) -> bool {
+        self.refused.lock().unwrap().push((db.id.clone(), material));
+        self.saved_refused
+    }
+}
+
+fn prepared(password: Option<&str>) -> Prepared {
+    Prepared { user: "app".into(), material: 3, password: password.map(|password| Zeroizing::new(password.to_string())) }
+}
+
+/// Asks for the password in clear text and answers the `p` message's password.
+async fn ask_password(peer: &mut DuplexStream) -> String {
+    peer.write_all(&frame(b'R', &3u32.to_be_bytes())).await.unwrap();
+    let (kind, body) = read_frame(peer).await;
+    assert_eq!(kind, b'p');
+    String::from_utf8_lossy(body.strip_suffix(&[0]).unwrap_or(&body)).into_owned()
+}
+
+/// Signs in to `db` over `server` with `PASSWORD`, refuses it as a wrong password, and answers the sentence the sign-in failed with.
+async fn refused_sign_in(server: &Arc<OneServer>, mut peer: DuplexStream, db: &SavedDatabase) -> String {
+    let upstream: Arc<dyn Upstream> = server.clone();
+    let cancel = CancelToken::default();
+    let (signed_in, sent) = tokio::join!(
+        sign_in(&upstream, db, prepared(Some(PASSWORD)), ReadOnlyMode::Transaction, &cancel),
+        async {
+            read_startup(&mut peer).await;
+            let sent = ask_password(&mut peer).await;
+            let refusal = error_response("28P01", "password authentication failed for user \"app\"", None);
+            peer.write_all(&frame(b'E', &refusal)).await.unwrap();
+            sent
+        }
+    );
+    assert_eq!(sent, PASSWORD, "the password goes in the sign-in");
+    match signed_in {
+        Err(OpenError::Failed(message)) => {
+            assert!(!message.contains(PASSWORD));
+            message
+        }
+        other => panic!("{:?}", other.map(|(_, opened, _)| opened)),
+    }
+}
+
+#[tokio::test]
+async fn wrong_password_drops_what_was_remembered() {
+    let db = crate::sync::databases::tests::postgres("00000000000000d1");
+    let (server, peer) = OneServer::new(Some(TlsState::Verified));
+    assert_eq!(refused_sign_in(&server, peer, &db).await, "Wrong password for app on Orders.");
+    assert_eq!(*server.refused.lock().unwrap(), vec![("00000000000000d1".to_string(), 3)], "the refused sign-in is named");
+}
+
+#[tokio::test]
+async fn a_refused_saved_password_says_it_is_asked_for_next_time() {
+    let db = crate::sync::databases::tests::postgres("00000000000000d1");
+    let (server, peer) = OneServer::refusing_saved(Some(TlsState::Verified), true);
+    assert_eq!(
+        refused_sign_in(&server, peer, &db).await,
+        "Wrong password for app on Orders. The saved password was refused; Lunport asks for it the next time you connect."
+    );
+}
+
+#[test]
+fn both_wrong_password_sentences() {
+    let db = crate::sync::databases::tests::postgres("00000000000000d1");
+    assert_eq!(wrong_password_sentence("app", &db, false), "Wrong password for app on Orders.");
+    assert_eq!(
+        wrong_password_sentence("app", &db, true),
+        "Wrong password for app on Orders. The saved password was refused; Lunport asks for it the next time you connect."
+    );
+}
+
+#[tokio::test]
+async fn a_wrong_password_names_the_database_on_one_line() {
+    let db = SavedDatabase { name: "Orders\n\u{202E}prod".into(), ..crate::sync::databases::tests::postgres("00000000000000d1") };
+    let (server, mut peer) = OneServer::new(None);
+    let upstream: Arc<dyn Upstream> = server.clone();
+    let cancel = CancelToken::default();
+    let (signed_in, ()) = tokio::join!(
+        sign_in(&upstream, &db, prepared(Some(PASSWORD)), ReadOnlyMode::Transaction, &cancel),
+        async {
+            read_startup(&mut peer).await;
+            ask_password(&mut peer).await;
+            peer.write_all(&frame(b'E', &error_response("28P01", "password authentication failed", None))).await.unwrap();
+        }
+    );
+    match signed_in {
+        Err(OpenError::Failed(message)) => assert_eq!(message, "Wrong password for app on Orders??prod."),
+        other => panic!("{:?}", other.map(|(_, opened, _)| opened)),
+    }
+}
+
+#[tokio::test]
+async fn a_cloud_sql_refusal_of_the_sign_in_is_unchanged() {
+    let (client, mut peer) = tokio::io::duplex(64 * 1024);
+    let (open, ()) = tokio::join!(ConsoleConnection::open(Box::new(client), login(ReadOnlyMode::Locked), unreachable_dial()), async {
+        read_startup(&mut peer).await;
+        peer.write_all(&frame(b'E', &error_response("28P01", "password authentication failed", None))).await.unwrap();
+    });
+    match open {
+        Err(OpenError::Failed(message)) => assert_eq!(message, "password authentication failed"),
+        other => panic!("{:?}", other.map(|(_, opened, _)| opened)),
+    }
+}
+
+#[tokio::test]
+async fn a_postgres_sign_in_reports_how_its_connection_turned_out() {
+    let db = crate::sync::databases::tests::postgres("00000000000000d1");
+    let (server, mut peer) = OneServer::new(Some(TlsState::Unverified));
+    let upstream: Arc<dyn Upstream> = server.clone();
+    let cancel = CancelToken::default();
+    let (signed_in, ()) = tokio::join!(
+        sign_in(&upstream, &db, prepared(None), ReadOnlyMode::Transaction, &cancel),
+        async {
+            accept_startup(&mut peer).await;
+        }
+    );
+    let (_connection, opened, _ended) = signed_in.unwrap();
+    assert_eq!(opened.tls, Some(TlsState::Unverified));
+    assert_eq!(opened.user, "app");
+    assert_eq!(*server.dialled.lock().unwrap(), vec![Some(3)], "the sign-in dials the server its sign-in was got ready for");
+}
+
+#[tokio::test]
+async fn a_server_that_cannot_be_reached_is_named_by_its_saved_name() {
+    let db = crate::sync::databases::tests::postgres("00000000000000d1");
+    let (server, _peer) = OneServer::new(None);
+    server.client.lock().unwrap().take();
+    let upstream: Arc<dyn Upstream> = server;
+    match sign_in(&upstream, &db, prepared(None), ReadOnlyMode::Transaction, &CancelToken::default()).await {
+        Err(OpenError::Failed(message)) => assert_eq!(message, "Lunport could not reach Orders: dialled once."),
+        other => panic!("{:?}", other.map(|(_, opened, _)| opened)),
+    }
+}
+
+#[tokio::test]
+async fn a_pooler_message_that_ends_a_sentence_keeps_its_own_end() {
+    let (console, _, mut peer, _) = opened_in_transaction_mode(unreachable_dial(), server_login(None, None)).await;
+    let fake = tokio::spawn(async move {
+        answer_begin(&mut peer).await;
+        loop {
+            if read_frame(&mut peer).await.0 == b'S' {
+                break;
+            }
+        }
+        let refusal = error_response("0A000", "prepared statement not supported.", None);
+        peer.write_all(&frame(b'E', &refusal)).await.unwrap();
+        peer.write_all(&frame(b'Z', b"E")).await.unwrap();
+        answer_end(&mut peer, "ROLLBACK").await;
+        peer
+    });
+    match console.run("SELECT id FROM orders", true).await.unwrap() {
+        ConsoleRun::Failed { message, .. } => assert!(message.starts_with("prepared statement not supported. This server"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+    fake.await.unwrap();
+}
+
+/// The types of the frames the client still sends until it closes the connection.
+async fn kinds_until_closed(peer: &mut DuplexStream) -> Vec<u8> {
+    let mut kinds = Vec::new();
+    loop {
+        let mut header = [0u8; 5];
+        if peer.read_exact(&mut header).await.is_err() {
+            return kinds;
+        }
+        let size = u32::from_be_bytes(header[1..5].try_into().unwrap()) as usize;
+        let mut body = vec![0; size.saturating_sub(4)];
+        if peer.read_exact(&mut body).await.is_err() {
+            return kinds;
+        }
+        kinds.push(header[0]);
+    }
+}
+
+#[tokio::test]
+async fn a_refused_commit_is_rolled_back() {
+    let (console, _, mut peer, _) = opened_in_transaction_mode(unreachable_dial(), server_login(None, None)).await;
+    let fake = tokio::spawn(async move {
+        answer_begin(&mut peer).await;
+        answer_prepare(&mut peer, &[("id", 23)]).await;
+        assert_eq!(expect_query_next(&mut peer).await, "SELECT id FROM orders");
+        peer.write_all(&rows_answer(&[("id", 23)], &one_row(), "SELECT 1")).await.unwrap();
+        assert_eq!(expect_query_next(&mut peer).await, "COMMIT");
+        let refusal = error_response("40001", "could not serialize access", None);
+        peer.write_all(&frame(b'E', &refusal)).await.unwrap();
+        peer.write_all(&frame(b'Z', b"E")).await.unwrap();
+        answer_end(&mut peer, "ROLLBACK").await;
+        peer
+    });
+    match console.run("SELECT id FROM orders", true).await.unwrap() {
+        ConsoleRun::Failed { message, sqlstate, .. } => {
+            assert_eq!(message, "could not serialize access");
+            assert_eq!(sqlstate.as_deref(), Some("40001"));
+        }
+        other => panic!("{other:?}"),
+    }
+    fake.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_refused_rollback_ends_the_session() {
+    let (console, _, mut peer, _) = opened_in_transaction_mode(unreachable_dial(), server_login(None, None)).await;
+    let fake = tokio::spawn(async move {
+        answer_begin(&mut peer).await;
+        answer_prepare(&mut peer, &[("id", 23)]).await;
+        assert_eq!(expect_query_next(&mut peer).await, "SELECT id FROM orders");
+        peer.write_all(&frame(b'E', &error_response("22012", "division by zero", None))).await.unwrap();
+        peer.write_all(&frame(b'Z', b"E")).await.unwrap();
+        assert_eq!(expect_query_next(&mut peer).await, "ROLLBACK");
+        peer.write_all(&frame(b'E', &error_response("XX000", "rollback refused", None))).await.unwrap();
+        peer.write_all(&frame(b'Z', b"E")).await.unwrap();
+        kinds_until_closed(&mut peer).await
+    });
+    assert_eq!(console.run("SELECT id FROM orders", true).await.unwrap_err(), ENDED);
+    assert_eq!(console.run("SELECT 1", true).await.unwrap_err(), ENDED);
+    assert_eq!(console.read_rows("SELECT 1").await.unwrap_err(), ENDED);
+    drop(console);
+    assert!(!fake.await.unwrap().contains(&b'Q'), "nothing more was sent");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cancel_that_does_not_stop_ends_a_transaction_mode_session_without_ending_the_transaction() {
+    let (dial, mut dials) = cancel_line();
+    let (console, _, mut peer, _) = opened_in_transaction_mode(dial, server_login(None, None)).await;
+    let (running_tx, running_rx) = oneshot::channel();
+    let cancel_side = tokio::spawn(async move {
+        let mut cancel = dials.recv().await.unwrap();
+        assert_eq!(read_cancel_request(&mut cancel).await, (7, 11));
+    });
+    let fake = tokio::spawn(async move {
+        answer_begin(&mut peer).await;
+        answer_prepare(&mut peer, &[("?column?", 23)]).await;
+        assert_eq!(expect_query_next(&mut peer).await, "SELECT pg_sleep(600)");
+        running_tx.send(()).unwrap();
+        // The statement never stops; the fake answers nothing more.
+        kinds_until_closed(&mut peer).await
+    });
+    let running = tokio::spawn({
+        let console = console.clone();
+        async move { console.run("SELECT pg_sleep(600)", true).await }
+    });
+    running_rx.await.unwrap();
+    console.cancel().await.unwrap();
+    assert_eq!(running.await.unwrap().unwrap_err(), CANCEL_DID_NOT_STOP);
+    assert_eq!(console.run("SELECT 1", true).await.unwrap_err(), ENDED);
+    drop(console);
+    assert!(!fake.await.unwrap().contains(&b'Q'), "neither COMMIT nor ROLLBACK was sent");
+    cancel_side.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_closing_statement_that_goes_unanswered_ends_the_session() {
+    for (failing, closing) in [(false, "COMMIT"), (true, "ROLLBACK")] {
+        let (console, _, mut peer, _) = opened_in_transaction_mode(unreachable_dial(), server_login(None, None)).await;
+        let fake = tokio::spawn(async move {
+            answer_begin(&mut peer).await;
+            answer_prepare(&mut peer, &[("id", 23)]).await;
+            assert_eq!(expect_query_next(&mut peer).await, "SELECT id FROM orders");
+            if failing {
+                peer.write_all(&frame(b'E', &error_response("22012", "division by zero", None))).await.unwrap();
+                peer.write_all(&frame(b'Z', b"E")).await.unwrap();
+            } else {
+                peer.write_all(&rows_answer(&[("id", 23)], &one_row(), "SELECT 1")).await.unwrap();
+            }
+            assert_eq!(expect_query_next(&mut peer).await, closing);
+            // The network drops as the transaction closes: no answer ever comes, and the connection stays open.
+            kinds_until_closed(&mut peer).await
+        });
+        let started = tokio::time::Instant::now();
+        let run = tokio::time::timeout(CANCEL_WITHIN * 3, console.run("SELECT id FROM orders", true)).await;
+        assert_eq!(run.expect("the run ends").unwrap_err(), ENDED, "an unanswered {closing}");
+        assert!(started.elapsed() >= CANCEL_WITHIN, "it waited for the answer as long as a cancel");
+        assert_eq!(console.run("SELECT 1", true).await.unwrap_err(), ENDED);
+        drop(console);
+        assert!(!fake.await.unwrap().contains(&b'Q'), "nothing more was sent after {closing}");
+    }
+}
+
+#[tokio::test]
+async fn a_lost_connection_mid_statement_sends_no_end_of_transaction() {
+    let (console, _, mut peer, _) = opened_in_transaction_mode(unreachable_dial(), server_login(None, None)).await;
+    let fake = tokio::spawn(async move {
+        answer_begin(&mut peer).await;
+        answer_prepare(&mut peer, &[("id", 23)]).await;
+        assert_eq!(expect_query_next(&mut peer).await, "SELECT id FROM orders");
+        // The server goes away while the statement runs.
+    });
+    assert_eq!(console.run("SELECT id FROM orders", true).await.unwrap_err(), ENDED);
+    fake.await.unwrap();
+    assert_eq!(console.run("SELECT 1", true).await.unwrap_err(), ENDED);
+}
+
+#[tokio::test]
+async fn a_dropped_run_ends_the_session() {
+    let (console, _, mut peer, _) = opened_in_transaction_mode(unreachable_dial(), server_login(None, None)).await;
+    let (running_tx, running_rx) = oneshot::channel();
+    let fake = tokio::spawn(async move {
+        answer_begin(&mut peer).await;
+        answer_prepare(&mut peer, &[("id", 23)]).await;
+        assert_eq!(expect_query_next(&mut peer).await, "SELECT id FROM orders");
+        running_tx.send(()).unwrap();
+        // The answer is withheld.
+        kinds_until_closed(&mut peer).await
+    });
+    {
+        let run = console.run("SELECT id FROM orders", true);
+        tokio::pin!(run);
+        tokio::select! {
+            _ = &mut run => panic!("the statement was answered"),
+            _ = running_rx => {}
+        }
+        // The run is dropped here, inside its transaction.
+    }
+    assert_eq!(console.run("SELECT 1", true).await.unwrap_err(), ENDED);
+    assert_eq!(console.read_rows("SELECT 1").await.unwrap_err(), ENDED);
+    drop(console);
+    assert!(!fake.await.unwrap().contains(&b'Q'), "nothing more was sent");
+}
+
+// ---- Documents in transaction mode ----
+
+#[tokio::test]
+async fn each_document_runs_in_its_own_transaction_and_keeps_the_others_results() {
+    let (console, _, mut peer, _) = opened_in_transaction_mode(unreachable_dial(), server_login(None, None)).await;
+    let fake = tokio::spawn(async move {
+        for _ in 0..2 {
+            answer_begin(&mut peer).await;
+            answer_prepare(&mut peer, &[("id", 23)]).await;
+            assert_eq!(expect_query_next(&mut peer).await, "SELECT id FROM orders");
+            peer.write_all(&rows_answer(&[("id", 23)], &one_row(), "SELECT 1")).await.unwrap();
+            answer_end(&mut peer, "COMMIT").await;
+        }
+        // The refused transaction command is not sent; the failed statement is rolled back.
+        answer_begin(&mut peer).await;
+        answer_prepare(&mut peer, &[("id", 23)]).await;
+        assert_eq!(expect_query_next(&mut peer).await, "SELECT id FROM orders");
+        let failure = error_response("22012", "division by zero", None);
+        peer.write_all(&frame(b'E', &failure)).await.unwrap();
+        peer.write_all(&frame(b'Z', b"E")).await.unwrap();
+        answer_end(&mut peer, "ROLLBACK").await;
+        peer
+    });
+    let ConsoleRun::Rows { result_id: table, .. } = console.run_for_document("SELECT id FROM orders", true, Some("table")).await.unwrap()
+    else {
+        panic!("not rows");
+    };
+    let ConsoleRun::Rows { result_id: query, .. } = console.run_for_document("SELECT id FROM orders", true, Some("query")).await.unwrap()
+    else {
+        panic!("not rows");
+    };
+    match console.run_for_document("COMMIT", true, Some("query")).await.unwrap() {
+        ConsoleRun::Failed { message, .. } => assert_eq!(message, TRANSACTION_COMMANDS),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(console.page(query, 0).unwrap_err(), RESULT_GONE);
+    assert_eq!(console.page(table, 0).unwrap(), one_row());
+    match console.run_for_document("SELECT id FROM orders", true, None).await.unwrap() {
+        ConsoleRun::Failed { message, sqlstate, .. } => {
+            assert_eq!(message, "division by zero");
+            assert_eq!(sqlstate.as_deref(), Some("22012"));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(console.page(table, 0).unwrap(), one_row());
+    fake.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_cancelled_statement_of_a_document_rolls_back() {
+    let (dial, mut dials) = cancel_line();
+    let (console, _, mut peer, _) = opened_in_transaction_mode(dial, server_login(None, None)).await;
+    let (running_tx, running_rx) = oneshot::channel();
+    let fake = tokio::spawn(async move {
+        answer_begin(&mut peer).await;
+        answer_prepare(&mut peer, &[("id", 23)]).await;
+        assert_eq!(expect_query_next(&mut peer).await, "SELECT id FROM events");
+        let mut answer = frame(b'T', &row_description(&[("id", 23)]));
+        answer.extend(frame(b'D', &data_row(&[Some("1")])));
+        peer.write_all(&answer).await.unwrap();
+        running_tx.send(()).unwrap();
+        let mut cancel = dials.recv().await.unwrap();
+        assert_eq!(read_cancel_request(&mut cancel).await, (7, 11));
+        drop(cancel);
+        let canceled = error_response("57014", "canceling statement due to user request", None);
+        peer.write_all(&frame(b'E', &canceled)).await.unwrap();
+        peer.write_all(&frame(b'Z', b"E")).await.unwrap();
+        answer_end(&mut peer, "ROLLBACK").await;
+        peer
+    });
+    let running = tokio::spawn({
+        let console = console.clone();
+        async move { console.run_for_document("SELECT id FROM events", true, Some("events")).await }
+    });
+    running_rx.await.unwrap();
+    console.cancel().await.unwrap();
+    assert!(matches!(running.await.unwrap().unwrap(), ConsoleRun::Canceled { .. }));
+    fake.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_dropped_run_of_a_document_ends_the_session() {
+    let (console, _, mut peer, _) = opened_in_transaction_mode(unreachable_dial(), server_login(None, None)).await;
+    let (running_tx, running_rx) = oneshot::channel();
+    let fake = tokio::spawn(async move {
+        answer_begin(&mut peer).await;
+        answer_prepare(&mut peer, &[("id", 23)]).await;
+        assert_eq!(expect_query_next(&mut peer).await, "SELECT id FROM orders");
+        running_tx.send(()).unwrap();
+        // The answer is withheld.
+        kinds_until_closed(&mut peer).await
+    });
+    {
+        let run = console.run_for_document("SELECT id FROM orders", true, Some("orders"));
+        tokio::pin!(run);
+        tokio::select! {
+            _ = &mut run => panic!("the statement was answered"),
+            _ = running_rx => {}
+        }
+        // The run is dropped here, inside its transaction.
+    }
+    assert_eq!(console.run_for_document("SELECT 1", true, Some("query")).await.unwrap_err(), ENDED);
+    console.discard_document(Some("orders"));
+    drop(console);
+    assert!(!fake.await.unwrap().contains(&b'Q'), "nothing more was sent");
+}
+
+#[test]
+fn an_opening_console_keeps_the_workspace_alive_until_it_is_closed() {
+    let consoles = Consoles::default();
+    assert!(!consoles.has_sessions());
+    let (_, cancel) = consoles.begin("console").unwrap();
+    assert!(consoles.has_sessions());
+    consoles.close("console");
+    assert!(cancel.is_cancelled());
+    assert!(!consoles.has_sessions());
 }

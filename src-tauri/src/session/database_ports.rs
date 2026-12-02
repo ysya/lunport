@@ -36,6 +36,7 @@ use super::auth::{label, printable};
 use super::connect::CancelToken;
 use super::databases::{DatabaseLive, DatabasePhase, DatabaseStep};
 use super::pgwire::{auth_cleartext, error_response, passwords_match, read_first, read_password, read_server_auth, FirstMessage, ReadyTracker, ServerAuth, Startup};
+use super::postgres_tls::TlsState;
 use super::protocol::AiAsker;
 use crate::sync::databases::{DatabaseEnvironment, SavedDatabase};
 use crate::sync::env::Keychain;
@@ -55,8 +56,11 @@ pub const WRITABLE_WINDOW: Duration = Duration::from_secs(15 * 60);
 /// it still has open is rolled back.
 pub const CLOSE_UNLOCKED_WITHIN: Duration = Duration::from_secs(10 * 60);
 
-/// What a database without a local port is refused with when it is started.
-pub(crate) const NO_LOCAL_PORT: &str = "Turn on Let other apps connect and choose a port first.";
+/// What a Cloud SQL database without a local port is refused with when it is started.
+pub(crate) const NO_PORT_CHOSEN: &str = "Turn on Let other apps connect and choose a port first.";
+/// What a database that is not a Cloud SQL instance (a server or a file) is refused with when it is started, when its port password is
+/// asked for, when its writes are unlocked or locked, or when a grant is asked for it: only a Cloud SQL instance has a local port here.
+pub(crate) const NO_LOCAL_PORT: &str = "This database has no local port. Open its console, or create a tunnel for your other apps.";
 /// How long an app has, from when it connects, to send its start-up message and the password: a connection that sends nothing would
 /// otherwise hold one of the port's slots for good.
 const SIGN_IN_WITHIN: Duration = Duration::from_secs(30);
@@ -183,6 +187,29 @@ pub(crate) trait Upstream: Send + Sync {
         let _ = db_id;
         None
     }
+    /// Gets a connection to `db` ready for a request of the AI client `ai`, as `prepare` does, with the questions on the way naming it. An
+    /// upstream whose questions name nobody prepares as `prepare` does.
+    fn prepare_for_ai(&self, db: &SavedDatabase, cancel: &CancelToken, ai: &AiAsker) -> Result<Prepared, NotReady> {
+        let _ = ai;
+        self.prepare(db, cancel)
+    }
+    /// Gets what `db`'s connections dial with anew, as `prepare` does, but asks nobody. An upstream with nothing to get has it already.
+    fn refresh_quietly(&self, db: &SavedDatabase, cancel: &CancelToken) -> Result<(), NotReady> {
+        let _ = (db, cancel);
+        Ok(())
+    }
+    /// How the last connection to `db_id` turned out (encrypted with a checked certificate, encrypted, or in clear text), for an upstream
+    /// that dials servers whose TLS mode decides it.
+    fn tls_state(&self, db_id: &str) -> Option<TlsState> {
+        let _ = db_id;
+        None
+    }
+    /// The sign-in got ready as `material` was refused as a wrong password: the password it used is not sent again. Answers whether that
+    /// was the password saved on this device, which the person then replaces; an upstream without passwords answers `false`.
+    fn wrong_password(&self, db: &SavedDatabase, material: u64) -> bool {
+        let _ = (db, material);
+        false
+    }
 }
 
 /// Why a connection could not be got ready (`Upstream::prepare`): the sentence the app is refused with, under the SQLSTATE of its kind.
@@ -215,12 +242,14 @@ impl NotReady {
     }
 }
 
-/// What a connection to a database got ready with.
+/// What a connection to a database got ready with. It has no `Debug`, so that the password is never printed.
 pub(crate) struct Prepared {
     /// The database user it signs in as.
-    pub iam_user: String,
+    pub user: String,
     /// Which of the database's material it dials with (`Upstream::connect`).
     pub material: u64,
+    /// The password it signs in with; `None` for a sign-in without one (Cloud SQL's IAM sign-in, or a server that takes no password).
+    pub password: Option<Zeroizing<String>>,
 }
 
 /// A connection to an instance under way.
@@ -482,7 +511,7 @@ impl DatabasePorts {
     /// be opened it stops as `stop` stops it and ends failed, with the sentence of why and the step it failed at. A port stopped meanwhile
     /// ends stopped.
     pub fn start(&self, db: &SavedDatabase, password: Zeroizing<String>, quit: CancelToken, hold: Box<dyn Send>, ai: Option<AiAsker>) -> Result<(), String> {
-        let Some(number) = db.local_port else { return Err(NO_LOCAL_PORT.to_string()) };
+        let Some(number) = db.local_port else { return Err(NO_PORT_CHOSEN.to_string()) };
         let upstream = Arc::clone(self.upstream.get().ok_or(UNAVAILABLE)?);
         let runtime = self.runtime()?;
         let port = {
@@ -1172,7 +1201,7 @@ async fn serve_app(port: Arc<Port>, mut app: TcpStream, upstream: Arc<dyn Upstre
     };
     // Whether the session carries the lock is decided here, and the port follows the connection from here on.
     let registered = port.register(prod);
-    let startup = startup.with_user(&prepared.iam_user);
+    let startup = startup.with_user(&prepared.user);
     let startup = if registered.connection.locked { startup.with_read_only_lock() } else { startup };
     let message = startup.encode();
     if message.len() - 4 > MAX_CLOUD_SQL_STARTUP_BYTES {
@@ -1321,7 +1350,7 @@ fn millis(time: SystemTime) -> u64 {
 }
 
 /// `text` as an error sentence carries it: printable, and at most `ERROR_CHARS` characters.
-fn cut(text: &str) -> String {
+pub(super) fn cut(text: &str) -> String {
     printable(text).chars().take(ERROR_CHARS).collect()
 }
 

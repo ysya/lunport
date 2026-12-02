@@ -34,6 +34,40 @@ pub struct AuthRequest {
     /// The AI client whose request asks; `None` for a person's connection.
     #[serde(default)]
     pub ai: Option<crate::session::protocol::AiAsker>,
+    /// What the question signs in to when it is not an SSH login; `None` for an SSH login's question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub sign_in_to: Option<SignInTo>,
+    /// The database a database sign-in's question is for; `None` for every other question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub database: Option<AuthDatabase>,
+}
+/// The database a sign-in question is for, as the window shows it: its name, the address of its server and the library host it is
+/// reached through. Each is the person's own text, made printable.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../../src/bindings/"))]
+pub struct AuthDatabase {
+    pub name: String,
+    /// `host:port`.
+    pub address: String,
+    /// The alias of the library host it is reached through; `None` when it is reached directly.
+    pub via: Option<String>,
+}
+impl AuthDatabase {
+    pub fn new(name: &str, host: &str, port: u16, via: Option<&str>) -> Self {
+        AuthDatabase { name: printable(name), address: format!("{}:{port}", printable(host)), via: via.map(printable) }
+    }
+}
+/// What a question signs in to, when it is not an SSH login: the window is titled by it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../../src/bindings/"))]
+pub enum SignInTo {
+    /// A saved database server's own sign-in.
+    Database,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -132,6 +166,7 @@ impl NativeOwner {
         text: &str,
         echo: bool,
         deadline: Option<Instant>,
+        database: Option<AuthDatabase>,
     ) -> Reply {
         if self.cancel.is_cancelled() {
             return Reply::Gone;
@@ -173,6 +208,8 @@ impl NativeOwner {
             remaining_ms: deadline.remaining().as_millis() as u64,
             grant,
             ai: self.ai.clone(),
+            sign_in_to: database.as_ref().map(|_| SignInTo::Database),
+            database,
         };
         {
             let mut p = self.hub.pending.lock().unwrap();
@@ -237,7 +274,7 @@ fn receive_answer(
 }
 impl Owner for NativeOwner {
     fn ask(&self, kind: QuestionKind, text: &str, echo: bool, deadline: Option<Instant>) -> Reply {
-        self.ask_context(None, kind, text, echo, deadline)
+        self.ask_context(None, kind, text, echo, deadline, None)
     }
     fn ask_at(
         &self,
@@ -247,7 +284,19 @@ impl Owner for NativeOwner {
         echo: bool,
         deadline: Option<Instant>,
     ) -> Reply {
-        self.ask_context(Some(hop.into()), kind, text, echo, deadline)
+        self.ask_context(Some(hop.into()), kind, text, echo, deadline, None)
+    }
+    fn host_key_notice(&self, _: &str) {}
+    fn banner(&self, _: &str) {}
+}
+/// A `NativeOwner` whose questions sign in to `database` rather than to an SSH login, and say so to the window.
+pub struct SignInOwner {
+    pub owner: NativeOwner,
+    pub database: AuthDatabase,
+}
+impl Owner for SignInOwner {
+    fn ask(&self, kind: QuestionKind, text: &str, echo: bool, deadline: Option<Instant>) -> Reply {
+        self.owner.ask_context(None, kind, text, echo, deadline, Some(self.database.clone()))
     }
     fn host_key_notice(&self, _: &str) {}
     fn banner(&self, _: &str) {}
@@ -320,7 +369,7 @@ pub(crate) fn present(app: &tauri::AppHandle) {
         .visible(false)
         .build()
         {
-            Ok(window) => crate::prompt_window::show(&window),
+            Ok(window) => crate::window_placement::show_prompt(&window),
             Err(error) => eprintln!("[session] cannot open the authentication window: {error}"),
         }
     }
@@ -328,15 +377,18 @@ pub(crate) fn present(app: &tauri::AppHandle) {
 }
 
 #[tauri::command]
-pub fn auth_pending(state: tauri::State<crate::state::AppState>) -> Vec<AuthRequest> {
-    state.session.auth_questions.pending()
+pub fn auth_pending(window: tauri::WebviewWindow, state: tauri::State<crate::state::AppState>) -> Result<Vec<AuthRequest>, AppError> {
+    crate::desktop_windows::require_window(window.label(), AUTH_WINDOW)?;
+    Ok(state.session.auth_questions.pending())
 }
 #[tauri::command]
 pub fn auth_resolve(
+    window: tauri::WebviewWindow,
     state: tauri::State<crate::state::AppState>,
     request_id: String,
     value: Option<String>,
 ) -> Result<(), AppError> {
+    crate::desktop_windows::require_window(window.label(), AUTH_WINDOW)?;
     state
         .session
         .auth_questions
@@ -364,7 +416,7 @@ mod tests {
     /// grant anywhere in the queue gets the taller window.
     #[test]
     fn the_window_is_taller_for_a_grant_form_than_for_a_servers_question() {
-        let password = AuthRequest { ai: None, id: "a".into(), request_id: "r".into(), hop: None, kind: "password".into(), text: "pw".into(), echo: false, remaining_ms: 1, grant: None };
+        let password = AuthRequest { ai: None, id: "a".into(), request_id: "r".into(), hop: None, kind: "password".into(), text: "pw".into(), echo: false, remaining_ms: 1, grant: None, sign_in_to: None, database: None };
         let grant = AuthRequest { kind: "grant".into(), ..password.clone() };
         assert_eq!(window_size(&[]), (480.0, 360.0));
         assert_eq!(window_size(&[password.clone()]), (480.0, 360.0));
@@ -442,6 +494,34 @@ mod tests {
             hub.resolve(&q.id, None).unwrap();
             assert!(matches!(worker.join().unwrap(), Reply::Cancelled), "{kind:?}");
         }
+    }
+    /// A database server's password question says what it signs in to, so that the window is not titled as an SSH login; the questions
+    /// of an SSH login say nothing.
+    #[test]
+    fn a_sign_in_owners_questions_say_what_they_sign_in_to() {
+        let hub = Arc::new(AuthHub::default());
+        let native = |hub: &Arc<AuthHub>| NativeOwner { ai: None, hub: hub.clone(), surface: Arc::new(Surface::default()), request_id: "database-1".into(), cancel: CancelToken::default() };
+        let database = AuthDatabase::new("Or\u{1b}[2Jders", "db.example.com", 5432, Some("web-1\u{202e}"));
+        assert_eq!(database, AuthDatabase { name: "Or?[2Jders".into(), address: "db.example.com:5432".into(), via: Some("web-1?".into()) }, "the names are made printable");
+        let owner = SignInOwner { owner: native(&hub), database: database.clone() };
+        let worker = std::thread::spawn(move || owner.ask(QuestionKind::Password, "Password for app on Orders (db.example.com:5432)", false, None));
+        wait(&hub);
+        let q = hub.pending().remove(0);
+        assert_eq!((q.kind.as_str(), q.sign_in_to, q.hop.is_none()), ("password", Some(SignInTo::Database), true));
+        assert_eq!(q.database, Some(database));
+        assert_eq!(serde_json::to_value(&q).unwrap()["sign_in_to"], "database");
+        hub.resolve(&q.id, None).unwrap();
+        assert!(matches!(worker.join().unwrap(), Reply::Cancelled));
+
+        let owner = native(&hub);
+        let worker = std::thread::spawn(move || owner.ask(QuestionKind::Password, "deploy@web's password: ", false, None));
+        wait(&hub);
+        let q = hub.pending().remove(0);
+        assert_eq!(q.sign_in_to, None);
+        let json = serde_json::to_value(&q).unwrap();
+        assert!(json.get("sign_in_to").is_none() && json.get("database").is_none(), "an SSH login's question carries no such field");
+        hub.resolve(&q.id, None).unwrap();
+        let _ = worker.join();
     }
     #[test]
     fn native_questions_bound_escape_and_cancel_all_interactive_categories() {
@@ -591,6 +671,8 @@ mod expiry_tests {
                 echo: false,
                 remaining_ms: 0,
                 grant: None,
+                sign_in_to: None,
+                database: None,
             },
             deadline: InteractionDeadline::from_instant(Instant::now() - Duration::from_secs(1)),
             answer: tx,
@@ -618,6 +700,8 @@ mod expiry_tests {
                 echo: false,
                 remaining_ms: 120000,
                 grant: None,
+                sign_in_to: None,
+                database: None,
             },
             deadline: InteractionDeadline {
                 monotonic: Instant::now() + Duration::from_secs(120),

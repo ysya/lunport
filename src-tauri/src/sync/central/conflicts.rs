@@ -24,6 +24,8 @@ pub struct View {
     token: String,
     kind: String,
     name: String,
+    /// A saved database's password, as against a host's: its name already says which database.
+    database: bool,
     local: Option<serde_json::Value>,
     remote: Option<serde_json::Value>,
     local_deleted: bool,
@@ -131,7 +133,11 @@ fn views(state: &SyncStateV3, generation: u64, keys: &VaultKeys) -> Result<Vec<V
             .and_then(|v| v.as_str())
             .unwrap_or(&kind)
             .to_owned();
-        let name = if kind=="password" {
+        let database = kind=="password" && local.identity.scope.is_none();
+        let name = if database {
+            crate::sync::databases::library_database(state,&local.identity.id)
+                .map_or_else(||"Saved database password".into(),|db|format!("Saved database password · {}",db.name))
+        } else if kind=="password" {
             repo::get_host(state,&local.identity.id).ok()
                 .filter(|host|Some(&host.host.scope)==local.identity.scope.as_ref())
                 .map_or_else(||"Saved SSH password".into(),|host|host.host.payload.alias)
@@ -147,6 +153,7 @@ fn views(state: &SyncStateV3, generation: u64, keys: &VaultKeys) -> Result<Vec<V
             token: token(state, generation, id)?,
             kind: kind.clone(),
             name,
+            database,
             local: local_value,
             remote: remote_value,
             local_deleted: matches!(local.data, Data::Deleted),
@@ -505,13 +512,70 @@ mod tests {
         super::super::append_library_for_test(&mut state,&keys,id.clone(),value("remote synthetic password"));
         let opaque=id.opaque(&keys).unwrap();
         let rows=views(&state,1,&keys).unwrap();let row=rows.iter().find(|r|r.id==opaque).unwrap();
-        assert_eq!(row.name,"password-host");assert!(row.can_remote&&row.can_resolve&&!row.can_copy);assert!(row.local.is_none()&&row.remote.is_none());
+        assert_eq!(row.name,"password-host");assert!(!row.database);assert!(row.can_remote&&row.can_resolve&&!row.can_copy);assert!(row.local.is_none()&&row.remote.is_none());
         let view=serde_json::to_string(&rows).unwrap();assert!(!view.contains("synthetic password"));
         for choice in [Choice::Remote,Choice::Local] {
             let chosen=candidate(&state,&keys,&signer,&opaque,choice,None,200).unwrap();
             let replica=chosen.local.central.as_ref().unwrap().replica.as_ref().unwrap();
             assert!(!replica.conflicts.contains_key(&opaque));
             assert_eq!(replica.pending.contains_key(&opaque),matches!(choice,Choice::Local));
+        }
+    }
+    const DB: &str = "00000000000000d1";
+    fn database_password_identity() -> payload::Identity {
+        payload::Identity { kind: "password".into(), id: DB.into(), scope: None }
+    }
+    /// A password for the PostgreSQL database `DB` of `databases::tests::postgres`.
+    fn database_password(value: &str) -> Data {
+        let binding = super::super::passwords::DatabaseBinding::of(&crate::sync::databases::tests::postgres(DB)).unwrap();
+        Data::Password(serde_json::from_value(serde_json::json!({"binding":binding,"nonce":crypto::random_id(16).unwrap(),"value":value})).unwrap())
+    }
+    #[test]
+    fn a_database_password_conflict_is_named_after_its_database() {
+        let (state, keys, _) = initial();
+        let signer = DeviceKeys::decode_secret(&B64.encode([1u8; 64])).unwrap();
+        let id = database_password_identity();
+        let conflicted = |state: &SyncStateV3| {
+            let mut state = super::super::passwords::enqueue(state, &keys, &signer, id.clone(), database_password("local synthetic password")).unwrap();
+            super::super::append_library_for_test(&mut state, &keys, id.clone(), database_password("remote synthetic password"));
+            state
+        };
+        let opaque = id.opaque(&keys).unwrap();
+        let row = |state: &SyncStateV3| views(state, 1, &keys).unwrap().into_iter().find(|row| row.id == opaque).unwrap();
+        let name = |state: &SyncStateV3| row(state).name;
+        let held = crate::sync::databases::set(&state, DB, None, Some(crate::sync::databases::tests::postgres(DB)), 100).unwrap();
+        assert_eq!(name(&conflicted(&held)), "Saved database password · Orders");
+        assert_eq!(name(&conflicted(&state)), "Saved database password", "the library holds no database under the id");
+        assert!(row(&conflicted(&held)).database && row(&conflicted(&state)).database);
+    }
+    /// Either choice on a database password's conflict leaves the library answering the version chosen.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_database_password_conflict_resolves_to_the_chosen_version() {
+        use super::super::passwords::{self, DatabaseBinding, DatabaseLogin};
+        use crate::sync::databases::{self, tests::postgres};
+        for (choice, kept) in [(Choice::Local, "this device's password"), (Choice::Remote, "another device's password")] {
+            let d = crate::sync::record_import::central_local::tests::fixture();
+            let env = d.env();
+            crate::sync::record_commands::edit_records(&env, |s, now| {
+                databases::set(s, DB, None, Some(postgres(DB)), now).map_err(|e| AppError::Other(e.to_string()))
+            })
+            .unwrap();
+            let binding = DatabaseBinding::of(&postgres(DB)).unwrap();
+            passwords::change_database(&env, DB, Some((&binding, "this device's password"))).unwrap();
+            let (mut state, generation) = record_runtime::snapshot(&env).unwrap();
+            let context = Context::load(&env, &state).unwrap();
+            super::super::append_library_for_test(&mut state, context.keys(), database_password_identity(), database_password("another device's password"));
+            let state = super::super::capture_public(&state, context.keys(), context.signer()).unwrap();
+            let generation = record_runtime::commit_candidate(&env, generation, state.clone()).unwrap();
+            let id = database_password_identity().opaque(context.keys()).unwrap();
+            assert!(matches!(passwords::read_database(&env, DB).unwrap(), DatabaseLogin::Conflict));
+            resolve(&env, &id, &token(&state, generation, &id).unwrap(), choice, None).unwrap();
+            let DatabaseLogin::Saved { value, settled, .. } = passwords::read_database(&env, DB).unwrap() else {
+                panic!("expected a saved password")
+            };
+            assert_eq!(&*value, kept);
+            assert_eq!(settled, matches!(choice, Choice::Remote), "this device's version waits to be published");
         }
     }
     #[test]
@@ -894,15 +958,24 @@ mod tests {
         d.runtime.core.lock().unwrap().central_poll.service_retry_at =
             Some(std::time::Instant::now() + std::time::Duration::from_secs(65));
         let worker = d.runtime.central_unlock.lock().unwrap();
+        let observed_at = d.env().now();
         let status = controller::status(&d.env()).unwrap();
         assert!(status.connecting && status.cooldown_seconds > 0);
+        let deadline = serde_json::to_value(&status).unwrap()["cooldown_until_ms"].as_u64().unwrap();
+        let rounded_deadline = d.env().now() + status.cooldown_seconds * 1000;
+        let earliest_deadline = observed_at + (status.cooldown_seconds - 1) * 1000;
+        assert!((earliest_deadline..=rounded_deadline).contains(&deadline));
+        assert_eq!(serde_json::to_value(&status).unwrap()["automatic_phase"], "connecting");
         assert_eq!(
             super::super::automatic::status(&d.env()).unwrap().phase,
             "connecting"
         );
         drop(worker);
+        d.runtime.core.lock().unwrap().central_poll.service_retry_at = None;
         let ready = controller::status(&d.env()).unwrap();
+        assert!(serde_json::to_value(&ready).unwrap().get("cooldown_until_ms").is_none());
         assert!(!ready.connecting);
+        assert_eq!(serde_json::to_value(&ready).unwrap()["automatic_phase"], "sign_in_required");
         assert!(
             ready.observation.parse::<u64>().unwrap() > status.observation.parse::<u64>().unwrap()
         );

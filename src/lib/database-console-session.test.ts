@@ -16,8 +16,9 @@ vi.mock("@tauri-apps/api/core", () => ({
   },
 }));
 import { ConsoleSession, type ConsoleState } from "./database-console-session";
+import { showWorkspaceDocument, SQL_DOCUMENT, type RelationDocument } from "./use-database-workspace";
 
-const opened: ConsoleOpen = { kind: "opened", read_only: "locked", iam_user: "frank@example.com", server_version: "16.3" };
+const opened: ConsoleOpen = { kind: "opened", read_only: "locked", user: "frank@example.com", server_version: "16.3", tls: null };
 const tree: SchemaTree = { schemas: [], truncated: false };
 const rows = (resultId: number): ConsoleRun => ({
   kind: "rows",
@@ -44,12 +45,161 @@ beforeEach(() => {
 });
 
 describe("ConsoleSession", () => {
+  it("keeps SQL and same-named tables in independent documents on a single connection", async () => {
+    let next = 0;
+    route({ database_console_open: () => opened, database_console_schema: () => tree, database_console_run: () => rows(++next) });
+    const session = new ConsoleSession("tab-1", "db-1");
+    await session.open("locked");
+    session.showDocument("sql", null);
+    await session.run([statement("SELECT 1;")]);
+    session.showDocument("public-orders", { schema: "public", relation: "orders" });
+    await session.browse("public", "orders");
+    session.showDocument("audit-orders", { schema: "audit", relation: "orders" });
+    await session.browse("audit", "orders");
+
+    session.showDocument("public-orders", { schema: "public", relation: "orders" });
+    expect(session.state.results[0].run).toMatchObject({ result_id: 2 });
+    session.showDocument("sql", null);
+    expect(session.state.preview).toBeNull();
+    expect(session.state.results[0].run).toMatchObject({ result_id: 1 });
+    expect(calls("database_console_open")).toHaveLength(1);
+    expect(calls("database_console_run").map(([, args]) => args.document)).toEqual(["sql", "public-orders", "audit-orders"]);
+  });
+
+  it("settles and releases a closed table run without replacing the visible query results", async () => {
+    let finish!: (result: ConsoleRun) => void;
+    route({
+      database_console_open: () => opened, database_console_schema: () => tree,
+      database_console_run: ({ document }) => document === "sql" ? rows(1) : new Promise<ConsoleRun>((resolve) => { finish = resolve; }),
+    });
+    const session = new ConsoleSession("tab-1", "db-1");
+    await session.open("locked");
+    session.showDocument("sql", null);
+    await session.run([statement("SELECT 1;")]);
+    session.showDocument("order-table", { schema: "public", relation: "orders" });
+    const browsing = session.browse("public", "orders");
+    await vi.waitFor(() => expect(finish).toBeTypeOf("function"));
+    expect(session.runningHere).toBe(true);
+    session.showDocument("sql", null);
+    expect(session.runningHere).toBe(false);
+    session.closeDocument("order-table");
+    expect(calls("database_console_discard_document")).toHaveLength(0);
+    finish(rows(2));
+    await browsing;
+    expect(session.state.running).toBe(false);
+    expect(session.state.results[0].run).toMatchObject({ result_id: 1 });
+    expect(calls("database_console_discard_document")).toEqual([["database_console_discard_document", { id: "tab-1", document: "order-table" }]]);
+  });
+
+  it("runs the workspace's SQL editor under its own document, so a table tab opened mid-run keeps none of its result", async () => {
+    let finish!: (result: ConsoleRun) => void;
+    route({
+      database_console_open: () => opened, database_console_schema: () => tree,
+      database_console_run: ({ document }) => document === SQL_DOCUMENT ? new Promise<ConsoleRun>((resolve) => { finish = resolve; }) : rows(2),
+    });
+    const session = new ConsoleSession("tab-1", "db-1");
+    // The pane's layout effect shows its document before the session opens, so nothing ever runs under the unnamed one.
+    showWorkspaceDocument(session, undefined);
+    await session.open("locked");
+    const running = session.run([statement("SELECT 1;")]);
+    await vi.waitFor(() => expect(finish).toBeTypeOf("function"));
+    const table: RelationDocument = { id: "view-1", sessionId: "tab-1", schema: "public", relation: "orders" };
+    showWorkspaceDocument(session, table);
+    expect(session.state.preview).toEqual(table);
+    expect(session.state.results).toEqual([]);
+    finish(rows(1));
+    await running;
+    expect(session.state.results).toEqual([]);
+
+    showWorkspaceDocument(session, undefined);
+    expect(session.state.results[0].run).toMatchObject({ result_id: 1 });
+    expect(calls("database_console_run").map(([, args]) => args.document)).toEqual([SQL_DOCUMENT]);
+  });
+
+  it("closing the table tab whose preview is loading cancels its run, then releases its document", async () => {
+    let finish!: (result: ConsoleRun) => void;
+    route({
+      database_console_open: () => opened, database_console_schema: () => tree,
+      database_console_run: ({ document }) => document === "order-table" ? new Promise<ConsoleRun>((resolve) => { finish = resolve; }) : rows(2),
+    });
+    const session = new ConsoleSession("tab-1", "db-1");
+    await session.open("locked");
+    session.showDocument("order-table", { schema: "public", relation: "orders" });
+    const browsing = session.browse("public", "orders");
+    await vi.waitFor(() => expect(finish).toBeTypeOf("function"));
+    session.showDocument("sql", null);
+    const listener = vi.fn();
+    session.subscribe(listener);
+
+    session.closeDocument("order-table");
+    expect(listener).toHaveBeenCalled();
+    await vi.waitFor(() => expect(calls("database_console_cancel")).toEqual([["database_console_cancel", { id: "tab-1" }]]));
+    expect(calls("database_console_discard_document")).toHaveLength(0);
+    finish({ kind: "canceled", elapsed_ms: 3 });
+    await browsing;
+    expect(calls("database_console_discard_document")).toEqual([["database_console_discard_document", { id: "tab-1", document: "order-table" }]]);
+    expect(session.state.running).toBe(false);
+    expect(session.state.messages).toEqual([]);
+
+    await session.run([statement("SELECT 1;")]);
+    expect(session.state.results[0].run).toMatchObject({ result_id: 2 });
+    expect(calls("database_console_run").map(([, args]) => args.document)).toEqual(["order-table", "sql"]);
+  });
+
+  it("closing a document that is not running sends no cancel and tells the listeners", async () => {
+    route({ database_console_open: () => opened, database_console_schema: () => tree, database_console_run: () => rows(1) });
+    const session = new ConsoleSession("tab-1", "db-1");
+    await session.open("locked");
+    session.showDocument("order-table", { schema: "public", relation: "orders" });
+    await session.browse("public", "orders");
+    session.showDocument("sql", null);
+    const listener = vi.fn();
+    session.subscribe(listener);
+    session.closeDocument("order-table");
+    expect(listener).toHaveBeenCalled();
+    await vi.waitFor(() => expect(calls("database_console_discard_document")).toHaveLength(1));
+    expect(calls("database_console_cancel")).toHaveLength(0);
+  });
+
+  it("a run whose document is gone still marks the session running until it settles", async () => {
+    let finish!: (result: ConsoleRun) => void;
+    route({
+      database_console_open: () => opened, database_console_schema: () => tree,
+      database_console_run: () => new Promise<ConsoleRun>((resolve) => { finish = resolve; }),
+    });
+    const session = new ConsoleSession("tab-1", "db-1");
+    await session.open("locked");
+    session.showDocument("order-table", { schema: "public", relation: "orders" });
+    session.closeDocument("order-table");
+    const browsing = session.browse("public", "orders");
+    expect(session.state.running).toBe(true);
+    await vi.waitFor(() => expect(finish).toBeTypeOf("function"));
+    expect(session.state.running).toBe(true);
+    finish(rows(1));
+    await browsing;
+    expect(session.state.running).toBe(false);
+  });
+
+  it("releases a closed document that is not running at once", async () => {
+    route({ database_console_open: () => opened, database_console_schema: () => tree, database_console_run: () => rows(1) });
+    const session = new ConsoleSession("tab-1", "db-1");
+    await session.open("locked");
+    session.showDocument("order-table", { schema: "public", relation: "orders" });
+    await session.browse("public", "orders");
+    session.showDocument("sql", null);
+    session.closeDocument("order-table");
+    await vi.waitFor(() => expect(calls("database_console_discard_document")).toHaveLength(1));
+    expect(calls("database_console_discard_document")[0]).toEqual(["database_console_discard_document", { id: "tab-1", document: "order-table" }]);
+    expect(session.state.preview).toBeNull();
+    expect(session.state.results).toEqual([]);
+  });
+
   it("open_reads_the_schema_once_open", async () => {
     route({ database_console_open: () => opened, database_console_schema: () => tree });
     const session = new ConsoleSession("tab-1", "db-1");
     await session.open("locked");
     expect(session.state.status).toBe("open");
-    expect(session.state.opened?.iam_user).toBe("frank@example.com");
+    expect(session.state.opened?.user).toBe("frank@example.com");
     expect(calls("database_console_open")[0][1]).toMatchObject({ id: "tab-1", databaseId: "db-1", readOnly: "locked" });
     expect(calls("database_console_schema")).toEqual([["database_console_schema", { id: "tab-1" }]]);
     expect(session.state.schema).toEqual(tree);
@@ -90,6 +240,67 @@ describe("ConsoleSession", () => {
     expect(session.state.results).toHaveLength(2);
     expect(session.state.results[0].page).toEqual([["1"]]);
     expect(session.state.running).toBe(false);
+    expect(session.state.activeResult).toBe(session.state.results[0].key);
+  });
+
+  it("browses a schema-qualified relation using one bounded query", async () => {
+    const relation = 'order."items';
+    route({ database_console_open: () => opened, database_console_schema: () => tree, database_console_run: () => rows(8) });
+    const session = new ConsoleSession("tab-1", "db-1");
+    await session.open("locked");
+
+    await session.browse("Sales Ops", relation);
+
+    expect(calls("database_console_run")).toEqual([
+      ["database_console_run", { id: "tab-1", sql: 'SELECT * FROM "Sales Ops"."order.""items" LIMIT 200;', fresh: true }],
+    ]);
+    expect(session.state.preview).toEqual({ schema: "Sales Ops", relation });
+    expect(session.state.results[0].page).toEqual([["1"]]);
+
+    await session.run([statement("SELECT 2;")]);
+
+    expect(session.state.preview).toBeNull();
+    expect(session.state.results[0].statement.text).toBe("SELECT 2;");
+  });
+
+  it("does not start a table preview while SQL is running", async () => {
+    let finish: (run: ConsoleRun) => void = () => {};
+    route({
+      database_console_open: () => opened,
+      database_console_schema: () => tree,
+      database_console_run: () => new Promise<ConsoleRun>((resolve) => { finish = resolve; }),
+    });
+    const session = new ConsoleSession("tab-1", "db-1");
+    await session.open("locked");
+    const running = session.run([statement("SELECT 1;")]);
+    await vi.waitFor(() => expect(calls("database_console_run")).toHaveLength(1));
+
+    await session.browse("public", "orders");
+
+    expect(session.state.preview).toBeNull();
+    expect(calls("database_console_run")).toHaveLength(1);
+    finish(rows(1));
+    await running;
+  });
+
+  it("ignores a page failure from a result replaced by a table preview", async () => {
+    let rejectPage: (error: Error) => void = () => {};
+    route({
+      database_console_open: () => opened,
+      database_console_schema: () => tree,
+      database_console_run: () => rows(8),
+      database_console_page: () => new Promise((_, reject) => { rejectPage = reject; }),
+    });
+    const session = new ConsoleSession("tab-1", "db-1");
+    await session.open("locked");
+    await session.run([statement("SELECT 1;")]);
+    const page = session.showPage(session.state.results[0].key, 200);
+
+    await session.browse("public", "orders");
+    rejectPage(new Error("That result is gone."));
+    await page;
+
+    expect(session.state.messages).toEqual([]);
     expect(session.state.activeResult).toBe(session.state.results[0].key);
   });
 

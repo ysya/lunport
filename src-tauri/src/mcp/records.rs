@@ -1185,8 +1185,8 @@ pub(crate) fn dispatch(
         })
         .map_err(|e| e.to_string())?,
         "delete_database" => crate::sync::engine::with_env(app, |env| {
-            // The port password goes from the keychain the Databases page keeps it in, as the page's delete takes it.
-            super::databases::delete(env, &state.mcp, &state.session.databases, &crate::sync::env::OsKeychain, params, context, cancel, &|request| {
+            // The port password and the sign-in password go from where the Databases page keeps them, as the page's delete takes them.
+            super::databases::delete(env, &state.mcp, &state.session.databases, &crate::sync::env::OsKeychain, &state.session.database_secrets, params, context, cancel, &|request| {
                 state
                     .mcp
                     .wait_approval(request, cancel, APPROVAL_TIMEOUT, || {

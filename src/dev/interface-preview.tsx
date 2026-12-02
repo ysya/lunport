@@ -4,6 +4,7 @@ import ReactDOM from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Toaster } from "@/components/ui/sonner";
 import { RecordsWorkspace } from "@/components/records/RecordsWorkspace";
+import { openDatabaseConsole } from "@/components/records/DatabasesPanel";
 import { HostKeyCard } from "@/components/HostKeyWindow";
 import { AuthenticationCardView } from "@/components/AuthenticationWindow";
 import { groupView, hostPayload, hostTransport, hostView, importPreview, recordOverview } from "@/components/records/fixtures";
@@ -27,7 +28,9 @@ import type { ConsoleOpen } from "@/bindings/ConsoleOpen";
 import type { ConsoleRun } from "@/bindings/ConsoleRun";
 import type { ConsoleColumn } from "@/bindings/ConsoleColumn";
 import type { SchemaTree } from "@/bindings/SchemaTree";
-import type { DatabaseView } from "@/lib/databases";
+import type { DatabaseView, PasswordState } from "@/lib/databases";
+import type { ParsedDatabaseUrl } from "@/bindings/ParsedDatabaseUrl";
+import type { ConnectionTest } from "@/bindings/ConnectionTest";
 import { useTerminalStore } from "@/stores/terminals";
 import "@/index.css";
 
@@ -63,7 +66,7 @@ else {
   let passwordSaveFailed = false;
   // Aliases without spaces, which the host editor accepts on save.
   if (scenario === "password" || scenario === "password-save-retry" || scenario === "host-duplicate" || scenario === "iap") overview.hosts = overview.hosts.map((host, index) => ({ ...host, payload: { ...host.payload, alias: ["production-web", "database-replica", "bastion"][index] }, effective_payload: { ...host.effective_payload, alias: ["production-web", "database-replica", "bastion"][index] } }));
-  let mcp = { enabled: false, bridge_active: true, approval_mode: "ask", max_transfer_mib: 1024, allowed_hosts: [] as string[], allowed_groups: [] as string[], pending: [], recent: [] as McpAuditEntry[], audit_error: null, executable: "/fixture/lunport", last_client_at_ms: null, noninteractive_credentials_supported: false, noninteractive_credentials_notice: "Both Ask and Auto-log can request native credential authorization." };
+  let mcp = { enabled: false, bridge_active: true, approval_mode: "ask", max_transfer_mib: 1024, allowed_hosts: [] as string[], allowed_groups: [] as string[], allowed_databases: [] as string[], pending: [], recent: [] as McpAuditEntry[], audit_error: null, executable: "/fixture/lunport", last_client_at_ms: null, noninteractive_credentials_supported: false, noninteractive_credentials_notice: "Both Ask and Auto-log can request native credential authorization." };
   // The `mcp-audit` scenario: AI activity of every kind, today and yesterday, on the fixture hosts and on one no longer in the library.
   let activity: McpAuditEntry[] = [];
   if (scenario === "mcp-audit") {
@@ -197,11 +200,50 @@ else {
     live: { phase: "stopped", port: null, connections: 0, writable_until_ms: null, error: null, step: null, address: null },
     synced: true, blocked: false, removed: false, changed: false, environment: "prod",
   };
-  const consoleColumns: ConsoleColumn[] = [{ name: "id", type_name: "int8" }, { name: "customer", type_name: "text" }, { name: "total", type_name: "numeric" }, { name: "shipped_at", type_name: "timestamptz" }];
-  const consoleRows: (string | null)[][] = [["1", "Acme Retail", "129.00", "2027-01-04 09:12:00+00"], ["2", "Globex", "58.50", null], ["3", "Initech", "1042.75", "2027-01-05 14:30:00+00"]];
+  // Two PostgreSQL servers beside it: one reached directly (Dev), one through the host web-1 (Prod). Neither runs a local port.
+  const webHost = hostView({ id: "0000000000000005", payload: hostPayload({ alias: "web-1", hostname: "web-1.example.com", user: "deploy" }) });
+  if (scenario === "database-console" || scenario === "ai-access") overview = { ...overview, hosts: [...overview.hosts, webHost] };
+  const serverDatabase = (id: string, name: string, environment: "dev" | "prod", via: string | null): DatabaseView => ({
+    database: {
+      id, name, engine: "postgres", project: "", region: "", instance: "", environment, account: null, default_database: "orders", pam: null, local_port: null,
+      ...(via === null ? { network: "public" as const } : { network: "private" as const, via_host: via }),
+      server: { host: "db.example.com", port: 5432, user: "app", tls: environment === "prod" ? "verify_full" : "prefer" },
+    },
+    live: { phase: "stopped", port: null, connections: 0, writable_until_ms: null, error: null, step: null, address: null },
+    synced: true, blocked: false, removed: false, changed: false, environment,
+  });
+  const serverDatabases = [serverDatabase("00000000000000c1", "orders-dev", "dev", null), serverDatabase("00000000000000c2", "orders-prod", "prod", webHost.id)];
+  // What this preview holds of each server's password: never the password itself.
+  const logins = new Map<string, PasswordState>([["00000000000000c2", "saved"]]);
+  const privateDatabase: DatabaseView = {
+    ...consoleDatabase,
+    database: {
+      ...consoleDatabase.database,
+      id: "00000000000000a2",
+      name: "Inventory",
+      instance: "inventory-pg",
+      network: "private",
+      via_host: overview.hosts[0].id,
+    },
+  };
+  // AI access: the PostgreSQL connection through web-1 is granted, so its row says what read-only means there and that web-1 needs allowing.
+  if (scenario === "ai-access") mcp = { ...mcp, enabled: true, allowed_databases: [privateDatabase.database.id, "00000000000000c2"] };
+  const consoleColumns: ConsoleColumn[] = [
+    { name: "id", type_name: "int8" },
+    { name: "customer", type_name: "text" },
+    { name: "total", type_name: "numeric" },
+    { name: "shipped_at", type_name: "timestamptz" },
+    { name: "metadata", type_name: "jsonb" },
+  ];
+  const consoleRows: (string | null)[][] = [
+    ["1", "Acme Retail", "129.00", "2027-01-04 09:12:00+00", '{"external_id":9007199254740993,"flags":{"gift":false}}'],
+    ["2", "Globex", "58.50", null, '{"note":"' + "a".repeat(2_300) + '"}'],
+    ["3", "Initech", "1042.75", "2027-01-05 14:30:00+00", null],
+  ];
   const consoleSchema: SchemaTree = { truncated: false, schemas: [{ name: "public", functions: [], relations: [{ name: "orders", kind: "table", columns: [
     { name: "id", type_name: "int8", primary_key: true }, { name: "customer", type_name: "text", primary_key: false },
     { name: "total", type_name: "numeric", primary_key: false }, { name: "shipped_at", type_name: "timestamptz", primary_key: false },
+    { name: "metadata", type_name: "jsonb", primary_key: false },
   ] }] }] };
   let callbackId = 1;
   const callbacks = new Map<number, unknown>();
@@ -223,16 +265,34 @@ else {
           return;
         }
         if (scenario === "terminal-missing-key" && ["terminal_close", "terminal_ack"].includes(command)) return;
+        if (scenario === "ai-access" && command === "databases_list") return [consoleDatabase, privateDatabase, ...serverDatabases];
+        if (scenario === "ai-access" && command === "databases_login_state") return logins.get(String(args.id)) ?? "none";
         if (scenario === "database-console") {
-          if (command === "databases_list") return [consoleDatabase];
-          if (command === "database_console_open") return { kind: "opened", read_only: args.readOnly as ReadOnlyMode, iam_user: "frank@example.com", server_version: "PostgreSQL 16.4" } satisfies ConsoleOpen;
+          if (command === "databases_list") return [consoleDatabase, ...serverDatabases];
+          if (command === "database_console_open") {
+            const server = args.readOnly === "transaction";
+            return { kind: "opened", read_only: args.readOnly as ReadOnlyMode, user: server ? "app" : "frank@example.com", server_version: "PostgreSQL 16.4", tls: server ? "verified" : null } satisfies ConsoleOpen;
+          }
+          if (command === "databases_login_state") return logins.get(String(args.id)) ?? "none";
+          if (command === "databases_forget_login") { logins.delete(String(args.id)); return; }
+          if (command === "databases_set_login") { logins.set(String(args.id), args.save === true ? "saved" : "remembered"); return; }
+          if (command === "databases_parse_url") return { engine: "postgres", server: { host: "db.example.com", port: 5432, user: "app", tls: "prefer" }, database: "orders", password: null, notes: [] } satisfies ParsedDatabaseUrl;
+          if (command === "databases_test") {
+            await new Promise((resolve) => setTimeout(resolve, 600));
+            return { tls: "verified", server_version: "16.4", elapsed_ms: 212 } satisfies ConnectionTest;
+          }
+          if (command === "databases_cancel_test") return;
+          // Create tunnel… opens the Tunnels page, which lists the saved tunnels: none here.
+          if (command === "tunnels_list") return [];
           if (command === "database_console_schema") return consoleSchema;
           if (command === "database_console_run") return /^\s*select\b/i.test(String(args.sql))
             ? { kind: "rows", result_id: 1, columns: consoleColumns, row_count: consoleRows.length, truncated: null, elapsed_ms: 12, first_page: consoleRows } satisfies ConsoleRun
             : { kind: "failed", message: "Only a SELECT is answered in this preview.", sqlstate: null, position: null, elapsed_ms: 1 } satisfies ConsoleRun;
           if (command === "database_console_page") return [];
-          if (["database_console_close", "database_console_cancel", "database_console_export"].includes(command)) return;
+          if (["database_console_close", "database_console_cancel", "database_console_discard_document", "database_console_export", "plugin:clipboard-manager|write_text"].includes(command)) return;
         }
+        // Nothing of an earlier version waits to be imported, unless the address asks for the notice: ?earlier=waiting_for_sync or ?earlier=left.
+        if (command === "databases_earlier_connections") return (["waiting_for_sync", "left"] as const).find((status) => status === new URLSearchParams(window.location.search).get("earlier")) ?? "none";
         if (command === failure) throw new Error("Disposable fixture read failure. Retry after changing the preview scenario.");
         if (command === "secrets_has") return passwords.has(String(args.alias));
         if (command === "records_password_status") return passwords.has(String(args.hostId));
@@ -377,10 +437,11 @@ else {
         ];
         if (command === "records_hosts_export") return {path:"/fixture/lunport-hosts.json",hosts:21,groups:4};
         if (command === "central_server_capabilities") return {passkey:true,oidc:false};
-        if (["central_status","central_automatic_status","central_conflict_resolve"].includes(command) && ["sync-layout","sync-active","sync-conflicts","sync-cooldown","sync-revoked","sync-reconnect","sync-reconnecting","sync-failure","iap"].includes(scenario ?? "")) {
+        if (["central_status","central_conflict_resolve"].includes(command) && ["sync-layout","sync-active","sync-conflicts","sync-cooldown","sync-revoked","sync-reconnect","sync-reconnecting","sync-failure","iap"].includes(scenario ?? "")) {
           if (command === "central_conflict_resolve") conflictResolved = true;
           const active = scenario !== "sync-layout";
           const status={
+            automatic_phase: scenario === "sync-reconnecting" ? "connecting" : ["sync-revoked", "sync-reconnect"].includes(scenario ?? "") ? "password_recovery" : active ? "ready" : "password_setup",
             available: true, configured: true, phase: scenario === "sync-revoked" ? "revoked" : active ? "active" : "setup", service: "https://sync.example.com",
             account_id: "a".repeat(64), device_id: "b".repeat(32), root_fingerprint: active ? "c".repeat(64) : null,
             membership_head: active ? "d".repeat(64) : null, authorization_epoch: "1", has_session: true, account_authenticated:true, login_pending: false,
@@ -389,9 +450,9 @@ else {
             connecting: scenario === "sync-reconnecting", automatic_sync:true, cooldown_seconds: scenario === "sync-cooldown" ? 25 : 0,
             error: scenario === "sync-failure" ? "Invalid central sync protocol data." : null,
           } satisfies CentralStatus;
-          return command === "central_automatic_status" ? {phase:active ? "ready" : "password_setup",status} : status;
+          return status;
         }
-        if (command === "central_conflicts") return conflictResolved ? [] : [{id:"1".repeat(64),token:"2".repeat(64),kind:"host",name:"production-web",local:{hostname:"web-old.example.com",port:22,user:"deploy"},remote:{hostname:"web-new.example.com",port:2222,user:"deploy"},local_deleted:false,remote_deleted:false,remote_revision:"3",can_resolve:true,can_remote:true,can_copy:true}];
+        if (command === "central_conflicts") return conflictResolved ? [] : [{id:"1".repeat(64),token:"2".repeat(64),kind:"host",name:"production-web",database:false,local:{hostname:"web-old.example.com",port:22,user:"deploy"},remote:{hostname:"web-new.example.com",port:2222,user:"deploy"},local_deleted:false,remote_deleted:false,remote_revision:"3",can_resolve:true,can_remote:true,can_copy:true}];
         if (command === "central_account_access") return {authorization_epoch:"1",barrier_pending:false,devices:[{id:"b".repeat(32),name:"Example laptop",created_at_ms:"1",state:"active",current:true}]};
         if (command === "central_devices") return {authorization_epoch:"1",membership_head:"d".repeat(64),devices:[{id:"b".repeat(32),name:"Example laptop",state:"approved",fingerprint:"SHA256:ExampleOnly",current:true}]};
         if (command === "app_platform") return new URLSearchParams(window.location.search).get("platform") === "windows" ? "windows" : "macos";
@@ -433,6 +494,8 @@ else {
           return mcp = { ...mcp, allowed_groups: args.allowed ? [...new Set([...mcp.allowed_groups, key])] : mcp.allowed_groups.filter((id) => id !== key) };
         }
         if (command === "mcp_set_host_allowed") return mcp = { ...mcp, allowed_hosts: args.allowed ? [...new Set([...mcp.allowed_hosts, String(args.alias)])] : mcp.allowed_hosts.filter((id) => id !== args.alias) };
+        if (command === "mcp_set_database_allowed") return mcp = { ...mcp, allowed_databases: args.allowed
+          ? [...new Set([...mcp.allowed_databases, String(args.id)])] : mcp.allowed_databases.filter((id) => id !== args.id) };
         if (command === "mcp_set_approval_mode") return mcp = { ...mcp, approval_mode: String(args.approvalMode) };
         if (command === "mcp_set_transfer_limit") return mcp = { ...mcp, max_transfer_mib: Number(args.maxTransferMib) };
         if (command === "records_key_generate" || command === "records_key_import" || command === "records_key_import_file") {
@@ -452,7 +515,8 @@ else {
     const [answer, setAnswer] = useState("");
     useEffect(() => {
       if (scenario !== "database-console") return;
-      useTerminalStore.getState().open({ kind: "database", databaseId: consoleDatabase.database.id, name: "orders", address: "orders-pg · acme-prod-123456", environment: "prod", readOnly: "locked" });
+      // Opened as the Databases page opens it; the explorer beside it lists the two servers too.
+      openDatabaseConsole(consoleDatabase);
       return () => useTerminalStore.getState().reset();
     }, []);
     useEffect(() => {

@@ -13,12 +13,14 @@ import { revealHidden } from "@/lib/reveal-hidden";
 export function WorkspaceGate({
   status,
   error,
+  showUpdates = true,
   retry,
   records,
   legacyImport,
 }: {
   status?: RecordsStatus;
   error?: boolean;
+  showUpdates?: boolean;
   retry: () => void;
   records: () => ReactNode;
   legacyImport: () => ReactNode;
@@ -44,7 +46,7 @@ export function WorkspaceGate({
             Retry
           </Button>
         )}
-        {(status || error) && (
+        {showUpdates && (status || error) && (
           <div className="pt-4 text-left">
             <UpdatesPane />
           </div>

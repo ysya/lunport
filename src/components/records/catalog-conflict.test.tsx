@@ -113,6 +113,21 @@ describe("a Catalog conflict", () => {
     expect(spoofed).not.toContain("\u202e");
   });
 
+  it("conflict view names a server database", () => {
+    const server = savedDatabase({ project: "", region: "", instance: "", account: null, local_port: null, default_database: "orders", server: { host: "db.example.com", port: 5432, user: "app", tls: "prefer" } });
+    const sqlite = savedDatabase({ id: "00000000000000d2", name: "Cache", engine: "sqlite", project: "", region: "", instance: "", account: null, local_port: null, default_database: "", file: { path: "/data/cache.db" } });
+    const words = shown(review({ items: [
+      { kind: "database", id: "00000000000000d1", local: { ...server, network: "private", via_host: jump.id }, remote: server },
+      { kind: "database", id: "00000000000000d2", local: sqlite, remote: null },
+    ] }));
+    expect(words).toContain("db.example.com:5432, Through prod-jump, prod, database orders");
+    expect(words).toContain("db.example.com:5432, Direct, prod, database orders");
+    expect(words).toContain("SQLite, prod");
+    expect(words).not.toContain("SQLite, Direct");
+    expect(words).not.toContain("prod, database ,");
+    expect(words).not.toContain(" / ");
+  });
+
   it("names a database's two names only when they differ", () => {
     const renamed = shown(review({ items: [{ kind: "database", id: "00000000000000d1", local: savedDatabase({ name: "Orders (eu)" }), remote: savedDatabase() }] }));
     expect(renamed).toContain("Database “Orders (eu)”");
@@ -168,6 +183,7 @@ describe("a conflict row", () => {
     token: "b".repeat(64),
     kind: "host",
     name: "web",
+    database: false,
     local: { alias: "web", hostname: "a.invalid" },
     remote: { alias: "web", hostname: "b.invalid" },
     local_deleted: false,
@@ -194,5 +210,17 @@ describe("a conflict row", () => {
     expect(words).not.toContain("key material or library structure");
     expect(words).not.toContain("Keep this device’s version…");
     expect(words).toContain("Keep this device’s versions…");
+  });
+
+  it("names a saved database's password after its database and a host's after its host", () => {
+    const password = (p: Partial<CentralConflict>) => row(conflict({ kind: "password", local: null, remote: null, can_copy: false, ...p }));
+    const database = password({ name: "Saved database password · Orders", database: true });
+    expect(database).toContain("Saved database password · Orders");
+    expect(database).not.toContain("SSH password");
+    expect(database).toContain("Saved database passwords differ. Choose which version to keep; passwords are never displayed.");
+    const host = password({ name: "web-1" });
+    expect(host).toContain("web-1 · SSH password");
+    expect(host).toContain("Saved SSH passwords differ. Choose which version to keep; passwords are never displayed.");
+    expect(host).not.toContain("database");
   });
 });

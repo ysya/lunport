@@ -378,7 +378,8 @@ fn save_active_with_authority(
         // verifies that exact source below.
         // So does one that brings the library's first search scopes or grant memory: the version they need, and
         // the routes' when the library also holds routes, is never above it. The library's first saved databases need the newest
-        // versions, so they are checked first: the route version once one of them is reached through a host.
+        // versions, so they are checked first: the route version once one of them is reached through a host, and the source version
+        // once one is a server or a file.
         let needed = if crate::sync::databases::has_library_rows(state) {
             Some(crate::sync::databases::library_version(state))
         } else if crate::sync::pam_records::has_library_rows(state) {

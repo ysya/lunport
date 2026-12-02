@@ -1,5 +1,6 @@
 import { setup, random, sign, zero } from "./helpers/migration";
 import { evictDurableObject, runInDurableObject } from "cloudflare:test";
+import { expectHistoryUsage } from "./helpers/history-usage";
 import { describe, expect, it } from "vitest";
 import fixture from "../../fixtures/central-sync-v2.json";
 import migrationFixture from "../../fixtures/central-migration-v2.json";
@@ -520,5 +521,6 @@ describe("signed central initial-library migration", () => {
       ).revision,
     ).toBe("2");
     expect(receipt.manifest_digest).toBe(await migrationDigest(s.manifest));
+    await expectHistoryUsage(s.child);
   });
 });

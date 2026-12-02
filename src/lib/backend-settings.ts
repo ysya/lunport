@@ -3,7 +3,17 @@ import { useEffect, useRef } from "react";
 import { tauriInvoke } from "@/lib/ipc";
 import { useIsDevelopment } from "@/lib/queries";
 import { checkForUpdates } from "@/lib/updater";
-import { useSettingsStore } from "@/stores/settings";
+import { SETTINGS_STORAGE_KEY, useSettingsStore } from "@/stores/settings";
+
+export function useWindowSettingsSync(): void {
+  useEffect(() => {
+    const syncSettings = (event: StorageEvent) => {
+      if (event.key === SETTINGS_STORAGE_KEY) void useSettingsStore.persist?.rehydrate();
+    };
+    window.addEventListener("storage", syncSettings);
+    return () => window.removeEventListener("storage", syncSettings);
+  }, []);
+}
 
 /**
  * Sends the CURRENT backend-affecting preferences (tray visibility and
@@ -30,15 +40,15 @@ export function pushBackendSettings(): void {
  * off), so the frontend re-applies the persisted values
  * once on mount.
  */
-export function useSyncBackendSettings(): void {
+export function useSyncBackendSettings(enabled = true): void {
   const fired = useRef(false);
 
   useEffect(() => {
-    if (fired.current) return; // StrictMode double-mount guard
+    if (!enabled || fired.current) return; // StrictMode double-mount guard
     fired.current = true;
 
     pushBackendSettings();
-  }, []);
+  }, [enabled]);
 
   // Auto update checks. A long-running app (especially with close-to-tray)
   // would otherwise only ever check once at launch, so while the preference is
@@ -47,7 +57,7 @@ export function useSyncBackendSettings(): void {
   const { data: isDevelopment } = useIsDevelopment();
   const autoCheckUpdates = useSettingsStore((s) => s.autoCheckUpdates);
   useEffect(() => {
-    if (!autoCheckUpdates || isDevelopment !== false) return;
+    if (!enabled || !autoCheckUpdates || isDevelopment !== false) return;
 
     const RECHECK_MS = 4 * 3_600_000; // every 4 hours while running
     const FOCUS_THROTTLE_MS = 3_600_000; // at most one focus-triggered check per hour
@@ -71,5 +81,5 @@ export function useSyncBackendSettings(): void {
       window.clearInterval(interval);
       window.removeEventListener("focus", onFocus);
     };
-  }, [autoCheckUpdates, isDevelopment]);
+  }, [enabled, autoCheckUpdates, isDevelopment]);
 }
