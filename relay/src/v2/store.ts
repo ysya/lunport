@@ -1112,6 +1112,34 @@ export class VaultStore extends DurableObject<Env> {
       encoded,
     );
   }
+  /** Called inside the install or push transaction. Existing vaults backfill once. */
+  private historyUsage(): { count: number; bytes: number } {
+    const sql = this.ctx.storage.sql;
+    sql.exec(
+      "CREATE TABLE IF NOT EXISTS history_usage (id INTEGER PRIMARY KEY CHECK(id=1), count INTEGER NOT NULL, bytes INTEGER NOT NULL)",
+    );
+    const cached = sql
+      .exec<{ count: number; bytes: number }>(
+        "SELECT count,bytes FROM history_usage WHERE id=1",
+      )
+      .toArray()[0];
+    if (cached) return cached;
+
+    const usage = sql
+      .exec<{ count: number; bytes: number }>(
+        "SELECT COUNT(*) AS count,COALESCE(SUM(LENGTH(envelope)),0) AS bytes FROM versions",
+      )
+      .one();
+    sql.exec("INSERT INTO history_usage VALUES(1,?,?)", usage.count, usage.bytes);
+    // Version rows are immutable. Migration appends rows and rekey deletes and replaces them.
+    sql.exec(`CREATE TRIGGER IF NOT EXISTS history_usage_insert AFTER INSERT ON versions BEGIN
+      UPDATE history_usage SET count=count+1, bytes=bytes+LENGTH(NEW.envelope) WHERE id=1;
+    END;
+    CREATE TRIGGER IF NOT EXISTS history_usage_delete AFTER DELETE ON versions BEGIN
+      UPDATE history_usage SET count=count-1, bytes=bytes-LENGTH(OLD.envelope) WHERE id=1;
+    END;`);
+    return usage;
+  }
   private allowed(
     state: VaultState | null,
     actor: Principal,
@@ -1207,6 +1235,7 @@ export class VaultStore extends DurableObject<Env> {
         rekey: null,
         abortedRekeys: [],
       });
+      if (!current) this.historyUsage();
       return 200;
     });
   }
@@ -1822,11 +1851,7 @@ export class VaultStore extends DurableObject<Env> {
         return { status: 409, body: { error: "retry" } };
       if (conflicts.length)
         return { status: 409, body: { error: "revision_conflict", conflicts } };
-      const usage = this.ctx.storage.sql
-        .exec<{ count: number; bytes: number }>(
-          "SELECT COUNT(*) AS count, COALESCE(SUM(LENGTH(envelope)),0) AS bytes FROM versions",
-        )
-        .one();
+      const usage = this.historyUsage();
       const count = this.ctx.storage.sql
         .exec<{ count: number }>(
           "SELECT COUNT(*) AS count FROM current_records",
