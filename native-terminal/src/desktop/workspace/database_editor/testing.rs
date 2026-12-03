@@ -239,6 +239,24 @@ impl DatabaseEditor {
     }
 }
 
+/// A test that passed, as the interface preview shows one without reaching a server.
+#[cfg(debug_assertions)]
+impl DatabaseEditor {
+    pub(super) fn preview_test(&mut self, cx: &App) {
+        let Ok((draft, password)) = self.test_input(cx) else {
+            return;
+        };
+        self.test.reset();
+        self.test.run = Run::Passed {
+            tested: Tested {
+                draft,
+                password: fingerprint(password.as_deref()),
+            },
+            line: "Connected · PostgreSQL 16.4 · TLS · verified · 42 ms".into(),
+        };
+    }
+}
+
 /// What the smoke run reads of a test.
 impl DatabaseEditor {
     pub(super) fn smoke_test_failure(&self) -> Option<&str> {

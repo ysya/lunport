@@ -36,7 +36,7 @@ pub(crate) struct DatabaseClosed;
 impl EventEmitter<DatabaseClosed> for DatabaseEditor {}
 
 /// Text a server, Google or a pasted URL supplied, on one line without control characters.
-fn shown(text: &str) -> String {
+pub(crate) fn shown(text: &str) -> String {
     text.chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect()
@@ -489,18 +489,66 @@ impl DatabaseEditor {
                         .primary()
                         .disabled(self.kind.is_none())
                         .on_click(cx.listener(|this, _, window, cx| {
-                            let Some(kind) = this.kind else {
-                                return;
-                            };
-                            let form = Form::new(new_database(kind), false, &this.hosts, window, cx);
-                            form.focus_handle(cx).focus(window);
-                            this.open_form(form, window, cx);
-                            cx.notify();
+                            if let Some(kind) = this.kind {
+                                this.choose_kind(kind, window, cx);
+                            }
                         })),
                 ),
             cx,
         );
         (body.into_any_element(), footer.into_any_element())
+    }
+
+    /// Continue on the kind step: the form of a new database of `kind`.
+    fn choose_kind(&mut self, kind: DatabaseKind, window: &mut Window, cx: &mut Context<Self>) {
+        let form = Form::new(new_database(kind), false, &self.hosts, window, cx);
+        form.focus_handle(cx).focus(window);
+        self.open_form(form, window, cx);
+        cx.notify();
+    }
+
+    /// The editor in the state the interface preview names: `postgres` or `cloud` for a new database's form, `error` for a
+    /// save the form refused, `tested` for a connection test that passed.
+    #[cfg(debug_assertions)]
+    pub(crate) fn preview(&mut self, state: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match state {
+            "postgres" | "error" => {
+                self.kind = Some(DatabaseKind::Postgres);
+                self.choose_kind(DatabaseKind::Postgres, window, cx);
+                if state == "error" {
+                    if let Some(form) = &self.form {
+                        form.choose_environment(DatabaseEnvironment::Staging, window, cx);
+                    }
+                    self.submit(cx);
+                }
+            }
+            "cloud" => {
+                self.kind = Some(DatabaseKind::CloudSql);
+                self.choose_kind(DatabaseKind::CloudSql, window, cx);
+                let instance = |name: &str, public_ip| InstanceSummary {
+                    name: name.into(),
+                    region: "asia-east1".into(),
+                    database_version: "POSTGRES_16".into(),
+                    public_ip,
+                    private_ip: true,
+                    iam_authentication: name != "reports",
+                };
+                if let Some(form) = &mut self.form {
+                    form.fill_project("acme-prod-123456", window, cx);
+                }
+                let jump_hosts = self.hosts.first().map(|host| host.0.clone()).into_iter().collect();
+                self.smoke_list_instances(
+                    "acme-prod-123456",
+                    ProjectInstances {
+                        instances: vec![instance("orders-pg", true), instance("inventory-pg", false), instance("reports", true)],
+                        jump_hosts,
+                    },
+                );
+            }
+            "tested" => self.preview_test(cx),
+            _ => {}
+        }
+        cx.notify();
     }
 
     /// The first port from 6543 up that no other database holds.
@@ -602,8 +650,11 @@ impl Render for DatabaseEditor {
             .child(fields)
             .children(questions.flatten());
         let danger = cx.theme().danger;
+        // The test and the error each want a part of the footer's width, as the web interface's do, so a long error moves to a line
+        // of its own beside the buttons.
         let left = div()
             .flex_1()
+            .flex_basis(rems(15.))
             .min_w_0()
             .flex()
             .items_center()
@@ -625,6 +676,7 @@ impl Render for DatabaseEditor {
                     div()
                         .min_w_0()
                         .flex_1()
+                        .flex_basis(rems(15.))
                         .text_size(rems(0.875))
                         .text_color(danger)
                         .child(shown(&error))

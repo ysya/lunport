@@ -226,7 +226,8 @@ impl DatabaseEditor {
         let note = |text: String, cx: &gpui::App| ui::hint(text, cx);
         let legend = match &list.read {
             Read::Waiting => "Cloud SQL instances".to_owned(),
-            _ => match form.cloud_lookup(cx) {
+            Read::Listed { project, .. } => format!("Cloud SQL instances in {project}"),
+            _ => match form.cloud_lookup(cx).filter(|(project, _)| !project.is_empty()) {
                 Some((project, _)) => format!("Cloud SQL instances in {project}"),
                 None => "Cloud SQL instances".to_owned(),
             },

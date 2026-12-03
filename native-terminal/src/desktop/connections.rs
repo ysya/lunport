@@ -17,6 +17,9 @@ use gpui_component::input::{Input, InputEvent, InputState};
 
 mod hosts;
 mod keys;
+// Named apart from the `databases` module of the catalog, which this file uses.
+#[path = "connections/databases.rs"]
+mod database_page;
 mod render;
 mod smoke;
 pub(crate) use smoke::run as smoke;
@@ -394,6 +397,9 @@ pub(crate) fn preview(document: &str, cx: &mut App) {
             });
         })
     };
+    if database_page::preview(document, cx) {
+        return;
+    }
     match document {
         "details" => {
             return cx.defer(library(|view| {
@@ -409,7 +415,6 @@ pub(crate) fn preview(document: &str, cx: &mut App) {
             }))
         }
         "hosts-attention" => return cx.defer(library(|view| view.scope = Scope::NeedsAttention)),
-        "databases" => return cx.defer(library(|view| view.page = Page::Databases)),
         // The page reads its own state from the rest of the name.
         activity if activity.starts_with("activity") => return shown(Open::Activity, cx),
         "collapsed" => return cx.defer(library(|view| view.navigation_collapsed = true)),
@@ -459,10 +464,8 @@ pub(crate) fn preview(document: &str, cx: &mut App) {
     }
     let action = match document {
         name if name.starts_with("workspace") => Open::Workspace,
-        "new-database" => Open::NewDatabase,
-        "ports" => Open::DatabasePorts,
         _ => {
-            eprintln!("Preview documents: details, keys, databases, activity, tunnels, new-tunnel, cloud…, sync…, settings…, ask-…, hosts-group, hosts-selecting, hosts-attention, collapsed, host, host-end, host-duplicate, new-host, new-key, group, new-group, workspace…, new-database, ports.");
+            eprintln!("Preview documents: details, keys, databases, activity, tunnels, new-tunnel, cloud…, sync…, settings…, ask-…, hosts-group, hosts-selecting, hosts-attention, collapsed, host, host-end, host-duplicate, new-host, new-key, group, new-group, workspace…, databases-empty, database, database-server, new-database, new-database-postgres, new-database-cloud, new-database-error, database-edit, database-edit-cloud, database-edit-tested, ports.");
             return;
         }
     };
@@ -864,6 +867,7 @@ struct Connections {
     keys: keys::KeysState,
     /// The pages that are views of their own, each made when it is first shown and kept while the window is open.
     pages: std::collections::HashMap<Page, LibraryPage>,
+    databases: Option<Entity<database_page::DatabasesPage>>,
 }
 
 impl Connections {
@@ -932,6 +936,7 @@ impl Connections {
             terminals: lunport_service::desktop_core::system::detect_terminals(),
             keys: keys::KeysState::new(window, cx),
             pages: Default::default(),
+            databases: None,
         };
         view.refresh(cx);
         view
@@ -1123,6 +1128,7 @@ impl Connections {
     fn saving(&self, cx: &App) -> bool {
         self.pages.values().any(|page| page.busy(cx))
             || self.keys.working()
+            || self.databases.as_ref().is_some_and(|page| page.read(cx).saving(cx))
             || self
                 .drawer
                 .as_ref()
@@ -1148,6 +1154,10 @@ impl Connections {
             if let Some(made) = made {
                 self.pages.insert(page, made);
             }
+        }
+        if page == Page::Databases && self.databases.is_none() {
+            let (source, connections) = (cx.global::<Windows>().source.clone(), cx.weak_entity());
+            self.databases = Some(cx.new(|cx| database_page::DatabasesPage::new(connections, &source, window, cx)));
         }
         cx.notify();
     }
@@ -1178,6 +1188,9 @@ impl Connections {
     /// the Workspace.
     fn launch(&mut self, action: Open, window: &mut Window, cx: &mut Context<Self>) {
         let Some(action) = self.edit(action, window, cx) else {
+            return;
+        };
+        let Some(action) = self.database_action(action, window, cx) else {
             return;
         };
         let Some(action) = self.page_of(action, window, cx) else {

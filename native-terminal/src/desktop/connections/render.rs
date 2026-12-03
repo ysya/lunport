@@ -2,42 +2,17 @@
 //! bar, the column that narrows the hosts, the page of cards with a host's details over its right edge, and the status bar.
 use super::*;
 use crate::ui;
-use gpui::{Div, ElementId, FontWeight, Stateful, rems};
+use gpui::{Div, FontWeight, Stateful, rems};
 use gpui_component::{
     ActiveTheme, Selectable, Sizable,
     button::{Button, ButtonVariants},
     menu::{DropdownMenu, PopupMenuItem},
 };
 
-/// The name the cards share, so that a card's own actions appear while the pointer is over that card.
-const CARD: &str = "library-card";
-/// The least width of a host card, and the space between cards.
-const CARD_MIN: f32 = 18.;
-const CARD_GAP: f32 = 0.6;
 /// The width of the details that open over the page's right edge.
 const DETAILS_WIDTH: f32 = 400.;
 
 impl Connections {
-    fn open_button(
-        &self,
-        id: impl Into<ElementId>,
-        icon: &str,
-        tooltip: &'static str,
-        action: Open,
-        cx: &mut Context<Self>,
-    ) -> Button {
-        Button::new(id)
-            .ghost()
-            .xsmall()
-            .icon(ui::icon(icon))
-            .tooltip(tooltip)
-            .on_click(cx.listener(move |this, _, window, cx| {
-                // The card under the button has its own click.
-                cx.stop_propagation();
-                this.launch(action.clone(), window, cx)
-            }))
-    }
-
     fn navigation(&self, entries: Option<&Entries>, owned: bool, cx: &mut Context<Self>) -> Div {
         let theme = cx.theme();
         let (sidebar, border, primary) = (theme.sidebar, theme.border, theme.primary);
@@ -260,185 +235,6 @@ impl Connections {
             )
             .child(div().flex_1())
             .child(actions)
-    }
-
-    /// The page's own search, which narrows its cards and whose first match Enter opens.
-    fn toolbar(&self, cx: &mut Context<Self>) -> Div {
-        let muted = cx.theme().muted_foreground;
-        let shortcut = if cfg!(target_os = "macos") { "⌘ F" } else { "Ctrl F" };
-        div()
-            .flex_none()
-            .px(rems(ui::PAGE_INSET))
-            .pb(rems(1.))
-            .flex()
-            .items_center()
-            .gap(rems(0.8))
-            .child(
-                div().flex_1().max_w(rems(30.)).child(
-                    Input::new(&self.search)
-                        .prefix(ui::icon("search").text_color(muted))
-                        .suffix(div().text_size(rems(0.7)).text_color(muted).child(shortcut)),
-                ),
-            )
-    }
-
-    fn page_header(&self, title: Div, actions: Div) -> Div {
-        div()
-            .flex_none()
-            .px(rems(ui::PAGE_INSET))
-            .pt(rems(1.1))
-            .pb(rems(0.85))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(rems(1.))
-            .child(title)
-            .child(actions)
-    }
-
-    fn create_button(
-        &self,
-        id: &'static str,
-        label: &'static str,
-        action: Open,
-        cx: &mut Context<Self>,
-    ) -> Button {
-        Button::new(id)
-            .primary()
-            .small()
-            .icon(ui::icon("plus"))
-            .label(label)
-            .on_click(cx.listener(move |this, _, window, cx| this.launch(action.clone(), window, cx)))
-    }
-
-    /// As many columns as fit cards of the least width in `width` of page.
-    fn columns(width: gpui::Pixels, rem: gpui::Pixels) -> u16 {
-        let available = width - rem * (2. * ui::PAGE_INSET);
-        let (card, gap) = (rem * CARD_MIN, rem * CARD_GAP);
-        (((available + gap) / (card + gap)).floor() as u16).max(1)
-    }
-
-    fn databases_page(&self, entries: &Entries, owned: bool, query: &str, width: gpui::Pixels, window: &Window, cx: &mut Context<Self>) -> Div {
-        let shown: Vec<_> = entries
-            .catalog
-            .databases
-            .iter()
-            .enumerate()
-            .filter(|(_, d)| matches_text(query, &[&d.name, &d.kind, &d.target, &d.route]))
-            .collect();
-        let mut actions = div().flex().items_center().gap(rems(0.5));
-        if owned {
-            actions = actions.child(
-                Button::new("database-ports")
-                    .outline()
-                    .small()
-                    .label("Cloud SQL ports")
-                    .on_click(cx.listener(|this, _, window, cx| this.launch(Open::DatabasePorts, window, cx))),
-            );
-        }
-        if entries.editable {
-            actions = actions.child(self.create_button("new-database", "New database", Open::NewDatabase, cx));
-        }
-        let header = self.page_header(ui::page_title("Databases", Some(shown.len()), cx), actions);
-        let theme = cx.theme();
-        let (muted, primary, border, card, background) =
-            (theme.muted_foreground, theme.primary, theme.border, theme.group_box, theme.background);
-        let body = if shown.is_empty() {
-            ui::empty_state(
-                "database",
-                "No saved databases",
-                "Add a PostgreSQL server or a Cloud SQL instance.",
-                cx,
-            )
-            .into_any_element()
-        } else {
-            div()
-                .grid()
-                .grid_cols(Self::columns(width, window.rem_size()))
-                .gap(rems(CARD_GAP))
-                .children(shown.into_iter().map(|(index, database)| {
-                    let id = database.id.clone();
-                    let mut edit = div().w(rems(2.25)).flex_none().flex().items_center().justify_center();
-                    if entries.editable {
-                        edit = edit.child(
-                            div().invisible().group_hover(CARD, |edit| edit.visible()).child(
-                                self.open_button(
-                                    ElementId::NamedInteger("database-edit".into(), index as u64),
-                                    "pencil",
-                                    "Edit database",
-                                    Open::EditDatabase(database.id.clone()),
-                                    cx,
-                                ),
-                            ),
-                        );
-                    }
-                    div()
-                        .id(ElementId::NamedInteger("database".into(), index as u64))
-                        .group(CARD)
-                        .h(rems(5.2))
-                        .min_w_0()
-                        .flex()
-                        .rounded(rems(0.4))
-                        .border_1()
-                        .border_color(ui::mix(border, gpui::transparent_black(), 0.65))
-                        .bg(ui::mix(card, background, 0.65))
-                        .cursor_pointer()
-                        .hover(move |surface| surface.bg(card).border_color(ui::mix(primary, border, 0.35)))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.launch(Open::Database(id.clone()), window, cx)
-                        }))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .pl(rems(0.8))
-                                .py(rems(0.65))
-                                .flex()
-                                .flex_col()
-                                .justify_center()
-                                .gap(rems(0.25))
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(rems(0.875))
-                                        .font_weight(ui::WEIGHT_550)
-                                        .child(database.name.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(rems(0.7))
-                                        .text_color(muted)
-                                        .child(format!("{} · {}", database.kind, database.target)),
-                                )
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(rems(0.75))
-                                        .text_color(muted)
-                                        .child(database.route.clone()),
-                                ),
-                        )
-                        .child(edit)
-                }))
-                .into_any_element()
-        };
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .child(header)
-            .child(self.toolbar(cx))
-            .child(
-                div()
-                    .id("databases-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .px(rems(ui::PAGE_INSET))
-                    .pb(rems(2.))
-                    .child(body),
-            )
     }
 
     /// The chosen host's connection details, over the page's right edge.
@@ -788,13 +584,15 @@ impl Render for Connections {
             );
         }
         // A page that is a view of its own reads what it shows itself.
-        let own = self.pages.get(&self.page).map(|page| page.view.clone());
+        let own = self.pages.get(&self.page).map(|page| page.view.clone()).or_else(|| {
+            let databases = self.databases.clone().filter(|_| self.page == Page::Databases);
+            databases.map(Into::into)
+        });
         match entries {
             _ if own.is_some() => page = page.child(div().flex_1().min_h_0().children(own)),
             Some(rows) => {
                 page = page.child(div().flex_1().min_h_0().child(match self.page {
                     Page::Keys => self.keys_page(rows, window, cx),
-                    Page::Databases => self.databases_page(rows, owned, &query, page_width, window, cx),
                     _ => self.hosts_page(rows, &query, page_width, window, cx),
                 }));
                 let chosen = self
@@ -928,20 +726,5 @@ impl Render for Connections {
             .children(drawer)
             .children(group)
             .children(self.organize_dialog(window, cx))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_page_holds_as_many_card_columns_as_fit_and_never_none() {
-        let rem = px(15.);
-        // Two cards of 18 rem and their gap need 549 px between the page's insets.
-        assert_eq!(Connections::columns(px(48. + 549.), rem), 2);
-        assert_eq!(Connections::columns(px(48. + 548.), rem), 1);
-        assert_eq!(Connections::columns(px(200.), rem), 1);
-        assert_eq!(Connections::columns(px(48. + 3. * 270. + 2. * 9.), rem), 3);
     }
 }

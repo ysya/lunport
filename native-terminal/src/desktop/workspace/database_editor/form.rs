@@ -794,6 +794,27 @@ impl Form {
         group
     }
 
+    /// Chooses `environment`, as the interface preview does before it saves a form that is not filled in.
+    #[cfg(debug_assertions)]
+    pub(super) fn choose_environment(
+        &self,
+        environment: DatabaseEnvironment,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.environment.update(cx, |choices, cx| {
+            choices.set_selected_value(&environment, window, cx)
+        });
+    }
+
+    /// Types `project` into the Cloud SQL project field, as the interface preview does before it lists the instances.
+    #[cfg(debug_assertions)]
+    pub(super) fn fill_project(&mut self, project: &str, window: &mut Window, cx: &mut App) {
+        if let Target::Cloud { project: field, .. } = &mut self.target {
+            field.fill(project, window, cx);
+        }
+    }
+
     fn environment_group(&self, busy: bool, cx: &mut Context<DatabaseEditor>) -> Div {
         let chosen = self
             .environment
