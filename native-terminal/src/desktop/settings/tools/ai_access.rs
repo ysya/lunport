@@ -424,7 +424,7 @@ impl AiAccess {
     }
 
     /// The page after the changes a person makes on it: access on, the first host allowed, a limit typed and saved, and the Auto-log
-    /// review and manual setup open.
+    /// review open over the Clients tab with its manual setup shown.
     pub(super) fn smoke(
         core: Arc<DesktopCore>,
         window: &mut Window,
@@ -451,6 +451,7 @@ impl AiAccess {
         );
         assert!(page.error.take().is_some());
         page.risk = Some(false);
+        page.tab = Tab::Clients;
         page.manual = true;
         page
     }
@@ -487,6 +488,10 @@ impl AiAccess {
     }
 
     fn inspect_clients(&mut self, cx: &mut Context<Self>) {
+        // A preview's clients are made up; this computer's are not read.
+        if self.fixed {
+            return;
+        }
         let read = cx.background_executor().spawn(async { ai::client_setup() });
         cx.spawn(async move |view, cx| {
             let setup = read.await;
@@ -508,6 +513,10 @@ impl AiAccess {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A preview changes nothing that is saved.
+        if self.fixed {
+            return;
+        }
         self.notice = None;
         self.error = change(&self.core).err();
         self.reload(window, cx);
@@ -524,7 +533,7 @@ impl AiAccess {
         cx: &mut Context<Self>,
     ) {
         self.change(change, window, cx);
-        if self.error.is_none() {
+        if self.error.is_none() && !self.fixed {
             self.notice = Some(done);
         }
     }
@@ -547,7 +556,7 @@ impl AiAccess {
         let Some(client) = self.client else {
             return;
         };
-        if self.busy {
+        if self.busy || self.fixed {
             return;
         }
         self.busy = true;
