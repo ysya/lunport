@@ -92,6 +92,8 @@ pub(crate) struct Palette {
     pub text: u32,
     pub muted: u32,
     pub border: u32,
+    /// Only the Workspace of a desktop without a library window draws it, in its own library list.
+    #[cfg_attr(feature = "owned-core", allow(dead_code))]
     pub selected: u32,
     pub hover: u32,
     /// Only the Workspace of a desktop without a library window draws it, in its own library list.

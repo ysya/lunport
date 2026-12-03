@@ -1,5 +1,7 @@
 use super::*;
 
+/// A text button of the saved-connections list, which only a build without the library window draws.
+#[cfg(not(feature = "owned-core"))]
 pub(super) fn button(
     colors: crate::settings::Palette,
     id: impl Into<gpui::ElementId>,
@@ -21,6 +23,17 @@ pub(super) fn button(
         .focus(|d| d.bg(rgb(colors.selected)))
         .child(label.into())
         .on_click(click)
+}
+
+/// A document that fills its tab. The tab strip closes it, as it does a terminal, so the page holds only the document.
+#[cfg(feature = "owned-core")]
+fn filled<V: Render>(view: Entity<V>) -> gpui::AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .size_full()
+        .child(div().flex_1().min_h_0().child(view))
+        .into_any_element()
 }
 
 impl Workspace {
@@ -345,24 +358,23 @@ impl Workspace {
                 self.terminal_pane(id, content, false, cx).into_any_element()
             }
             #[cfg(feature = "owned-core")]
-            Some(Content::Sync(view)) => self.edit_document(id, view.clone(), cx),
+            Some(Content::Sync(view)) => filled(view.clone()),
             #[cfg(feature = "owned-core")]
-            Some(Content::Cloud(view)) => self.edit_document(id, view.clone(), cx),
+            Some(Content::Cloud(view)) => filled(view.clone()),
             #[cfg(feature = "owned-core")]
-            Some(Content::Tunnels(view)) => self.edit_document(id, view.clone(), cx),
+            Some(Content::Tunnels(view)) => filled(view.clone()),
             #[cfg(feature = "owned-core")]
-            Some(Content::DatabasePorts(view)) => self.edit_document(id, view.clone(), cx),
+            Some(Content::DatabasePorts(view)) => filled(view.clone()),
             #[cfg(feature = "owned-core")]
-            Some(Content::Files(view)) => self.edit_document(id, view.clone(), cx),
+            Some(Content::Files(view)) => filled(view.clone()),
             #[cfg(feature = "owned-core")]
             Some(Content::HostFiles(view)) => view.clone().into_any_element(),
             #[cfg(feature = "owned-core")]
             Some(Content::Editor(view)) => self.record_document(view.clone(), cx),
             #[cfg(feature = "owned-core")]
-            Some(Content::DatabaseEditor(view)) => self.edit_document(id, view.clone(), cx),
+            Some(Content::DatabaseEditor(view)) => filled(view.clone()),
             #[cfg(feature = "owned-core")]
-            // The tab strip closes the console, so it fills the tab as the web interface's does.
-            Some(Content::Console(view)) => view.clone().into_any_element(),
+            Some(Content::Console(view)) => filled(view.clone()),
             Some(Content::Database(key)) => {
                 #[cfg(feature = "owned-core")]
                 use gpui_component::button::ButtonVariants as _;

@@ -2,7 +2,6 @@
 use super::records_editor::{
     Closed as EditorClosed, Connect, Edit, ManageIap, RecordsEditor, Saved,
 };
-use super::render::button;
 use super::sql_console::{Closed, SqlConsole};
 use super::*;
 use lunport_service::desktop_core::{DesktopCore, LibrarySnapshot};
@@ -183,27 +182,6 @@ impl Workspace {
                     .border_color(cx.theme().border)
                     .child(view),
             )
-            .into_any_element()
-    }
-
-    pub(super) fn edit_document<V: Render>(
-        &self,
-        id: usize,
-        view: Entity<V>,
-        cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
-        div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .child(div().flex().justify_end().px_2().py_1().child(button(
-                crate::settings::palette(cx),
-                ("close", id),
-                "Close",
-                false,
-                cx.listener(move |this, _, window, cx| this.request_close(id, window, cx)),
-            )))
-            .child(div().flex_1().min_h_0().child(view))
             .into_any_element()
     }
 }
