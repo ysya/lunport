@@ -1030,7 +1030,8 @@ pub(crate) fn smoke(window: &mut Window, cx: &mut App) {
         let settings = cx.global::<Settings>().window.expect("Settings opened from the workspace");
         settings.update(cx, |_, window, _| {
             window.on_next_frame(move |window, cx| {
-                for _ in 0..2 {
+                // The sidebar's search comes first, as its field keeps its own place in the order; then System and Light.
+                for _ in 0..3 {
                     assert!(window.dispatch_keystroke(gpui::Keystroke::parse("tab").unwrap(), cx));
                 }
                 assert!(window.dispatch_keystroke(gpui::Keystroke::parse("enter").unwrap(), cx));
