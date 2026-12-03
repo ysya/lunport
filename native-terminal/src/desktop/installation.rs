@@ -1,10 +1,10 @@
 //! A rename of the installed macOS app bundle that this launch could not finish: what happened, and a
 //! restart that tries again. Each desktop start attempts the rename before it opens anything.
 use gpui::{
-    AnyWindowHandle, App, Bounds, Context, Global, PromptLevel, TitlebarOptions, Window,
-    WindowBounds, WindowOptions, div, prelude::*, px, size,
+    AnyWindowHandle, App, Bounds, Context, FontWeight, Global, PromptLevel, TitlebarOptions,
+    Window, WindowBounds, WindowOptions, div, prelude::*, px, relative, rems, size,
 };
-use gpui_component::{Disableable, Root, button::Button};
+use gpui_component::{ActiveTheme, Disableable, Root, button::Button};
 use lunport_service::{
     desktop_core::DesktopCore,
     macos_install::{InstallStatus, app_installation_status},
@@ -181,34 +181,99 @@ impl Review {
     }
 }
 
+// Laid out as the web interface's section in Settings: the title over the installer's message, what finishing does, and the
+// button that asks before restarting.
 impl Render for Review {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = crate::settings::palette(cx);
+        let theme = cx.theme();
+        let (muted, danger) = (theme.muted_foreground, theme.danger);
         div()
             .id("installation-rename")
             .size_full()
             .overflow_y_scroll()
-            .p_5()
+            .pt(rems(1.3))
+            .px(rems(1.5))
+            .pb(rems(1.5))
             .flex()
             .flex_col()
             .items_start()
-            .gap_3()
-            .bg(gpui::rgb(colors.background))
-            .text_color(gpui::rgb(colors.text))
-            .text_sm()
-            .child(div().text_lg().child(TITLE))
-            .when_some(self.status.message.clone(), |el, message| el.child(message))
-            .child(div().text_color(gpui::rgb(colors.muted)).child(EXPLANATION))
+            .bg(theme.background)
+            .text_color(theme.foreground)
             .child(
-                Button::new("finish-rename")
-                    .label("Finish rename…")
-                    .disabled(self.busy)
-                    .on_click(cx.listener(|view, _, window, cx| view.finish(window, cx))),
+                div()
+                    .flex_none()
+                    .mb(rems(0.7))
+                    .child(
+                        div()
+                            .text_size(rems(0.95))
+                            .line_height(relative(1.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(TITLE),
+                    )
+                    .when_some(self.status.message.clone(), |heading, message| {
+                        heading.child(
+                            div()
+                                .max_w(rems(42.))
+                                .mt(rems(0.35))
+                                .text_size(rems(0.8))
+                                .line_height(relative(1.6))
+                                .text_color(muted)
+                                .child(message),
+                        )
+                    }),
             )
-            .when(self.busy, |el| el.child("Restarting…"))
+            .child(
+                div()
+                    .flex_none()
+                    .mb(rems(0.75))
+                    .text_size(rems(0.875))
+                    .line_height(rems(1.25))
+                    .text_color(muted)
+                    .child(EXPLANATION),
+            )
+            .child(
+                crate::ui::button(
+                    "finish-rename",
+                    None,
+                    if self.busy { "Restarting…" } else { "Finish rename…" },
+                )
+                .outline()
+                .disabled(self.busy)
+                .on_click(cx.listener(|view, _, window, cx| view.finish(window, cx))),
+            )
             .when_some(self.error.clone(), |el, error| {
-                el.child(div().text_color(gpui::rgb(colors.error)).child(error))
+                el.child(
+                    div()
+                        .flex_none()
+                        .mt(rems(0.5))
+                        .text_size(rems(0.875))
+                        .line_height(rems(1.25))
+                        .text_color(danger)
+                        .child(error),
+                )
             })
+    }
+}
+
+/// The review with a synthetic unfinished rename and no owner to restart, as the preview shows it.
+#[cfg(debug_assertions)]
+pub(crate) fn preview(cx: &mut App) {
+    match open_review(None, unfinished(), cx) {
+        // In front of the library window, so that it is drawn as it changes.
+        Ok(handle) => {
+            let _ = handle.update(cx, |_, window, _| window.activate_window());
+        }
+        Err(error) => eprintln!("Could not open the installation review window: {error}"),
+    }
+}
+
+/// An unfinished rename, as the installer reports one that needs the person.
+#[cfg(debug_assertions)]
+fn unfinished() -> InstallStatus {
+    InstallStatus {
+        needs_attention: true,
+        message: Some("Lunport needs permission to finish renaming this installation. You can retry here without reinstalling.".into()),
+        migrated: false,
     }
 }
 
@@ -216,12 +281,7 @@ impl Render for Review {
 /// it again, which ends the run.
 #[cfg(debug_assertions)]
 pub(crate) fn smoke(cx: &mut App) {
-    let status = InstallStatus {
-        needs_attention: true,
-        message: Some("Lunport needs permission to finish renaming this installation. You can retry here without reinstalling.".into()),
-        migrated: false,
-    };
-    let review = open_review(None, status, cx).expect("open the installation review window");
+    let review = open_review(None, unfinished(), cx).expect("open the installation review window");
     review
         .update(cx, |_, window, _| {
             window.on_next_frame(|window, _| {

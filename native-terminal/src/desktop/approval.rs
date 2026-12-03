@@ -1168,10 +1168,16 @@ pub(crate) fn preview(state: &str, cx: &mut App) {
             json!({ "justification": "Investigate the failed deploy on web-1", "minutes": 120, "capped_from": 240 }),
             ai.clone(),
         ),
-        // The AI client's own request has a window of its own.
+        // The AI client's own request, the library migrations and the installation rename have windows of their own.
         "ai-approval" | "ai-request" | "ai-sudo" | "ai-sql" | "ai-tunnel" => {
             return crate::ai_request::preview(state, cx);
         }
+        migration if migration.starts_with("migration") => {
+            return crate::identity::preview(migration, cx);
+        }
+        "workspace" => return crate::migration::preview(cx),
+        #[cfg(target_os = "macos")]
+        "installation" => return crate::installation::preview(cx),
         _ => {
             eprintln!("No preview of {state} yet.");
             return;
