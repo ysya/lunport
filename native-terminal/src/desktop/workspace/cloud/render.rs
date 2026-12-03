@@ -99,7 +99,6 @@ fn card(cx: &App) -> Div {
 /// The words a card or a row leads with.
 fn lead(text: impl Into<SharedString>) -> Div {
     div()
-        .min_w_0()
         .text_size(rems(0.875))
         .line_height(relative(1.45))
         .font_weight(FontWeight::MEDIUM)
@@ -288,7 +287,7 @@ impl CloudDocument {
                                 .child(div().min_w_0().child(row.account.clone()))
                                 .when(row.active, |name| name.child(ui::badge("gcloud active", ui::Tone::Secondary, cx)));
                             let mut about = div()
-                                .min_w_0()
+                                .flex_1().min_w(rems(12.))
                                 .flex()
                                 .flex_col()
                                 .gap(rems(0.25))
@@ -340,7 +339,11 @@ impl CloudDocument {
                                 buttons = buttons.child(
                                     ui::small_button(id("cloud-remove"), None, "Remove…")
                                         .ghost()
-                                        .text_color(danger)
+                                        .text_color(if usable {
+                                            danger
+                                        } else {
+                                            ui::mix(danger, gpui::transparent_black(), 0.5)
+                                        })
                                         .disabled(!usable)
                                         .on_click(cx.listener(move |v, _, w, cx| {
                                             let action = AccountAction::Remove { account: account.clone() };
@@ -657,7 +660,7 @@ impl CloudDocument {
                             .on_click(cx.listener(move |v, _, w, cx| v.open_route(Some(chosen.clone()), w, cx)))
                     });
                 let mut about = div()
-                    .min_w_0()
+                    .flex_1().min_w(rems(12.))
                     .flex()
                     .flex_col()
                     .gap(rems(0.25))
@@ -962,7 +965,9 @@ impl CloudDocument {
                     .child(username),
             )
             .child(via);
-        let mut body = ui::editor_body("cloud-route-form").child(connection);
+        let mut body = ui::editor_body("cloud-route-form")
+            .track_scroll(&self.scroll)
+            .child(connection);
         if f.original.is_some() {
             let mut check = ui::form_box("Connection check", cx)
                 .child(ui::hint(

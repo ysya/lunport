@@ -162,7 +162,7 @@ pub(super) fn show(doc: &mut CloudDocument, state: &str, w: &mut Window, cx: &mu
     doc.error = None;
     doc.page = match state {
         name if name.starts_with("access") || matches!(name, "roles" | "scope" | "grant" | "grant-requested") => Page::Pam,
-        name if name.starts_with("hosts") || matches!(name, "route" | "new-iap") => Page::Hosts,
+        name if name.starts_with("hosts") || name.starts_with("route") || name == "new-iap" => Page::Hosts,
         _ => Page::Accounts,
     };
     doc.accounts = Some(gcloud(true));
@@ -233,7 +233,7 @@ pub(super) fn show(doc: &mut CloudDocument, state: &str, w: &mut Window, cx: &mu
             doc.open_form(form, w, cx);
         }
         "hosts-empty" => doc.library = library(&doc.core, false),
-        "route" => {
+        "route" | "route-end" => {
             let host = doc.library.as_ref().and_then(|library| library.hosts.first()).cloned();
             doc.entry_host = host.as_ref().map(|host| host.host.id.clone());
             doc.open_route(host, w, cx);
@@ -241,6 +241,10 @@ pub(super) fn show(doc: &mut CloudDocument, state: &str, w: &mut Window, cx: &mu
                 form.options = true;
                 form.suggestions = Some(vec!["prod-operate".into(), "prod-deploy".into()]);
                 form.os_note = Some("OS Login username: frank_example_com.".into());
+                form.checked = Some("IAP reachable (182 ms).".into());
+            }
+            if state == "route-end" {
+                doc.scroll.scroll_to_bottom();
             }
         }
         "new-iap" => doc.open_route(None, w, cx),

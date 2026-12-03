@@ -75,6 +75,8 @@ pub(super) struct CloudDocument {
     error: Option<String>,
     /// The entitlements whose roles are unfolded.
     roles: HashSet<String>,
+    /// Where the route's form is scrolled to.
+    scroll: gpui::ScrollHandle,
 }
 impl Drop for CloudDocument {
     fn drop(&mut self) {
@@ -107,6 +109,7 @@ impl CloudDocument {
             note: None,
             error: None,
             roles: HashSet::new(),
+            scroll: gpui::ScrollHandle::new(),
         }
     }
     pub(super) fn busy(&self) -> bool {
