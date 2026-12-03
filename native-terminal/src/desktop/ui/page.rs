@@ -264,8 +264,6 @@ pub(crate) fn detail(text: impl Into<SharedString>, cx: &App) -> Div {
 /// How a badge is coloured.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Tone {
-    /// Filled with the primary colour.
-    Primary,
     /// On the muted ground.
     Secondary,
     /// A line around plain text.
@@ -278,7 +276,6 @@ pub(crate) enum Tone {
 pub(crate) fn badge(label: impl Into<SharedString>, tone: Tone, cx: &App) -> Div {
     let theme = cx.theme();
     let (ground, text, line) = match tone {
-        Tone::Primary => (theme.primary, theme.primary_foreground, gpui::transparent_black()),
         Tone::Secondary => (theme.secondary, theme.secondary_foreground, gpui::transparent_black()),
         Tone::Outline => (gpui::transparent_black(), theme.foreground, theme.border),
         Tone::Danger => (

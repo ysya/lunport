@@ -37,7 +37,7 @@ pub(in super::super) fn smoke(window: &mut Window, cx: &mut App) {
                 if done { break; }
                 cx.background_executor().timer(Duration::from_millis(12)).await;
             }
-            cx.update(|window, cx| {
+            cx.update(|window, _| {
                 window.on_next_frame(move |window, cx| {
                     drop(directory);
                     println!("Rendered a settings import preview with the synthetic host and its SSH port.");

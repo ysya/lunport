@@ -94,6 +94,8 @@ pub(crate) struct Palette {
     pub border: u32,
     pub selected: u32,
     pub hover: u32,
+    /// Only the Workspace of a desktop without a library window draws it, in its own library list.
+    #[cfg_attr(feature = "owned-core", allow(dead_code))]
     pub error: u32,
 }
 
@@ -177,12 +179,14 @@ pub(crate) fn set_new_tab_connect(on: bool, cx: &mut App) -> Result<(), String> 
 }
 
 /// Switches to the light or dark mode the windows do not show now, as the web interface's Toggle theme does.
+#[cfg(feature = "owned-core")]
 pub(crate) fn toggle_theme(cx: &mut App) -> Result<(), String> {
     let mode = if cx.theme().mode.is_dark() { Mode::Light } else { Mode::Dark };
     preferences::change(cx, |values| values.theme = Some(mode))
 }
 
 /// Opens the Settings window on its AI access category.
+#[cfg(feature = "owned-core")]
 pub(crate) fn open_ai_access(cx: &mut App) {
     open_at(Some(Category::Ai), cx);
 }
@@ -1049,6 +1053,7 @@ pub(crate) fn smoke_ai_access(
 }
 
 /// Exercise the same shortcuts and controls as a desktop user in the synthetic workspace.
+#[cfg(feature = "owned-core")]
 pub(crate) fn smoke(window: &mut Window, cx: &mut App) {
     let key = if cfg!(target_os = "macos") {
         "cmd-,"

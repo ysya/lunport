@@ -165,44 +165,6 @@ pub(crate) fn collection_item(
         )
 }
 
-/// The number of records beside a page's title.
-pub(crate) fn total(count: usize, cx: &App) -> Div {
-    let theme = cx.theme();
-    div()
-        .min_w(rems(1.5))
-        .h(rems(1.4))
-        .px(rems(0.35))
-        .flex()
-        .items_center()
-        .justify_center()
-        .border_1()
-        .border_color(theme.border)
-        .rounded(rems(0.4))
-        .bg(theme.background)
-        .text_size(rems(0.8))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(theme.muted_foreground)
-        .child(count.to_string())
-}
-
-/// A page's title with the number of records it lists.
-pub(crate) fn page_title(title: impl Into<SharedString>, count: Option<usize>, cx: &App) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap(rems(0.6))
-        .min_w_0()
-        .child(
-            div()
-                .truncate()
-                .text_size(px(20.))
-                .line_height(px(28.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(title.into()),
-        )
-        .children(count.map(|count| total(count, cx)))
-}
-
 /// A tag, as the cards and the details show it.
 pub(crate) fn tag(label: impl Into<SharedString>, cx: &App) -> Div {
     let theme = cx.theme();
