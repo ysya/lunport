@@ -149,15 +149,6 @@ pub(crate) fn confirm_terminal_close(cx: &App) -> bool {
         .unwrap_or(true)
 }
 
-#[cfg(feature = "owned-core")]
-pub(crate) fn show_host_tags(cx: &App) -> bool {
-    cx.global::<Settings>()
-        .document
-        .values
-        .show_host_tags
-        .unwrap_or(true)
-}
-
 /// The terminal SSH connections open in: `lunport` for Lunport's own, none for the system's default, or an installed one's id.
 #[cfg(feature = "owned-core")]
 pub(crate) fn terminal_choice(cx: &App) -> Option<String> {

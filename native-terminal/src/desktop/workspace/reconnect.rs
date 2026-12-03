@@ -84,6 +84,23 @@ impl Shell {
         self.retry.is_some()
     }
 
+    /// The number of the automatic attempt that is waiting, and how many there are in all.
+    pub(super) fn attempt_number(&self) -> (usize, usize) {
+        (self.recovery.retries, RETRY_DELAYS.len())
+    }
+
+    /// Shows the first automatic attempt waiting for its turn, a turn that never comes.
+    #[cfg(all(debug_assertions, feature = "owned-core"))]
+    pub(super) fn preview_waiting(&mut self, cx: &mut Context<Workspace>) {
+        self.ended = true;
+        self.failed = true;
+        self.port.ready.set(false);
+        self.view.update(cx, |view, cx| view.offer_reconnect(cx));
+        self.recovery = Recovery { retries: 1, recovering: true, opened: None };
+        self.status = waiting(1);
+        self.retry = Some(cx.spawn(async |_, _| std::future::pending::<()>().await));
+    }
+
     /// Follows the end of this shell's connection: schedules the next automatic attempt, or leaves the
     /// terminal ended with the reason on screen.
     pub(super) fn after_end(

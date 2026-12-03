@@ -1,0 +1,541 @@
+//! A tmux tab laid out as the web interface's tmux workspace: the windows and pane actions over the panes, the session picker,
+//! and the connection's progress or failure in the middle of the tab.
+use super::{DetachRequested, Split, TmuxView, fresh_name};
+use crate::ui;
+use gpui::{prelude::*, *};
+use gpui_component::{
+    ActiveTheme, Disableable, Sizable,
+    button::{Button, ButtonVariants},
+};
+
+/// A small button of the web interface (`size="sm"`): an optional icon before its label.
+fn small(id: impl Into<ElementId>, icon: Option<&str>, label: impl Into<SharedString>) -> Button {
+    Button::new(id).small().h(rems(1.75)).px(rems(0.625)).child(
+        div()
+            .flex()
+            .items_center()
+            .gap(rems(0.25))
+            .text_size(rems(0.8))
+            .line_height(relative(1.))
+            .font_weight(FontWeight::MEDIUM)
+            .children(icon.map(|name| ui::icon(name).size(rems(0.875))))
+            .child(label.into()),
+    )
+}
+
+/// A ghost button that is its icon alone, at the web interface's `icon-sm` size.
+fn icon_small(id: impl Into<ElementId>, icon: &str, tooltip: &'static str) -> Button {
+    Button::new(id)
+        .ghost()
+        .small()
+        .size(rems(1.75))
+        .icon(ui::icon(icon).size(rems(1.)))
+        .tooltip(tooltip)
+}
+
+/// A loader that turns while something is under way.
+pub(crate) fn spinner(id: impl Into<ElementId>, size: f32) -> impl IntoElement {
+    ui::icon("loader-circle").size(rems(size)).with_animation(
+        id,
+        Animation::new(std::time::Duration::from_secs_f64(0.8)).repeat(),
+        |icon, delta| icon.transform(Transformation::rotate(percentage(delta))),
+    )
+}
+
+impl TmuxView {
+    /// The attached session's name, once tmux has described it.
+    pub fn session_name(&self) -> Option<&str> {
+        self.snapshot.as_ref().map(|s| s.session_name.as_str())
+    }
+
+    /// The saved host this view shows.
+    pub fn host_id(&self) -> Option<&str> {
+        self.host_id.as_deref()
+    }
+
+    /// Still connecting: there is neither a session to choose nor one attached.
+    pub fn connecting(&self) -> bool {
+        !self.ended && self.sessions.is_none() && self.snapshot.is_none()
+    }
+
+    /// Whether tmux has described an attached session whose window can be ended.
+    pub fn attached(&self) -> bool {
+        !self.ended && self.active().is_some()
+    }
+
+    /// The message tmux gave after the session was attached, which the tab shows until it is dismissed.
+    fn error(&self) -> Option<&str> {
+        let snapshot = self.snapshot.as_ref().filter(|_| !self.ended)?;
+        (!self.status.is_empty() && self.status != snapshot.session_name).then_some(self.status.as_str())
+    }
+
+    /// Opens the search of the pane the keyboard is in.
+    pub fn find(&self, window: &mut Window, cx: &mut App) {
+        if let Some(terminal) = self.active_terminal() {
+            terminal.update(cx, |view, cx| view.open_search(window, cx));
+        }
+    }
+
+    /// Leaves the session, as the status bar's Detach does.
+    pub fn request_detach(&mut self, cx: &mut Context<Self>) {
+        cx.emit(DetachRequested);
+    }
+
+    fn layout_change(&mut self, split: Option<Split>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.layout_from_pane.is_some() {
+            return;
+        }
+        let Some(active) = self.active() else { return };
+        if !self
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| s.can_extend_layout(active, split.is_some()))
+        {
+            self.status = "The tmux layout is at its supported capacity.".into();
+            cx.notify();
+            return;
+        }
+        let pane = active.active_pane_id.clone();
+        let result = self.port.borrow_mut().command(|c| match split {
+            Some(direction) => c.split_pane(&pane, direction),
+            None => c.new_window(),
+        });
+        match result {
+            Ok(()) => {
+                self.layout_from_pane = Some(pane);
+                self.focus.focus(window);
+            }
+            Err(reason) => self.status = reason,
+        }
+        cx.notify();
+    }
+
+    /// The windows of the session, a new window, and what the chosen pane can do.
+    fn toolbar(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let model = self.snapshot.as_ref()?;
+        let theme = cx.theme();
+        let mut windows = div()
+            .id("tmux-windows")
+            .flex()
+            .items_center()
+            .gap(rems(0.2))
+            .min_w_0()
+            .overflow_x_scroll();
+        for (i, w) in model.windows.iter().enumerate() {
+            let id = w.id.clone();
+            let chosen = id == model.active_window_id;
+            windows = windows.child(
+                Button::new(("tmux-window", i))
+                    .ghost()
+                    .small()
+                    .h(rems(1.75))
+                    .px(rems(0.625))
+                    .max_w(rems(12.))
+                    .when(chosen, |b| b.bg(theme.accent).text_color(theme.accent_foreground))
+                    .tooltip(SharedString::from(w.name.clone()))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(rems(0.25))
+                            .min_w_0()
+                            .text_size(rems(0.8))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(div().text_color(theme.muted_foreground).child(w.index.to_string()))
+                            .child(div().truncate().child(w.name.clone())),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.port.borrow_mut().command(|c| c.select_window(&id)).is_ok() {
+                            this.focus.focus(window);
+                            this.focus_window = Some(id.clone());
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
+        let selected = self.active().is_some();
+        let pane_actions = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(rems(0.25))
+            .ml_auto()
+            .pl(rems(0.4))
+            .border_l_1()
+            .border_color(theme.border)
+            .child(
+                icon_small("split-horizontal", "columns-2", "Split pane side by side")
+                    .disabled(!selected)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.layout_change(Some(Split::Horizontal), window, cx)
+                    })),
+            )
+            .child(
+                icon_small("split-vertical", "rows-2", "Split pane top and bottom")
+                    .disabled(!selected)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.layout_change(Some(Split::Vertical), window, cx)
+                    })),
+            )
+            .child(
+                icon_small("find-pane", "search", "Find in pane")
+                    .on_click(cx.listener(|this, _, window, cx| this.find(window, cx))),
+            );
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(rems(0.25))
+                .min_h(rems(2.53))
+                .px(rems(0.53))
+                .py(rems(0.27))
+                .border_b_1()
+                .border_color(theme.border)
+                .bg(theme.group_box)
+                .child(windows)
+                .child(
+                    icon_small("new-window", "plus", "New window")
+                        .on_click(cx.listener(|this, _, window, cx| this.layout_change(None, window, cx))),
+                )
+                .child(pane_actions),
+        )
+    }
+
+    /// The sessions on the host to attach to, and a new one to create.
+    fn picker(&self, sessions: &[crate::backend::TmuxSession], cx: &mut Context<Self>) -> Stateful<Div> {
+        let theme = cx.theme();
+        let mut list = div().flex().flex_col().my(rems(0.8));
+        for (i, row) in sessions.iter().enumerate() {
+            let choice = row.clone();
+            list = list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(rems(0.53))
+                    .min_h(rems(3.07))
+                    .py(rems(0.53))
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_color(theme.foreground)
+                            .child(row.name.clone())
+                            .when(row.destroy_unattached, |name| {
+                                name.child(
+                                    div()
+                                        .mt(rems(0.13))
+                                        .text_size(rems(0.75))
+                                        .text_color(theme.muted_foreground)
+                                        .child("May end when the last client detaches"),
+                                )
+                            }),
+                    )
+                    .child(
+                        small(("tmux-session", i), None, "Attach")
+                            .outline()
+                            .tooltip(SharedString::from(format!("Attach to {}", row.name)))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.choose(Some(choice.clone()), window, cx)
+                            })),
+                    ),
+            );
+        }
+        let name = fresh_name(sessions);
+        div()
+            .id("tmux-picker")
+            .w_full()
+            .max_w(rems(30.67))
+            .flex_1()
+            .mx_auto()
+            .px(rems(1.07))
+            .py(rems(1.87))
+            .overflow_y_scroll()
+            .text_size(rems(0.87))
+            .text_color(theme.muted_foreground)
+            .child(
+                div()
+                    .mb(rems(0.8))
+                    .text_size(rems(1.27))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.foreground)
+                    .child("Choose a tmux session"),
+            )
+            .map(|picker| {
+                if sessions.is_empty() {
+                    picker.child(div().my(rems(0.8)).child("No running tmux sessions on this host."))
+                } else {
+                    picker.child(list)
+                }
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(rems(0.33))
+                    .mt(rems(1.33))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.foreground)
+                            .child("New session name"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(rems(0.4))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h(rems(2.))
+                                    .px(rems(0.625))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(rems(0.4))
+                                    .border_1()
+                                    .border_color(theme.input)
+                                    .text_size(rems(0.875))
+                                    .text_color(theme.foreground)
+                                    .child(div().truncate().child(name)),
+                            )
+                            .child(
+                                ui::button("new-tmux", Some("plus"), "Create session")
+                                    .primary()
+                                    .on_click(cx.listener(|this, _, window, cx| this.choose(None, window, cx))),
+                            ),
+                    ),
+            )
+    }
+
+    /// What the tab shows while it connects, or after the connection ended.
+    fn connection_message(&self, cx: &mut Context<Self>) -> Div {
+        let theme = cx.theme();
+        let mut message = div()
+            .flex()
+            .flex_1()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(rems(0.67))
+            .min_h_0()
+            .p(rems(1.))
+            .text_color(theme.muted_foreground)
+            .when(!self.ended, |m| m.child(spinner("tmux-connecting", 1.25)))
+            .child(
+                div()
+                    .font_weight(FontWeight::BOLD)
+                    .text_center()
+                    .child(self.status.clone()),
+            );
+        if self.ended
+            && let Some((source, host)) = self.host.clone()
+        {
+            message = message.child(
+                div().flex().flex_wrap().gap(rems(0.4)).child(
+                    small("tmux-retry", Some("rotate-cw"), "Reconnect")
+                        .primary()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            *this = Self::connect(source.clone(), &host, cx);
+                            cx.notify();
+                        })),
+                ),
+            );
+        }
+        message
+    }
+
+    /// The panes of the window on screen, where tmux placed them.
+    fn viewport(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let active = self.active()?;
+        let theme = cx.theme();
+        let font_size = crate::settings::terminal_style(cx).font_size;
+        let mut area = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .mx(rems(0.8))
+            .my(rems(0.53))
+            .overflow_hidden()
+            .bg(theme.border);
+        if self.host.is_some() {
+            let entity = cx.weak_entity();
+            area = area.child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, cx| {
+                        let cols = ((f32::from(bounds.size.width)
+                            / crate::paint::cell_advance(window, font_size))
+                        .floor() as u16)
+                            .clamp(1, 1000);
+                        let rows = ((f32::from(bounds.size.height) / (font_size * 1.35)).floor()
+                            as u16)
+                            .clamp(1, 500);
+                        if bounds.size.width > px(0.) && bounds.size.height > px(0.) {
+                            let entity = entity.clone();
+                            cx.defer(move |cx| {
+                                let _ = entity.update(cx, |this, _| {
+                                    if !this.ended
+                                        && this.viewport != Some((cols, rows))
+                                        && this
+                                            .port
+                                            .borrow_mut()
+                                            .command(|c| c.resize(cols, rows))
+                                            .is_ok()
+                                    {
+                                        this.viewport = Some((cols, rows));
+                                    }
+                                });
+                            });
+                        }
+                    },
+                )
+                .absolute()
+                .size_full(),
+            );
+        }
+        let selected = ui::mix(theme.primary, gpui::transparent_black(), 0.64);
+        for pane in active.panes.iter().filter(|p| p.visible) {
+            let Some(view) = self.panes.get(&pane.id) else {
+                continue;
+            };
+            let x = |n: u16| relative(f32::from(n) / f32::from(active.width));
+            let y = |n: u16| relative(f32::from(n) / f32::from(active.height));
+            let id = pane.id.clone();
+            let contents = if let Some(reason) = &view.error {
+                let target = id.clone();
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_center()
+                    .gap(rems(0.4))
+                    .text_size(rems(0.8))
+                    .child(format!("Unable to load pane: {reason}"))
+                    .child(
+                        small(SharedString::from(format!("reload-{id}")), Some("rotate-cw"), "Reload pane")
+                            .outline()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.request_capture(&target);
+                                cx.notify();
+                            })),
+                    )
+                    .into_any_element()
+            } else {
+                view.terminal.clone().into_any_element()
+            };
+            let chosen = pane.id == active.active_pane_id && active.panes.iter().filter(|p| p.visible).count() > 1;
+            area = area.child(
+                div()
+                    .absolute()
+                    .left(x(pane.left))
+                    .top(y(pane.top))
+                    .w(x(pane.width))
+                    .h(y(pane.height))
+                    .overflow_hidden()
+                    .bg(theme.background)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, _| this.command(|c| c.select_pane(&id))),
+                    )
+                    .child(contents)
+                    .when(chosen, |pane| {
+                        pane.child(div().absolute().inset_0().border_1().border_color(selected))
+                    }),
+            );
+        }
+        Some(area)
+    }
+}
+
+impl Render for TmuxView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(feature = "owned-core")]
+        if let Some(approval) = &self.approval {
+            return div().size_full().child(approval.clone());
+        }
+        if !self.ended
+            && let Some(active) = self.active()
+        {
+            let current = active.active_pane_id.clone();
+            let requested_window = self.focus_window.as_deref() == Some(active.id.as_str());
+            let layout_changed = self
+                .layout_from_pane
+                .as_ref()
+                .is_some_and(|pane| pane != &current);
+            if layout_changed {
+                self.layout_from_pane = None;
+            }
+            if requested_window {
+                self.focus_window = None;
+            }
+            let owns_focus = self.focus.is_focused(window);
+            let previous = self
+                .rendered_pane
+                .as_ref()
+                .map(|(id, pane)| (id.as_str(), pane.read(cx).is_focused(window)));
+            let requested =
+                std::mem::take(&mut self.focus_on_attach) || requested_window || layout_changed;
+            if super::should_focus_pane(&current, previous, requested, owns_focus) {
+                self.focus(window, cx);
+            }
+            self.rendered_pane = self
+                .panes
+                .get(&current)
+                .map(|pane| (current, pane.terminal.clone()));
+        }
+        let root = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(cx.theme().background)
+            .track_focus(&self.focus);
+        if self.ended {
+            return root.child(self.connection_message(cx));
+        }
+        if let Some(sessions) = self.sessions.clone() {
+            return root.child(self.picker(&sessions, cx));
+        }
+        if self.snapshot.is_none() {
+            return root.child(self.connection_message(cx));
+        }
+        let error = self.error().map(str::to_owned);
+        let theme = cx.theme().clone();
+        root.children(self.toolbar(cx))
+            .children(self.viewport(cx))
+            .when_some(error, |root, error| {
+                root.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_between()
+                        .gap(rems(0.53))
+                        .px(rems(0.8))
+                        .py(rems(0.33))
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .text_size(rems(0.8))
+                        .text_color(theme.danger)
+                        .child(div().min_w_0().child(error))
+                        .child(
+                            Button::new("dismiss-tmux-error")
+                                .ghost()
+                                .xsmall()
+                                .size(rems(1.5))
+                                .icon(ui::icon("close").size(rems(0.75)))
+                                .tooltip("Dismiss error")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(name) = this.session_name().map(str::to_owned) {
+                                        this.status = name;
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
+    }
+}

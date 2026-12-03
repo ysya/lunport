@@ -24,6 +24,9 @@ pub(super) fn button(
 }
 
 impl Workspace {
+    /// The saved hosts and databases beside the sessions. Only a build without the library window lists them here, since it has
+    /// no other place to open one from.
+    #[cfg(not(feature = "owned-core"))]
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = crate::settings::palette(cx);
         let mut list = div()
@@ -40,33 +43,6 @@ impl Workspace {
                 .py_2()
                 .child(text)
         };
-        #[cfg(feature = "owned-core")]
-        if matches!(self.source, Source::Owned { .. }) {
-            list = list.child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .child(button(
-                        colors,
-                        "open-sync",
-                        "Sync",
-                        false,
-                        cx.listener(|this, _, window, cx| this.open_sync(window, cx)),
-                    ))
-                    .child(button(
-                        colors, "library-files", "Import / export", false,
-                        cx.listener(|this, _, window, cx| this.open_library_files(window, cx)),
-                    ))
-                    .child(button(
-                        colors,
-                        "open-settings",
-                        "Settings",
-                        false,
-                        |_, _, cx| crate::settings::open(cx),
-                    )),
-            );
-        }
         list = list.child(heading("SSH hosts"));
         for host in self.library.hosts() {
             let shell_id = host.id.clone();
@@ -95,20 +71,13 @@ impl Workspace {
                 .on_click(
                     cx.listener(move |this, _, window, cx| this.open_shell(&shell_id, window, cx)),
                 );
-            #[cfg(feature = "owned-core")]
-            let host_action = self.host_tags(host_action, &host.id, cx);
-            let row = div().flex().items_center().child(host_action).child(button(
+            list = list.child(div().flex().items_center().child(host_action).child(button(
                 colors,
                 SharedString::from(format!("tmux-{}", host.id)),
                 "tmux",
                 false,
                 cx.listener(move |this, _, window, cx| this.open_tmux(&tmux_id, window, cx)),
-            ));
-            #[cfg(feature = "owned-core")]
-            let row = self.host_files_action(row, &host.id, cx);
-            #[cfg(feature = "owned-core")]
-            let row = self.host_edit_action(row, &host.id, cx);
-            list = list.child(row);
+            )));
         }
         if self.library.hosts().is_empty() && matches!(self.library, Library::Ready(_)) {
             list = list.child(
@@ -118,43 +87,7 @@ impl Workspace {
                     .child("No saved hosts"),
             );
         }
-        #[cfg(feature = "owned-core")]
-        {
-            list = self.record_actions(list, cx);
-        }
-        #[cfg(feature = "owned-core")]
-        if let Source::Owned { core, .. } = &self.source {
-            list = list.child(button(colors, "open-cloud", "Google Cloud", false, cx.listener(|this, _, window, cx| this.open_cloud(window, cx))));
-            let count = core.active_tunnels();
-            let label = if count == 0 { "SSH tunnels".to_owned() } else { format!("SSH tunnels ({count} active)") };
-            list = list.child(button(colors, "open-tunnels", label, false, cx.listener(|this, _, window, cx| this.open_tunnels(window, cx))));
-        }
         list = list.child(heading("Databases"));
-        #[cfg(feature = "owned-core")]
-        if let Source::Owned { core, .. } = &self.source
-            && let Some(notice) =
-                lunport_service::desktop_core::earlier_connections::earlier_connections_notice(
-                    core.earlier_connections(),
-                )
-        {
-            list = list.child(
-                div()
-                    .px_2()
-                    .text_sm()
-                    .text_color(rgb(colors.muted))
-                    .child(notice),
-            );
-        }
-        #[cfg(feature = "owned-core")]
-        if self.records.as_ref().is_some_and(|s| !s.account_locked) {
-            list = list.child(button(
-                colors,
-                "add-database",
-                "Add database",
-                false,
-                cx.listener(|this, _, window, cx| this.edit_database(None, window, cx)),
-            ));
-        }
         for db in self.library.databases() {
             let record_id = db.id.clone();
             list = list.child(button(
@@ -198,16 +131,7 @@ impl Workspace {
                     .h_10()
                     .border_b_1()
                     .border_color(rgb(colors.border))
-                    .child({
-                        #[cfg(feature = "owned-core")]
-                        {
-                            button(colors, "show-connections", "Connections", false, cx.listener(|_, _, window, cx| {
-                                crate::connections::open(window.display(cx).map(|d| d.id()), cx);
-                            })).into_any_element()
-                        }
-                        #[cfg(not(feature = "owned-core"))]
-                        { div().child("Connections").into_any_element() }
-                    })
+                    .child("Connections")
                     .child(button(
                         colors,
                         "refresh",
@@ -223,336 +147,194 @@ impl Workspace {
             .child(list)
     }
 
-    /// One tab of the strip: the chosen one stands on the page's ground with a border, the others on the strip's.
-    fn tab_button(
-        &self,
-        id: impl Into<gpui::ElementId>,
-        icon: &'static str,
-        label: impl Into<SharedString>,
-        tab: usize,
-        cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
-        let colors = crate::settings::palette(cx);
-        let chosen = self.layout.active == tab;
-        div()
-            .id(id)
-            .tab_index(0)
-            .h(gpui::rems(1.85))
-            .max_w(gpui::rems(14.))
-            .flex_shrink_0()
-            .px(gpui::rems(0.65))
-            .flex()
-            .items_center()
-            .gap(gpui::rems(0.45))
-            .rounded(gpui::rems(0.4))
-            .border_1()
-            .cursor_pointer()
-            .text_size(gpui::rems(0.8))
-            .when(chosen, |tab| {
-                tab.bg(rgb(colors.background))
-                    .border_color(rgb(colors.border))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-            })
-            .when(!chosen, |tab| {
-                tab.border_color(gpui::transparent_black())
-                    .text_color(rgb(colors.muted))
-                    .hover(|tab| tab.bg(rgb(colors.hover)))
-            })
-            .focus(|tab| tab.border_color(rgb(colors.text)))
-            .child(
-                gpui::svg()
-                    .path(SharedString::from(format!("icons/{icon}.svg")))
-                    .size(gpui::rems(0.9))
-                    .flex_none()
-                    .text_color(rgb(if chosen { colors.text } else { colors.muted })),
-            )
-            .child(div().truncate().child(label.into()))
-            .on_click(cx.listener(move |this, _, window, cx| this.select(tab, window, cx)))
-    }
-
-    /// The window's header, as the web interface's session window has it: the product mark and the window's name, the way to
-    /// Connections and to Settings.
+    /// The window's header, as the web interface's Workspace window has it: the product mark and the window's name, then the
+    /// way to Connections and to Settings.
     fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = crate::settings::palette(cx);
-        let glyph = |name: &'static str, colour: u32| {
-            gpui::svg()
-                .path(SharedString::from(format!("icons/{name}.svg")))
-                .size(gpui::rems(1.))
-                .flex_none()
-                .text_color(rgb(colour))
+        use gpui_component::ActiveTheme;
+        #[cfg(feature = "owned-core")]
+        use gpui_component::{
+            Sizable,
+            button::{Button, ButtonVariants},
         };
-        let plain = |id: &'static str| {
-            div()
-                .id(id)
-                .tab_index(0)
-                .h(gpui::rems(1.75))
-                .px(gpui::rems(0.55))
-                .flex()
-                .items_center()
-                .gap(gpui::rems(0.4))
-                .rounded(gpui::rems(0.4))
-                .cursor_pointer()
-                .text_size(gpui::rems(0.8))
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .hover(|control| control.bg(rgb(colors.hover)))
-                .focus(|control| control.bg(rgb(colors.selected)))
-        };
+        let theme = cx.theme().clone();
         #[cfg_attr(not(feature = "owned-core"), allow(unused_mut))]
         let mut header = div()
-            .min_h(gpui::rems(3.2))
+            .min_h(gpui::rems(crate::ui::BAR_HEIGHT))
             .flex_shrink_0()
             .flex()
             .items_center()
             .gap(gpui::rems(0.75))
             .px(gpui::rems(1.))
             // The header takes the title bar's place on macOS, under the window's own buttons.
-            .when(cfg!(target_os = "macos"), |header| header.pl(gpui::rems(5.75)))
-            .bg(rgb(colors.surface))
+            .when(cfg!(target_os = "macos"), |header| {
+                header.pl(gpui::rems(crate::ui::NAVIGATION_RAIL + 0.5))
+            })
+            .bg(theme.group_box)
             .border_b_1()
-            .border_color(rgb(colors.border))
-            .child(
-                plain("toggle-library")
-                    .child(glyph(
-                        if self.library_listed { "panel-left-close" } else { "panel-left-open" },
-                        colors.text,
-                    ))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.library_listed = !this.library_listed;
-                        cx.notify();
-                    })),
-            )
+            .border_color(theme.border)
             .child(
                 div()
+                    .mr_auto()
                     .flex()
                     .items_center()
                     .gap(gpui::rems(0.5))
                     .text_size(gpui::rems(0.9))
-                    .font_weight(gpui::FontWeight(650.))
+                    .font_weight(crate::ui::WEIGHT_650)
                     .child(
                         gpui::svg()
                             .path("icons/lunport.svg")
                             .size(gpui::rems(1.25))
                             .flex_none()
-                            .text_color({
-                                use gpui_component::ActiveTheme;
-                                cx.theme().primary
-                            }),
+                            .text_color(theme.primary),
                     )
                     .child("Workspace"),
-            )
-            .child(div().flex_1());
+            );
         #[cfg(feature = "owned-core")]
         {
             header = header
                 .child(
-                    plain("show-connections")
-                        .border_1()
-                        .border_color(rgb(colors.border))
-                        .child(glyph("server", colors.text))
-                        .child("Connections")
-                        .child(glyph("arrow-up-right", colors.text))
-                        .on_click(cx.listener(|_, _, window, cx| {
+                    Button::new("show-connections")
+                        .outline()
+                        .small()
+                        .h(gpui::rems(1.75))
+                        .px(gpui::rems(0.625))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(gpui::rems(0.25))
+                                .text_size(gpui::rems(0.8))
+                                .line_height(gpui::relative(1.))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .child(crate::ui::icon("library").size(gpui::rems(0.875)))
+                                .child("Connections")
+                                .child(crate::ui::icon("arrow-up-right").size(gpui::rems(0.875))),
+                        )
+                        .on_click(|_, window, cx| {
                             crate::connections::open(window.display(cx).map(|d| d.id()), cx);
-                        })),
+                        }),
                 )
                 .child(
-                    plain("open-settings")
-                        .child(glyph("settings", colors.text))
+                    Button::new("open-settings")
+                        .ghost()
+                        .small()
+                        .size(gpui::rems(1.75))
+                        .icon(crate::ui::icon("settings").size(gpui::rems(1.)))
+                        .tooltip("Settings")
                         .on_click(|_, _, cx| crate::settings::open(cx)),
                 );
         }
         header
     }
 
-    fn tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = crate::settings::palette(cx);
-        let mut strip = div()
-            .id("tabs")
+    /// The body while no session is chosen, as the web interface's Workspace says it: nothing is open, and where to open one.
+    fn empty_workspace(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        use gpui_component::ActiveTheme;
+        let theme = cx.theme().clone();
+        #[cfg_attr(not(feature = "owned-core"), allow(unused_mut))]
+        let mut empty = div()
+            .size_full()
             .flex()
+            .flex_col()
             .items_center()
-            .gap(gpui::rems(0.25))
-            .flex_1()
-            .min_w_0()
-            .overflow_x_scroll()
-            .child(self.tab_button("library", "server", "Library", LIBRARY, cx));
-        for tab in &self.tabs {
-            let id = tab.id;
-            if self.layout.docked == Some(id) {
-                continue;
+            .justify_center()
+            .gap(gpui::rems(1.))
+            .px(gpui::rems(1.5))
+            .text_center()
+            .child(crate::ui::icon("library").size(gpui::rems(2.)).text_color(theme.primary))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(gpui::rems(0.25))
+                    .child(
+                        div()
+                            .text_size(gpui::rems(1.125))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("No open sessions"),
+                    )
+                    .child(
+                        div()
+                            .text_size(gpui::rems(0.875))
+                            .text_color(theme.muted_foreground)
+                            .child("Open a saved host or database to start working."),
+                    ),
+            );
+        #[cfg(feature = "owned-core")]
+        {
+            use gpui_component::button::ButtonVariants;
+            empty = empty.child(
+                crate::ui::button("open-connections", Some("library"), "Connections")
+                    .primary()
+                    .on_click(|_, window, cx| {
+                        crate::connections::open(window.display(cx).map(|d| d.id()), cx);
+                    }),
+            );
+            if let Library::Unavailable(error) = &self.library {
+                empty = empty.child(
+                    div()
+                        .max_w(gpui::rems(30.))
+                        .text_size(gpui::rems(0.875))
+                        .text_color(theme.danger)
+                        .child(error.clone()),
+                );
             }
-            let icon = match &tab.content {
-                Content::Shell(_) => "terminal",
-                Content::Tmux(_) => "square-terminal",
-                Content::Database(_) => "database",
-                #[cfg(feature = "owned-core")]
-                _ => "file-text",
-            };
-            strip = strip.child(self.tab_button(("tab", id), icon, tab.name.clone(), id, cx));
         }
-        div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .px(gpui::rems(0.6))
-            .h(gpui::rems(2.6))
-            .flex_shrink_0()
-            .bg(rgb(colors.surface))
-            .border_b_1()
-            .border_color(rgb(colors.border))
-            .child(strip)
-            .when(
-                self.layout.docked.is_some() && !self.layout.dock_visible,
-                |d| {
-                    d.child(button(
-                        colors,
-                        "show-dock",
-                        "Show terminal",
-                        false,
-                        cx.listener(|this, _, window, cx| this.toggle_dock(window, cx)),
-                    ))
-                },
-            )
+        empty.into_any_element()
     }
 
-    fn shell_panel(
-        &self,
-        id: usize,
-        content: &Content,
-        docked: bool,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        let colors = crate::settings::palette(cx);
-        let title = self.tab(id).map(|t| t.name.clone()).unwrap_or_default();
-        let (status, view, searchable) = match content {
+    /// A terminal or tmux session with its status bar, and the dock's header when it is docked below another tab.
+    fn terminal_pane(&self, id: usize, content: &Content, docked: bool, cx: &mut Context<Self>) -> gpui::Div {
+        use gpui_component::ActiveTheme;
+        let body = match content {
             #[cfg(feature = "owned-core")]
-            Content::Shell(shell) if shell.approval.is_some() => (
-                "Verification required".into(),
-                shell.approval.as_ref().unwrap().clone().into_any_element(),
-                false,
-            ),
-            Content::Shell(shell) => (
-                shell.status.clone(),
-                shell.view.clone().into_any_element(),
-                true,
-            ),
-            Content::Tmux(view) => (String::new(), view.clone().into_any_element(), false),
+            // The question stands in a card over the terminal, as the web interface's own window for it does.
+            Content::Shell(shell) if shell.approval.is_some() => div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(gpui::rems(1.5))
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(gpui::rems(34.))
+                        .max_h_full()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .rounded(gpui::rems(0.5))
+                        .overflow_hidden()
+                        .child(shell.approval.as_ref().unwrap().clone()),
+                ),
+            // The terminal stands back from the pane's edges as the web interface's does.
+            Content::Shell(shell) => div()
+                .flex_1()
+                .min_h_0()
+                .mx(gpui::rems(0.93))
+                .my(gpui::rems(0.67))
+                .child(shell.view.clone()),
+            Content::Tmux(view) => div().flex_1().min_h_0().child(view.clone()),
             _ => unreachable!("only terminals can dock"),
         };
-        let waiting = matches!(content, Content::Shell(shell) if shell.waiting());
-        let controls = div()
-            .flex()
-            .gap_1()
-            .flex_shrink_0()
-            .when(
-                matches!(content, Content::Shell(shell) if shell.ended),
-                |d| {
-                    d.child(button(
-                        colors,
-                        ("reconnect", id),
-                        if waiting { "Retry now" } else { "Reconnect" },
-                        false,
-                        cx.listener(move |this, _, window, cx| {
-                            this.reconnect_shell(id, window, cx)
-                        }),
-                    ))
-                },
-            )
-            .when(waiting, |d| {
-                d.child(button(
-                    colors,
-                    ("stop-retrying", id),
-                    "Stop retrying",
-                    false,
-                    cx.listener(move |this, _, _, cx| this.stop_retrying(id, cx)),
-                ))
-            })
-            .when(searchable, |d| {
-                d.child(button(
-                    colors,
-                    ("find", id),
-                    "Find",
-                    false,
-                    cx.listener(move |this, _, window, cx| {
-                        if let Some(shell) = this.shell(id) {
-                            shell
-                                .view
-                                .update(cx, |view, cx| view.open_search(window, cx));
-                        }
-                    }),
-                ))
-            })
-            .when(docked, |d| {
-                d.child(button(
-                    colors,
-                    ("maximize", id),
-                    if self.layout.maximized {
-                        "Restore"
-                    } else {
-                        "Maximize"
-                    },
-                    false,
-                    cx.listener(move |this, _, window, cx| {
-                        this.layout.maximized = !this.layout.maximized;
-                        this.focus_tab(id, window, cx);
-                        cx.notify();
-                    }),
-                ))
-                .child(button(
-                    colors,
-                    ("hide", id),
-                    "Hide",
-                    false,
-                    cx.listener(|this, _, window, cx| this.toggle_dock(window, cx)),
-                ))
-            })
-            .child(button(
-                colors,
-                ("dock", id),
-                if docked { "Undock" } else { "Dock below" },
-                false,
-                cx.listener(move |this, _, window, cx| {
-                    if docked {
-                        this.undock(window, cx);
-                    } else {
-                        this.dock(id, window, cx);
-                    }
-                }),
-            ))
-            .child(button(
-                colors,
-                ("close", id),
-                "Close",
-                false,
-                cx.listener(move |this, _, window, cx| this.request_close(id, window, cx)),
-            ));
+        let banner = match content {
+            Content::Shell(shell) => self.recovery_banner(id, shell, cx),
+            _ => None,
+        };
+        let background = cx.theme().background;
+        let header = docked.then(|| self.dock_header(id, content, cx));
+        let status = self.status_bar(id, content, docked, cx);
         div()
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
             .overflow_hidden()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .h_9()
-                    .flex_shrink_0()
-                    .px_2()
-                    .bg(rgb(colors.surface))
-                    .child(div().truncate().child(title))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_xs()
-                            .text_color(rgb(colors.muted))
-                            .child(status),
-                    )
-                    .child(controls),
-            )
-            .child(div().flex_1().min_h_0().child(view))
+            .bg(background)
+            .children(header)
+            .child(body)
+            .children(banner)
+            .child(status)
     }
 
     fn document(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -560,7 +342,7 @@ impl Workspace {
         let id = self.layout.active;
         match self.tab(id).map(|t| &t.content) {
             Some(content @ (Content::Shell(_) | Content::Tmux(_))) => {
-                self.shell_panel(id, content, false, cx).into_any_element()
+                self.terminal_pane(id, content, false, cx).into_any_element()
             }
             #[cfg(feature = "owned-core")]
             Some(Content::Sync(view)) => self.edit_document(id, view.clone(), cx),
@@ -573,7 +355,7 @@ impl Workspace {
             #[cfg(feature = "owned-core")]
             Some(Content::Files(view)) => self.edit_document(id, view.clone(), cx),
             #[cfg(feature = "owned-core")]
-            Some(Content::HostFiles(view)) => self.edit_document(id, view.clone(), cx),
+            Some(Content::HostFiles(view)) => view.clone().into_any_element(),
             #[cfg(feature = "owned-core")]
             Some(Content::Editor(view)) => self.record_document(view.clone(), cx),
             #[cfg(feature = "owned-core")]
@@ -581,55 +363,41 @@ impl Workspace {
             #[cfg(feature = "owned-core")]
             Some(Content::Console(view)) => self.edit_document(id, view.clone(), cx),
             Some(Content::Database(key)) => {
-                let mut panel = div().flex().flex_col().size_full().child(
-                    div().flex().justify_end().px_2().py_1().child(button(
-                        colors,
-                        ("close", id),
-                        "Close",
-                        false,
-                        cx.listener(move |this, _, window, cx| this.request_close(id, window, cx)),
-                    )),
-                );
+                #[cfg(feature = "owned-core")]
+                use gpui_component::button::ButtonVariants as _;
+                // The tab strip closes the tab, so the page holds only the database and what can be done with it.
+                let mut panel = div().id(("database-tab", id)).flex().flex_col().size_full().overflow_y_scroll();
                 if let Some(db) = self.library.databases().iter().find(|db| &db.id == key) {
                     panel = panel.child(databases::details(db, colors));
-                    #[cfg(feature = "owned-core")]
-                    if self.records.as_ref().is_some_and(|s| !s.account_locked) {
-                        let id = db.id.clone();
-                        panel = panel.child(div().px_4().child(button(
-                            colors,
-                            "edit-database",
-                            "Edit database",
-                            false,
-                            cx.listener(move |this, _, window, cx| {
-                                this.edit_database(Some(&id), window, cx)
-                            }),
-                        )));
-                    }
-                    #[cfg(feature = "owned-core")]
-                    if matches!(self.source, Source::Owned { .. })
-                        && db.kind == "Cloud SQL for PostgreSQL"
-                    {
-                        panel = panel.child(div().px_4().child(button(
-                            colors,
-                            "database-local-ports",
-                            "Manage local ports",
-                            false,
-                            cx.listener(|this, _, window, cx| this.open_database_ports(window, cx)),
-                        )));
-                    }
+                    #[cfg_attr(not(feature = "owned-core"), allow(unused_mut))]
+                    let mut actions = div().flex().flex_wrap().gap(gpui::rems(0.5)).px_4().pb_4();
                     #[cfg(feature = "owned-core")]
                     if matches!(self.source, Source::Owned { .. }) && db.supports_console {
                         let db_id = db.id.clone();
-                        panel = panel.child(div().px_4().child(button(
-                            colors,
-                            "open-console",
-                            "Open SQL console",
-                            false,
-                            cx.listener(move |this, _, window, cx| {
-                                this.open_console(&db_id, window, cx)
-                            }),
-                        )));
+                        actions = actions.child(
+                            crate::ui::small_button("open-console", Some("square-terminal"), "Open SQL console")
+                                .primary()
+                                .on_click(cx.listener(move |this, _, window, cx| this.open_console(&db_id, window, cx))),
+                        );
                     }
+                    #[cfg(feature = "owned-core")]
+                    if matches!(self.source, Source::Owned { .. }) && db.kind == "Cloud SQL for PostgreSQL" {
+                        actions = actions.child(
+                            crate::ui::small_button("database-local-ports", None, "Manage local ports")
+                                .outline()
+                                .on_click(cx.listener(|this, _, window, cx| this.open_database_ports(window, cx))),
+                        );
+                    }
+                    #[cfg(feature = "owned-core")]
+                    if self.records.as_ref().is_some_and(|s| !s.account_locked) {
+                        let db_id = db.id.clone();
+                        actions = actions.child(
+                            crate::ui::small_button("edit-database", Some("pencil"), "Edit database")
+                                .outline()
+                                .on_click(cx.listener(move |this, _, window, cx| this.edit_database(Some(&db_id), window, cx))),
+                        );
+                    }
+                    panel = panel.child(actions);
                 } else {
                     panel = panel.child(div().p_4().child(
                         if matches!(self.library, Library::Loading) {
@@ -643,21 +411,7 @@ impl Workspace {
                 }
                 panel.into_any_element()
             }
-            None => div()
-                .size_full()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .p_4()
-                .child(div().text_lg().child("Library"))
-                .child(
-                    div()
-                        .mt_2()
-                        .text_color(rgb(colors.muted))
-                        .child("Choose a host for SSH or a database for connection details."),
-                )
-                .into_any_element(),
+            None => self.empty_workspace(cx),
         }
     }
 }
@@ -673,9 +427,20 @@ impl Render for Workspace {
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .child(self.tabs(cx));
+            .children(self.tab_strip(cx));
         if let Some(notice) = &self.notice {
-            content = content.child(div().px_3().py_1().child(notice.clone()));
+            use gpui_component::ActiveTheme;
+            content = content.child(
+                div()
+                    .flex_none()
+                    .px(gpui::rems(0.93))
+                    .py(gpui::rems(0.4))
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().group_box)
+                    .text_size(gpui::rems(0.8))
+                    .child(notice.clone()),
+            );
         }
         if !self.layout.maximized {
             content = content.child(
@@ -702,7 +467,7 @@ impl Render for Workspace {
                     .when(!self.layout.maximized, |d| d.h(height))
                     .border_t_1()
                     .border_color(rgb(colors.border))
-                    .child(self.shell_panel(id, &tab.content, true, cx)),
+                    .child(self.terminal_pane(id, &tab.content, true, cx)),
             );
         }
         div()
@@ -751,13 +516,11 @@ impl Render for Workspace {
             .text_sm()
             .text_color(rgb(colors.text))
             .child(self.header(cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .when(self.library_listed, |row| row.child(self.sidebar(cx)))
-                    .child(content),
-            )
+            .child({
+                let row = div().flex().flex_1().min_h_0();
+                #[cfg(not(feature = "owned-core"))]
+                let row = row.child(self.sidebar(cx));
+                row.child(content)
+            })
     }
 }

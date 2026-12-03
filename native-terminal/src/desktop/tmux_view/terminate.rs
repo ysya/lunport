@@ -57,7 +57,7 @@ impl TmuxView {
     }
 
     /// Asks before ending the attached session, or the window on screen.
-    pub(super) fn request_end(
+    pub(crate) fn request_end(
         &mut self,
         session: bool,
         window: &mut Window,

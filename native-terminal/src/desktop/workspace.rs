@@ -20,11 +20,14 @@ mod library_files;
 pub(crate) mod owned;
 #[cfg(feature = "owned-core")]
 pub(crate) mod pages;
+#[cfg(all(debug_assertions, feature = "owned-core"))]
+mod preview;
 mod reconnect;
 #[cfg(feature = "owned-core")]
 mod records_editor;
 mod render;
 mod smoke;
+mod terminal_chrome;
 #[cfg(feature = "owned-core")]
 mod sql_console;
 #[cfg(feature = "owned-core")]
@@ -145,6 +148,8 @@ struct Shell {
     port: Rc<TerminalPort>,
     status: String,
     ended: bool,
+    /// The connection dropped or failed rather than the shell ending on its own.
+    failed: bool,
     recovery: reconnect::Recovery,
     // The wait before the next automatic attempt. Dropping it cancels the attempt.
     retry: Option<Task<()>>,
@@ -224,8 +229,9 @@ impl Library {
 
 pub struct Workspace {
     source: Source,
-    /// Whether the saved library is listed beside the sessions. Connections lists it where there is one.
-    library_listed: bool,
+    /// A preview shows synthetic sessions: no terminal it starts ever connects.
+    #[cfg(all(debug_assertions, feature = "owned-core"))]
+    previewing: bool,
     #[cfg(feature = "owned-core")]
     pending_connections: std::collections::VecDeque<crate::connections::Open>,
     window_handle: gpui::AnyWindowHandle,
@@ -234,8 +240,6 @@ pub struct Workspace {
     #[cfg(feature = "owned-core")]
     records: Option<lunport_service::desktop_core::LibrarySnapshot>,
     refresh_pending: bool,
-    #[cfg(feature = "owned-core")]
-    resuming: bool,
     notice: Option<String>,
     tabs: Vec<Tab>,
     next_id: usize,
@@ -246,7 +250,10 @@ pub struct Workspace {
 impl Workspace {
     /// The Workspace in the state the preview names after `workspace-`.
     #[cfg(all(debug_assertions, feature = "owned-core"))]
-    pub(crate) fn preview(&mut self, _state: &str, _: &mut Window, _: &mut Context<Self>) {}
+    pub(crate) fn preview(&mut self, state: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // Terminal states answer true; another kind of state can follow when they do not.
+        let _ = self.preview_terminals(state, window, cx);
+    }
 
     pub fn new(source: Source, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
@@ -258,7 +265,8 @@ impl Workspace {
         });
         let mut workspace = Self {
             source,
-            library_listed: !cfg!(feature = "owned-core"),
+            #[cfg(all(debug_assertions, feature = "owned-core"))]
+            previewing: false,
             #[cfg(feature = "owned-core")]
             pending_connections: Default::default(),
             window_handle: window.window_handle(),
@@ -267,8 +275,6 @@ impl Workspace {
             #[cfg(feature = "owned-core")]
             records: None,
             refresh_pending: false,
-            #[cfg(feature = "owned-core")]
-            resuming: false,
             notice: None,
             tabs: Vec::new(),
             next_id: 1,
@@ -410,10 +416,16 @@ impl Workspace {
     }
 
     fn cycle(&mut self, backward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let ids: Vec<_> = std::iter::once(LIBRARY)
-            .chain(self.tabs.iter().map(|t| t.id))
+        // The window lists only its sessions; "nothing chosen" is a place of its own only when nothing is open.
+        let ids: Vec<_> = self
+            .tabs
+            .iter()
+            .map(|t| t.id)
             .filter(|id| Some(*id) != self.layout.docked)
             .collect();
+        if ids.is_empty() {
+            return;
+        }
         let current = ids
             .iter()
             .position(|id| *id == self.layout.active)
@@ -496,6 +508,14 @@ impl Workspace {
             },
         )
         .detach();
+        cx.subscribe_in(
+            &view,
+            window,
+            move |this, _, _: &crate::tmux_view::DetachRequested, window, cx| {
+                this.request_close(id, window, cx);
+            },
+        )
+        .detach();
         self.tabs.push(Tab {
             id,
             name: format!("{} · tmux", host.name),
@@ -563,6 +583,8 @@ impl Workspace {
             .shell(id)
             .map_or((80, 24), |shell| shell.port.dimensions.get());
         let opened = match &self.source {
+            #[cfg(all(debug_assertions, feature = "owned-core"))]
+            Source::Owned { .. } if self.previewing => None,
             #[cfg(feature = "owned-core")]
             Source::Owned { core, .. } => {
                 Some(Session::open_owned(core.clone(), host_id, cols, rows))
@@ -664,6 +686,7 @@ impl Workspace {
             port,
             status: "Connecting…".into(),
             ended: false,
+            failed: false,
             recovery: Default::default(),
             retry: None,
             #[cfg(feature = "owned-core")]
@@ -724,6 +747,8 @@ impl Workspace {
                     shell.approval = None;
                 }
                 shell.ended = true;
+                // A connection that never opened failed, as one that dropped did.
+                shell.failed = lost || !shell.port.ready.get();
                 shell.view.update(cx, |view, cx| view.offer_reconnect(cx));
                 shell.port.ready.set(false);
                 shell.port.session.take();
@@ -851,24 +876,38 @@ impl Workspace {
 
     fn confirm(&mut self, id: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         self.confirming = true;
-        let message = match id.and_then(|id| self.tab(id)) {
-            Some(Tab {
-                content: Content::Tmux(_),
-                ..
-            }) => "Detach this tmux client and close its tab?".to_string(),
-            Some(tab) => format!("Disconnect {} and close its terminal?", tab.name),
-            None => "Disconnect all terminals and close this window?".into(),
+        let tmux = |tab: &Tab| match &tab.content {
+            Content::Tmux(view) => Some(view.read(cx).session_name().map(str::to_owned)),
+            _ => None,
         };
-        let remote_may_end = self.tabs.iter().filter(|tab| id.is_none_or(|id| tab.id == id))
-            .any(|t| matches!(&t.content, Content::Tmux(v) if !v.read(cx).ended() && v.read(cx).may_end_on_detach()));
-        let detail = remote_may_end.then_some("The remote tmux server is configured to end the session when its last client detaches.");
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            &message,
-            detail,
-            &["Cancel", "Disconnect"],
-            cx,
-        );
+        let (message, detail, agree) = match id.and_then(|id| self.tab(id)) {
+            Some(tab) if tmux(tab).is_some() => (
+                match tmux(tab).flatten() {
+                    Some(session) => format!("Detach from {session}?"),
+                    None => "Detach from tmux?".into(),
+                },
+                Some("The remote tmux configuration may end this session when its last client detaches."),
+                "Detach",
+            ),
+            Some(_) => (
+                "Close terminal?".into(),
+                Some("This ends this SSH session. Running commands may stop. Reconnecting opens a new shell."),
+                "Close terminal",
+            ),
+            None => {
+                let remote_may_end = self.tabs.iter().any(|t| {
+                    matches!(&t.content, Content::Tmux(v) if !v.read(cx).ended() && v.read(cx).may_end_on_detach())
+                });
+                (
+                    "Disconnect all terminals and close this window?".into(),
+                    remote_may_end.then_some(
+                        "The remote tmux server is configured to end the session when its last client detaches.",
+                    ),
+                    "Disconnect",
+                )
+            }
+        };
+        let answer = window.prompt(PromptLevel::Warning, &message, detail, &["Cancel", agree], cx);
         cx.spawn_in(window, async move |view, cx| {
             let disconnect = answer.await.ok() == Some(1);
             let _ = view.update_in(cx, |this, window, cx| {
