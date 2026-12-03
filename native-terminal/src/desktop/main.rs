@@ -27,7 +27,6 @@ mod system;
 mod terminal;
 mod tmux_control;
 mod tmux_view;
-#[cfg(feature = "owned-core")]
 mod ui;
 #[cfg(feature = "owned-core")]
 mod updates;
@@ -173,7 +172,6 @@ fn run() -> Result<(), String> {
     #[cfg(all(target_os = "linux", feature = "owned-core"))]
     system::register_portal_identity();
     let application = Application::new();
-    #[cfg(feature = "owned-core")]
     let application = application.with_assets(ui::Assets);
     #[cfg(feature = "owned-core")]
     if matches!(source, Source::Owned { .. }) {
@@ -251,9 +249,12 @@ fn open_workspace(
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             display_id: display,
             window_min_size: Some(size(px(720.), px(450.))),
+            // The header takes the title bar's place on macOS, under the window's own buttons.
             titlebar: Some(TitlebarOptions {
                 title: Some("Workspace".into()),
-                ..Default::default()
+                appears_transparent: cfg!(target_os = "macos"),
+                traffic_light_position: cfg!(target_os = "macos")
+                    .then(|| gpui::point(px(14.), px(17.))),
             }),
             ..crate::window_options()
         },

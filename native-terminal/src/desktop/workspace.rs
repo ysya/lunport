@@ -211,6 +211,8 @@ impl Library {
 
 pub struct Workspace {
     source: Source,
+    /// Whether the saved library is listed beside the sessions. Connections lists it where there is one.
+    library_listed: bool,
     #[cfg(feature = "owned-core")]
     pending_connections: std::collections::VecDeque<crate::connections::Open>,
     window_handle: gpui::AnyWindowHandle,
@@ -239,6 +241,7 @@ impl Workspace {
         });
         let mut workspace = Self {
             source,
+            library_listed: !cfg!(feature = "owned-core"),
             #[cfg(feature = "owned-core")]
             pending_connections: Default::default(),
             window_handle: window.window_handle(),

@@ -223,42 +223,178 @@ impl Workspace {
             .child(list)
     }
 
+    /// One tab of the strip: the chosen one stands on the page's ground with a border, the others on the strip's.
+    fn tab_button(
+        &self,
+        id: impl Into<gpui::ElementId>,
+        icon: &'static str,
+        label: impl Into<SharedString>,
+        tab: usize,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let colors = crate::settings::palette(cx);
+        let chosen = self.layout.active == tab;
+        div()
+            .id(id)
+            .tab_index(0)
+            .h(gpui::rems(1.85))
+            .max_w(gpui::rems(14.))
+            .flex_shrink_0()
+            .px(gpui::rems(0.65))
+            .flex()
+            .items_center()
+            .gap(gpui::rems(0.45))
+            .rounded(gpui::rems(0.4))
+            .border_1()
+            .cursor_pointer()
+            .text_size(gpui::rems(0.8))
+            .when(chosen, |tab| {
+                tab.bg(rgb(colors.background))
+                    .border_color(rgb(colors.border))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+            })
+            .when(!chosen, |tab| {
+                tab.border_color(gpui::transparent_black())
+                    .text_color(rgb(colors.muted))
+                    .hover(|tab| tab.bg(rgb(colors.hover)))
+            })
+            .focus(|tab| tab.border_color(rgb(colors.text)))
+            .child(
+                gpui::svg()
+                    .path(SharedString::from(format!("icons/{icon}.svg")))
+                    .size(gpui::rems(0.9))
+                    .flex_none()
+                    .text_color(rgb(if chosen { colors.text } else { colors.muted })),
+            )
+            .child(div().truncate().child(label.into()))
+            .on_click(cx.listener(move |this, _, window, cx| this.select(tab, window, cx)))
+    }
+
+    /// The window's header, as the web interface's session window has it: the product mark and the window's name, the way to
+    /// Connections and to Settings.
+    fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = crate::settings::palette(cx);
+        let glyph = |name: &'static str, colour: u32| {
+            gpui::svg()
+                .path(SharedString::from(format!("icons/{name}.svg")))
+                .size(gpui::rems(1.))
+                .flex_none()
+                .text_color(rgb(colour))
+        };
+        let plain = |id: &'static str| {
+            div()
+                .id(id)
+                .tab_index(0)
+                .h(gpui::rems(1.75))
+                .px(gpui::rems(0.55))
+                .flex()
+                .items_center()
+                .gap(gpui::rems(0.4))
+                .rounded(gpui::rems(0.4))
+                .cursor_pointer()
+                .text_size(gpui::rems(0.8))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .hover(|control| control.bg(rgb(colors.hover)))
+                .focus(|control| control.bg(rgb(colors.selected)))
+        };
+        #[cfg_attr(not(feature = "owned-core"), allow(unused_mut))]
+        let mut header = div()
+            .min_h(gpui::rems(3.2))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(gpui::rems(0.75))
+            .px(gpui::rems(1.))
+            // The header takes the title bar's place on macOS, under the window's own buttons.
+            .when(cfg!(target_os = "macos"), |header| header.pl(gpui::rems(5.75)))
+            .bg(rgb(colors.surface))
+            .border_b_1()
+            .border_color(rgb(colors.border))
+            .child(
+                plain("toggle-library")
+                    .child(glyph(
+                        if self.library_listed { "panel-left-close" } else { "panel-left-open" },
+                        colors.text,
+                    ))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.library_listed = !this.library_listed;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(gpui::rems(0.5))
+                    .text_size(gpui::rems(0.9))
+                    .font_weight(gpui::FontWeight(650.))
+                    .child(
+                        gpui::svg()
+                            .path("icons/lunport.svg")
+                            .size(gpui::rems(1.25))
+                            .flex_none()
+                            .text_color({
+                                use gpui_component::ActiveTheme;
+                                cx.theme().primary
+                            }),
+                    )
+                    .child("Workspace"),
+            )
+            .child(div().flex_1());
+        #[cfg(feature = "owned-core")]
+        {
+            header = header
+                .child(
+                    plain("show-connections")
+                        .border_1()
+                        .border_color(rgb(colors.border))
+                        .child(glyph("server", colors.text))
+                        .child("Connections")
+                        .child(glyph("arrow-up-right", colors.text))
+                        .on_click(cx.listener(|_, _, window, cx| {
+                            crate::connections::open(window.display(cx).map(|d| d.id()), cx);
+                        })),
+                )
+                .child(
+                    plain("open-settings")
+                        .child(glyph("settings", colors.text))
+                        .on_click(|_, _, cx| crate::settings::open(cx)),
+                );
+        }
+        header
+    }
+
     fn tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = crate::settings::palette(cx);
         let mut strip = div()
             .id("tabs")
             .flex()
             .items_center()
-            .gap_1()
+            .gap(gpui::rems(0.25))
             .flex_1()
             .min_w_0()
             .overflow_x_scroll()
-            .child(button(
-                colors,
-                "library",
-                "Library",
-                self.layout.active == LIBRARY,
-                cx.listener(|this, _, window, cx| this.select(LIBRARY, window, cx)),
-            ));
+            .child(self.tab_button("library", "server", "Library", LIBRARY, cx));
         for tab in &self.tabs {
             let id = tab.id;
             if self.layout.docked == Some(id) {
                 continue;
             }
-            strip = strip.child(button(
-                colors,
-                ("tab", id),
-                tab.name.clone(),
-                self.layout.active == id,
-                cx.listener(move |this, _, window, cx| this.select(id, window, cx)),
-            ));
+            let icon = match &tab.content {
+                Content::Shell(_) => "terminal",
+                Content::Tmux(_) => "square-terminal",
+                Content::Database(_) => "database",
+                #[cfg(feature = "owned-core")]
+                _ => "file-text",
+            };
+            strip = strip.child(self.tab_button(("tab", id), icon, tab.name.clone(), id, cx));
         }
         div()
             .flex()
             .items_center()
             .gap_1()
-            .px_2()
-            .h_10()
+            .px(gpui::rems(0.6))
+            .h(gpui::rems(2.6))
             .flex_shrink_0()
             .bg(rgb(colors.surface))
             .border_b_1()
@@ -611,11 +747,19 @@ impl Render for Workspace {
                 this.request_close(target, window, cx);
             }))
             .flex()
+            .flex_col()
             .size_full()
             .bg(rgb(colors.background))
             .text_sm()
             .text_color(rgb(colors.text))
-            .child(self.sidebar(cx))
-            .child(content)
+            .child(self.header(cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .when(self.library_listed, |row| row.child(self.sidebar(cx)))
+                    .child(content),
+            )
     }
 }

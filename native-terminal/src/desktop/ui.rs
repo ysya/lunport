@@ -1,5 +1,7 @@
 //! The native interface's shared look: the web interface's icons, colours and measures, and the building blocks its windows are
 //! laid out with. Lengths are in rems so that they follow the chosen interface text size, as the web interface's do.
+// The library window's building blocks have no user in a build without the owned core.
+#![cfg_attr(not(feature = "owned-core"), allow(dead_code))]
 mod icons;
 
 use gpui::{App, Div, FontWeight, Hsla, SharedString, Stateful, div, prelude::*, px, rems};
