@@ -178,6 +178,8 @@ fn run() -> Result<(), String> {
         application.on_reopen(|cx| connections::open(None, cx));
     }
     application.run(move |cx: &mut App| {
+        #[cfg(all(feature = "owned-core", target_os = "macos"))]
+        show_dock_icon();
         gpui_component::init(cx);
         // Single-line fields emit PressEnter and propagate. Consume the action after
         // their parents handle it, before a platform commits a newline as text.
@@ -227,6 +229,33 @@ fn run() -> Result<(), String> {
         cx.activate(true);
     });
     Ok(())
+}
+
+/// The Dock shows a bundle's own icon. A program started outside a bundle has none, and takes the product's here.
+#[cfg(all(feature = "owned-core", target_os = "macos"))]
+fn show_dock_icon() {
+    use objc2::{class, msg_send, runtime::AnyObject};
+    const ICON: &[u8] = include_bytes!("../../../src-tauri/icons/128x128@2x.png");
+    let bundled = std::env::current_exe()
+        .is_ok_and(|path| path.to_string_lossy().contains(".app/Contents/MacOS/"));
+    if bundled {
+        return;
+    }
+    // SAFETY: the application object exists once GPUI runs this on the main thread, and the image keeps its own copy of the bytes.
+    unsafe {
+        let data: *mut AnyObject = msg_send![
+            class!(NSData),
+            dataWithBytes: ICON.as_ptr().cast::<std::ffi::c_void>(),
+            length: ICON.len()
+        ];
+        let image: *mut AnyObject = msg_send![class!(NSImage), alloc];
+        let image: *mut AnyObject = msg_send![image, initWithData: data];
+        if image.is_null() {
+            return;
+        }
+        let application: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        let _: () = msg_send![application, setApplicationIconImage: image];
+    }
 }
 
 fn window_options() -> gpui::WindowOptions {
