@@ -28,6 +28,8 @@ mod terminal;
 mod tmux_control;
 mod tmux_view;
 #[cfg(feature = "owned-core")]
+mod ui;
+#[cfg(feature = "owned-core")]
 mod updates;
 mod workspace;
 
@@ -88,6 +90,22 @@ fn run() -> Result<(), String> {
     let source = match args.as_slice() {
         #[cfg(all(debug_assertions, feature = "owned-core"))]
         _ if system_smoke => Source::Smoke,
+        // The interface on a synthetic library that exists in memory only, for looking at it without a profile.
+        #[cfg(all(debug_assertions, feature = "owned-core"))]
+        [flag, ..] if flag == "--preview" && args.len() <= 2 => {
+            let (core, directory) = lunport_service::desktop_core::isolated_hosts_smoke()?;
+            core.keep_ai_access_unsaved();
+            // The library's folder lasts as long as the process.
+            std::mem::forget(directory);
+            runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| error.to_string())?;
+            Source::Owned {
+                core,
+                runtime: runtime.handle().clone(),
+            }
+        }
         // The MCP adapter an AI client starts: JSON-RPC on standard input and output, every tool served by the running owner.
         #[cfg(feature = "owned-core")]
         [flag] if flag == "--mcp" => {
@@ -156,6 +174,8 @@ fn run() -> Result<(), String> {
     system::register_portal_identity();
     let application = Application::new();
     #[cfg(feature = "owned-core")]
+    let application = application.with_assets(ui::Assets);
+    #[cfg(feature = "owned-core")]
     if matches!(source, Source::Owned { .. }) {
         application.on_reopen(|cx| connections::open(None, cx));
     }
@@ -192,6 +212,13 @@ fn run() -> Result<(), String> {
             if !hidden {
                 connections::open(None, cx);
                 cx.activate(true);
+            }
+            // The preview can start on one of the Workspace's documents.
+            #[cfg(debug_assertions)]
+            if let [flag, document] = args.as_slice()
+                && flag == "--preview"
+            {
+                connections::preview(document.to_str().unwrap_or_default(), cx);
             }
             #[cfg(target_os = "macos")]
             installation::init(core.clone(), hidden, cx);

@@ -185,6 +185,15 @@ pnpm dev:native --build-only
 pnpm dev:native --smoke
 ```
 
+To look at the interface without a profile, build the Development executable and start it with `--preview`. It opens Connections on a synthetic library that exists in memory only. Add `workspace`, `host`, `new-host`, `new-database`, `new-key`, `tunnels`, `ports`, `cloud` or `sync` to open that Workspace document as well:
+
+```bash
+pnpm dev:native --build-only
+native-terminal/target/debug/lunport-desktop --preview host
+```
+
+The native interface draws the same lucide icons as the web interface. After changing the list in `scripts/native-icons.mjs`, run `node scripts/native-icons.mjs` to write `native-terminal/assets/icons/` again.
+
 The smoke run uses disposable data and real GPUI windows, so the display must be on. It exercises keyboard input, terminal resizing and docking, Connections search and Workspace reuse, host and database forms, SSH tunnels, host files, Sync, an AI request with the AI access page, and Settings.
 
 ## Native terminal replay
