@@ -361,7 +361,8 @@ impl Workspace {
             #[cfg(feature = "owned-core")]
             Some(Content::DatabaseEditor(view)) => self.edit_document(id, view.clone(), cx),
             #[cfg(feature = "owned-core")]
-            Some(Content::Console(view)) => self.edit_document(id, view.clone(), cx),
+            // The tab strip closes the console, so it fills the tab as the web interface's does.
+            Some(Content::Console(view)) => view.clone().into_any_element(),
             Some(Content::Database(key)) => {
                 #[cfg(feature = "owned-core")]
                 use gpui_component::button::ButtonVariants as _;

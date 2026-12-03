@@ -147,7 +147,12 @@ mod tests {
         let theme: Vec<_> = search("theme").iter().map(|entry| entry.title).collect();
         assert_eq!(theme, ["Color theme"]);
         let logs: Vec<_> = search("open LOGS").iter().map(|entry| entry.title).collect();
-        assert_eq!(logs, ["Diagnostic logs"]);
+        if Category::Diagnostics.available() {
+            assert_eq!(logs, ["Diagnostic logs"]);
+        } else {
+            // A build without the library's owner hides the category, and its sections with it.
+            assert!(logs.is_empty());
+        }
         let terminal = search("connections terminal");
         assert!(terminal.iter().all(|entry| entry.category == Category::Connections));
         assert!(search("theme nothing-like-this").is_empty());
