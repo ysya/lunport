@@ -1,4 +1,5 @@
-//! The desktop owns Cloud SQL listeners. The panel owns its outstanding human prompts.
+//! The desktop owns Cloud SQL listeners. The panel owns its outstanding human prompts, and reads what the Databases page lists:
+//! every saved database with what its port is doing here.
 use super::{Content, Source, Tab, Workspace};
 use gpui::{
     AnyWindowHandle, App, ClipboardItem, Context, PromptLevel, SharedString, Task, Window, div,
@@ -9,7 +10,7 @@ use lunport_service::desktop_core::{
     DesktopCore,
     sql::{
         SqlApprovals,
-        ports::{DatabaseEnvironment, DatabasePhase, PortPanel, PortRow, PortUnlock},
+        ports::{DatabaseEnvironment, DatabasePhase, DatabaseView, PortPanel, PortRow, PortUnlock},
     },
     terminal::Prompt,
 };
@@ -20,7 +21,7 @@ use std::{
 };
 
 #[derive(Clone, Copy, PartialEq)]
-enum Action {
+pub(crate) enum Action {
     Start,
     Stop,
     Url,
@@ -37,9 +38,12 @@ enum Work {
     Start(lunport_service::desktop_core::sql::SqlRoutes),
 }
 enum Outcome {
-    Notice(String),
-    Copy(String, &'static str),
+    Notice(Option<String>),
+    Copy(String, String),
 }
+
+/// What the clipboard is left holding once a password was copied, as the web interface's toasts say.
+const CLEAR_CLIPBOARD: &str = "clear your clipboard when done";
 
 struct Pending {
     db: String,
@@ -89,13 +93,25 @@ impl Pending {
     }
 }
 
-pub(super) struct PortsDocument {
+pub(crate) struct PortsDocument {
     core: Arc<DesktopCore>,
     panel: PortPanel,
     rows: Vec<PortRow>,
     load_error: Option<String>,
+    /// Every saved database and what its port does, or why they could not be read; none before the first read.
+    views: Option<Result<Vec<DatabaseView>, String>>,
+    /// Whether the library syncs with an account.
+    connected: bool,
+    /// The database whose connection URL is read with the rows, since the details of one database are shown at a time, and
+    /// that URL as it was read.
+    focus: Option<String>,
+    url: Option<(String, Result<String, String>)>,
     notice: Option<String>,
+    /// Whether the notice says that something failed.
+    failed: bool,
     busy: usize,
+    /// Databases whose stop was confirmed although clients are still connected.
+    stopping: Vec<String>,
     prompts: HashMap<usize, Pending>,
     next_prompt: usize,
     _poll: Task<()>,
@@ -114,12 +130,29 @@ impl PortsDocument {
         let poll = cx.spawn(async move |view, cx| {
             loop {
                 let reading = querying.clone();
-                let rows = cx
+                let Ok(focus) = view.update(cx, |v, _| v.focus.clone()) else {
+                    break;
+                };
+                let (rows, views, connected, url) = cx
                     .background_executor()
-                    .spawn(async move { reading.sql().port_rows() })
+                    .spawn(async move {
+                        let rows = reading.sql().port_rows();
+                        let url = focus.and_then(|id| {
+                            let rows = rows.as_ref().ok()?;
+                            let row = rows.iter().find(|row| row.view.database.id == id)?;
+                            Some((id, row.connection_url(false)))
+                        });
+                        let connected = reading
+                            .sync_status()
+                            .is_ok_and(|status| status.available && status.configured);
+                        (rows, reading.sql().database_views(), connected, url)
+                    })
                     .await;
                 if view
                     .update(cx, |v, cx| {
+                        v.views = Some(views);
+                        v.connected = connected;
+                        v.url = url;
                         match rows {
                             Ok(rows) => {
                                 v.rows = rows;
@@ -146,11 +179,68 @@ impl PortsDocument {
             panel: Default::default(),
             rows: vec![],
             load_error: None,
+            views: None,
+            connected: false,
+            focus: None,
+            url: None,
             notice: None,
+            failed: false,
             busy: 0,
+            stopping: vec![],
             prompts: Default::default(),
             next_prompt: 0,
             _poll: poll,
+        }
+    }
+
+    /// The port panel the Databases page reads its list from and runs its port actions through.
+    pub(crate) fn for_page(core: Arc<DesktopCore>, cx: &mut Context<Self>) -> Self {
+        Self::new(core, cx)
+    }
+
+    pub(crate) fn views(&self) -> Option<&Result<Vec<DatabaseView>, String>> {
+        self.views.as_ref()
+    }
+
+    pub(crate) fn connected(&self) -> bool {
+        self.connected
+    }
+
+    /// The port of the database `id`, while it has one or runs.
+    pub(crate) fn row(&self, id: &str) -> Option<&PortRow> {
+        self.rows.iter().find(|row| row.view.database.id == id)
+    }
+
+    pub(crate) fn busy(&self) -> bool {
+        self.busy > 0
+    }
+
+    /// What the last action said, and whether it failed.
+    pub(crate) fn notice(&self) -> Option<(&str, bool)> {
+        self.notice.as_deref().map(|notice| (notice, self.failed))
+    }
+
+    pub(crate) fn clear_notice(&mut self) {
+        self.notice = None;
+    }
+
+    /// The database whose details are shown, whose connection URL is read with the rows.
+    pub(crate) fn set_focus(&mut self, id: Option<String>) {
+        if self.focus != id {
+            self.url = None;
+            self.focus = id;
+        }
+    }
+
+    /// The connection URL of the database `id`, once it was read.
+    pub(crate) fn url(&self, id: &str) -> Option<&Result<String, String>> {
+        self.url.as_ref().filter(|(of, _)| of == id).map(|(_, url)| url)
+    }
+
+    /// Runs `action` on the port of the database `id`.
+    pub(crate) fn act(&mut self, action: Action, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(row) = self.row(id).cloned() {
+            self.action(action, row, window, cx);
         }
     }
 
@@ -230,9 +320,36 @@ impl PortsDocument {
             return;
         }
         let db = &row.view.database;
+        let name = db.name.escape_debug().to_string();
         let (work, question) = match action {
             Action::Start => (Work::Start(self.routes(db.id.clone(), cx)), None),
             Action::Stop => {
+                let connections = row.view.live.connections;
+                if connections > 0 && !self.stopping.contains(&db.id) {
+                    // Closing the open connections is asked first, as the web interface does; the answer comes back here.
+                    let answer = window.prompt(
+                        PromptLevel::Warning,
+                        &format!("Stop {name}?"),
+                        Some(&format!(
+                            "{connections} active connection{} will close.",
+                            if connections == 1 { "" } else { "s" }
+                        )),
+                        &["Cancel", "Stop database"],
+                        cx,
+                    );
+                    let id = db.id.clone();
+                    cx.spawn_in(window, async move |view, cx| {
+                        if answer.await.ok() == Some(1) {
+                            let _ = view.update_in(cx, |v, window, cx| {
+                                v.stopping.push(id.clone());
+                                v.action(Action::Stop, row, window, cx);
+                                v.stopping.retain(|of| of != &id);
+                            });
+                        }
+                    })
+                    .detach();
+                    return;
+                }
                 self.prompts.retain(|_, p| {
                     if p.db != db.id {
                         return true;
@@ -250,19 +367,18 @@ impl PortsDocument {
             Action::Rotate => (
                 Work::Plain(action),
                 Some((
-                    "Rotate the local port password?",
-                    "Existing connections stay open. The replacement password will be copied for new connections.",
-                    "Rotate and copy",
+                    format!("Rotate the password of {name}?"),
+                    "New connections need the new password. Open connections keep running.",
+                    "Rotate password",
                 )),
             ),
             _ => (Work::Plain(action), None),
         };
-        if let Some((title, details, accept)) = question {
-            let detail = format!("{} · {details}", db.name.escape_debug());
+        if let Some((title, detail, accept)) = question {
             let answer = window.prompt(
                 PromptLevel::Warning,
-                title,
-                Some(&detail),
+                &title,
+                Some(detail),
                 &["Cancel", accept],
                 cx,
             );
@@ -299,6 +415,7 @@ impl PortsDocument {
                     let _ = view.update(cx, |v, cx| {
                         v.busy -= 1;
                         v.notice = Some(e);
+                        v.failed = true;
                         cx.notify();
                     });
                     return;
@@ -308,15 +425,14 @@ impl PortsDocument {
             if review.needs_dialog() {
                 let question = cx.update(|window, cx| {
                     view.upgrade()?;
-                    let target = format!(
-                        "{} · {}. New connections can write for 15 minutes.",
-                        row.view.database.name.escape_debug(),
-                        row.view.database.connection_name().escape_debug()
+                    let title = format!(
+                        "Unlock writes on {}?",
+                        row.view.database.name.escape_debug()
                     );
                     Some(window.prompt(
                         PromptLevel::Warning,
-                        "Unlock production writes?",
-                        Some(&target),
+                        &title,
+                        Some("Writes stay on for 15 minutes or until you lock again."),
                         &["Cancel", "Unlock writes"],
                         cx,
                     ))
@@ -345,44 +461,47 @@ impl PortsDocument {
                 return Err("The port panel closed.".into());
             }
             let sql = core.sql();
+            // Starting, stopping, locking and unlocking show in the row itself, so only copies and closed clients say more.
             let message = match work {
                 Work::Start(routes) => {
                     core.start_database_port(&row, routes, &panel)?;
-                    "Starting local port.".into()
+                    None
                 }
                 Work::Unlock(review) => {
                     sql.unlock_port(review, confirmed, &panel)?;
-                    "Production writes unlocked for 15 minutes.".into()
+                    None
                 }
                 Work::Plain(action) => match action {
                     Action::Stop => {
                         sql.stop_port(&row)?;
-                        "Stopping local port.".into()
+                        None
                     }
                     Action::Lock => {
                         sql.lock_port(&row)?;
-                        "Production writes locked.".into()
+                        None
                     }
-                    Action::Reconnect => format!(
-                        "Closed {} idle read-only connections.",
-                        sql.reconnect_locked_port(&row)?
-                    ),
+                    Action::Reconnect => Some(match sql.reconnect_locked_port(&row)? {
+                        0 => "No idle read-only connections to close.".to_owned(),
+                        1 => "Closed 1 idle read-only connection.".to_owned(),
+                        n => format!("Closed {n} idle read-only connections."),
+                    }),
                     Action::Url | Action::Jdbc => {
+                        let jdbc = action == Action::Jdbc;
                         return Ok(Outcome::Copy(
-                            row.connection_url(action == Action::Jdbc)?,
-                            "Connection URL copied.",
+                            row.connection_url(jdbc)?,
+                            if jdbc { "JDBC URL copied." } else { "URL copied." }.into(),
                         ));
                     }
                     Action::Password => {
                         return Ok(Outcome::Copy(
                             core.copy_database_port_password(&row)?,
-                            "Local password copied.",
+                            format!("Password copied — {CLEAR_CLIPBOARD}"),
                         ));
                     }
                     Action::Rotate => {
                         return Ok(Outcome::Copy(
                             core.rotate_database_port_password(&row)?,
-                            "Local password rotated and copied.",
+                            format!("New password copied — {CLEAR_CLIPBOARD}"),
                         ));
                     }
                     Action::Start | Action::Unlock => unreachable!(),
@@ -394,13 +513,15 @@ impl PortsDocument {
             let result = job.await;
             let _ = view.update(cx, |v, cx| {
                 v.busy -= 1;
-                v.notice = Some(match result {
-                    Err(e) | Ok(Outcome::Notice(e)) => e,
+                v.failed = result.is_err();
+                v.notice = match result {
+                    Err(e) => Some(e),
+                    Ok(Outcome::Notice(notice)) => notice,
                     Ok(Outcome::Copy(text, reason)) => {
                         cx.write_to_clipboard(ClipboardItem::new_string(text));
-                        reason.into()
+                        Some(reason)
                     }
-                });
+                };
                 cx.notify();
             });
         })

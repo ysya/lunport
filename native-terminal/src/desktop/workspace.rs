@@ -38,6 +38,11 @@ use gpui::Focusable;
 pub(crate) use group_editor::GroupEditor;
 #[cfg(feature = "owned-core")]
 pub(crate) use records_editor::{Closed, Connect, Edit, ManageIap, RecordsEditor, Saved};
+#[cfg(feature = "owned-core")]
+pub(crate) use {
+    database_editor::{DatabaseClosed, DatabaseEditor, DatabaseSaved},
+    database_ports::{Action as PortAction, PortsDocument},
+};
 
 use super::{
     backend::{self, Event, Host, Session},

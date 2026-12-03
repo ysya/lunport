@@ -12,7 +12,7 @@ use tokio::runtime::Handle;
 
 pub(in super::super::super) fn smoke(window: &mut Window, cx: &mut App) {
     let hosts: Vec<(String, String)> = vec![("00000000000000d1".into(), "web-1".into())];
-    for (_, kind) in TYPES {
+    for (kind, _) in TYPES {
         let mut record = new_database(kind);
         record.name = "Orders".into();
         record.environment = DatabaseEnvironment::Prod;

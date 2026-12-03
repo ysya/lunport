@@ -1,7 +1,11 @@
 //! A pasted PostgreSQL connection URL that fills in the server's fields.
-use super::{DatabaseEditor, PasswordAction, labeled, shown};
-use gpui::{AnyElement, Context, Entity, Focusable, Subscription, Window, div, prelude::*, rgb};
-use gpui_component::input::{Input, InputEvent, InputState, Paste};
+use super::{DatabaseEditor, PasswordAction, shown};
+use crate::ui;
+use gpui::{AnyElement, App, Context, Entity, Focusable, Subscription, Window, div, prelude::*};
+use gpui_component::{
+    ActiveTheme,
+    input::{Input, InputEvent, InputState, Paste},
+};
 use lunport_service::desktop_core::database_editor::{ConnectionUrl, read_connection_url};
 
 enum Read {
@@ -141,8 +145,8 @@ impl DatabaseEditor {
 
     pub(super) fn url_element(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let url = self.url.as_ref()?;
-        let colors = crate::settings::palette(cx);
-        let note = |text: String| div().text_xs().text_color(rgb(colors.muted)).child(text);
+        let danger = cx.theme().danger;
+        let note = |text: String, cx: &App| ui::hint(text, cx);
         let field = div()
             .capture_action(cx.listener(|_, _: &Paste, window, cx| {
                 // The field takes the paste first; the text it then holds is read.
@@ -150,22 +154,24 @@ impl DatabaseEditor {
                     editor.read_url(true, window, cx)
                 });
             }))
-            .child(Input::new(&url.input).disabled(self.busy));
-        let mut view = labeled("Connection URL", field);
+            .child(ui::field_size(
+                Input::new(&url.input)
+                    .disabled(self.busy)
+                    .font_family(ui::mono(cx)),
+            ));
+        let mut view = ui::field("Connection URL", field);
         view = match &url.read {
             Read::Idle => view.child(note(
                 "Optional. Paste a postgresql:// URL to fill in the fields below.".into(),
+                cx,
             )),
-            Read::Reading { .. } => view.child(note("Reading the URL…".into())),
+            Read::Reading { .. } => view.child(note("Reading the URL…".into(), cx)),
             Read::Filled(notes) => view
-                .child(note("Filled in from the URL.".into()))
-                .children(notes.iter().map(|line| note(format!("• {}", shown(line))))),
-            Read::Failed { message, .. } => view.child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(colors.error))
-                    .child(shown(message)),
-            ),
+                .child(note("Filled in from the URL.".into(), cx))
+                .children(notes.iter().map(|line| note(format!("• {}", shown(line)), cx))),
+            Read::Failed { message, .. } => {
+                view.child(note(shown(message), cx).text_color(danger))
+            }
         };
         Some(view.into_any_element())
     }

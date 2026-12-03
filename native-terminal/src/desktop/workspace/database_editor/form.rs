@@ -1,16 +1,23 @@
-use gpui::{AnyElement, App, Entity, FocusHandle, Focusable, Window, div, prelude::*};
+use super::DatabaseEditor;
+use crate::ui;
+use gpui::{
+    AnyElement, App, Context, Div, ElementId, Entity, FocusHandle, Focusable, FontWeight, Window,
+    div, prelude::*, px, rems,
+};
 use gpui_component::{
-    IndexPath,
+    ActiveTheme, Disableable, IndexPath,
     input::{Input, InputState},
     select::Select,
+    switch::Switch,
 };
 use lunport_service::desktop_core::database_editor::*;
+use std::rc::Rc;
 
 use super::super::choices::{Choices, choices};
 
-struct Text {
+pub(super) struct Text {
     label: &'static str,
-    input: Entity<InputState>,
+    pub(super) input: Entity<InputState>,
     hidden: Option<String>,
 }
 
@@ -18,6 +25,7 @@ impl Text {
     fn new(
         label: &'static str,
         value: &str,
+        placeholder: &'static str,
         multiline: bool,
         window: &mut Window,
         cx: &mut App,
@@ -26,12 +34,12 @@ impl Text {
         let input = cx.new(|cx| {
             let mut field = InputState::new(window, cx);
             if multiline {
-                field = field.multi_line(true).rows(3);
+                field = field.multi_line(true).rows(4);
             }
             if hidden {
                 field.placeholder("Hidden saved value · leave blank to keep")
             } else {
-                field.default_value(value.to_owned())
+                field.placeholder(placeholder).default_value(value.to_owned())
             }
         });
         Self {
@@ -57,8 +65,18 @@ impl Text {
         Ok(value)
     }
 
-    fn field(&self, busy: bool) -> gpui::Div {
-        labeled(self.label, Input::new(&self.input).disabled(busy))
+    fn is_empty(&self, cx: &App) -> bool {
+        self.hidden.is_none() && self.input.read(cx).value().trim().is_empty()
+    }
+
+    fn control(&self, busy: bool, mono: bool, cx: &App) -> impl IntoElement {
+        let input = Input::new(&self.input).disabled(busy);
+        let input = if mono { input.font_family(ui::mono(cx)) } else { input };
+        ui::field_size(input)
+    }
+
+    fn field(&self, busy: bool, mono: bool, cx: &App) -> Div {
+        ui::field(self.label, self.control(busy, mono, cx))
     }
 
     /// Replace the field with a value read for the person, including a hidden saved one.
@@ -71,26 +89,64 @@ impl Text {
     }
 }
 
-pub(super) fn labeled(label: &'static str, input: impl IntoElement) -> gpui::Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .child(div().text_sm().child(label))
-        .child(input)
+/// The kinds a new database can be, in the order the kind step lists them, with what each is.
+pub(super) const TYPES: [(DatabaseKind, &str); 4] = [
+    (
+        DatabaseKind::CloudSql,
+        "Google Cloud SQL for PostgreSQL, signed in with your Google account",
+    ),
+    (DatabaseKind::Postgres, "Any PostgreSQL server, by connection URL or address"),
+    (DatabaseKind::Mysql, "A MySQL or MariaDB server, by address"),
+    (DatabaseKind::Sqlite, "A SQLite file on this computer"),
+];
+
+/// How each kind of database is named, as the web interface names it.
+pub(crate) fn kind_label(kind: DatabaseKind) -> &'static str {
+    match kind {
+        DatabaseKind::CloudSql => "Cloud SQL",
+        DatabaseKind::Postgres => "PostgreSQL",
+        DatabaseKind::Mysql => "MySQL / MariaDB",
+        DatabaseKind::Sqlite => "SQLite",
+    }
 }
 
-pub(super) const TYPES: [(&str, DatabaseKind); 4] = [
-    ("PostgreSQL", DatabaseKind::Postgres),
-    ("Cloud SQL for PostgreSQL", DatabaseKind::CloudSql),
-    ("MySQL", DatabaseKind::Mysql),
-    ("SQLite", DatabaseKind::Sqlite),
-];
+/// How each encryption mode of a server is named, and what it does.
+pub(crate) fn tls_label(tls: TlsMode) -> &'static str {
+    match tls {
+        TlsMode::Disable => "Off",
+        TlsMode::Prefer => "Prefer",
+        TlsMode::Require => "Require",
+        TlsMode::VerifyCa => "Verify CA",
+        TlsMode::VerifyFull => "Verify full",
+    }
+}
+
+pub(crate) fn tls_description(tls: TlsMode) -> &'static str {
+    match tls {
+        TlsMode::Disable => "Nothing is encrypted.",
+        TlsMode::Prefer => "Encrypts when the server offers it; does not check the server's certificate.",
+        TlsMode::Require => "Always encrypts; does not check the server's certificate.",
+        TlsMode::VerifyCa => "Always encrypts and checks the certificate's issuer.",
+        TlsMode::VerifyFull => {
+            "Always encrypts and checks the certificate's issuer and the server's name."
+        }
+    }
+}
+
 const ENVIRONMENTS: [(&str, DatabaseEnvironment); 3] = [
-    ("Development", DatabaseEnvironment::Dev),
+    ("Dev", DatabaseEnvironment::Dev),
     ("Staging", DatabaseEnvironment::Staging),
-    ("Production", DatabaseEnvironment::Prod),
+    ("Prod", DatabaseEnvironment::Prod),
 ];
+const TLS_MODES: [TlsMode; 5] = [
+    TlsMode::Disable,
+    TlsMode::Prefer,
+    TlsMode::Require,
+    TlsMode::VerifyCa,
+    TlsMode::VerifyFull,
+];
+/// What a route through a host that is not chosen yet says.
+pub(super) const NO_HOST: &str = "Choose a host to connect through.";
 
 enum Target {
     Server {
@@ -116,11 +172,22 @@ enum Target {
 
 pub(super) struct Form {
     pub(super) draft: SavedDatabase,
-    name: Text,
+    pub(super) name: Text,
     environment: Choices<DatabaseEnvironment>,
+    /// The route: `Some(None)` directly or over the public IP, `Some(Some(host))` through a host, and none while the route goes
+    /// through a host that is not chosen yet.
     route: Choices<Option<String>>,
-    database: Text,
+    pub(super) database: Text,
     target: Target,
+    /// The library's hosts a database can be reached through: identity and alias.
+    hosts: Vec<(String, String)>,
+    /// Whether a server's Advanced box is open.
+    advanced: bool,
+    /// Whether a Cloud SQL instance is offered to other apps on a local port.
+    sharing: bool,
+    /// Whether a Cloud SQL instance asks for a PAM grant, and whether the box that says so is open.
+    pam: bool,
+    access_open: bool,
 }
 
 /// Editor-owned controls shown among the form's own fields.
@@ -128,14 +195,122 @@ pub(super) struct Form {
 pub(super) struct Extras {
     /// Above the name of a PostgreSQL server.
     pub(super) url: Option<AnyElement>,
-    /// Below the project and account of a Cloud SQL instance.
+    /// After the user of a server.
+    pub(super) password: Option<AnyElement>,
+    /// The choice between picking a Cloud SQL instance and typing where it is.
+    pub(super) mode: Option<AnyElement>,
+    /// The instances of the project, while they are picked from.
     pub(super) instances: Option<AnyElement>,
+    /// Whether the instances are picked from rather than typed.
+    pub(super) listing: bool,
+}
+
+/// A row of choices drawn as one control, as the web interface draws a radio group: the chosen one raised on the muted ground.
+pub(super) fn segmented(
+    id: &'static str,
+    labels: &[&'static str],
+    chosen: Option<usize>,
+    disabled: bool,
+    choose: impl Fn(&mut DatabaseEditor, usize, &mut Window, &mut Context<DatabaseEditor>) + 'static,
+    cx: &mut Context<DatabaseEditor>,
+) -> Div {
+    let theme = cx.theme();
+    let (muted, foreground, input, ground) =
+        (theme.muted_foreground, theme.foreground, theme.input, theme.muted);
+    let choose = Rc::new(choose);
+    div()
+        .w_full()
+        .flex()
+        .gap(px(2.))
+        .p(px(3.))
+        .rounded(rems(0.5))
+        .bg(ground)
+        .children(labels.iter().enumerate().map(|(index, label)| {
+            let choose = choose.clone();
+            let on = chosen == Some(index);
+            div()
+                .id(ElementId::NamedInteger(id.into(), index as u64))
+                .flex_1()
+                .h(rems(1.75))
+                .px(rems(0.5))
+                .flex()
+                .items_center()
+                .justify_center()
+                .border_1()
+                .rounded(rems(0.375))
+                .text_size(rems(0.875))
+                .font_weight(FontWeight::MEDIUM)
+                .whitespace_nowrap()
+                .when(on, |choice| {
+                    choice
+                        .border_color(input)
+                        .bg(ui::mix(input, gpui::transparent_black(), 0.3))
+                        .text_color(foreground)
+                })
+                .when(!on, |choice| {
+                    choice
+                        .border_color(gpui::transparent_black())
+                        .text_color(muted)
+                })
+                .when(disabled, |choice| choice.opacity(0.5))
+                .when(!disabled, |choice| {
+                    choice
+                        .cursor_pointer()
+                        .when(!on, |choice| choice.hover(move |choice| choice.text_color(foreground)))
+                        .on_click(cx.listener(move |editor, _, window, cx| {
+                            choose(editor, index, window, cx);
+                            cx.notify();
+                        }))
+                })
+                .child(*label)
+        }))
+}
+
+/// A heading over a group of the form's controls.
+fn group_label(text: &'static str) -> Div {
+    div()
+        .text_size(rems(0.875))
+        .font_weight(FontWeight::MEDIUM)
+        .child(text)
+}
+
+/// A switch beside what it turns on, and a line on what that does.
+fn switch_row(
+    id: &'static str,
+    on: bool,
+    disabled: bool,
+    label: &'static str,
+    note: &'static str,
+    toggle: impl Fn(&mut DatabaseEditor, bool, &mut Window, &mut Context<DatabaseEditor>) + 'static,
+    cx: &mut Context<DatabaseEditor>,
+) -> Div {
+    let view = cx.weak_entity();
+    div()
+        .flex()
+        .items_start()
+        .gap(rems(0.75))
+        .text_size(rems(0.875))
+        .child(
+            div().mt(px(2.)).child(
+                Switch::new(id)
+                    .checked(on)
+                    .disabled(disabled)
+                    .on_click(move |on, window, cx| {
+                        let _ = view.update(cx, |editor, cx| {
+                            toggle(editor, *on, window, cx);
+                            cx.notify();
+                        });
+                    }),
+            ),
+        )
+        .child(div().min_w_0().child(label).child(ui::hint(note, cx)))
 }
 
 impl Form {
     pub(super) fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.name.input.focus_handle(cx)
     }
+
     pub(super) fn new(
         draft: SavedDatabase,
         saved: bool,
@@ -173,13 +348,7 @@ impl Form {
         let route = choices(routes, Some(&draft.via_host), window, cx);
         let tls = draft.server.as_ref().map(|server| {
             choices(
-                [
-                    ("Disable", TlsMode::Disable),
-                    ("Prefer TLS", TlsMode::Prefer),
-                    ("Require TLS", TlsMode::Require),
-                    ("Verify CA", TlsMode::VerifyCa),
-                    ("Verify CA and hostname", TlsMode::VerifyFull),
-                ],
+                TLS_MODES.map(|mode| (tls_label(mode), mode)),
                 Some(&server.tls),
                 window,
                 cx,
@@ -187,67 +356,89 @@ impl Form {
         });
         let ca = draft.server.as_ref().map(|server| {
             Text::new(
-                "CA certificates (PEM)",
+                "CA certificate",
                 server.ca_pem.as_deref().unwrap_or_default(),
+                "-----BEGIN CERTIFICATE-----",
                 true,
                 window,
                 cx,
             )
         });
-        let mut field = |label, value: &str| Text::new(label, value, false, window, cx);
-        let name = field("Name", &draft.name);
-        let database = field("Database to open", &draft.default_database);
+        let mut field = |label, value: &str, placeholder| {
+            Text::new(label, value, placeholder, false, window, cx)
+        };
+        let name = field("Name", &draft.name, "Orders");
+        let cloud = draft.is_cloud_sql();
+        let database = field(
+            if cloud { "Default database" } else { "Database" },
+            &draft.default_database,
+            if cloud { "postgres" } else { "orders" },
+        );
         let target = if let (Some(server), Some(tls), Some(ca)) = (&draft.server, tls, ca) {
             Target::Server {
-                host: field("Server hostname", &server.host),
-                port: field("Server port", &server.port.to_string()),
-                user: field("Database user", &server.user),
+                host: field("Host", &server.host, "db.example.com"),
+                port: field("Port", &server.port.to_string(), ""),
+                user: field("User", &server.user, "app"),
                 tls,
                 ca,
                 options: (draft.kind() == DatabaseKind::Postgres).then(|| {
                     field(
-                        "PostgreSQL startup options",
+                        "Options",
                         server.options.as_deref().unwrap_or_default(),
+                        "-c search_path=app",
                     )
                 }),
             }
         } else if let Some(file) = &draft.file {
-            Target::File(field("Absolute file path", &file.path))
+            Target::File(field("File", &file.path, "/data/orders.sqlite"))
         } else {
             let pam = draft.pam.as_ref();
             Target::Cloud {
-                project: field("Google Cloud project", &draft.project),
-                region: field("Region", &draft.region),
-                instance: field("Cloud SQL instance", &draft.instance),
+                project: field("Project", &draft.project, "my-project-123456"),
+                region: field("Region", &draft.region, "asia-east1"),
+                instance: field("Instance", &draft.instance, "my-instance"),
                 account: field(
-                    "Google account (optional)",
+                    "Google account",
                     draft.account.as_deref().unwrap_or_default(),
+                    "gcloud's active account",
                 ),
                 port: field(
-                    "Local port (optional)",
+                    "Port on 127.0.0.1",
                     &draft.local_port.map(|p| p.to_string()).unwrap_or_default(),
+                    "",
                 ),
                 entitlements: field(
-                    "PAM entitlement IDs (comma-separated)",
+                    "Entitlements",
                     &pam.map(|p| p.entitlements.join(", ")).unwrap_or_default(),
+                    "read-orders, write-orders",
                 ),
                 location: field(
                     "PAM location",
                     pam.map_or("global", |p| p.location.as_str()),
+                    "global",
                 ),
                 minutes: field(
                     "Grant duration (minutes)",
                     &pam.map_or(30, |p| p.duration_secs / 60).to_string(),
+                    "",
                 ),
             }
         };
+        let advanced = draft.server.as_ref().is_some_and(|server| {
+            server.ca_pem.is_some() || server.options.is_some() || server.tls != TlsMode::Prefer
+        });
         Self {
+            sharing: draft.local_port.is_some(),
+            pam: draft.pam.is_some(),
+            access_open: draft.pam.is_some(),
             draft,
             name,
             environment,
             database,
             target,
             route,
+            hosts: hosts.to_vec(),
+            advanced,
         }
     }
 
@@ -258,6 +449,11 @@ impl Form {
     /// The draft a connection test takes: one with no environment chosen yet is tested as Development.
     pub(super) fn read_for_test(&self, cx: &App) -> Result<SavedDatabase, String> {
         self.read_as(cx, true)
+    }
+
+    /// Whether an environment is chosen, which saving needs.
+    pub(super) fn has_environment(&self, cx: &App) -> bool {
+        self.environment.read(cx).selected_value().is_some()
     }
 
     fn read_as(&self, cx: &App, test: bool) -> Result<SavedDatabase, String> {
@@ -275,7 +471,7 @@ impl Form {
             .read(cx)
             .selected_value()
             .cloned()
-            .ok_or("Choose a route.")?;
+            .ok_or(NO_HOST)?;
         draft.network = if draft.via_host.is_some() {
             DatabaseNetwork::Private
         } else {
@@ -297,7 +493,7 @@ impl Form {
                     .parse()
                     .map_err(|_| "Enter a server port between 1 and 65535.")?;
                 server.user = user.value(cx)?;
-                server.tls = *tls.read(cx).selected_value().ok_or("Choose a TLS mode.")?;
+                server.tls = *tls.read(cx).selected_value().ok_or("Choose an encryption mode.")?;
                 server.ca_pem = optional(ca.value(cx)?);
                 if let Some(options) = options {
                     server.options = optional(options.value(cx)?);
@@ -318,12 +514,18 @@ impl Form {
                 draft.region = region.value(cx)?;
                 draft.instance = instance.value(cx)?;
                 draft.account = optional(account.value(cx)?);
-                draft.local_port = optional(port.value(cx)?)
-                    .map(|v| v.parse::<u16>())
-                    .transpose()
-                    .map_err(|_| "Enter a local port between 1024 and 65535.")?;
+                draft.local_port = if self.sharing {
+                    Some(
+                        port.value(cx)?
+                            .trim()
+                            .parse::<u16>()
+                            .map_err(|_| "Enter a local port between 1024 and 65535.")?,
+                    )
+                } else {
+                    None
+                };
                 let ids = entitlements.value(cx)?;
-                if ids.trim().is_empty() {
+                if !self.pam || ids.trim().is_empty() {
                     draft.pam = None;
                 } else {
                     let minutes = minutes
@@ -444,26 +646,247 @@ impl Form {
         });
     }
 
-    pub(super) fn render(&self, busy: bool, extras: Extras) -> gpui::Div {
-        let title = TYPES
-            .iter()
-            .find(|(_, kind)| *kind == self.draft.kind())
-            .unwrap()
-            .0;
-        let mut form = div()
+    /// Offer the instance to other apps on a local port, on `port` when the field is empty, or stop offering it.
+    fn share(&mut self, on: bool, port: u16, window: &mut Window, cx: &mut App) {
+        self.sharing = on;
+        if let Target::Cloud { port: field, .. } = &mut self.target
+            && on
+            && field.is_empty(cx)
+        {
+            field.fill(&port.to_string(), window, cx);
+        }
+    }
+
+    /// The route the form shows: 0 directly or over the public IP, 1 through a host, chosen or not yet.
+    fn route_choice(&self, cx: &App) -> usize {
+        match self.route.read(cx).selected_value() {
+            Some(None) => 0,
+            _ => 1,
+        }
+    }
+
+    fn set_route(&mut self, through: bool, window: &mut Window, cx: &mut App) {
+        let current = self.route.read(cx).selected_value().cloned();
+        self.route.update(cx, |route, cx| match (through, current) {
+            (false, _) => route.set_selected_value(&None, window, cx),
+            // A host already chosen stays chosen.
+            (true, Some(Some(_))) => {}
+            (true, _) => route.set_selected_index(None::<IndexPath>, window, cx),
+        });
+    }
+
+    /// The hosts a route can go through, with the one chosen marked, and what the choice is.
+    fn host_picker(&self, busy: bool, cx: &mut Context<DatabaseEditor>) -> Div {
+        let theme = cx.theme();
+        let (muted, warning, border, background, chosen_ground, hover) = (
+            theme.muted_foreground,
+            theme.warning,
+            theme.border,
+            theme.background,
+            ui::selected(cx),
+            ui::mix(theme.muted, gpui::transparent_black(), 0.4),
+        );
+        let chosen = self.route.read(cx).selected_value().cloned().flatten();
+        let alias = chosen
+            .as_ref()
+            .and_then(|id| self.hosts.iter().find(|(host, _)| host == id))
+            .map(|(_, alias)| shown_alias(alias));
+        let status = match (&chosen, &alias) {
+            (Some(_), None) => div().text_color(warning).child("Host unavailable"),
+            (Some(_), Some(alias)) => div().text_color(muted).child(format!("Selected host: {alias}")),
+            (None, _) => div().text_color(muted).child(NO_HOST),
+        };
+        let mut list = div()
             .flex()
             .flex_col()
-            .gap_3()
-            .child(div().text_lg().child(title))
-            .children(extras.url)
-            .child(self.name.field(busy))
-            .child(labeled(
-                "Environment",
-                Select::new(&self.environment)
-                    .placeholder("Choose environment")
-                    .disabled(busy),
+            .p(rems(0.25))
+            .border_1()
+            .border_color(border)
+            .rounded(rems(0.5))
+            .bg(background)
+            .text_size(rems(0.875))
+            .child(
+                div()
+                    .px(rems(0.5))
+                    .py(rems(0.375))
+                    .text_size(rems(0.75))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(muted)
+                    .child("Library hosts"),
+            );
+        if self.hosts.is_empty() {
+            list = list.child(
+                div()
+                    .px(rems(0.5))
+                    .py(rems(1.))
+                    .text_center()
+                    .text_color(muted)
+                    .child("No hosts available."),
+            );
+        }
+        for (index, (id, name)) in self.hosts.iter().enumerate() {
+            let on = chosen.as_deref() == Some(id.as_str());
+            let pick = id.clone();
+            list = list.child(
+                div()
+                    .id(ElementId::NamedInteger("route-host".into(), index as u64))
+                    .px(rems(0.5))
+                    .py(rems(0.375))
+                    .rounded(rems(0.375))
+                    .flex()
+                    .items_center()
+                    .gap(rems(0.5))
+                    .when(on, |row| row.bg(chosen_ground))
+                    .when(!busy, |row| {
+                        row.cursor_pointer()
+                            .when(!on, |row| row.hover(move |row| row.bg(hover)))
+                            .on_click(cx.listener(move |editor, _, window, cx| {
+                                if let Some(form) = &mut editor.form {
+                                    form.route.update(cx, |route, cx| {
+                                        route.set_selected_value(&Some(pick.clone()), window, cx)
+                                    });
+                                }
+                                cx.notify();
+                            }))
+                    })
+                    .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(shown_alias(name)))
+                    .when(on, |row| row.child(ui::icon("check").size(rems(0.875)))),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(rems(0.5))
+            .child(div().text_size(rems(0.75)).child(status))
+            .child(list)
+    }
+
+    /// The route of a server or an instance: directly or over the public IP, or through a host of the library.
+    fn route_group(&self, busy: bool, cx: &mut Context<DatabaseEditor>) -> Div {
+        let cloud = self.draft.is_cloud_sql();
+        let choice = self.route_choice(cx);
+        let mut group = div()
+            .flex()
+            .flex_col()
+            .gap(rems(0.5))
+            .child(group_label("Route"))
+            .child(segmented(
+                "database-route",
+                &[if cloud { "Public IP" } else { "Direct" }, "Through a host"],
+                Some(choice),
+                busy,
+                |editor, index, window, cx| {
+                    if let Some(form) = &mut editor.form {
+                        form.set_route(index == 1, window, cx);
+                    }
+                },
+                cx,
             ));
-        form = match &self.target {
+        if choice == 1 {
+            if !cloud {
+                group = group.child(ui::hint(
+                    "Lunport forwards a local port through this host while you use the database. Other programs on this computer can reach that port, so the database's own sign-in is what protects it.",
+                    cx,
+                ));
+            }
+            group = group.child(self.host_picker(busy, cx));
+        }
+        group
+    }
+
+    fn environment_group(&self, busy: bool, cx: &mut Context<DatabaseEditor>) -> Div {
+        let chosen = self
+            .environment
+            .read(cx)
+            .selected_value()
+            .and_then(|value| ENVIRONMENTS.iter().position(|(_, of)| of == value));
+        div()
+            .flex()
+            .flex_col()
+            .gap(rems(0.5))
+            .child(group_label("Environment"))
+            .child(segmented(
+                "database-environment",
+                &ENVIRONMENTS.map(|(label, _)| label),
+                chosen,
+                busy,
+                |editor, index, window, cx| {
+                    if let Some(form) = &mut editor.form {
+                        form.environment.update(cx, |environment, cx| {
+                            environment.set_selected_value(&ENVIRONMENTS[index].1, window, cx)
+                        });
+                    }
+                },
+                cx,
+            ))
+            .when(chosen.is_none(), |group| {
+                group.child(ui::hint("Choose Dev, Staging or Prod.", cx))
+            })
+            .when(self.draft.is_cloud_sql(), |group| {
+                group.child(ui::hint(
+                    "Prod is marked in red, and connections through the local port open read-only.",
+                    cx,
+                ))
+            })
+    }
+
+    /// A heading that opens a part of the form, over a line on what it holds.
+    fn part(title: &'static str, note: Option<&'static str>, cx: &App) -> Div {
+        div()
+            .pt(rems(1.))
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .child(group_label(title))
+            .children(note.map(|note| ui::hint(note, cx)))
+    }
+
+    /// A box of the form under its own heading; `open` says whether its fields show, and the heading opens and closes it.
+    fn collapsible(
+        id: &'static str,
+        title: &'static str,
+        open: bool,
+        toggle: impl Fn(&mut Form) + 'static,
+        content: Div,
+        cx: &mut Context<DatabaseEditor>,
+    ) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .p(rems(0.75))
+            .border_1()
+            .border_color(cx.theme().border)
+            .rounded(rems(0.5))
+            .child(
+                div()
+                    .id(id)
+                    .flex()
+                    .items_center()
+                    .gap(rems(0.375))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |editor, _, _, cx| {
+                        if let Some(form) = &mut editor.form {
+                            toggle(form);
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        ui::icon(if open { "chevron-down" } else { "chevron-right" })
+                            .size(rems(0.875)),
+                    )
+                    .child(group_label(title)),
+            )
+            .when(open, |part| part.child(content.mt(rems(0.75))))
+    }
+
+    pub(super) fn render(
+        &self,
+        busy: bool,
+        used_port: u16,
+        extras: Extras,
+        cx: &mut Context<DatabaseEditor>,
+    ) -> Div {
+        let form = div().flex().flex_col().gap(rems(1.)).min_w_0();
+        match &self.target {
             Target::Server {
                 host,
                 port,
@@ -471,17 +894,75 @@ impl Form {
                 tls,
                 ca,
                 options,
-            } => form
-                .child(host.field(busy))
-                .child(port.field(busy))
-                .child(user.field(busy))
-                .child(self.database.field(busy))
-                .child(labeled("TLS mode", Select::new(tls).disabled(busy)))
-                .child(ca.field(busy))
-                .when_some(options.as_ref(), |form, options| {
-                    form.child(options.field(busy))
-                }),
-            Target::File(path) => form.child(path.field(busy)),
+            } => {
+                let mode = tls.read(cx).selected_value().copied().unwrap_or(TlsMode::Prefer);
+                let verifies = matches!(mode, TlsMode::VerifyCa | TlsMode::VerifyFull);
+                let mut advanced = div()
+                    .flex()
+                    .flex_col()
+                    .gap(rems(0.75))
+                    .child(
+                        ui::field(
+                            "Encryption",
+                            ui::field_size(Select::new(tls).disabled(busy)),
+                        )
+                        .child(ui::hint(tls_description(mode), cx)),
+                    );
+                if verifies || !ca.is_empty(cx) {
+                    let ca_field = ui::field(
+                        ca.label,
+                        Input::new(&ca.input)
+                            .disabled(busy)
+                            .font_family(ui::mono(cx))
+                            .text_size(rems(0.75)),
+                    )
+                    .child(ui::hint(
+                        if verifies {
+                            "Leave it empty to check the certificate against the system's trusted certificates."
+                        } else {
+                            "This mode does not check the server's certificate, so the CA is not used."
+                        },
+                        cx,
+                    ));
+                    advanced = advanced.child(ca_field);
+                }
+                if let Some(options) = options {
+                    advanced = advanced.child(
+                        options
+                            .field(busy, true, cx)
+                            .child(ui::hint("Sent to the server when Lunport signs in.", cx)),
+                    );
+                }
+                form.children(extras.url)
+                    .child(self.name.field(busy, false, cx))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(rems(1.))
+                            .child(host.field(busy, true, cx).flex_1())
+                            .child(port.field(busy, true, cx).w(rems(7.)).flex_none()),
+                    )
+                    .child(
+                        ui::field_row()
+                            .child(self.database.field(busy, false, cx))
+                            .child(user.field(busy, false, cx)),
+                    )
+                    .children(extras.password)
+                    .child(self.environment_group(busy, cx))
+                    .child(self.route_group(busy, cx))
+                    .child(Self::collapsible(
+                        "database-advanced",
+                        "Advanced",
+                        self.advanced,
+                        |form| form.advanced = !form.advanced,
+                        advanced,
+                        cx,
+                    ))
+            }
+            Target::File(path) => form
+                .child(self.name.field(busy, false, cx))
+                .child(path.field(busy, true, cx))
+                .child(self.environment_group(busy, cx)),
             Target::Cloud {
                 project,
                 region,
@@ -491,24 +972,120 @@ impl Form {
                 entitlements,
                 location,
                 minutes,
-            } => form
-                .child(project.field(busy))
-                .child(account.field(busy))
-                .children(extras.instances)
-                .child(region.field(busy))
-                .child(instance.field(busy))
-                .child(self.database.field(busy))
-                .child(port.field(busy))
-                .child(entitlements.field(busy))
-                .child(location.field(busy))
-                .child(minutes.field(busy)),
-        };
-        form.when(!matches!(self.target, Target::File(_)), |form| {
-            form.child(labeled(
-                "Connection route",
-                Select::new(&self.route).disabled(busy),
-            ))
-        })
+            } => {
+                let mut form = form
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(rems(0.5))
+                            .child(group_label("Instance"))
+                            .children(extras.mode),
+                    )
+                    .child(account.field(busy, false, cx).child(ui::hint(
+                        "Accounts come from gcloud on this computer; each computer signs in on its own.",
+                        cx,
+                    )));
+                let located = if extras.listing {
+                    form = form
+                        .child(project.field(busy, false, cx))
+                        .children(extras.instances);
+                    !region.is_empty(cx) && !instance.is_empty(cx)
+                } else {
+                    form = form.child(project.field(busy, false, cx)).child(
+                        ui::field_row()
+                            .child(region.field(busy, false, cx))
+                            .child(instance.field(busy, false, cx)),
+                    );
+                    true
+                };
+                if !located {
+                    return form;
+                }
+                let mut sharing = div().flex().flex_col().gap(rems(0.75)).child(switch_row(
+                    "database-sharing",
+                    self.sharing,
+                    busy,
+                    "Let other apps connect",
+                    "Other apps on this computer, such as psql, connect to 127.0.0.1 with a password Lunport makes and keeps in the keychain.",
+                    move |editor, on, window, cx| {
+                        if let Some(form) = &mut editor.form {
+                            form.share(on, used_port, window, cx);
+                        }
+                    },
+                    cx,
+                ));
+                if self.sharing {
+                    sharing = sharing.child(ui::field(
+                        port.label,
+                        div().w(rems(8.)).child(port.control(busy, true, cx)),
+                    ));
+                }
+                let mut access = div().flex().flex_col().gap(rems(0.75)).child(switch_row(
+                    "database-pam",
+                    self.pam,
+                    busy,
+                    "Requires a PAM grant",
+                    "When no grant is active, connecting asks for one first.",
+                    |editor, on, _, _| {
+                        if let Some(form) = &mut editor.form {
+                            form.pam = on;
+                        }
+                    },
+                    cx,
+                ));
+                if self.pam {
+                    access = access
+                        .child(
+                            entitlements
+                                .field(busy, true, cx)
+                                .child(ui::hint("Separate entitlement ids with commas.", cx)),
+                        )
+                        .child(
+                            ui::field_row()
+                                .child(location.field(busy, false, cx))
+                                .child(minutes.field(busy, false, cx)),
+                        );
+                }
+                form.child(Self::part(
+                    "Connection",
+                    Some("Name this connection and choose how Lunport reaches it."),
+                    cx,
+                ))
+                .child(self.route_group(busy, cx))
+                .child(
+                    ui::field_row()
+                        .child(self.name.field(busy, false, cx))
+                        .child(self.database.field(busy, false, cx)),
+                )
+                .child(self.environment_group(busy, cx))
+                .child(Self::part("Local access", None, cx))
+                .child(
+                    sharing
+                        .p(rems(0.75))
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .rounded(rems(0.5)),
+                )
+                .child(Self::collapsible(
+                    "database-access",
+                    "Advanced access",
+                    self.access_open,
+                    |form| form.access_open = !form.access_open,
+                    access,
+                    cx,
+                ))
+            }
+        }
+    }
+}
+
+/// A host's alias as the form shows it: one that holds a connection string is not shown.
+fn shown_alias(alias: &str) -> String {
+    if sensitive_field(alias) {
+        "Hidden host name".into()
+    } else {
+        super::shown(alias)
     }
 }
 

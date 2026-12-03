@@ -1,12 +1,14 @@
-//! Native foreground management of saved database connections.
+//! Native foreground management of saved database connections, laid out as the web interface's database editor: the kind step
+//! of a new database, then the kind's own fields, over Cancel and Save database.
 use super::{Content, Source, Tab, Workspace};
+use crate::ui;
 use gpui::{
-    App, Context, Entity, EventEmitter, FocusHandle, Focusable, PromptLevel, Window, div,
-    prelude::*, px, rgb,
+    AnyElement, App, Context, ElementId, Entity, EventEmitter, FocusHandle, Focusable,
+    FontWeight, PromptLevel, SharedString, Window, div, prelude::*, px, rems,
 };
 use gpui_component::{
-    Disableable, Selectable,
-    button::{Button, ButtonVariants},
+    ActiveTheme, Disableable,
+    button::ButtonVariants,
     input::{Input, InputState},
 };
 use lunport_service::desktop_core::{DesktopCore, database_editor::*};
@@ -18,10 +20,20 @@ mod instances;
 mod testing;
 mod url;
 pub(super) use form::smoke::smoke;
-use form::{Extras, Form, TYPES, labeled};
+pub(crate) use form::{kind_label, tls_description, tls_label};
+use form::{Extras, Form, TYPES, segmented};
 
-struct Saved;
-impl EventEmitter<Saved> for DatabaseEditor {}
+/// The editor saved the database `id`. `lost` says why the password typed for it was not kept, when it was not: the record is
+/// saved either way.
+pub(crate) struct DatabaseSaved {
+    pub(crate) id: String,
+    pub(crate) lost: Option<String>,
+}
+impl EventEmitter<DatabaseSaved> for DatabaseEditor {}
+
+/// The editor is to close without saving.
+pub(crate) struct DatabaseClosed;
+impl EventEmitter<DatabaseClosed> for DatabaseEditor {}
 
 /// Text a server, Google or a pasted URL supplied, on one line without control characters.
 fn shown(text: &str) -> String {
@@ -30,26 +42,49 @@ fn shown(text: &str) -> String {
         .collect()
 }
 
+/// Where a password typed for the database is kept: in the keychain, or in memory until Lunport quits.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PasswordAction {
-    Keep,
-    Remember,
     Save,
-    Forget,
+    Remember,
 }
 
-pub(super) struct DatabaseEditor {
+/// Whether this device holds a password for the database, of any kind.
+pub(crate) fn has_password(state: PasswordState) -> bool {
+    !matches!(state, PasswordState::None | PasswordState::Locked)
+}
+
+/// Whether a password is saved for the database, rather than only remembered.
+fn saved_password(state: PasswordState) -> bool {
+    has_password(state) && state != PasswordState::Remembered
+}
+
+pub(crate) struct DatabaseEditor {
     core: Arc<DesktopCore>,
     runtime: Handle,
     original: Option<EditableDatabase>,
     hosts: Vec<(String, String)>,
     form: Option<Form>,
+    /// The kind the kind step has chosen, before Continue opens its form.
+    kind: Option<DatabaseKind>,
+    /// What the form held when it opened, to tell whether closing it loses changes.
+    opened: Option<Result<SavedDatabase, String>>,
     focus: FocusHandle,
     password: Entity<InputState>,
+    /// Whether the typed password is shown.
+    revealed: bool,
     status: PasswordState,
     action: PasswordAction,
+    /// Whether a password saved for a new database reaches the person's other devices.
+    syncs: bool,
+    /// The local ports the other databases hold, which a new local port is not proposed on.
+    used_ports: Vec<u16>,
     busy: bool,
     error: Option<String>,
+    forgetting: bool,
+    forget_error: Option<String>,
+    /// Whether the editor offers Delete, as it does in a Workspace tab.
+    deletes: bool,
     url: Option<url::UrlField>,
     test: testing::Test,
     instances: Option<instances::Instances>,
@@ -64,7 +99,7 @@ impl Focusable for DatabaseEditor {
 }
 
 impl DatabaseEditor {
-    fn new(
+    pub(crate) fn new(
         core: Arc<DesktopCore>,
         runtime: Handle,
         initial: Option<(EditableDatabase, PasswordState)>,
@@ -78,18 +113,27 @@ impl DatabaseEditor {
         let status = initial
             .as_ref()
             .map_or(PasswordState::None, |(_, status)| *status);
+        let syncs = initial.as_ref().is_some_and(|(row, _)| row.synced);
         let mut editor = Self {
             core,
             runtime,
             original: initial.map(|(db, _)| db),
             form: None,
+            kind: None,
+            opened: None,
             hosts,
             focus: cx.focus_handle(),
             password: cx.new(|cx| InputState::new(window, cx).masked(true)),
+            revealed: false,
             status,
-            action: PasswordAction::Keep,
+            action: PasswordAction::Save,
+            syncs,
+            used_ports: Vec::new(),
             busy: false,
             error: None,
+            forgetting: false,
+            forget_error: None,
+            deletes: false,
             url: None,
             test: Default::default(),
             instances: None,
@@ -100,17 +144,61 @@ impl DatabaseEditor {
         editor
     }
 
+    /// What the library says that the editor cannot read itself: whether a new database's password syncs, and the local
+    /// ports the other databases hold.
+    pub(crate) fn set_library(&mut self, syncs: bool, used_ports: Vec<u16>) {
+        if self.original.is_none() {
+            self.syncs = syncs;
+        }
+        self.used_ports = used_ports;
+    }
+
     /// Show `form` with the helpers its database type has: a connection URL for a PostgreSQL server, and the instance
     /// list for Cloud SQL, which a new database opens at.
     fn open_form(&mut self, form: Form, window: &mut Window, cx: &mut Context<Self>) {
         self.url = (form.draft.kind() == DatabaseKind::Postgres)
             .then(|| url::UrlField::new(0, window, cx));
         self.instances = instances::Instances::new(&form, self.original.is_none(), window, cx);
+        self.opened = Some(form.read_for_test(cx));
         self.form = Some(form);
     }
 
-    pub(super) fn saving(&self) -> bool {
+    pub(crate) fn saving(&self) -> bool {
         self.busy
+    }
+
+    /// Whether closing the editor would lose what was typed.
+    fn dirty(&self, cx: &App) -> bool {
+        let Some(form) = &self.form else {
+            return false;
+        };
+        !self.password.read(cx).value().is_empty()
+            || self.opened.as_ref().is_none_or(|opened| *opened != form.read_for_test(cx))
+    }
+
+    /// Cancel, the close button, Escape and a press beside the drawer: nothing while a save is under way, and only once the
+    /// person has said that changes may be lost.
+    pub(crate) fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        if !self.dirty(cx) {
+            cx.emit(DatabaseClosed);
+            return;
+        }
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            "Discard database changes?",
+            Some("Your unsaved changes will be lost."),
+            &["Keep editing", "Discard"],
+            cx,
+        );
+        cx.spawn(async move |view, cx| {
+            if answer.await.ok() == Some(1) {
+                let _ = view.update(cx, |_, cx| cx.emit(DatabaseClosed));
+            }
+        })
+        .detach();
     }
 
     fn submit(&mut self, cx: &mut Context<Self>) {
@@ -128,20 +216,16 @@ impl DatabaseEditor {
                 return;
             }
         };
-        let change = match self.action {
-            PasswordAction::Keep => LoginChange::Keep,
-            PasswordAction::Forget => LoginChange::Forget,
-            PasswordAction::Save | PasswordAction::Remember => {
-                match LoginChange::replace(
-                    self.password.read(cx).value().to_string(),
-                    self.action == PasswordAction::Save,
-                ) {
-                    Ok(change) => change,
-                    Err(error) => {
-                        self.error = Some(error);
-                        cx.notify();
-                        return;
-                    }
+        let typed = self.password.read(cx).value().to_string();
+        let change = if typed.is_empty() || draft.server.is_none() {
+            LoginChange::Keep
+        } else {
+            match LoginChange::replace(typed, self.action == PasswordAction::Save) {
+                Ok(change) => change,
+                Err(error) => {
+                    self.error = Some(error);
+                    cx.notify();
+                    return;
                 }
             }
         };
@@ -159,17 +243,39 @@ impl DatabaseEditor {
             let _ = view.update(cx, |this, cx| {
                 this.busy = false;
                 match result {
-                    Ok((_, Ok(()))) => cx.emit(Saved),
-                    Ok((saved, Err(error))) => {
-                        if let Some(form) = &mut this.form {
-                            form.draft = saved.database.clone();
-                        }
-                        this.original = Some(saved);
-                        this.error = Some(format!(
-                            "The database was saved. The password change failed. {error}"
-                        ));
-                    }
+                    Ok((saved, login)) => cx.emit(DatabaseSaved {
+                        id: saved.database.id,
+                        lost: login.err().map(|error| {
+                            format!("The database was saved, but its password was not: {error}")
+                        }),
+                    }),
                     Err(error) => this.error = Some(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Lets go of the password this device holds for the saved database, at once.
+    fn forget(&mut self, cx: &mut Context<Self>) {
+        let Some(original) = self.original.clone().filter(|_| !self.forgetting) else {
+            return;
+        };
+        self.forgetting = true;
+        self.forget_error = None;
+        let core = self.core.clone();
+        let job = cx
+            .background_executor()
+            .spawn(async move { core.change_database_login(&original, LoginChange::Forget) });
+        cx.spawn(async move |view, cx| {
+            let result = job.await;
+            let _ = view.update(cx, |this, cx| {
+                this.forgetting = false;
+                match result {
+                    Ok(()) => this.status = PasswordState::None,
+                    Err(error) => this.forget_error = Some(error),
                 }
                 cx.notify();
             });
@@ -186,16 +292,26 @@ impl DatabaseEditor {
             return;
         };
         self.busy = true;
-        let answer = window.prompt(PromptLevel::Warning, "Delete this saved database connection?",
-            Some("This removes its connection settings and saved sign-in password from the library. The database itself stays on its server or disk."),
-            &["Cancel", "Delete connection"], cx);
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &format!("Delete {}?", shown(&original.database.name)),
+            Some(if original.synced {
+                "This removes the saved database from your synced devices."
+            } else {
+                "This removes the saved database."
+            }),
+            &["Cancel", "Delete database"],
+            cx,
+        );
         let core = self.core.clone();
         cx.spawn_in(window, async move |view, cx| {
             let result = if answer.await.ok() == Some(1) {
+                let id = original.database.id.clone();
                 Some(
                     cx.background_executor()
                         .spawn(async move { core.remove_database(&original) })
-                        .await,
+                        .await
+                        .map(|()| id),
                 )
             } else {
                 None
@@ -203,7 +319,7 @@ impl DatabaseEditor {
             let _ = view.update(cx, |this, cx| {
                 this.busy = false;
                 match result {
-                    Some(Ok(())) => cx.emit(Saved),
+                    Some(Ok(id)) => cx.emit(DatabaseSaved { id, lost: None }),
                     Some(Err(error)) => this.error = Some(error),
                     None => {}
                 }
@@ -213,126 +329,325 @@ impl DatabaseEditor {
         .detach();
         cx.notify();
     }
+
+    /// The password of a server: the field, where a typed one is kept, what this device holds, and Forget password.
+    fn password_element(&self, cx: &mut Context<Self>) -> AnyElement {
+        let saved = self.original.is_some();
+        let typed = !self.password.read(cx).value().is_empty();
+        // A saved database's empty field changes nothing: the line under it says what is kept, and the choice waits for a password.
+        let idle = saved && !typed;
+        let mut notes: Vec<SharedString> = Vec::new();
+        if saved {
+            notes.push(password_line(self.status, self.syncs).into());
+        }
+        if self.action == PasswordAction::Save && !idle {
+            notes.push(if self.syncs {
+                "Saved passwords sync to your devices, end-to-end encrypted.".into()
+            } else {
+                "Kept in this computer's keychain.".into()
+            });
+        }
+        if self.action == PasswordAction::Remember && typed {
+            notes.push("Lunport keeps this password until it quits, then asks again.".into());
+        }
+        if saved && self.syncs && saved_password(self.status) {
+            notes.push("Forget password removes it on all your devices.".into());
+        }
+        if saved && self.syncs && self.status == PasswordState::Remembered {
+            notes.push("Forget password also removes a saved one on all your devices.".into());
+        }
+        let danger = cx.theme().danger;
+        let field = div()
+            .flex()
+            .gap(rems(0.5))
+            .child(div().flex_1().min_w_0().child(ui::field_size(Input::new(&self.password).disabled(self.busy))))
+            .child(
+                ui::button("password-shown", None, if self.revealed { "Hide" } else { "Show" })
+                    .outline()
+                    .h(rems(2.4))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.revealed = !this.revealed;
+                        let masked = !this.revealed;
+                        this.password.update(cx, |input, cx| input.set_masked(masked, window, cx));
+                        cx.notify();
+                    })),
+            );
+        let keep = segmented(
+            "password-keep",
+            &["Save password", "Ask when connecting"],
+            Some(if self.action == PasswordAction::Save { 0 } else { 1 }),
+            idle || self.busy,
+            |editor, index, _, _| {
+                editor.action = if index == 0 {
+                    PasswordAction::Save
+                } else {
+                    PasswordAction::Remember
+                };
+            },
+            cx,
+        );
+        let mut group = div()
+            .flex()
+            .flex_col()
+            .gap(rems(0.5))
+            .child(ui::field_label("Password"))
+            .child(field)
+            .child(keep)
+            .children(notes.into_iter().map(|note| ui::hint(note, cx)))
+            .children(self.forget_error.clone().map(|error| {
+                ui::hint(shown(&error), cx).text_color(danger)
+            }));
+        if saved && has_password(self.status) {
+            group = group.child(
+                div().child(
+                    ui::small_button(
+                        "forget-password",
+                        Some(if self.forgetting { "loader-circle" } else { "key-round" }),
+                        "Forget password",
+                    )
+                    .outline()
+                    .disabled(self.forgetting || self.busy)
+                    .on_click(cx.listener(|this, _, _, cx| this.forget(cx))),
+                ),
+            );
+        }
+        if saved
+            && self.syncs
+            && !idle
+            && self.action == PasswordAction::Remember
+            && saved_password(self.status)
+        {
+            group = group.child(ui::hint("This removes the saved password on all your devices.", cx));
+        }
+        group.into_any_element()
+    }
+
+    /// The kind step of a new database: one of the kinds, then Continue.
+    fn kind_step(&self, cx: &mut Context<Self>) -> (AnyElement, AnyElement) {
+        let theme = cx.theme();
+        let (border, primary, input, hover) = (
+            theme.border,
+            theme.primary,
+            theme.input,
+            ui::mix(theme.muted, gpui::transparent_black(), 0.4),
+        );
+        let chosen_ground = ui::mix(primary, gpui::transparent_black(), 0.05);
+        let mut body = ui::dialog_body("database-kind").gap(rems(0.5));
+        for (index, (kind, description)) in TYPES.into_iter().enumerate() {
+            let on = self.kind == Some(kind);
+            body = body.child(
+                div()
+                    .id(ElementId::NamedInteger("database-kind".into(), index as u64))
+                    .flex()
+                    .items_start()
+                    .gap(rems(0.75))
+                    .p(rems(0.75))
+                    .border_1()
+                    .rounded(rems(0.5))
+                    .cursor_pointer()
+                    .when(on, |card| card.border_color(primary).bg(chosen_ground))
+                    .when(!on, |card| card.border_color(border).hover(move |card| card.bg(hover)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.kind = Some(kind);
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .mt(px(2.))
+                            .size(rems(1.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .border_1()
+                            .border_color(input)
+                            .rounded_full()
+                            .when(on, |ring| ring.child(div().size(rems(0.5)).rounded_full().bg(primary))),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(rems(0.875))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(kind_label(kind)),
+                            )
+                            .child(ui::hint(description, cx)),
+                    ),
+            );
+        }
+        let footer = ui::dialog_footer(
+            div()
+                .child(
+                    ui::button("database-kind-cancel", None, "Cancel")
+                        .outline()
+                        .on_click(cx.listener(|this, _, window, cx| this.request_close(window, cx))),
+                )
+                .child(
+                    ui::button("database-kind-continue", None, "Continue")
+                        .primary()
+                        .disabled(self.kind.is_none())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let Some(kind) = this.kind else {
+                                return;
+                            };
+                            let form = Form::new(new_database(kind), false, &this.hosts, window, cx);
+                            form.focus_handle(cx).focus(window);
+                            this.open_form(form, window, cx);
+                            cx.notify();
+                        })),
+                ),
+            cx,
+        );
+        (body.into_any_element(), footer.into_any_element())
+    }
+
+    /// The first port from 6543 up that no other database holds.
+    fn free_port(&self) -> u16 {
+        let mut port = 6543;
+        while self.used_ports.contains(&port) {
+            port += 1;
+        }
+        port
+    }
+}
+
+/// What the editor says of the password this device holds for the saved server.
+fn password_line(state: PasswordState, syncs: bool) -> &'static str {
+    match state {
+        PasswordState::Saved if syncs => "A password is saved. It syncs to your devices.",
+        PasswordState::Saved => "A password is saved in the keychain.",
+        PasswordState::Remembered => "Remembered until Lunport quits.",
+        PasswordState::None => "No password is saved.",
+        PasswordState::Stale => {
+            "The saved password belongs to earlier settings of this database. Enter it again."
+        }
+        PasswordState::Refused => "The saved password was refused. Enter the current one.",
+        PasswordState::Conflict => {
+            "This password was changed on two devices. Choose which to keep in Sync."
+        }
+        PasswordState::Locked => "Unlock your library to use the saved password.",
+    }
 }
 
 impl Render for DatabaseEditor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_test(cx);
-        let extras = Extras {
-            url: self.url_element(cx),
-            instances: self.instances_element(cx),
+        let kind = self.form.as_ref().map(|form| form.draft.kind());
+        let title = if self.original.is_some() {
+            "Edit database"
+        } else {
+            "New database"
         };
-        let test = self.test_controls(cx);
-        let mut body = div()
+        let description = match kind {
+            None => "Choose the kind of database to add.",
+            Some(DatabaseKind::CloudSql) => {
+                "Lunport signs in with your Google account, asks for a PAM grant when the database needs one, and can open a local port for your other apps."
+            }
+            Some(DatabaseKind::Sqlite) => "Lunport opens the database file on this computer.",
+            Some(_) => {
+                "Lunport connects to the server directly or through a host of your library, and keeps its password in the keychain if you choose."
+            }
+        };
+        let muted = cx.theme().muted_foreground;
+        let header = div()
+            .relative()
+            .flex_none()
+            .child(
+                ui::dialog_header(title, Some(description.into()), cx).children(kind.map(|kind| {
+                    div()
+                        .text_size(rems(0.75))
+                        .text_color(muted)
+                        .child(format!("Type: {}", kind_label(kind)))
+                })),
+            )
+            .child(
+                div().absolute().top(rems(1.)).right(rems(1.)).child(
+                    ui::icon_button("database-editor-close", "close", "Close")
+                        .on_click(cx.listener(|this, _, window, cx| this.request_close(window, cx))),
+                ),
+            );
+        let root = div()
             .id("database-editor")
             .track_focus(&self.focus)
             .size_full()
-            .overflow_y_scroll()
-            .p_4();
-        let Some(form) = &self.form else {
-            let mut picker = div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .max_w(px(440.))
-                .child(div().text_lg().child("Choose a database type"));
-            for (label, kind) in TYPES {
-                picker = picker.child(Button::new(label).label(label).on_click(cx.listener(
-                    move |this, _, window, cx| {
-                        let form = Form::new(new_database(kind), false, &this.hosts, window, cx);
-                        form.focus_handle(cx).focus(window);
-                        this.open_form(form, window, cx);
-                        cx.notify();
-                    },
-                )));
-            }
-            return body.child(picker);
-        };
-        let mut fields = form.render(self.busy, extras).max_w(px(560.));
-        if form.draft.server.is_some() {
-            let status = match self.status {
-                PasswordState::None => "No password is saved.",
-                PasswordState::Saved if self.original.as_ref().is_some_and(|db| db.synced) => {
-                    "The saved password syncs with this library."
-                }
-                PasswordState::Saved => "A password is saved in the device keychain.",
-                PasswordState::Remembered => "A password is remembered until quit.",
-                PasswordState::Stale => "The saved password belongs to an earlier target.",
-                PasswordState::Refused => "The server refused the saved password.",
-                PasswordState::Conflict => "Resolve the password conflict in Sync.",
-                PasswordState::Locked => "Unlock the library to access its saved password.",
-            };
-            let mut actions = div().flex().flex_wrap().gap_1();
-            for (label, action) in [
-                ("Keep current", PasswordAction::Keep),
-                ("Remember until quit", PasswordAction::Remember),
-                ("Save password", PasswordAction::Save),
-                ("Forget password", PasswordAction::Forget),
-            ] {
-                if action == PasswordAction::Forget
-                    && (self.original.is_none() || self.status == PasswordState::None)
-                {
-                    continue;
-                }
-                actions = actions.child(
-                    Button::new(label)
-                        .label(label)
-                        .selected(self.action == action)
-                        .disabled(self.busy)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.action = action;
-                            if matches!(action, PasswordAction::Keep | PasswordAction::Forget) {
-                                this.password =
-                                    cx.new(|cx| InputState::new(window, cx).masked(true));
-                            }
-                            cx.notify();
-                        })),
-                );
-            }
-            fields = fields
-                .child(labeled("Sign-in password", actions))
-                .child(div().text_sm().child(status));
-            if matches!(self.action, PasswordAction::Save | PasswordAction::Remember) {
-                fields = fields.child(labeled(
-                    "New password",
-                    Input::new(&self.password).disabled(self.busy),
-                ));
-            }
-        }
-        if let Some(error) = &self.error {
-            fields = fields.child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(crate::settings::palette(cx).error))
-                    .child(error.clone()),
-            );
-        }
-        let actions = div()
             .flex()
-            .gap_2()
-            .child(
-                Button::new("save-database")
-                    .primary()
-                    .label(if self.busy {
-                        "Working…"
-                    } else {
-                        "Save connection"
-                    })
-                    .disabled(self.busy)
-                    .on_click(cx.listener(|this, _, _, cx| this.submit(cx))),
-            )
-            .when(self.original.is_some(), |row| {
-                row.child(
-                    Button::new("delete-database")
-                        .label("Delete connection")
-                        .disabled(self.busy)
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.confirm_delete(window, cx)),
-                        ),
+            .flex_col()
+            .bg(cx.theme().popover)
+            .text_size(rems(0.875))
+            .child(header);
+        let Some(form) = &self.form else {
+            let (body, footer) = self.kind_step(cx);
+            return root.child(body).child(footer);
+        };
+        let server = form.draft.server.is_some();
+        let listing = self.instances.as_ref().is_some_and(|list| list.listing());
+        let extras = Extras {
+            url: self.url_element(cx),
+            password: server.then(|| self.password_element(cx)),
+            mode: self.instance_mode(cx),
+            instances: self.instances_element(cx),
+            listing,
+        };
+        let ready = form.has_environment(cx);
+        let busy = self.busy;
+        let fields = self
+            .form
+            .as_ref()
+            .expect("the form was read above")
+            .render(busy, self.free_port(), extras, cx);
+        let (test, questions) = self.test_controls(cx).unzip();
+        let body = ui::dialog_body("database-editor-body")
+            .child(fields)
+            .children(questions.flatten());
+        let danger = cx.theme().danger;
+        let left = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(rems(0.5))
+            .children(test)
+            .when(self.deletes && self.original.is_some(), |left| {
+                left.child(
+                    ui::button("delete-database", Some("trash-2"), "Delete")
+                        .outline()
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, window, cx| this.confirm_delete(window, cx))),
                 )
             });
-        body = body.child(fields.children(test).child(actions));
-        body
+        let footer = ui::dialog_footer(
+            div()
+                .items_center()
+                .child(left)
+                .children(self.error.clone().map(|error| {
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .text_size(rems(0.875))
+                        .text_color(danger)
+                        .child(shown(&error))
+                }))
+                .child(
+                    ui::button("cancel-database", None, "Cancel")
+                        .outline()
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, window, cx| this.request_close(window, cx))),
+                )
+                .child(
+                    ui::button(
+                        "save-database",
+                        busy.then_some("loader-circle"),
+                        "Save database",
+                    )
+                    .primary()
+                    .disabled(busy || !ready)
+                    .on_click(cx.listener(|this, _, _, cx| this.submit(cx))),
+                ),
+            cx,
+        );
+        root.child(body).child(footer)
     }
 }
 
@@ -373,13 +688,20 @@ impl Workspace {
                     } else {
                         "Add database"
                     };
-                    let view = cx
-                        .new(|cx| DatabaseEditor::new(core, runtime, initial, hosts, window, cx));
+                    let view = cx.new(|cx| {
+                        let mut editor = DatabaseEditor::new(core, runtime, initial, hosts, window, cx);
+                        editor.deletes = true;
+                        editor
+                    });
                     let id = this.next_id;
                     this.next_id += 1;
-                    cx.subscribe_in(&view, window, move |workspace, _, _: &Saved, window, cx| {
+                    cx.subscribe_in(&view, window, move |workspace, _, _: &DatabaseSaved, window, cx| {
                         workspace.close(id, window, cx);
                         workspace.refresh(cx);
+                    })
+                    .detach();
+                    cx.subscribe_in(&view, window, move |workspace, _, _: &DatabaseClosed, window, cx| {
+                        workspace.close(id, window, cx);
                     })
                     .detach();
                     this.tabs.push(Tab {
