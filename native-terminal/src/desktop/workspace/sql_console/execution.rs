@@ -189,7 +189,9 @@ impl SqlConsole {
     /// The editor in the key context its run keys are bound in. The caller gives it its place in the console.
     pub(super) fn editor_element(&self, cx: &mut Context<Self>) -> gpui::Div {
         let theme = cx.theme();
-        let (ground, mono) = (theme.group_box, crate::ui::mono(cx));
+        // The input paints its line numbers on the highlight theme's editor ground, so the text takes the same one.
+        let ground = theme.highlight_theme.style.editor_background.unwrap_or(theme.background);
+        let mono = crate::ui::mono(cx);
         div()
             .key_context("SqlEditor")
             .capture_action(cx.listener(|this, action: &input::Enter, window, cx| {

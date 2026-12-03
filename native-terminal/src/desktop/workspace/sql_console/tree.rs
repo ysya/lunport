@@ -224,6 +224,8 @@ impl SqlConsole {
         div()
             .id(id)
             .h(rems(ROW_HEIGHT))
+            .flex_1()
+            .min_w_0()
             .ml(rems(indent))
             .px(rems(0.4))
             .flex()
@@ -271,6 +273,8 @@ impl SqlConsole {
                 let browse = self.phase == Phase::Ready;
                 div()
                     .h(rems(ROW_HEIGHT))
+                    .flex_1()
+                    .min_w_0()
                     .ml(rems(1.333333))
                     .flex()
                     .items_center()
@@ -313,6 +317,8 @@ impl SqlConsole {
             }
             Row::Column { name: label, type_name, primary_key } => div()
                 .h(rems(ROW_HEIGHT))
+                .flex_1()
+                .min_w_0()
                 .ml(rems(2.266667))
                 .px(rems(0.4))
                 .flex()
@@ -338,6 +344,8 @@ impl SqlConsole {
                 .into_any_element(),
             Row::Function { name: label, arguments } => div()
                 .h(rems(ROW_HEIGHT))
+                .flex_1()
+                .min_w_0()
                 .ml(rems(1.333333))
                 .px(rems(0.4))
                 .flex()
@@ -540,7 +548,10 @@ impl SqlConsole {
                             cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
                                 range
                                     .filter_map(|index| {
-                                        Some(this.tree_row(index, rows.get(index)?, filtering, cx))
+                                        // A list item is sized to the list, so the row sits in a
+                                        // full-width line that keeps its indent and right edge.
+                                        let row = this.tree_row(index, rows.get(index)?, filtering, cx);
+                                        Some(div().w_full().h(rems(ROW_HEIGHT)).flex().child(row))
                                     })
                                     .collect::<Vec<_>>()
                             }),

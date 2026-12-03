@@ -503,13 +503,17 @@ impl SqlConsole {
                         .gap(rems(0.4))
                         .child(
                             div()
-                                .min_w_0()
+                                .flex_none()
+                                .max_w(relative(0.7))
+                                .truncate()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(format::line(&heading.name, GRID_CHARS)),
                         )
                         .child(
                             div()
+                                .flex_1()
                                 .min_w_0()
+                                .truncate()
                                 .text_size(rems(0.733333))
                                 .text_color(muted)
                                 .child(format::line(&heading.type_name, GRID_CHARS)),
