@@ -17,7 +17,8 @@ test("UI changes do not run three native suites; Rust changes do not rebuild UI"
 });
 
 test("native desktop changes build the GPUI targets", () => {
-  for (const path of ["native-terminal/src/desktop/main.rs", "native-terminal/Cargo.lock", "scripts/dev-native-desktop.mjs"]) {
+  for (const path of ["native-terminal/src/desktop/main.rs", "native-terminal/Cargo.lock", "scripts/dev-native-desktop.mjs",
+    "native-terminal/assets/icons/server.svg", "scripts/native-icons.mjs"]) {
     assert.deepEqual(selectChecks([path], noRead), { ...unchanged, gpui: true });
   }
   for (const path of ["src-tauri/src/native_workspace.rs", "src-tauri/src/desktop_core.rs",
