@@ -33,7 +33,8 @@ pub(super) struct KeysState {
 
 impl KeysState {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Connections>) -> Self {
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search name, fingerprint or type…"));
+        let search = cx
+            .new(|cx| InputState::new(window, cx).placeholder("Search name, fingerprint or type…"));
         cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 cx.notify();
@@ -62,7 +63,9 @@ pub(super) fn used_by(hosts: &[EditableHost], id: &str) -> Vec<String> {
         .iter()
         .filter(|host| {
             let key = if host.inherits_auth {
-                host.inherited.as_ref().and_then(|group| group.key_id.as_deref())
+                host.inherited
+                    .as_ref()
+                    .and_then(|group| group.key_id.as_deref())
             } else {
                 host.key_id.as_deref()
             };
@@ -75,7 +78,9 @@ pub(super) fn used_by(hosts: &[EditableHost], id: &str) -> Vec<String> {
 /// The rule key names follow: a letter or number, then up to 63 letters, numbers, dots, dashes or underscores, not ending in `.pub`.
 fn valid_name(name: &str) -> bool {
     let mut chars = name.chars();
-    chars.next().is_some_and(|first| first.is_ascii_alphanumeric())
+    chars
+        .next()
+        .is_some_and(|first| first.is_ascii_alphanumeric())
         && name.len() <= 64
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
         && !name.to_ascii_lowercase().ends_with(".pub")
@@ -125,7 +130,11 @@ fn action_error(error: &str, fallback: &str) -> String {
 }
 
 /// A button of the web interface's usual size whose icon is drawn smaller than the usual, as the Keys page draws its icons.
-fn button(id: impl Into<ElementId>, icon_name: Option<&str>, label: impl Into<SharedString>) -> Button {
+fn button(
+    id: impl Into<ElementId>,
+    icon_name: Option<&str>,
+    label: impl Into<SharedString>,
+) -> Button {
     Button::new(id).h(rems(2.)).px(rems(0.625)).child(
         div()
             .flex()
@@ -185,7 +194,12 @@ impl Connections {
     }
 
     /// Opens a key's details, or the dialog that generates one, on the Keys page. Gives back an action that is not for the page.
-    pub(super) fn open_key(&mut self, action: Open, window: &mut Window, cx: &mut Context<Self>) -> Option<Open> {
+    pub(super) fn open_key(
+        &mut self,
+        action: Open,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Open> {
         match action {
             Open::NewKey => {
                 self.show(Page::Keys, window, cx);
@@ -201,7 +215,12 @@ impl Connections {
         None
     }
 
-    pub(super) fn keys_page(&self, entries: &Entries, window: &Window, cx: &mut Context<Self>) -> Div {
+    pub(super) fn keys_page(
+        &self,
+        entries: &Entries,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let theme = cx.theme();
         let (muted, background, border) = (theme.muted_foreground, theme.background, theme.border);
         let cards = self.key_cards(entries);
@@ -228,14 +247,22 @@ impl Connections {
                 button("generate-key", Some("plus"), "Generate key")
                     .primary()
                     .disabled(locked)
-                    .on_click(cx.listener(|this, _, window, cx| this.add_key(true, window, cx))),
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_key(Open::NewKey, window, cx);
+                    })),
             );
         let header = div()
             .flex_none()
             .px(rems(ui::PAGE_INSET))
             .pt(rems(1.1))
             .pb(rems(0.85))
-            .child(ui::page_header("Keys", Some(cards.len()), None, Some(actions), cx));
+            .child(ui::page_header(
+                "Keys",
+                Some(cards.len()),
+                None,
+                Some(actions),
+                cx,
+            ));
         let toolbar = div()
             .flex_none()
             .px(rems(ui::PAGE_INSET))
@@ -264,7 +291,11 @@ impl Connections {
             .flex()
             .flex_col();
         // The sync summary offers to set sync up only while sync is not configured.
-        if let Some((text, _)) = entries.sync.as_ref().filter(|(_, action)| *action != "Set up sync") {
+        if let Some((text, _)) = entries
+            .sync
+            .as_ref()
+            .filter(|(_, action)| *action != "Set up sync")
+        {
             body = body.child(
                 div()
                     .mb(rems(1.))
@@ -278,7 +309,9 @@ impl Connections {
                     .child(
                         ui::small_button("keys-open-sync", None, "Open sync")
                             .ghost()
-                            .on_click(cx.listener(|this, _, window, cx| this.launch(Open::Sync, window, cx))),
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.launch(Open::Sync, window, cx)
+                            })),
                     ),
             );
         }
@@ -298,7 +331,11 @@ impl Connections {
             .as_ref()
             .and_then(|id| cards.iter().find(|key| &key.id == id))
             .map(|key| self.key_details(key, entries, cx));
-        let dialog = self.keys.dialog.as_ref().map(|dialog| self.key_dialog(dialog, entries, window, cx));
+        let dialog = self
+            .keys
+            .dialog
+            .as_ref()
+            .map(|dialog| self.key_dialog(dialog, entries, window, cx));
         div()
             .relative()
             .size_full()
@@ -380,7 +417,9 @@ impl Connections {
                 button("keys-clear-search", None, "Clear search")
                     .outline()
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.keys.search.update(cx, |input, cx| input.set_value("", window, cx));
+                        this.keys
+                            .search
+                            .update(cx, |input, cx| input.set_value("", window, cx));
                         cx.notify();
                     })),
             );
@@ -390,8 +429,13 @@ impl Connections {
 
     fn key_row(&self, index: usize, key: &KeyCard, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        let (muted, danger, hover, primary, border) =
-            (theme.muted_foreground, theme.danger, theme.accent, theme.primary, theme.border);
+        let (muted, danger, hover, primary, border) = (
+            theme.muted_foreground,
+            theme.danger,
+            theme.accent,
+            theme.primary,
+            theme.border,
+        );
         let chosen = self.keys.selected.as_deref() == Some(key.id.as_str());
         let id = key.id.clone();
         let locked = self.keys.busy;
@@ -409,14 +453,23 @@ impl Connections {
             .when(chosen, |row| row.bg(ui::selected(cx)))
             .when(!chosen, |row| row.hover(move |row| row.bg(hover)))
             .when(!locked, |row| {
-                row.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
-                    this.keys.selected = Some(id.clone());
-                    cx.notify();
-                }))
+                row.cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.keys.selected = Some(id.clone());
+                        cx.notify();
+                    }))
             })
             // The chosen row's edge in the primary colour.
             .when(chosen, |row| {
-                row.child(div().absolute().top_0().bottom_0().left_0().w(px(2.)).bg(primary))
+                row.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left_0()
+                        .w(px(2.))
+                        .bg(primary),
+                )
             })
             .child(ui::icon("key-round").flex_none().text_color(muted))
             .child(
@@ -462,7 +515,12 @@ impl Connections {
                 .border_color(border)
                 .text_size(rems(0.8))
         };
-        let heading = |title: &'static str| div().mb(rems(0.8)).font_weight(FontWeight::SEMIBOLD).child(title);
+        let heading = |title: &'static str| {
+            div()
+                .mb(rems(0.8))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(title)
+        };
         let section = |title: &'static str| frame().child(heading(title));
         let field = |name: &'static str, value: String| {
             div()
@@ -475,42 +533,52 @@ impl Connections {
                 .child(div().max_w(relative(0.7)).text_right().child(value))
         };
         let (rename, delete, public) = (key.id.clone(), key.id.clone(), key.public_key.clone());
-        let mut buttons = div()
-            .mt(rems(1.25))
-            .mb(rems(1.5))
-            .flex()
-            .flex_wrap()
-            .gap(rems(0.5))
-            .child(
-                button("key-rename", Some("pencil-line"), "Rename")
-                    .outline()
-                    .flex_1()
-                    .disabled(locked)
-                    .on_click(cx.listener(move |this, _, window, cx| this.rename_key(&rename, window, cx))),
-            )
-            .child(
-                button("key-delete", Some("trash-2"), "Delete key")
-                    .outline()
-                    .flex_1()
-                    .disabled(locked)
-                    .on_click(cx.listener(move |this, _, window, cx| this.delete_key(&delete, window, cx))),
-            );
+        let mut buttons =
+            div()
+                .mt(rems(1.25))
+                .mb(rems(1.5))
+                .flex()
+                .flex_wrap()
+                .gap(rems(0.5))
+                .child(
+                    button("key-rename", Some("pencil-line"), "Rename")
+                        .outline()
+                        .flex_1()
+                        .disabled(locked)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.rename_key(&rename, window, cx)
+                        })),
+                )
+                .child(
+                    button("key-delete", Some("trash-2"), "Delete key")
+                        .outline()
+                        .flex_1()
+                        .disabled(locked)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.delete_key(&delete, window, cx)
+                        })),
+                );
         if key.available {
             let deploy = key.id.clone();
-            buttons = buttons.child(
-                button("key-deploy", Some("arrow-up-right"), "Deploy public key")
-                    .outline()
-                    .flex_1()
-                    .disabled(self.keys.busy)
-                    .on_click(cx.listener(move |this, _, window, cx| this.deploy_key(&deploy, window, cx))),
-            );
+            buttons =
+                buttons.child(
+                    button("key-deploy", Some("arrow-up-right"), "Deploy public key")
+                        .outline()
+                        .flex_1()
+                        .disabled(self.keys.busy)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.deploy_key(&deploy, window, cx)
+                        })),
+                );
         }
         buttons = buttons.child(
             button("key-copy", Some("copy"), "Copy public key")
                 .outline()
                 .flex_1()
                 .disabled(self.keys.busy)
-                .on_click(move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(public.clone()))),
+                .on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(public.clone()))
+                }),
         );
         // The ways to bring a missing private key back come before the section's heading.
         let mut availability = frame();
@@ -525,13 +593,17 @@ impl Connections {
                         ui::small_button("key-check-sync", None, "Check sync")
                             .outline()
                             .disabled(self.keys.busy)
-                            .on_click(cx.listener(|this, _, window, cx| this.launch(Open::Sync, window, cx))),
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.launch(Open::Sync, window, cx)
+                            })),
                     )
                     .child(
                         ui::small_button("key-import-matching", None, "Import matching key…")
                             .outline()
                             .disabled(locked)
-                            .on_click(cx.listener(|this, _, window, cx| this.add_key(false, window, cx))),
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.add_key(false, window, cx)),
+                            ),
                     ),
             );
         }
@@ -581,8 +653,11 @@ impl Connections {
             .child(buttons)
             .child(availability)
             .child(
-                section("Fingerprint")
-                    .child(div().font_family(family.clone()).child(key.fingerprint.clone())),
+                section("Fingerprint").child(
+                    div()
+                        .font_family(family.clone())
+                        .child(key.fingerprint.clone()),
+                ),
             )
             .child(
                 section("Public key").child(
@@ -642,7 +717,11 @@ impl Connections {
 
 /// The state a key's row and its details end with. The library tells whether a key's private half is here, not why it is not.
 fn status_label(key: &KeyCard) -> &'static str {
-    if key.available { "Local library" } else { "needs material" }
+    if key.available {
+        "Local library"
+    } else {
+        "needs material"
+    }
 }
 
 /// Shows the Keys page in the state a preview document names: `keys`, `keys-empty`, `key` (a key's details), `key-import`,
@@ -653,15 +732,22 @@ pub(super) fn preview(document: &str, cx: &mut App) {
     let document = document.to_owned();
     cx.spawn(async move |cx| {
         for _ in 0..400 {
-            cx.background_executor().timer(std::time::Duration::from_millis(25)).await;
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(25))
+                .await;
             let shown = cx.update(|cx| {
                 let Some((handle, view)) = cx.global::<Windows>().connections.clone() else {
                     return false;
                 };
-                let Some(view) = view.upgrade().filter(|view| view.read(cx).entries.is_some()) else {
+                let Some(view) = view
+                    .upgrade()
+                    .filter(|view| view.read(cx).entries.is_some())
+                else {
                     return false;
                 };
-                let _ = handle.update(cx, |_, window, cx| show_preview(&view, &document, window, cx));
+                let _ = handle.update(cx, |_, window, cx| {
+                    show_preview(&view, &document, window, cx)
+                });
                 true
             });
             if shown.unwrap_or(true) {
@@ -676,7 +762,11 @@ pub(super) fn preview(document: &str, cx: &mut App) {
 fn show_preview(view: &Entity<Connections>, document: &str, window: &mut Window, cx: &mut App) {
     view.update(cx, |view, cx| {
         view.show(Page::Keys, window, cx);
-        let cards = if document == "keys-empty" { Vec::new() } else { preview_cards() };
+        let cards = if document == "keys-empty" {
+            Vec::new()
+        } else {
+            preview_cards()
+        };
         let first = cards.first().map(|key| key.id.clone());
         view.keys.preview = Some(cards);
         match document {
@@ -731,7 +821,16 @@ mod tests {
         for name in ["work_key", "a", "id_ed25519", "web-1.key", &"k".repeat(64)] {
             assert!(valid_name(name), "{name}");
         }
-        for name in ["", "_key", ".hidden", "work key", "id_ed25519.pub", "KEY.PUB", &"k".repeat(65), "ключ"] {
+        for name in [
+            "",
+            "_key",
+            ".hidden",
+            "work key",
+            "id_ed25519.pub",
+            "KEY.PUB",
+            &"k".repeat(65),
+            "ключ",
+        ] {
             assert!(!valid_name(name), "{name}");
         }
     }
@@ -739,7 +838,13 @@ mod tests {
     #[test]
     fn only_fixed_diagnostics_reach_the_page() {
         let fallback = "Could not import the key.";
-        assert_eq!(action_error("permission denied: id_ed25519", fallback), fallback);
-        assert!(action_error("The vault key cannot be read.", fallback).starts_with("The saved private key could not"));
+        assert_eq!(
+            action_error("permission denied: id_ed25519", fallback),
+            fallback
+        );
+        assert!(
+            action_error("The vault key cannot be read.", fallback)
+                .starts_with("The saved private key could not")
+        );
     }
 }

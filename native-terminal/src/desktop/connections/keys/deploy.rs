@@ -107,8 +107,10 @@ fn deployment_message(result: &DeploymentResult) -> (String, bool) {
             "Installation could not be confirmed. Do not assume the key was installed; review the remote account before trying again."
         }
     };
-    let installed = matches!(result.outcome, DeployOutcome::Added | DeployOutcome::AlreadyPresent)
-        && result.audit_error.is_none();
+    let installed = matches!(
+        result.outcome,
+        DeployOutcome::Added | DeployOutcome::AlreadyPresent
+    ) && result.audit_error.is_none();
     let suffix = if result.audit_error.is_some() {
         " The session log could not be saved; this operation was not retried."
     } else {
@@ -175,12 +177,17 @@ impl Connections {
     /// Asks the core what installing the key on the chosen host would change.
     fn preview_deployment(&mut self, cx: &mut Context<Self>) {
         let core = self.key_library(cx).map(|(core, _)| core);
-        let host = self.deploy().and_then(|deploy| deploy.hosts.read(cx).selected_value().cloned());
+        let host = self
+            .deploy()
+            .and_then(|deploy| deploy.hosts.read(cx).selected_value().cloned());
         let host = host.and_then(|id| {
             let snapshot = self.entries.as_ref()?.snapshot.as_ref()?;
             snapshot.hosts.iter().find(|host| host.id == id).cloned()
         });
-        let key_id = self.deploy().map(|deploy| deploy.key_id.clone()).unwrap_or_default();
+        let key_id = self
+            .deploy()
+            .map(|deploy| deploy.key_id.clone())
+            .unwrap_or_default();
         let key = self.key_summary(&key_id);
         let Some(deploy) = self.deploy().filter(|deploy| !deploy.busy()) else {
             return;
@@ -197,7 +204,9 @@ impl Connections {
         };
         deploy.phase = Phase::Previewing;
         let revision = deploy.revision;
-        let work = cx.background_executor().spawn(async move { core.preview_public_key(&host, &key) });
+        let work = cx
+            .background_executor()
+            .spawn(async move { core.preview_public_key(&host, &key) });
         cx.spawn(async move |view, cx| {
             let result = work.await;
             let _ = view.update(cx, |view, cx| {
@@ -233,7 +242,11 @@ impl Connections {
         let Some(deploy) = self.deploy() else {
             return;
         };
-        let Some(review) = deploy.review.clone().filter(|_| deploy.authorized && !deploy.busy()) else {
+        let Some(review) = deploy
+            .review
+            .clone()
+            .filter(|_| deploy.authorized && !deploy.busy())
+        else {
             return;
         };
         if deploy.result.is_some() || deploy.error.is_some() {
@@ -243,13 +256,17 @@ impl Connections {
         deploy.phase = Phase::Running;
         deploy.running = Some(operation);
         let revision = deploy.revision;
-        let work = cx.background_executor().spawn(async move { core.confirm_public_key(&review, true) });
+        let work = cx
+            .background_executor()
+            .spawn(async move { core.confirm_public_key(&review, true) });
         // The host's questions arrive while the installation runs.
         cx.spawn(async move |view, cx| {
             loop {
                 let live = view
                     .update(cx, |view, cx| {
-                        let Some(deploy) = view.deploy().filter(|deploy| deploy.revision == revision) else {
+                        let Some(deploy) =
+                            view.deploy().filter(|deploy| deploy.revision == revision)
+                        else {
                             return false;
                         };
                         let Some(operation) = deploy.running.clone() else {
@@ -264,7 +281,9 @@ impl Connections {
                                 if !deploy.prompt.as_ref().is_some_and(|shown| shown.0 == id) {
                                     let answer = operation.clone();
                                     let approval = cx.new(|_| {
-                                        ApprovalView::new(prompt, move |prompt, value| answer.answer(prompt, value))
+                                        ApprovalView::new(prompt, move |prompt, value| {
+                                            answer.answer(prompt, value)
+                                        })
                                     });
                                     if let Some(deploy) = view.deploy() {
                                         deploy.prompt = Some((id, approval));
@@ -284,7 +303,9 @@ impl Connections {
                 if !live {
                     break;
                 }
-                cx.background_executor().timer(Duration::from_millis(40)).await;
+                cx.background_executor()
+                    .timer(Duration::from_millis(40))
+                    .await;
             }
         })
         .detach();
@@ -315,7 +336,10 @@ impl Connections {
     }
 
     fn cancel_deployment(&mut self, cx: &mut Context<Self>) {
-        let Some(deploy) = self.deploy().filter(|deploy| deploy.phase == Phase::Running) else {
+        let Some(deploy) = self
+            .deploy()
+            .filter(|deploy| deploy.phase == Phase::Running)
+        else {
             return;
         };
         if let Some(operation) = &deploy.running {
@@ -328,10 +352,19 @@ impl Connections {
         cx.notify();
     }
 
-    pub(super) fn deploy_dialog(&self, deploy: &Deploy, _: &Entries, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    pub(super) fn deploy_dialog(
+        &self,
+        deploy: &Deploy,
+        _: &Entries,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         let theme = cx.theme();
-        let (muted, border, warning, danger) =
-            (theme.muted_foreground, theme.border, theme.warning, theme.danger);
+        let (muted, border, warning, danger) = (
+            theme.muted_foreground,
+            theme.border,
+            theme.warning,
+            theme.danger,
+        );
         let family = ui::mono(cx);
         let busy = deploy.busy();
         let running = matches!(deploy.phase, Phase::Running | Phase::Canceling);
@@ -345,10 +378,16 @@ impl Connections {
         };
         let small = |text: SharedString| div().text_size(rems(0.75)).text_color(muted).child(text);
         let mut body = ui::dialog_body("key-deploy-body")
-            .child(steps(&["Target", "Review", "Result"], step, deploy.result.is_some(), cx))
+            .child(steps(
+                &["Target", "Review", "Result"],
+                step,
+                deploy.result.is_some(),
+                cx,
+            ))
             .child(ui::field(
                 "Saved target",
-                ui::field_size(Select::new(&deploy.hosts).placeholder("Choose a saved host")).disabled(busy),
+                ui::field_size(Select::new(&deploy.hosts).placeholder("Choose a saved host"))
+                    .disabled(busy),
             ))
             .child(
                 div().flex().child(
@@ -412,7 +451,12 @@ impl Connections {
                     )),
             );
         }
-        let text = |content: SharedString| div().text_size(rems(0.875)).line_height(relative(1.43)).child(content);
+        let text = |content: SharedString| {
+            div()
+                .text_size(rems(0.875))
+                .line_height(relative(1.43))
+                .child(content)
+        };
         let mut footer = div()
             .flex_none()
             .flex()
@@ -476,7 +520,11 @@ impl Connections {
                 ui::button(
                     "cancel-key-deployment",
                     None,
-                    if deploy.phase == Phase::Canceling { "Canceling…" } else { "Cancel deployment" },
+                    if deploy.phase == Phase::Canceling {
+                        "Canceling…"
+                    } else {
+                        "Cancel deployment"
+                    },
                 )
                 .outline()
                 .disabled(deploy.phase == Phase::Canceling)
@@ -488,14 +536,15 @@ impl Connections {
                     ui::button("close-key-deployment", None, "Close")
                         .outline()
                         .disabled(busy)
-                        .on_click(cx.listener(|this, _, window, cx| this.close_key_dialog(window, cx))),
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.close_key_dialog(window, cx)),
+                        ),
                 )
                 .child(
                     ui::button("confirm-key-deployment", None, "Confirm deployment")
                         .primary()
                         .disabled(
-                            busy
-                                || preview.is_none()
+                            busy || preview.is_none()
                                 || !deploy.authorized
                                 || deploy.result.is_some()
                                 || deploy.error.is_some(),
@@ -549,7 +598,10 @@ fn steps(labels: &[&'static str], current: usize, complete: bool, cx: &App) -> D
                 .text_size(rems(0.75))
                 .map(|number| {
                     if now {
-                        number.border_color(primary).bg(primary).text_color(on_primary)
+                        number
+                            .border_color(primary)
+                            .bg(primary)
+                            .text_color(on_primary)
                     } else if done {
                         number
                             .border_color(ui::mix(primary, border, 0.3))
@@ -576,7 +628,14 @@ fn steps(labels: &[&'static str], current: usize, complete: bool, cx: &App) -> D
                 .child(number)
                 .child(div().flex_none().child(*label))
                 .when(index != last, |step| {
-                    step.child(div().ml(rems(0.3)).h(px(1.)).min_w(rems(0.5)).flex_1().bg(border))
+                    step.child(
+                        div()
+                            .ml(rems(0.3))
+                            .h(px(1.))
+                            .min_w(rems(0.5))
+                            .flex_1()
+                            .bg(border),
+                    )
                 })
         }))
 }

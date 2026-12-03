@@ -53,18 +53,30 @@ fn name_field(
     window: &mut Window,
     cx: &mut Context<Connections>,
 ) -> (Entity<InputState>, gpui::Subscription) {
-    let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder).default_value(value.to_owned()));
-    let watch = cx.subscribe_in(&input, window, move |this, _, event: &InputEvent, window, cx| match event {
-        InputEvent::Change => cx.notify(),
-        InputEvent::PressEnter { .. } => submit(this, window, cx),
-        _ => {}
+    let input = cx.new(|cx| {
+        InputState::new(window, cx)
+            .placeholder(placeholder)
+            .default_value(value.to_owned())
     });
+    let watch = cx.subscribe_in(
+        &input,
+        window,
+        move |this, _, event: &InputEvent, window, cx| match event {
+            InputEvent::Change => cx.notify(),
+            InputEvent::PressEnter { .. } => submit(this, window, cx),
+            _ => {}
+        },
+    );
     input.update(cx, |input, cx| input.focus(window, cx));
     (input, watch)
 }
 
 /// The button that closes a dialog, at its top right corner.
-pub(super) fn close_button(id: &'static str, busy: bool, cx: &mut Context<Connections>) -> AnyElement {
+pub(super) fn close_button(
+    id: &'static str,
+    busy: bool,
+    cx: &mut Context<Connections>,
+) -> AnyElement {
     div()
         .absolute()
         .top(rems(0.5))
@@ -83,7 +95,13 @@ impl Connections {
         if self.keys.busy {
             return;
         }
-        let (name, watch) = name_field("", "work_key", |this, _, cx| this.submit_add(cx), window, cx);
+        let (name, watch) = name_field(
+            "",
+            "work_key",
+            |this, _, cx| this.submit_add(cx),
+            window,
+            cx,
+        );
         self.keys.dialog = Some(KeyDialog::Add(AddKey {
             generate,
             name,
@@ -100,7 +118,9 @@ impl Connections {
             return;
         }
         let drafted = match &self.keys.dialog {
-            Some(KeyDialog::Add(add)) => !add.name.read(cx).value().is_empty() || add.path.is_some(),
+            Some(KeyDialog::Add(add)) => {
+                !add.name.read(cx).value().is_empty() || add.path.is_some()
+            }
             Some(KeyDialog::Deploy(deploy)) if deploy.busy() => return,
             _ => false,
         };
@@ -147,29 +167,34 @@ impl Connections {
                 Ok(Ok(_)) => Ok(None),
                 _ => Err(()),
             };
-            let _ = view.update_in(cx, |view, window, cx| {
-                view.keys.busy = false;
-                let Some(KeyDialog::Add(add)) = &mut view.keys.dialog else {
-                    return;
-                };
-                match path {
-                    Ok(Some(path)) => {
-                        let file = path.file_name().map(|name| name.to_string_lossy().into_owned());
-                        if let Some(file) = file.filter(|file| valid_name(file))
-                            && add.name.read(cx).value().is_empty()
-                        {
-                            add.name.update(cx, |input, cx| input.set_value(file, window, cx));
+            let _ =
+                view.update_in(cx, |view, window, cx| {
+                    view.keys.busy = false;
+                    let Some(KeyDialog::Add(add)) = &mut view.keys.dialog else {
+                        return;
+                    };
+                    match path {
+                        Ok(Some(path)) => {
+                            let file = path
+                                .file_name()
+                                .map(|name| name.to_string_lossy().into_owned());
+                            if let Some(file) = file.filter(|file| valid_name(file))
+                                && add.name.read(cx).value().is_empty()
+                            {
+                                add.name
+                                    .update(cx, |input, cx| input.set_value(file, window, cx));
+                            }
+                            add.path = Some(path);
+                            add.error = None;
                         }
-                        add.path = Some(path);
-                        add.error = None;
+                        Ok(None) => {}
+                        Err(()) => add.error = Some(
+                            "Could not open the file picker. Try again or paste the private key."
+                                .into(),
+                        ),
                     }
-                    Ok(None) => {}
-                    Err(()) => {
-                        add.error = Some("Could not open the file picker. Try again or paste the private key.".into())
-                    }
-                }
-                cx.notify();
-            });
+                    cx.notify();
+                });
         })
         .detach();
         cx.notify();
@@ -185,7 +210,10 @@ impl Connections {
         }
         let (generate, path) = (add.generate, add.path.clone());
         let Some((core, snapshot)) = self.key_library(cx) else {
-            self.set_add_error(Some("Refresh this account before adding a key.".to_owned()), cx);
+            self.set_add_error(
+                Some("Refresh this account before adding a key.".to_owned()),
+                cx,
+            );
             return;
         };
         let destination = snapshot.key_destination.clone();
@@ -240,7 +268,13 @@ impl Connections {
         if self.keys.busy {
             return;
         }
-        let (name, watch) = name_field(&card.name, "", |this, window, cx| this.submit_rename(window, cx), window, cx);
+        let (name, watch) = name_field(
+            &card.name,
+            "",
+            |this, window, cx| this.submit_rename(window, cx),
+            window,
+            cx,
+        );
         self.keys.dialog = Some(KeyDialog::Rename(RenameKey {
             id: card.id,
             original: card.name,
@@ -260,7 +294,8 @@ impl Connections {
             return;
         }
         let failed = "Could not rename this key. It may have changed on another device. Refresh the workspace and try again.";
-        let (Some((core, _)), Some(key)) = (self.key_library(cx), self.key_summary(&rename.id)) else {
+        let (Some((core, _)), Some(key)) = (self.key_library(cx), self.key_summary(&rename.id))
+        else {
             self.set_rename_error(failed, cx);
             return;
         };
@@ -268,7 +303,9 @@ impl Connections {
         if let Some(KeyDialog::Rename(rename)) = &mut self.keys.dialog {
             rename.error = None;
         }
-        let work = cx.background_executor().spawn(async move { core.rename_key(&key, &name) });
+        let work = cx
+            .background_executor()
+            .spawn(async move { core.rename_key(&key, &name) });
         cx.spawn_in(window, async move |view, cx| {
             let result = work.await;
             let _ = view.update_in(cx, |view, window, cx| {
@@ -276,7 +313,9 @@ impl Connections {
                 match result {
                     Ok(()) => {
                         view.keys.dialog = None;
-                        view.keys.search.update(cx, |input, cx| input.set_value("", window, cx));
+                        view.keys
+                            .search
+                            .update(cx, |input, cx| input.set_value("", window, cx));
                         view.refresh(cx);
                     }
                     Err(_) => view.set_rename_error(failed, cx),
@@ -322,9 +361,13 @@ impl Connections {
             return;
         }
         let force = delete.force;
-        let (Some((core, _)), Some(key)) = (self.key_library(cx), self.key_summary(&delete.id)) else {
+        let (Some((core, _)), Some(key)) = (self.key_library(cx), self.key_summary(&delete.id))
+        else {
             self.set_delete_error(
-                action_error("", "The key action could not be completed. Refresh the workspace and retry."),
+                action_error(
+                    "",
+                    "The key action could not be completed. Refresh the workspace and retry.",
+                ),
                 cx,
             );
             return;
@@ -383,9 +426,17 @@ impl Connections {
     ) -> AnyElement {
         let (id, width, parts) = match dialog {
             KeyDialog::Add(add) => ("key-add-dialog", WIDE, self.add_dialog(add, cx)),
-            KeyDialog::Rename(rename) => ("key-rename-dialog", NARROW, self.rename_dialog(rename, cx)),
-            KeyDialog::Delete(delete) => ("key-delete-dialog", NARROW, self.delete_dialog(delete, cx)),
-            KeyDialog::Deploy(deploy) => ("key-deploy-dialog", WIDEST, self.deploy_dialog(deploy, entries, cx)),
+            KeyDialog::Rename(rename) => {
+                ("key-rename-dialog", NARROW, self.rename_dialog(rename, cx))
+            }
+            KeyDialog::Delete(delete) => {
+                ("key-delete-dialog", NARROW, self.delete_dialog(delete, cx))
+            }
+            KeyDialog::Deploy(deploy) => (
+                "key-deploy-dialog",
+                WIDEST,
+                self.deploy_dialog(deploy, entries, cx),
+            ),
         };
         let view = cx.weak_entity();
         ui::layer(
@@ -448,7 +499,9 @@ impl Connections {
                     ui::button("cancel-key", None, "Cancel")
                         .outline()
                         .disabled(busy)
-                        .on_click(cx.listener(|this, _, window, cx| this.close_key_dialog(window, cx))),
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.close_key_dialog(window, cx)),
+                        ),
                 )
                 .child(
                     ui::button(
@@ -506,13 +559,19 @@ impl Connections {
                     ui::button("cancel-rename-key", None, "Cancel")
                         .outline()
                         .disabled(busy)
-                        .on_click(cx.listener(|this, _, window, cx| this.close_key_dialog(window, cx))),
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.close_key_dialog(window, cx)),
+                        ),
                 )
                 .child(
-                    ui::button("save-key-name", None, if busy { "Saving…" } else { "Save name" })
-                        .primary()
-                        .disabled(busy || !valid_name(&name) || name == rename.original)
-                        .on_click(cx.listener(|this, _, window, cx| this.submit_rename(window, cx))),
+                    ui::button(
+                        "save-key-name",
+                        None,
+                        if busy { "Saving…" } else { "Save name" },
+                    )
+                    .primary()
+                    .disabled(busy || !valid_name(&name) || name == rename.original)
+                    .on_click(cx.listener(|this, _, window, cx| this.submit_rename(window, cx))),
                 ),
             cx,
         );
@@ -533,7 +592,12 @@ impl Connections {
         let busy = self.keys.busy;
         let theme = cx.theme();
         let (muted, danger) = (theme.muted_foreground, theme.danger);
-        let text = |content: SharedString| div().text_size(rems(0.875)).line_height(relative(1.43)).child(content);
+        let text = |content: SharedString| {
+            div()
+                .text_size(rems(0.875))
+                .line_height(relative(1.43))
+                .child(content)
+        };
         let mut body = ui::dialog_body("key-delete-body").child(text(
             "Hosts and Groups are kept. Those using this key will need a different key before connecting.".into(),
         ));
@@ -591,7 +655,9 @@ impl Connections {
                     ui::button("cancel-delete-key", None, "Cancel")
                         .outline()
                         .disabled(busy)
-                        .on_click(cx.listener(|this, _, window, cx| this.close_key_dialog(window, cx))),
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.close_key_dialog(window, cx)),
+                        ),
                 )
                 .child(
                     ui::button(
