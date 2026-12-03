@@ -13,7 +13,7 @@ const target = join(root, "native-terminal/assets/icons");
 // glyphs by other names.
 const ICONS = {
   "arrow-down": "arrow-down", "arrow-left": "arrow-left", "arrow-left-right": "arrow-left-right", "arrow-right": "arrow-right",
-  "arrow-up": "arrow-up", asterisk: "asterisk", bell: "bell", bot: "bot", calendar: "calendar", check: "check",
+  "arrow-up": "arrow-up", "arrow-up-right": "arrow-up-right", asterisk: "asterisk", bell: "bell", bot: "bot", calendar: "calendar", check: "check",
   "chevron-down": "chevron-down", "chevron-left": "chevron-left", "chevron-right": "chevron-right", "chevron-up": "chevron-up",
   "chevrons-up-down": "chevrons-up-down", "circle-alert": "circle-alert", "circle-check": "circle-check", "circle-x": "circle-x",
   clock: "clock", close: "x", cloud: "cloud", command: "command", copy: "copy", dash: "minus", database: "database",
@@ -24,7 +24,7 @@ const ICONS = {
   maximize: "maximize", menu: "menu", minimize: "minimize", minus: "minus", moon: "moon", palette: "palette",
   "panel-bottom": "panel-bottom", "panel-left": "panel-left", "panel-left-close": "panel-left-close",
   "panel-left-open": "panel-left-open", "panel-right": "panel-right", pencil: "pencil", play: "play", plus: "plus",
-  "refresh-cw": "refresh-cw", search: "search", server: "server", settings: "settings", "settings-2": "settings-2",
+  "refresh-cw": "refresh-cw", "rotate-cw": "rotate-cw", search: "search", server: "server", settings: "settings", "settings-2": "settings-2",
   shield: "shield", "sort-ascending": "arrow-up-narrow-wide", "sort-descending": "arrow-down-wide-narrow", square: "square",
   "square-terminal": "square-terminal", star: "star", sun: "sun", tag: "tag", terminal: "terminal", "trash-2": "trash-2",
   "triangle-alert": "triangle-alert", upload: "upload", user: "user", "window-close": "x", "window-maximize": "square",

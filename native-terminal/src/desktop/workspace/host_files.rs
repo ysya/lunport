@@ -430,7 +430,12 @@ impl Workspace {
         ))
     }
 
-    fn open_host_files(&mut self, host_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_host_files(
+        &mut self,
+        host_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let existing = self.tabs.iter().find(
             |tab| matches!(&tab.content, Content::HostFiles(view) if view.read(cx).host_id == host_id),
         );

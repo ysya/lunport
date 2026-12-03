@@ -36,6 +36,11 @@ impl Workspace {
                 self.open_database(&id, window, cx)
             }
             Open::NewHost if editable => self.edit(Edit::NewHost, window, cx),
+            Open::NewGroup if editable => self.edit_group(None, window, cx),
+            Open::EditGroup(id) if editable => self.edit_group(Some(&id), window, cx),
+            Open::HostFiles(id) if self.library.hosts().iter().any(|h| h.id == id) => {
+                self.open_host_files(&id, window, cx)
+            }
             Open::NewDatabase if editable => self.edit_database(None, window, cx),
             Open::EditHost(id) if editable => {
                 if let Some(host) = self

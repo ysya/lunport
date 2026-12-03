@@ -1,15 +1,21 @@
-//! The library window as the web interface lays it out: a top bar with Quick connect, the navigation column, the browse column that
-//! narrows the hosts, the page of cards, and the status bar.
+//! The library window, laid out as the web interface lays it out: the navigation column from top to bottom, and beside it the title
+//! bar, the column that narrows the hosts, the page of cards with a host's details over its right edge, and the status bar.
 use super::*;
 use crate::ui;
-use gpui::{AnyElement, Div, ElementId, Stateful};
+use gpui::{AnyElement, Div, ElementId, FontWeight, Stateful, rems};
 use gpui_component::{
     ActiveTheme, Sizable,
     button::{Button, ButtonVariants},
+    menu::DropdownMenu,
 };
 
-/// The name the cards share, so that a card's actions appear while the pointer is over that card.
+/// The name the cards share, so that a card's own actions appear while the pointer is over that card.
 const CARD: &str = "library-card";
+/// The least width of a host card, and the space between cards.
+const CARD_MIN: f32 = 18.;
+const CARD_GAP: f32 = 0.6;
+/// The width of the details that open over the page's right edge.
+const DETAILS_WIDTH: f32 = 400.;
 
 impl Connections {
     fn open_button(
@@ -32,16 +38,144 @@ impl Connections {
             }))
     }
 
-    fn top_bar(&self, owned: bool, cx: &mut Context<Self>) -> Div {
+    fn navigation(&self, entries: Option<&Entries>, owned: bool, cx: &mut Context<Self>) -> Div {
         let theme = cx.theme();
-        let (border, muted) = (theme.border, theme.muted_foreground);
-        let shortcut = if cfg!(target_os = "macos") { "⌘K" } else { "Ctrl K" };
-        let mut actions = div().flex_1().flex().items_center().justify_end().gap_1().child(
+        let (sidebar, border, primary) = (theme.sidebar, theme.border, theme.primary);
+        let collapsed = self.navigation_collapsed;
+        let mac = cfg!(target_os = "macos");
+        let page = |this: &mut Self, page: Page, cx: &mut Context<Self>| {
+            this.page = page;
+            this.selected = None;
+            cx.notify();
+        };
+        let group = |heading: &'static str, cx: &App| {
+            let column = div().flex().flex_col().gap(rems(0.25));
+            if collapsed {
+                column
+            } else {
+                column.child(ui::navigation_heading(heading, cx))
+            }
+        };
+        let mut library = group("Library", cx).child(
+            ui::navigation_item(
+                "page-hosts",
+                "server",
+                "Hosts",
+                entries.map(|rows| rows.hosts.len()),
+                self.page == Page::Hosts,
+                collapsed,
+                cx,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| page(this, Page::Hosts, cx))),
+        );
+        if owned {
+            library = library
+                .child(
+                    ui::navigation_item(
+                        "page-keys",
+                        "key-round",
+                        "Keys",
+                        entries.map(|rows| rows.keys.len()),
+                        self.page == Page::Keys,
+                        collapsed,
+                        cx,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| page(this, Page::Keys, cx))),
+                )
+                .child(
+                    ui::navigation_item("open-ai", "bot", "AI activity", None, false, collapsed, cx)
+                        .on_click(|_, _, cx| settings::open(cx)),
+                );
+        }
+        let mut connections = group("Connections", cx);
+        if owned {
+            connections = connections.child(
+                ui::navigation_item(
+                    "open-tunnels",
+                    "arrow-left-right",
+                    "Tunnels",
+                    None,
+                    false,
+                    collapsed,
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.launch(Open::Tunnels, window, cx))),
+            );
+        }
+        connections = connections.child(
+            ui::navigation_item(
+                "page-databases",
+                "database",
+                "Databases",
+                entries.map(|rows| rows.catalog.databases.len()),
+                self.page == Page::Databases,
+                collapsed,
+                cx,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| page(this, Page::Databases, cx))),
+        );
+        let mut sections = div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap(rems(0.65))
+            .px(rems(0.6))
+            .py(rems(0.75))
+            .child(library)
+            .child(connections);
+        if owned {
+            sections = sections.child(group("Cloud", cx).child(
+                ui::navigation_item("open-cloud", "cloud", "Google Cloud", None, false, collapsed, cx)
+                    .on_click(cx.listener(|this, _, window, cx| this.launch(Open::Cloud, window, cx))),
+            ));
+        }
+        // The product's name has a row of its own under the window's buttons on macOS.
+        let header = div()
+            .flex_none()
+            .min_h(rems(if mac && !collapsed { 6. } else { ui::BAR_HEIGHT }))
+            .px(rems(1.15))
+            .flex()
+            .items_center()
+            .when(mac && !collapsed, |header| header.items_end().pb(rems(0.85)))
+            .when(!(mac && collapsed), |header| {
+                header.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(rems(0.5))
+                        .text_size(rems(0.9))
+                        .font_weight(ui::WEIGHT_650)
+                        .child(ui::icon("lunport").size(rems(1.25)).text_color(primary))
+                        .when(!collapsed, |name| {
+                            name.child(lunport_service::identity::current().product_name)
+                        }),
+                )
+            });
+        div()
+            .w(rems(if collapsed { ui::NAVIGATION_RAIL } else { ui::NAVIGATION_WIDTH }))
+            .flex_none()
+            .h_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .bg(sidebar)
+            .border_r_1()
+            .border_color(border)
+            .child(header)
+            .child(sections)
+    }
+
+    fn title_bar(&self, owned: bool, cx: &mut Context<Self>) -> Div {
+        let theme = cx.theme();
+        let (border, card) = (theme.border, theme.group_box);
+        let collapsed = self.navigation_collapsed;
+        let mut actions = div().flex_none().flex().items_center().gap(rems(0.25)).child(
             Button::new("open-workspace")
-                .ghost()
+                .outline()
                 .small()
-                .icon(ui::icon("square-terminal"))
                 .label("Workspace")
+                .child(ui::icon("arrow-up-right"))
                 .on_click(cx.listener(|this, _, window, cx| this.launch(Open::Workspace, window, cx))),
         );
         if owned {
@@ -51,18 +185,11 @@ impl Connections {
                     .small()
                     .icon(ui::icon("cloud"))
                     .label("Sync")
+                    .tooltip("Open Sync")
                     .on_click(cx.listener(|this, _, window, cx| this.launch(Open::Sync, window, cx))),
             );
         }
         actions = actions
-            .child(
-                Button::new("refresh")
-                    .ghost()
-                    .small()
-                    .icon(ui::icon("refresh-cw"))
-                    .tooltip("Refresh")
-                    .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
-            )
             .child(
                 Button::new("settings")
                     .ghost()
@@ -70,219 +197,286 @@ impl Connections {
                     .icon(ui::icon("settings"))
                     .tooltip("Settings")
                     .on_click(|_, _, cx| settings::open(cx)),
+            )
+            .child(
+                Button::new("connections-menu")
+                    .ghost()
+                    .small()
+                    .icon(ui::icon("ellipsis"))
+                    .dropdown_menu_with_anchor(gpui::Corner::TopRight, |menu, _, _| {
+                        menu.menu_with_icon("Reload", ui::icon("rotate-cw"), Box::new(ReloadLibrary))
+                    }),
             );
         div()
-            .h(px(ui::BAR_HEIGHT))
+            .min_h(rems(ui::BAR_HEIGHT))
             .flex_none()
             .flex()
             .items_center()
-            .gap_2()
-            .px_3()
+            .gap(rems(0.75))
+            .px(rems(1.))
             .border_b_1()
             .border_color(border)
-            // The window's own buttons sit over the bar's left end on macOS.
-            .when(cfg!(target_os = "macos"), |bar| bar.pl(px(84.)))
-            .child(div().flex_1())
+            .bg(card)
+            // With the column collapsed to its rail on macOS the bar stays clear of the window's buttons.
             .child(
-                div().w(px(320.)).child(
-                    Input::new(&self.search)
-                        .small()
-                        .prefix(ui::icon("search").text_color(muted))
-                        .suffix(div().text_xs().text_color(muted).child(shortcut)),
-                ),
+                Button::new("toggle-navigation")
+                    .ghost()
+                    .small()
+                    .icon(ui::icon(if collapsed { "panel-left-open" } else { "panel-left-close" }))
+                    .tooltip(if collapsed { "Expand sidebar" } else { "Collapse sidebar" })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.navigation_collapsed = !this.navigation_collapsed;
+                        cx.notify();
+                    })),
             )
+            .child(div().flex_1())
             .child(actions)
     }
 
-    fn navigation(&self, entries: Option<&Entries>, owned: bool, cx: &mut Context<Self>) -> Div {
-        let theme = cx.theme();
-        let (sidebar, border, primary) = (theme.sidebar, theme.sidebar_border, theme.primary);
-        let page = |this: &mut Self, page: Page, cx: &mut Context<Self>| {
-            this.page = page;
-            cx.notify();
-        };
-        let mut column = div()
-            .w(px(ui::NAVIGATION_WIDTH))
-            .flex_none()
-            .h_full()
+    /// A heading of the browse column that opens and closes its section, with the section's own actions beside it.
+    fn collection_heading(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        open: bool,
+        toggle: fn(&mut Self),
+        actions: Vec<Button>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let hover = cx.theme().accent;
+        div()
+            .mt(rems(0.6))
+            .pt(rems(0.55))
+            .border_t_1()
+            .border_color(cx.theme().border)
             .flex()
-            .flex_col()
-            .gap_0p5()
-            .p_2()
-            .bg(sidebar)
-            .border_r_1()
-            .border_color(border)
+            .items_center()
             .child(
                 div()
-                    .h(px(34.))
-                    .px_2()
+                    .id(id)
+                    .flex_1()
+                    .min_w_0()
+                    .px(rems(0.55))
+                    .py(rems(0.45))
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .child(ui::icon("lunport").text_color(primary))
-                    .child(
-                        div()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(lunport_service::identity::current().product_name),
-                    ),
+                    .gap(rems(0.55))
+                    .rounded(rems(0.4))
+                    .cursor_pointer()
+                    .text_size(rems(0.8))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .hover(move |heading| heading.bg(hover))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        toggle(this);
+                        cx.notify();
+                    }))
+                    .child(ui::icon(if open { "chevron-down" } else { "chevron-right" }))
+                    .child(label),
             )
-            .child(ui::section_label("Library", cx))
-            .child(
-                ui::navigation_item(
-                    "page-hosts",
-                    "server",
-                    "Hosts",
-                    entries.map(|rows| rows.hosts.len()),
-                    self.page == Page::Hosts,
-                    cx,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| page(this, Page::Hosts, cx))),
-            );
-        if owned {
-            column = column
-                .child(
-                    ui::navigation_item(
-                        "page-keys",
-                        "key-round",
-                        "Keys",
-                        entries.map(|rows| rows.keys.len()),
-                        self.page == Page::Keys,
-                        cx,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| page(this, Page::Keys, cx))),
-                )
-                .child(
-                    ui::navigation_item("open-ai", "bot", "AI activity", None, false, cx)
-                        .on_click(|_, _, cx| settings::open(cx)),
-                )
-                .child(ui::section_label("Connections", cx))
-                .child(
-                    ui::navigation_item("open-tunnels", "arrow-left-right", "Tunnels", None, false, cx)
-                        .on_click(cx.listener(|this, _, window, cx| this.launch(Open::Tunnels, window, cx))),
-                );
-        } else {
-            column = column.child(ui::section_label("Connections", cx));
-        }
-        column = column.child(
-            ui::navigation_item(
-                "page-databases",
-                "database",
-                "Databases",
-                entries.map(|rows| rows.catalog.databases.len()),
-                self.page == Page::Databases,
-                cx,
-            )
-            .on_click(cx.listener(move |this, _, _, cx| page(this, Page::Databases, cx))),
-        );
-        if owned {
-            column = column.child(ui::section_label("Cloud", cx)).child(
-                ui::navigation_item("open-cloud", "cloud", "Google Cloud", None, false, cx)
-                    .on_click(cx.listener(|this, _, window, cx| this.launch(Open::Cloud, window, cx))),
-            );
-        }
-        column
+            .children(actions)
     }
 
     /// The column that narrows the Hosts page: every host, those that need attention, each Group and each tag.
-    fn browse(&self, entries: &Entries, cx: &mut Context<Self>) -> Stateful<Div> {
-        let border = cx.theme().border;
+    fn collections(&self, entries: &Entries, cx: &mut Context<Self>) -> Div {
+        let theme = cx.theme();
+        let (border, background, muted, primary) =
+            (theme.border, theme.background, theme.muted_foreground, theme.primary);
+        let find = self.find.read(cx).value().trim().to_lowercase();
+        let found = |name: &str| find.is_empty() || name.to_lowercase().contains(&find);
         let choose = |scope: Scope| {
             move |this: &mut Self, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
                 this.scope = scope.clone();
+                this.selected = None;
                 cx.notify();
             }
         };
         let attention = entries.hosts.iter().filter(|host| !host.ready).count();
-        let mut column = div()
-            .id("browse")
-            .w(px(ui::BROWSE_WIDTH))
-            .flex_none()
-            .h_full()
+        let mut list = div()
+            .id("collections")
+            .flex_1()
+            .min_h_0()
             .overflow_y_scroll()
             .flex()
             .flex_col()
-            .gap_0p5()
-            .p_2()
-            .border_r_1()
-            .border_color(border)
+            .gap(rems(0.15))
+            .px(rems(0.5))
+            .pt(rems(0.25))
+            .pb(rems(1.))
             .child(
-                div()
-                    .px_2()
-                    .py_1()
-                    .text_sm()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child("Browse"),
-            )
-            .child(
-                ui::navigation_item(
+                ui::collection_item(
                     "scope-all",
                     "server",
                     "All hosts",
-                    Some(entries.hosts.len()),
+                    entries.hosts.len(),
                     self.scope == Scope::All,
                     cx,
                 )
                 .on_click(cx.listener(choose(Scope::All))),
             )
             .child(
-                ui::navigation_item(
+                ui::collection_item(
                     "scope-attention",
                     "circle-alert",
                     "Needs attention",
-                    Some(attention),
+                    attention,
                     self.scope == Scope::NeedsAttention,
                     cx,
                 )
                 .on_click(cx.listener(choose(Scope::NeedsAttention))),
             );
-        column = column.child(ui::section_label("Groups", cx));
-        for (index, group) in entries.groups.iter().enumerate() {
-            let scope = Scope::Group(group.id.clone());
-            column = column.child(
-                div().pl(px(12. * group.depth.min(6) as f32)).child(
-                    ui::navigation_item(
-                        ElementId::NamedInteger("scope-group".into(), index as u64),
-                        "folder",
-                        group.name.clone(),
-                        Some(group.hosts),
-                        self.scope == scope,
-                        cx,
+        let mut group_actions = Vec::new();
+        if entries.editable {
+            group_actions.push(
+                Button::new("new-group")
+                    .ghost()
+                    .xsmall()
+                    .icon(ui::icon("plus"))
+                    .tooltip("New group")
+                    .on_click(cx.listener(|this, _, window, cx| this.launch(Open::NewGroup, window, cx))),
+            );
+        }
+        list = list.child(self.collection_heading(
+            "collection-groups",
+            "Groups",
+            self.groups_open,
+            |this| this.groups_open = !this.groups_open,
+            group_actions,
+            cx,
+        ));
+        if self.groups_open {
+            for (index, group) in entries.groups.iter().enumerate().filter(|(_, group)| found(&group.name)) {
+                let scope = Scope::Group(group.id.clone());
+                let chosen = self.scope == scope;
+                let hover = cx.theme().accent;
+                let foreground = if chosen { primary } else { cx.theme().foreground };
+                let mut row = div()
+                    .id(ElementId::NamedInteger("scope-group".into(), index as u64))
+                    .group(CARD)
+                    .ml(rems(0.7 * group.depth.min(6) as f32))
+                    .px(rems(0.5))
+                    .py(rems(0.4))
+                    .flex()
+                    .items_center()
+                    .gap(rems(0.4))
+                    .rounded(rems(0.4))
+                    .cursor_pointer()
+                    .text_color(foreground)
+                    .when(chosen, |row| row.bg(ui::selected(cx)))
+                    .when(!chosen, |row| row.hover(move |row| row.bg(hover)))
+                    .on_click(cx.listener(choose(scope)))
+                    .child(
+                        div()
+                            .size(rems(1.25))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(ui::icon("folder").text_color(primary)),
                     )
-                    .on_click(cx.listener(choose(scope))),
-                ),
-            );
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(rems(0.8))
+                                    .font_weight(ui::WEIGHT_550)
+                                    .child(group.name.clone()),
+                            )
+                            .child(div().text_size(rems(0.7)).text_color(muted).child(format!(
+                                "{} {}",
+                                group.hosts,
+                                if group.hosts == 1 { "host" } else { "hosts" }
+                            ))),
+                    );
+                if entries.editable {
+                    row = row.child(
+                        div().invisible().group_hover(CARD, |actions| actions.visible()).child(
+                            self.open_button(
+                                ElementId::NamedInteger("group-edit".into(), index as u64),
+                                "ellipsis",
+                                "Edit group",
+                                Open::EditGroup(group.id.clone()),
+                                cx,
+                            ),
+                        ),
+                    );
+                }
+                list = list.child(row);
+            }
+            let ungrouped = entries.hosts.iter().filter(|host| host.group.is_none()).count();
+            if found("ungrouped") {
+                list = list.child(
+                    div().pl(rems(0.55)).child(
+                        ui::collection_item(
+                            "scope-ungrouped",
+                            "folder-open",
+                            "Ungrouped",
+                            ungrouped,
+                            self.scope == Scope::Ungrouped,
+                            cx,
+                        )
+                        .on_click(cx.listener(choose(Scope::Ungrouped))),
+                    ),
+                );
+            }
         }
-        let ungrouped = entries.hosts.iter().filter(|host| host.group.is_none()).count();
-        column = column.child(
-            ui::navigation_item(
-                "scope-ungrouped",
-                "folder-open",
-                "Ungrouped",
-                Some(ungrouped),
-                self.scope == Scope::Ungrouped,
+        let tags: Vec<_> = entries.tags().into_iter().filter(|(tag, _)| found(tag)).collect();
+        if !entries.tags().is_empty() {
+            list = list.child(self.collection_heading(
+                "collection-tags",
+                "Tags",
+                self.tags_open,
+                |this| this.tags_open = !this.tags_open,
+                Vec::new(),
                 cx,
+            ));
+        }
+        if self.tags_open {
+            for (index, (tag, count)) in tags.into_iter().enumerate() {
+                let scope = Scope::Tag(tag.to_owned());
+                list = list.child(
+                    div().pl(rems(0.55)).child(
+                        ui::collection_item(
+                            ElementId::NamedInteger("scope-tag".into(), index as u64),
+                            "hash",
+                            tag.to_owned(),
+                            count,
+                            self.scope == scope,
+                            cx,
+                        )
+                        .on_click(cx.listener(choose(scope))),
+                    ),
+                );
+            }
+        }
+        div()
+            .w(rems(ui::COLLECTIONS_WIDTH))
+            .flex_none()
+            .h_full()
+            .flex()
+            .flex_col()
+            .border_r_1()
+            .border_color(border)
+            .bg(background)
+            .child(
+                div()
+                    .px(rems(0.85))
+                    .pt(rems(1.))
+                    .pb(rems(0.5))
+                    .text_size(rems(0.8))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Browse"),
             )
-            .on_click(cx.listener(choose(Scope::Ungrouped))),
-        );
-        let tags = entries.tags();
-        if !tags.is_empty() {
-            column = column.child(ui::section_label("Tags", cx));
-        }
-        for (index, (tag, count)) in tags.into_iter().enumerate() {
-            let scope = Scope::Tag(tag.to_owned());
-            column = column.child(
-                ui::navigation_item(
-                    ElementId::NamedInteger("scope-tag".into(), index as u64),
-                    "hash",
-                    tag.to_owned(),
-                    Some(count),
-                    self.scope == scope,
-                    cx,
-                )
-                .on_click(cx.listener(choose(scope))),
-            );
-        }
-        column
+            .child(
+                div().mx(rems(0.55)).mb(rems(0.5)).child(
+                    Input::new(&self.find)
+                        .small()
+                        .prefix(ui::icon("search").size(rems(0.875)).text_color(muted)),
+                ),
+            )
+            .child(list)
     }
 
     fn scope_title(&self, entries: &Entries) -> String {
@@ -301,115 +495,192 @@ impl Connections {
 
     fn host_card(&self, index: usize, host: &HostCard, editable: bool, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        let (danger, muted) = (theme.danger, theme.muted_foreground);
-        let account = if host.user.is_empty() {
+        let (danger, muted, primary, border, card, background) = (
+            theme.danger,
+            theme.muted_foreground,
+            theme.primary,
+            theme.border,
+            theme.group_box,
+            theme.background,
+        );
+        let chosen = self.selected.as_deref() == Some(host.id.as_str());
+        let connection = if host.user.is_empty() {
             "SSH".to_owned()
         } else {
             format!("SSH · {}", host.user)
         };
-        let mut actions = div()
-            .flex()
-            .gap_0p5()
-            .invisible()
-            .group_hover(CARD, |actions| actions.visible())
-            .child(self.open_button(
-                ElementId::NamedInteger("host-tmux".into(), index as u64),
-                "square-terminal",
-                "Open tmux",
-                Open::Host(host.id.clone(), true),
-                cx,
-            ));
-        if editable {
-            actions = actions.child(self.open_button(
-                ElementId::NamedInteger("host-edit".into(), index as u64),
-                "pencil",
-                "Edit host",
-                Open::EditHost(host.id.clone()),
-                cx,
-            ));
-        }
         let id = host.id.clone();
-        ui::card(ElementId::NamedInteger("host".into(), index as u64), false, cx)
-            .group(CARD)
-            .cursor_pointer()
+        let mut edit = div()
+            .w(rems(2.25))
+            .flex_none()
             .flex()
-            .gap_2()
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.launch(Open::Host(id.clone(), false), window, cx)
+            .items_center()
+            .justify_center();
+        if editable {
+            edit = edit.child(
+                div()
+                    .when(!chosen, |edit| edit.invisible().group_hover(CARD, |edit| edit.visible()))
+                    .child(self.open_button(
+                        ElementId::NamedInteger("host-edit".into(), index as u64),
+                        "pencil",
+                        "Edit host",
+                        Open::EditHost(host.id.clone()),
+                        cx,
+                    )),
+            );
+        }
+        div()
+            .id(ElementId::NamedInteger("host".into(), index as u64))
+            .group(CARD)
+            .h(rems(if host.path.is_empty() { 4.25 } else { 5.2 }))
+            .min_w_0()
+            .flex()
+            .rounded(rems(0.4))
+            .border_1()
+            .cursor_pointer()
+            .when(chosen, |card| card.bg(ui::selected(cx)).border_color(primary))
+            .when(!chosen, |surface| {
+                surface
+                    .bg(ui::mix(card, background, 0.65))
+                    .border_color(ui::mix(border, gpui::transparent_black(), 0.65))
+                    .hover(move |surface| surface.bg(card).border_color(ui::mix(primary, border, 0.35)))
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.selected = (this.selected.as_deref() != Some(id.as_str())).then(|| id.clone());
+                cx.notify();
             }))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
+                    .pl(rems(0.8))
+                    .py(rems(0.65))
                     .flex()
                     .flex_col()
-                    .gap_0p5()
+                    .justify_center()
+                    .gap(rems(0.25))
                     .child(
                         div()
-                            .truncate()
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .child(host.name.clone()),
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(rems(0.875))
+                                    .line_height(gpui::relative(1.35))
+                                    .font_weight(ui::WEIGHT_550)
+                                    .child(host.name.clone()),
+                            )
+                            .when(!host.path.is_empty(), |identity| {
+                                identity.child(
+                                    div()
+                                        .truncate()
+                                        .text_size(rems(0.7))
+                                        .line_height(gpui::relative(1.3))
+                                        .text_color(muted)
+                                        .child(host.path.clone()),
+                                )
+                            }),
                     )
-                    .child(ui::detail(
-                        if host.path.is_empty() { "Ungrouped".to_owned() } else { host.path.clone() },
-                        cx,
-                    ))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_2()
-                            .child(ui::detail(account, cx))
+                            .gap(rems(0.55))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(rems(0.75))
+                                    .line_height(gpui::relative(1.4))
+                                    .text_color(muted)
+                                    .child(connection),
+                            )
                             .when(!host.ready, |line| {
                                 line.child(
                                     div()
+                                        .flex_none()
                                         .flex()
                                         .items_center()
-                                        .gap_1()
-                                        .text_xs()
+                                        .gap(rems(0.25))
+                                        .text_size(rems(0.68))
                                         .text_color(danger)
-                                        .child(ui::icon("triangle-alert").xsmall().text_color(danger))
+                                        .child(ui::icon("triangle-alert").size(rems(0.8)).text_color(danger))
                                         .child("Needs attention"),
                                 )
                             }),
-                    )
-                    .when(!host.tags.is_empty() && settings::show_host_tags(cx), |text| {
-                        text.child(
-                            div()
-                                .pt_1()
-                                .flex()
-                                .flex_wrap()
-                                .gap_1()
-                                .children(host.tags.iter().map(|tag| ui::pill(tag.clone(), muted, cx))),
-                        )
-                    }),
+                    ),
             )
-            .child(actions)
+            .child(edit)
             .into_any_element()
     }
 
-    fn hosts_page(&self, entries: &Entries, query: &str, cx: &mut Context<Self>) -> Div {
+    /// The page's own search, which narrows its cards and whose first match Enter opens.
+    fn toolbar(&self, cx: &mut Context<Self>) -> Div {
+        let muted = cx.theme().muted_foreground;
+        let shortcut = if cfg!(target_os = "macos") { "⌘ F" } else { "Ctrl F" };
+        div()
+            .flex_none()
+            .px(rems(ui::PAGE_INSET))
+            .pb(rems(1.))
+            .flex()
+            .items_center()
+            .gap(rems(0.8))
+            .child(
+                div().flex_1().max_w(rems(30.)).child(
+                    Input::new(&self.search)
+                        .prefix(ui::icon("search").text_color(muted))
+                        .suffix(div().text_size(rems(0.7)).text_color(muted).child(shortcut)),
+                ),
+            )
+    }
+
+    fn page_header(&self, title: Div, actions: Div) -> Div {
+        div()
+            .flex_none()
+            .px(rems(ui::PAGE_INSET))
+            .pt(rems(1.1))
+            .pb(rems(0.85))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(rems(1.))
+            .child(title)
+            .child(actions)
+    }
+
+    fn create_button(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        action: Open,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        Button::new(id)
+            .primary()
+            .small()
+            .icon(ui::icon("plus"))
+            .label(label)
+            .on_click(cx.listener(move |this, _, window, cx| this.launch(action.clone(), window, cx)))
+    }
+
+    /// As many columns as fit cards of the least width in `width` of page.
+    fn columns(width: gpui::Pixels, rem: gpui::Pixels) -> u16 {
+        let available = width - rem * (2. * ui::PAGE_INSET);
+        let (card, gap) = (rem * CARD_MIN, rem * CARD_GAP);
+        (((available + gap) / (card + gap)).floor() as u16).max(1)
+    }
+
+    fn hosts_page(&self, entries: &Entries, query: &str, width: gpui::Pixels, window: &Window, cx: &mut Context<Self>) -> Div {
         let shown: Vec<(usize, &HostCard)> = entries
             .hosts
             .iter()
             .enumerate()
             .filter(|(_, host)| self.scope.holds(host, &entries.groups) && host.matches(query))
             .collect();
-        let mut header = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(ui::page_title(self.scope_title(entries), Some(shown.len()), cx));
+        let mut actions = div().flex().items_center().gap(rems(0.5));
         if entries.editable {
-            header = header.child(
-                Button::new("new-host")
-                    .primary()
-                    .small()
-                    .icon(ui::icon("plus"))
-                    .label("New host")
-                    .on_click(cx.listener(|this, _, window, cx| this.launch(Open::NewHost, window, cx))),
-            );
+            actions = actions.child(self.create_button("new-host", "New host", Open::NewHost, cx));
         }
+        let header = self.page_header(ui::page_title(self.scope_title(entries), Some(shown.len()), cx), actions);
         let body = if shown.is_empty() {
             let (title, hint) = if entries.hosts.is_empty() {
                 ("No saved hosts", "Add a host to connect to it from here.")
@@ -420,8 +691,8 @@ impl Connections {
         } else {
             div()
                 .grid()
-                .grid_cols(2)
-                .gap_2()
+                .grid_cols(Self::columns(width, window.rem_size()))
+                .gap(rems(CARD_GAP))
                 .children(
                     shown
                         .into_iter()
@@ -429,7 +700,22 @@ impl Connections {
                 )
                 .into_any_element()
         };
-        div().flex().flex_col().gap_3().child(header).child(body)
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(self.toolbar(cx))
+            .child(
+                div()
+                    .id("hosts-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px(rems(ui::PAGE_INSET))
+                    .pb(rems(2.))
+                    .child(body),
+            )
     }
 
     fn keys_page(&self, entries: &Entries, query: &str, cx: &mut Context<Self>) -> Div {
@@ -439,22 +725,13 @@ impl Connections {
             .enumerate()
             .filter(|(_, key)| matches_text(query, &[&key.name, &key.detail]))
             .collect();
-        let mut header = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(ui::page_title("Keys", Some(shown.len()), cx));
+        let mut actions = div().flex().items_center().gap(rems(0.5));
         if entries.editable {
-            header = header.child(
-                Button::new("new-key")
-                    .primary()
-                    .small()
-                    .icon(ui::icon("plus"))
-                    .label("New key")
-                    .on_click(cx.listener(|this, _, window, cx| this.launch(Open::NewKey, window, cx))),
-            );
+            actions = actions.child(self.create_button("new-key", "New key", Open::NewKey, cx));
         }
-        let danger = cx.theme().danger;
+        let header = self.page_header(ui::page_title("Keys", Some(shown.len()), cx), actions);
+        let theme = cx.theme();
+        let (border, muted, danger, hover) = (theme.border, theme.muted_foreground, theme.danger, theme.accent);
         let body = if shown.is_empty() {
             ui::empty_state(
                 "key-round",
@@ -465,22 +742,27 @@ impl Connections {
             .into_any_element()
         } else {
             div()
-                .flex()
-                .flex_col()
-                .gap_2()
+                .border_t_1()
+                .border_color(border)
                 .children(shown.into_iter().map(|(index, key)| {
                     let id = key.id.clone();
-                    let editable = entries.editable;
-                    ui::card(ElementId::NamedInteger("key".into(), index as u64), false, cx)
+                    div()
+                        .id(ElementId::NamedInteger("key".into(), index as u64))
+                        .min_h(rems(3.75))
+                        .px(rems(0.8))
+                        .py(rems(0.7))
                         .flex()
                         .items_center()
-                        .gap_3()
-                        .when(editable, |card| {
-                            card.cursor_pointer().on_click(cx.listener(move |this, _, window, cx| {
+                        .gap(rems(0.8))
+                        .border_b_1()
+                        .border_color(border)
+                        .hover(move |row| row.bg(hover))
+                        .when(entries.editable, |row| {
+                            row.cursor_pointer().on_click(cx.listener(move |this, _, window, cx| {
                                 this.launch(Open::Key(id.clone()), window, cx)
                             }))
                         })
-                        .child(ui::icon("key-round"))
+                        .child(ui::icon("key-round").text_color(muted))
                         .child(
                             div()
                                 .flex_1()
@@ -488,19 +770,43 @@ impl Connections {
                                 .child(
                                     div()
                                         .truncate()
-                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_size(rems(0.9))
+                                        .font_weight(FontWeight::MEDIUM)
                                         .child(key.name.clone()),
                                 )
-                                .child(ui::detail(key.detail.clone(), cx)),
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(rems(0.75))
+                                        .text_color(muted)
+                                        .child(key.detail.clone()),
+                                ),
                         )
-                        .when(!key.available, |card| card.child(ui::pill("Unavailable", danger, cx)))
+                        .when(!key.available, |row| {
+                            row.child(div().text_size(rems(0.75)).text_color(danger).child("Unavailable"))
+                        })
                 }))
                 .into_any_element()
         };
-        div().flex().flex_col().gap_3().child(header).child(body)
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(self.toolbar(cx))
+            .child(
+                div()
+                    .id("keys-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px(rems(ui::PAGE_INSET))
+                    .pb(rems(2.))
+                    .child(body),
+            )
     }
 
-    fn databases_page(&self, entries: &Entries, owned: bool, query: &str, cx: &mut Context<Self>) -> Div {
+    fn databases_page(&self, entries: &Entries, owned: bool, query: &str, width: gpui::Pixels, window: &Window, cx: &mut Context<Self>) -> Div {
         let shown: Vec<_> = entries
             .catalog
             .databases
@@ -508,7 +814,7 @@ impl Connections {
             .enumerate()
             .filter(|(_, d)| matches_text(query, &[&d.name, &d.kind, &d.target, &d.route]))
             .collect();
-        let mut actions = div().flex().items_center().gap_2();
+        let mut actions = div().flex().items_center().gap(rems(0.5));
         if owned {
             actions = actions.child(
                 Button::new("database-ports")
@@ -519,21 +825,12 @@ impl Connections {
             );
         }
         if entries.editable {
-            actions = actions.child(
-                Button::new("new-database")
-                    .primary()
-                    .small()
-                    .icon(ui::icon("plus"))
-                    .label("New database")
-                    .on_click(cx.listener(|this, _, window, cx| this.launch(Open::NewDatabase, window, cx))),
-            );
+            actions = actions.child(self.create_button("new-database", "New database", Open::NewDatabase, cx));
         }
-        let header = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(ui::page_title("Databases", Some(shown.len()), cx))
-            .child(actions);
+        let header = self.page_header(ui::page_title("Databases", Some(shown.len()), cx), actions);
+        let theme = cx.theme();
+        let (muted, primary, border, card, background) =
+            (theme.muted_foreground, theme.primary, theme.border, theme.group_box, theme.background);
         let body = if shown.is_empty() {
             ui::empty_state(
                 "database",
@@ -545,29 +842,36 @@ impl Connections {
         } else {
             div()
                 .grid()
-                .grid_cols(2)
-                .gap_2()
+                .grid_cols(Self::columns(width, window.rem_size()))
+                .gap(rems(CARD_GAP))
                 .children(shown.into_iter().map(|(index, database)| {
                     let id = database.id.clone();
-                    let mut hover = div()
-                        .flex()
-                        .gap_0p5()
-                        .invisible()
-                        .group_hover(CARD, |actions| actions.visible());
+                    let mut edit = div().w(rems(2.25)).flex_none().flex().items_center().justify_center();
                     if entries.editable {
-                        hover = hover.child(self.open_button(
-                            ElementId::NamedInteger("database-edit".into(), index as u64),
-                            "pencil",
-                            "Edit database",
-                            Open::EditDatabase(database.id.clone()),
-                            cx,
-                        ));
+                        edit = edit.child(
+                            div().invisible().group_hover(CARD, |edit| edit.visible()).child(
+                                self.open_button(
+                                    ElementId::NamedInteger("database-edit".into(), index as u64),
+                                    "pencil",
+                                    "Edit database",
+                                    Open::EditDatabase(database.id.clone()),
+                                    cx,
+                                ),
+                            ),
+                        );
                     }
-                    ui::card(ElementId::NamedInteger("database".into(), index as u64), false, cx)
+                    div()
+                        .id(ElementId::NamedInteger("database".into(), index as u64))
                         .group(CARD)
-                        .cursor_pointer()
+                        .h(rems(5.2))
+                        .min_w_0()
                         .flex()
-                        .gap_2()
+                        .rounded(rems(0.4))
+                        .border_1()
+                        .border_color(ui::mix(border, gpui::transparent_black(), 0.65))
+                        .bg(ui::mix(card, background, 0.65))
+                        .cursor_pointer()
+                        .hover(move |surface| surface.bg(card).border_color(ui::mix(primary, border, 0.35)))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.launch(Open::Database(id.clone()), window, cx)
                         }))
@@ -575,96 +879,373 @@ impl Connections {
                             div()
                                 .flex_1()
                                 .min_w_0()
+                                .pl(rems(0.8))
+                                .py(rems(0.65))
                                 .flex()
                                 .flex_col()
-                                .gap_0p5()
+                                .justify_center()
+                                .gap(rems(0.25))
                                 .child(
                                     div()
                                         .truncate()
-                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_size(rems(0.875))
+                                        .font_weight(ui::WEIGHT_550)
                                         .child(database.name.clone()),
                                 )
-                                .child(ui::detail(format!("{} · {}", database.kind, database.target), cx))
-                                .child(ui::detail(database.route.clone(), cx)),
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(rems(0.7))
+                                        .text_color(muted)
+                                        .child(format!("{} · {}", database.kind, database.target)),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(rems(0.75))
+                                        .text_color(muted)
+                                        .child(database.route.clone()),
+                                ),
                         )
-                        .child(hover)
+                        .child(edit)
                 }))
                 .into_any_element()
         };
-        div().flex().flex_col().gap_3().child(header).child(body)
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(self.toolbar(cx))
+            .child(
+                div()
+                    .id("databases-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px(rems(ui::PAGE_INSET))
+                    .pb(rems(2.))
+                    .child(body),
+            )
+    }
+
+    /// The chosen host's connection details, over the page's right edge.
+    fn details(&self, host: &HostCard, editable: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        let theme = cx.theme();
+        let (border, card, background, muted, primary, danger) = (
+            theme.border,
+            theme.group_box,
+            theme.background,
+            theme.muted_foreground,
+            theme.primary,
+            theme.danger,
+        );
+        let field = |name: &'static str, value: String, mono: bool| {
+            div()
+                .flex()
+                .justify_between()
+                .items_baseline()
+                .gap(rems(1.))
+                .text_size(rems(0.78))
+                .child(div().flex_none().text_color(muted).child(name))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .when(mono, |value| value.font_family("monospace"))
+                        .child(value),
+                )
+        };
+        let section = |title: &'static str| {
+            div()
+                .mt(rems(1.25))
+                .pt(rems(1.25))
+                .border_t_1()
+                .border_color(border)
+                .flex()
+                .flex_col()
+                .gap(rems(0.9))
+                .child(
+                    div()
+                        .text_size(rems(0.8))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title),
+                )
+        };
+        let action = |id: &'static str, icon: &str, label: &'static str, open: Open, cx: &mut Context<Self>| {
+            Button::new(id)
+                .outline()
+                .small()
+                .icon(ui::icon(icon).size(rems(0.875)))
+                .label(label)
+                .on_click(cx.listener(move |this, _, window, cx| this.launch(open.clone(), window, cx)))
+                .flex_1()
+        };
+        let mut buttons = div().my(rems(1.25)).flex().gap(rems(0.5)).child(
+            Button::new("details-connect")
+                .primary()
+                .small()
+                .icon(ui::icon("arrow-up-right"))
+                .label("Connect")
+                .on_click(cx.listener({
+                    let id = host.id.clone();
+                    move |this, _, window, cx| this.launch(Open::Host(id.clone(), false), window, cx)
+                }))
+                .flex_1(),
+        );
+        buttons = buttons.child(action("details-tmux",
+            "square-terminal",
+            "tmux",
+            Open::Host(host.id.clone(), true),
+            cx,
+        ));
+        if editable {
+            buttons = buttons.child(action("details-edit",
+                "pencil",
+                "Edit",
+                Open::EditHost(host.id.clone()),
+                cx,
+            ));
+        }
+        buttons = buttons.child(action("details-files",
+            "folder-open",
+            "Files",
+            Open::HostFiles(host.id.clone()),
+            cx,
+        ));
+        let mut body = div()
+            .id("details-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p(rems(1.25))
+            .child(
+                div()
+                    .size(rems(3.5))
+                    .mb(rems(1.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .border_1()
+                    .border_color(border)
+                    .rounded(rems(1.))
+                    .bg(background)
+                    .child(ui::icon("server").size(rems(1.4)).text_color(primary)),
+            )
+            .child(
+                div()
+                    .text_size(px(16.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(host.name.clone()),
+            )
+            .child(
+                div()
+                    .mt(rems(0.35))
+                    .font_family("monospace")
+                    .text_size(rems(0.8))
+                    .text_color(muted)
+                    .child(host.address.clone()),
+            )
+            .child(buttons);
+        if !host.ready {
+            body = body.child(
+                div()
+                    .p(rems(0.8))
+                    .border_1()
+                    .border_color(ui::mix(danger, border, 0.3))
+                    .rounded(rems(0.5))
+                    .text_size(rems(0.8))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).text_color(danger).child("Needs attention"))
+                    .child(
+                        div()
+                            .mt(rems(0.35))
+                            .child("Review this host’s settings and key before connecting."),
+                    ),
+            );
+        }
+        body = body.child(
+            section("Connection")
+                .child(field("Address", host.address.clone(), true))
+                .child(field(
+                    "Username",
+                    if host.user.is_empty() { "Terminal default".into() } else { host.user.clone() },
+                    true,
+                ))
+                .child(field("Port", host.port.to_string(), true))
+                .child(field(
+                    "Group",
+                    if host.path.is_empty() { "Ungrouped".into() } else { host.path.clone() },
+                    false,
+                )),
+        );
+        if !host.authentication.is_empty() {
+            body = body.child(section("Authentication").child(field("Method", host.authentication.clone(), false)));
+        }
+        if !host.tags.is_empty() {
+            body = body.child(
+                section("Tags").child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(rems(0.4))
+                        .children(host.tags.iter().map(|tag| ui::tag(tag.clone(), cx))),
+                ),
+            );
+        }
+        if !host.notes.is_empty() {
+            body = body.child(section("Notes").child(div().text_size(rems(0.8)).child(host.notes.clone())));
+        }
+        div()
+            .id("details")
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .right_0()
+            .w(px(DETAILS_WIDTH))
+            .max_w_full()
+            .flex()
+            .flex_col()
+            .border_l_1()
+            .border_color(border)
+            .bg(card)
+            .shadow_lg()
+            // A click inside the details is not a click on the cards under them.
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex_none()
+                    .px(rems(1.))
+                    .py(rems(0.9))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(border)
+                    .text_size(rems(0.78))
+                    .text_color(muted)
+                    .child("Connection details")
+                    .child(
+                        Button::new("details-close")
+                            .ghost()
+                            .xsmall()
+                            .icon(ui::icon("close"))
+                            .tooltip("Close details")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.selected = None;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(body)
     }
 
     fn status_bar(&self, entries: Option<&Entries>, owned: bool, cx: &mut Context<Self>) -> Div {
         let theme = cx.theme();
-        let (border, muted, sidebar) = (theme.border, theme.muted_foreground, theme.sidebar);
-        let state = match entries {
-            None if self.loading => "Loading the library…".to_owned(),
-            None => "The library is unavailable.".to_owned(),
-            Some(rows) if owned && !rows.editable => {
-                "Reconnect the sync account to edit this library.".to_owned()
-            }
-            Some(rows) => format!(
+        let (border, muted, card) = (theme.border, theme.muted_foreground, theme.group_box);
+        let (state, action) = match entries {
+            None if self.loading => ("Loading the library…".to_owned(), None),
+            None => ("The library is unavailable.".to_owned(), None),
+            Some(rows) => match &rows.sync {
+                Some((text, action)) => (text.clone(), Some(*action)),
+                None => ("Local library".to_owned(), None),
+            },
+        };
+        let mut bar = div()
+            .min_h(rems(ui::STATUS_HEIGHT))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(rems(0.6))
+            .px(rems(1.))
+            .py(rems(0.25))
+            .border_t_1()
+            .border_color(border)
+            .bg(card)
+            .text_size(rems(0.7))
+            .text_color(muted)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(rems(0.5))
+                    .child(ui::icon("cloud").size(rems(0.875)).text_color(muted))
+                    .child(state),
+            );
+        if let Some(action) = action.filter(|_| owned) {
+            bar = bar.child(
+                Button::new("status-sync")
+                    .ghost()
+                    .xsmall()
+                    .label(action)
+                    .on_click(cx.listener(|this, _, window, cx| this.launch(Open::Sync, window, cx))),
+            );
+        }
+        if entries.is_some_and(|rows| owned && !rows.editable) {
+            bar = bar.child("Reconnect the sync account to edit this library.");
+        }
+        bar.child(div().flex_1()).children(entries.map(|rows| {
+            format!(
                 "{} hosts · {} databases · {} keys",
                 rows.hosts.len(),
                 rows.catalog.databases.len(),
                 rows.keys.len()
-            ),
-        };
-        div()
-            .h(px(ui::STATUS_HEIGHT))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_between()
-            .px_3()
-            .bg(sidebar)
-            .border_t_1()
-            .border_color(border)
-            .text_xs()
-            .text_color(muted)
-            .child(state)
-            .child(lunport_service::identity::current().product_name)
+            )
+        }))
     }
 }
 
 impl Render for Connections {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let owned = matches!(cx.global::<Windows>().source, Source::Owned { .. });
         let query = self.query(cx);
         let theme = cx.theme();
         let (background, foreground, danger) = (theme.background, theme.foreground, theme.danger);
         let entries = self.entries.as_ref();
-        let mut page = div()
-            .id("library-page")
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .overflow_y_scroll()
-            .p_4()
-            .flex()
-            .flex_col()
-            .gap_3();
+        let rem = window.rem_size();
+        let hosts = self.page == Page::Hosts;
+        // What is left for the page once the columns beside it have their widths.
+        let page_width = window.viewport_size().width
+            - rem * if self.navigation_collapsed { ui::NAVIGATION_RAIL } else { ui::NAVIGATION_WIDTH }
+            - if hosts && entries.is_some() { rem * ui::COLLECTIONS_WIDTH } else { px(0.) };
+        let mut page = div().relative().flex_1().min_w_0().h_full().flex().flex_col();
         if let Some(error) = &self.error {
-            page = page.child(div().text_color(danger).child(error.clone()));
+            page = page.child(
+                div()
+                    .px(rems(ui::PAGE_INSET))
+                    .pt(rems(0.75))
+                    .text_color(danger)
+                    .child(error.clone()),
+            );
         }
         match entries {
             Some(rows) => {
-                page = page.child(match self.page {
-                    Page::Hosts => self.hosts_page(rows, &query, cx),
+                page = page.child(div().flex_1().min_h_0().child(match self.page {
+                    Page::Hosts => self.hosts_page(rows, &query, page_width, window, cx),
                     Page::Keys => self.keys_page(rows, &query, cx),
-                    Page::Databases => self.databases_page(rows, owned, &query, cx),
-                });
+                    Page::Databases => self.databases_page(rows, owned, &query, page_width, window, cx),
+                }));
+                let chosen = self
+                    .selected
+                    .as_ref()
+                    .filter(|_| hosts)
+                    .and_then(|id| rows.hosts.iter().find(|host| &host.id == id));
+                if let Some(host) = chosen {
+                    page = page.child(self.details(host, rows.editable, cx));
+                }
             }
-            None if self.loading => page = page.child(ui::detail("Loading connections…", cx)),
+            None if self.loading => {
+                page = page.child(
+                    div()
+                        .p(rems(ui::PAGE_INSET))
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Loading connections…"),
+                )
+            }
             None => {}
         }
-        let mut columns = div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .child(self.navigation(entries, owned, cx));
-        if let Some(rows) = entries.filter(|_| self.page == Page::Hosts) {
-            columns = columns.child(self.browse(rows, cx));
+        let mut content = div().flex_1().min_h_0().flex();
+        if let Some(rows) = entries.filter(|_| hosts) {
+            content = content.child(self.collections(rows, cx));
         }
         div()
             .key_context("Connections")
@@ -673,14 +1254,37 @@ impl Render for Connections {
                     w.remove_window();
                 }
             }))
+            .on_action(cx.listener(|this, _: &ReloadLibrary, _, cx| this.refresh(cx)))
             .size_full()
             .flex()
-            .flex_col()
             .bg(background)
             .text_color(foreground)
-            .text_sm()
-            .child(self.top_bar(owned, cx))
-            .child(columns.child(page))
-            .child(self.status_bar(entries, owned, cx))
+            .child(self.navigation(entries, owned, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .child(self.title_bar(owned, cx))
+                    .child(content.child(page))
+                    .child(self.status_bar(entries, owned, cx)),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_page_holds_as_many_card_columns_as_fit_and_never_none() {
+        let rem = px(15.);
+        // Two cards of 18 rem and their gap need 549 px between the page's insets.
+        assert_eq!(Connections::columns(px(48. + 549.), rem), 2);
+        assert_eq!(Connections::columns(px(48. + 548.), rem), 1);
+        assert_eq!(Connections::columns(px(200.), rem), 1);
+        assert_eq!(Connections::columns(px(48. + 3. * 270. + 2. * 9.), rem), 3);
     }
 }

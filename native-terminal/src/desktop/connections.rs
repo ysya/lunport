@@ -26,6 +26,9 @@ pub(crate) enum Open {
     NewDatabase,
     Key(String),
     NewKey,
+    HostFiles(String),
+    NewGroup,
+    EditGroup(String),
     Sync,
     Tunnels,
     DatabasePorts,
@@ -39,7 +42,10 @@ struct Windows {
 }
 impl Global for Windows {}
 
-actions!(native_connections, [ShowConnections, CloseConnections]);
+actions!(
+    native_connections,
+    [ShowConnections, CloseConnections, ReloadLibrary]
+);
 
 pub(crate) fn init(source: Source, cx: &mut App) {
     if let Source::Owned { core, .. } = &source {
@@ -73,6 +79,16 @@ pub(crate) fn init(source: Source, cx: &mut App) {
                 "cmd-k"
             } else {
                 "ctrl-k"
+            },
+            ShowConnections,
+            Some("Connections"),
+        ),
+        // The page's search also answers the web interface's shortcut for it.
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-f"
+            } else {
+                "ctrl-f"
             },
             ShowConnections,
             Some("Connections"),
@@ -282,6 +298,29 @@ pub(crate) fn smoke_launcher(
 pub(crate) fn preview(document: &str, cx: &mut App) {
     // The preview library's second host: in a Group, with a jump host, tags and notes.
     const HOST: &str = "00000000000000a2";
+    // A page or a selection of Connections itself.
+    let library = |change: fn(&mut Connections)| {
+        move |cx: &mut App| {
+            if let Some(view) = cx
+                .global::<Windows>()
+                .connections
+                .as_ref()
+                .and_then(|(_, view)| view.upgrade())
+            {
+                view.update(cx, |view, cx| {
+                    change(view);
+                    cx.notify();
+                });
+            }
+        }
+    };
+    match document {
+        "details" => return cx.defer(library(|view| view.selected = Some(HOST.into()))),
+        "keys" => return cx.defer(library(|view| view.page = Page::Keys)),
+        "databases" => return cx.defer(library(|view| view.page = Page::Databases)),
+        "collapsed" => return cx.defer(library(|view| view.navigation_collapsed = true)),
+        _ => {}
+    }
     let action = match document {
         "workspace" => Open::Workspace,
         "host" => Open::EditHost(HOST.into()),
@@ -293,7 +332,7 @@ pub(crate) fn preview(document: &str, cx: &mut App) {
         "cloud" => Open::Cloud,
         "sync" => Open::Sync,
         _ => {
-            eprintln!("Preview documents: workspace, host, new-host, new-database, new-key, tunnels, ports, cloud, sync.");
+            eprintln!("Preview documents: details, keys, databases, collapsed, workspace, host, new-host, new-database, new-key, tunnels, ports, cloud, sync.");
             return;
         }
     };
@@ -357,6 +396,9 @@ struct HostCard {
     tags: Vec<String>,
     /// Whether the host has what a connection needs.
     ready: bool,
+    port: u16,
+    authentication: String,
+    notes: String,
 }
 
 /// A Group as the browse column lists it.
@@ -380,6 +422,57 @@ struct Entries {
     groups: Vec<GroupRow>,
     keys: Vec<KeyCard>,
     editable: bool,
+    /// What the status bar says of sync, and what its button offers.
+    sync: Option<(String, &'static str)>,
+}
+
+/// One summary of sync for the status bar, in the web interface's words.
+fn sync_summary(s: &lunport_service::desktop_core::sync_ui::Status) -> (String, &'static str) {
+    let fixed = |text: &str, action| (text.to_owned(), action);
+    if s.login_pending {
+        fixed("Waiting for browser sign-in…", "Open sync")
+    } else if !s.available || !s.configured {
+        fixed("Local library · Sync is optional", "Set up sync")
+    } else if s.connecting {
+        fixed("Unlocking and connecting this device…", "Open sync")
+    } else if s.phase == "revoked" {
+        fixed("This device’s access was revoked", "Review device access")
+    } else if s.replacement_pending {
+        fixed("Device replacement needs attention", "Review recovery")
+    } else if s.needs_recovery {
+        fixed("Reconnect this device to unlock sync", "Review recovery")
+    } else if s.needs_reconciliation {
+        fixed("Restored history needs review", "Review history")
+    } else if !s.has_session || s.phase == "signed_out" {
+        fixed("Sign in to resume sync", "Sign in")
+    } else if s.phase == "rekey" {
+        fixed("Finishing encryption key rotation…", "Review sync")
+    } else if s.phase == "setup" || s.phase == "backup_required" {
+        fixed("Create your sync password", "Set password")
+    } else if s.phase == "awaiting_approval" {
+        fixed("Unlock your library to sync", "Unlock")
+    } else if s.conflicts > 0 {
+        (
+            format!(
+                "{} sync {} review",
+                s.conflicts,
+                if s.conflicts == 1 { "conflict needs" } else { "conflicts need" }
+            ),
+            "Review conflicts",
+        )
+    } else if s.cooldown_seconds > 0 {
+        fixed("Sync paused by server · Changes saved locally", "View waiting time")
+    } else if s.error.is_some() {
+        fixed("Sync interrupted · Changes saved locally", "Review sync")
+    } else if s.syncing || s.phase == "enrolled" {
+        fixed("Syncing encrypted library…", "Open sync")
+    } else if s.pending > 0 {
+        (format!("{} changes saved, waiting to sync", s.pending), "Open sync")
+    } else if s.automatic_sync {
+        fixed("Automatic encrypted sync", "Open sync")
+    } else {
+        fixed("Encrypted library connected", "Open sync")
+    }
 }
 
 impl Entries {
@@ -427,6 +520,9 @@ impl Entries {
                         group: host.group_id.clone(),
                         tags: host.details.tags.clone(),
                         ready: host.ready,
+                        port: host.effective_port,
+                        authentication: host.auth_label.clone(),
+                        notes: host.details.notes.clone(),
                     })
                     .collect();
                 let groups = snapshot
@@ -445,6 +541,7 @@ impl Entries {
                     hosts,
                     groups,
                     editable: !snapshot.account_locked,
+                    sync: core.sync_status().ok().as_ref().map(sync_summary),
                     keys: snapshot
                         .keys
                         .into_iter()
@@ -484,12 +581,16 @@ impl Entries {
                     path: String::new(),
                     tags: Vec::new(),
                     ready: true,
+                    port: 22,
+                    authentication: String::new(),
+                    notes: String::new(),
                 })
                 .collect(),
             catalog,
             groups: Vec::new(),
             keys: Vec::new(),
             editable: false,
+            sync: None,
         }
     }
 
@@ -564,11 +665,27 @@ struct Connections {
     error: Option<String>,
     page: Page,
     scope: Scope,
+    /// The host whose details the page shows beside its cards.
+    selected: Option<String>,
+    /// The field that narrows the browse column's Groups and tags.
+    find: Entity<InputState>,
+    navigation_collapsed: bool,
+    groups_open: bool,
+    tags_open: bool,
 }
 
 impl Connections {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Quick connect"));
+        let search = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Search name, address, username or tag…")
+        });
+        let find = cx.new(|cx| InputState::new(window, cx).placeholder("Find groups or tags…"));
+        cx.subscribe(&find, |_, _, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
         search.update(cx, |input, cx| input.focus(window, cx));
         cx.subscribe_in(&search, window, |view, _, event, w, cx| match event {
             InputEvent::Change => cx.notify(),
@@ -607,6 +724,11 @@ impl Connections {
             error: None,
             page: Page::Hosts,
             scope: Scope::All,
+            selected: None,
+            find,
+            navigation_collapsed: false,
+            groups_open: true,
+            tags_open: true,
         };
         view.refresh(cx);
         view
@@ -641,6 +763,13 @@ impl Connections {
                         };
                         if gone {
                             view.scope = Scope::All;
+                        }
+                        if view
+                            .selected
+                            .as_ref()
+                            .is_some_and(|id| !entries.hosts.iter().any(|host| &host.id == id))
+                        {
+                            view.selected = None;
                         }
                         view.entries = Some(entries);
                     }
@@ -715,6 +844,9 @@ mod tests {
             path: String::new(),
             tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
             ready,
+            port: 22,
+            authentication: "SSH key".into(),
+            notes: String::new(),
         }
     }
 
@@ -745,6 +877,7 @@ mod tests {
             groups: Vec::new(),
             keys: Vec::new(),
             editable: true,
+            sync: None,
         };
         assert_eq!(entries.tags(), [("prod", 2), ("web", 1)]);
     }
