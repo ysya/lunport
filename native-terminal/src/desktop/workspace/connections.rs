@@ -55,6 +55,18 @@ impl Workspace {
                     self.unavailable(cx);
                 }
             }
+            Open::DuplicateHost(id) if editable => {
+                if let Some(host) = self
+                    .records
+                    .as_ref()
+                    .and_then(|s| s.hosts.iter().find(|h| h.id == id))
+                    .cloned()
+                {
+                    self.edit(Edit::Duplicate(Box::new(host)), window, cx);
+                } else {
+                    self.unavailable(cx);
+                }
+            }
             Open::EditDatabase(id)
                 if editable && self.library.databases().iter().any(|db| db.id == id) =>
             {

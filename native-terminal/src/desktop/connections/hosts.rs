@@ -1218,6 +1218,12 @@ fn host_menu(
                 .disabled(!editable)
                 .on_click(on(|this, id, window, cx| this.launch(Open::EditHost(id.to_owned()), window, cx))),
         )
+        .item(
+            PopupMenuItem::new("Duplicate host…")
+                .icon(ui::icon("copy-plus"))
+                .disabled(!editable)
+                .on_click(on(|this, id, window, cx| this.launch(Open::DuplicateHost(id.to_owned()), window, cx))),
+        )
         .item(PopupMenuItem::new("Connection details").icon(ui::icon("info")).on_click(on(|this, id, _, cx| {
             this.selected = Some(id.to_owned());
             this.inspected = Some(id.to_owned());

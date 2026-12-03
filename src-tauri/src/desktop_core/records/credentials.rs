@@ -82,10 +82,36 @@ impl DesktopCore {
         }
         self.write_host(original, draft, Some(details), auth, None)
     }
+    /// Save a new host that starts from `source`'s saved settings, in its scope and Group, as the web interface's Duplicate
+    /// host does: the editor's fields and details replace the source's, and the copy trusts no server key yet.
+    pub fn duplicate_host(
+        &self,
+        source: &EditableHost,
+        draft: &HostDraft,
+        details: &HostDetails,
+        auth: HostAuthentication,
+    ) -> Result<HostPasswordTarget, String> {
+        if let Some(problem) = host_problem(None, draft, details) {
+            return Err(problem.into());
+        }
+        self.write_host_from(None, Some(source), draft, Some(details), auth, None)
+    }
     /// Without `details` the saved tags, notes, jump hosts and inherited settings stay as they are.
     pub(super) fn write_host(
         &self,
         original: Option<&EditableHost>,
+        draft: &HostDraft,
+        details: Option<&HostDetails>,
+        auth: HostAuthentication,
+        route: Option<&crate::sync::transports::RouteChange>,
+    ) -> Result<HostPasswordTarget, String> {
+        self.write_host_from(original, None, draft, details, auth, route)
+    }
+    /// Saves `original`, or a new host that starts from `copy_of`'s saved settings, or a new host of its own.
+    fn write_host_from(
+        &self,
+        original: Option<&EditableHost>,
+        copy_of: Option<&EditableHost>,
         draft: &HostDraft,
         details: Option<&HostDetails>,
         auth: HostAuthentication,
@@ -102,6 +128,7 @@ impl DesktopCore {
             };
             let review = RefCell::new(None);
             let generation = record_commands::apply_records(env, |state, now| {
+                let mut scope = HostScope::Local;
                 let mut payload = if let Some(host) = original {
                     let current =
                         repo::get_host(state, &id).map_err(|e| AppError::Other(e.to_string()))?;
@@ -111,6 +138,14 @@ impl DesktopCore {
                         ));
                     }
                     current.host.payload
+                } else if let Some(source) = copy_of {
+                    let current = repo::get_host(state, &source.id)
+                        .map_err(|e| AppError::Other(e.to_string()))?;
+                    scope = current.host.scope;
+                    HostPayload {
+                        host_key: None,
+                        ..current.host.payload
+                    }
                 } else {
                     serde_json::from_value::<HostPayload>(serde_json::json!({
                         "schema": HOST_SCHEMA, "alias": draft.alias, "hostname": draft.hostname,
@@ -167,7 +202,7 @@ impl DesktopCore {
                     None => record_commands::create_host_with_route(
                         state,
                         &id,
-                        &HostScope::Local,
+                        &scope,
                         &payload,
                         false,
                         route,

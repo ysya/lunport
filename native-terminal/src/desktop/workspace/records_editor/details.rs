@@ -47,9 +47,11 @@ impl DetailFields {
         window: &mut Window,
         cx: &mut Context<RecordsEditor>,
     ) -> Option<Self> {
-        let host = match edit {
-            Edit::NewHost => None,
-            Edit::Host(host) => Some(host),
+        // A copy starts from the details of the host it copies, but is a host of its own.
+        let (host, own) = match edit {
+            Edit::NewHost => (None, false),
+            Edit::Host(host) => (Some(host), true),
+            Edit::Duplicate(host) => (Some(host), false),
             _ => return None,
         };
         let saved = host.map(|h| h.details.clone()).unwrap_or_default();
@@ -93,7 +95,7 @@ impl DetailFields {
             inherited: host.and_then(|h| h.inherited.clone()),
             inheritable: host.is_some_and(|h| h.group_id.is_some() || !saved.inherit.is_empty()),
             grouped: host.is_some_and(|h| h.group_id.is_some()),
-            host_id: host.map(|h| h.id.clone()),
+            host_id: host.filter(|_| own).map(|h| h.id.clone()),
             hosts,
             keys: snapshot
                 .keys

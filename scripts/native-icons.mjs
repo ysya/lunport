@@ -16,7 +16,7 @@ const ICONS = {
   "arrow-up": "arrow-up", "arrow-up-right": "arrow-up-right", asterisk: "asterisk", ban: "ban", bell: "bell", bot: "bot", calendar: "calendar", check: "check",
   "chevron-down": "chevron-down", "chevron-left": "chevron-left", "chevron-right": "chevron-right", "chevron-up": "chevron-up",
   "chevrons-up-down": "chevrons-up-down", "circle-alert": "circle-alert", "circle-check": "circle-check", "circle-help": "circle-help", "circle-x": "circle-x",
-  clock: "clock", close: "x", cloud: "cloud", command: "command", copy: "copy", dash: "minus", database: "database",
+  clock: "clock", close: "x", cloud: "cloud", command: "command", copy: "copy", "copy-plus": "copy-plus", dash: "minus", database: "database",
   delete: "delete", download: "download", ellipsis: "ellipsis", "ellipsis-vertical": "ellipsis-vertical",
   "external-link": "external-link", eye: "eye", "eye-off": "eye-off", file: "file", "file-text": "file-text", folder: "folder", "folder-cog": "folder-cog",
   "folder-closed": "folder-closed", "folder-open": "folder-open", globe: "globe", hash: "hash", info: "info",

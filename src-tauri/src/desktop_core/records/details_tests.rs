@@ -204,3 +204,51 @@ fn the_editor_names_the_first_field_that_cannot_be_saved() {
     );
     assert!(owner.snapshot().unwrap().hosts.is_empty());
 }
+
+#[test]
+fn a_duplicated_host_keeps_the_source_group_and_settings_under_its_own_name() {
+    let root = tempfile::tempdir().unwrap();
+    let owner = open_fixture(root.path(), Arc::new(MemKeychain::default())).unwrap();
+    let mut group = groups::new_group();
+    group.name = "Operations".into();
+    owner
+        .save_group(None, &groups::HostScope::Local, &group, true)
+        .unwrap();
+    let details = HostDetails {
+        tags: vec!["prod".into()],
+        notes: "Primary web host".into(),
+        ..Default::default()
+    };
+    owner
+        .save_host_details(None, &draft("web-1"), &details, HostAuthentication::Password)
+        .unwrap();
+    let snapshot = owner.snapshot().unwrap();
+    owner
+        .move_host_to_group(&snapshot.hosts[0], Some(&snapshot.groups.entries[0]))
+        .unwrap();
+    let source = owner.snapshot().unwrap().hosts.remove(0);
+
+    let mut copy = source.draft.clone();
+    copy.alias = "web-1-copy".into();
+    owner
+        .duplicate_host(&source, &copy, &source.details, HostAuthentication::Keep)
+        .unwrap();
+    let hosts = owner.snapshot().unwrap().hosts;
+    assert_eq!(hosts.len(), 2);
+    let duplicate = hosts.iter().find(|h| h.draft.alias == "web-1-copy").unwrap();
+    assert_ne!(duplicate.id, source.id);
+    assert_eq!(duplicate.draft.hostname, source.draft.hostname);
+    assert_eq!(duplicate.group_id, source.group_id);
+    assert_eq!(duplicate.details, source.details);
+    assert!(duplicate.password_auth);
+    assert!(duplicate.fingerprint().is_none());
+    assert!(hosts.iter().any(|h| h.id == source.id && h.draft.alias == "web-1"));
+
+    assert_eq!(
+        owner
+            .duplicate_host(&source, &draft("web 2"), &source.details, HostAuthentication::Keep)
+            .err()
+            .as_deref(),
+        Some("Enter a valid alias without spaces.")
+    );
+}

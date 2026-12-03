@@ -230,6 +230,7 @@ impl Workspace {
         };
         let name = match &edit {
             Edit::NewHost => "Add host".into(),
+            Edit::Duplicate(_) => "Duplicate host".into(),
             Edit::Host(host) => format!("Edit {}", host.draft.alias),
             Edit::NewKey => "Add SSH key".into(),
             Edit::Key(key) => key.name.clone(),

@@ -52,7 +52,7 @@ impl PasswordEditor {
             .detach();
         }
         Self {
-            saved: if matches!(edit, Edit::NewHost) {
+            saved: if matches!(edit, Edit::NewHost | Edit::Duplicate(_)) {
                 Some(Ok(false))
             } else {
                 None
@@ -94,7 +94,7 @@ impl RecordsEditor {
         match key.read(cx).selected_value() {
             Some(HostAuthentication::Password) => true,
             Some(HostAuthentication::Keep) => {
-                matches!(&self.edit, Edit::Host(h) if h.own_auth == AuthKind::Password)
+                matches!(&self.edit, Edit::Host(h) | Edit::Duplicate(h) if h.own_auth == AuthKind::Password)
             }
             _ => false,
         }

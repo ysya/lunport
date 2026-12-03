@@ -36,6 +36,8 @@ use ssh_actions::SshActions;
 pub(crate) enum Edit {
     NewHost,
     Host(Box<EditableHost>),
+    /// A new host that starts from this saved host's settings.
+    Duplicate(Box<EditableHost>),
     NewKey,
     Key(Box<KeySummary>),
 }
@@ -152,13 +154,17 @@ impl RecordsEditor {
         };
         let keys = snapshot.keys.clone();
         let fields = match &edit {
-            Edit::NewHost | Edit::Host(_) => {
+            Edit::NewHost | Edit::Host(_) | Edit::Duplicate(_) => {
                 let original = match &edit {
-                    Edit::Host(host) => Some(&host.draft),
+                    Edit::Host(host) | Edit::Duplicate(host) => Some(&host.draft),
                     _ => None,
                 };
+                let alias = match &edit {
+                    Edit::Duplicate(host) => copy_alias(&host.draft.alias, snapshot),
+                    _ => original.map_or(String::new(), |h| h.alias.clone()),
+                };
                 let current = match &edit {
-                    Edit::Host(host) => {
+                    Edit::Host(host) | Edit::Duplicate(host) => {
                         let label = host
                             .key_id
                             .as_ref()
@@ -176,7 +182,7 @@ impl RecordsEditor {
                     label: "Password".into(),
                     auth: HostAuthentication::Password,
                 });
-                if matches!(edit, Edit::Host(_)) {
+                if matches!(edit, Edit::Host(_) | Edit::Duplicate(_)) {
                     choices.push(KeyChoice {
                         label: "Keyboard-interactive".into(),
                         auth: HostAuthentication::Interactive,
@@ -198,7 +204,7 @@ impl RecordsEditor {
                 Fields::Host {
                     key,
                     alias: hinted(
-                        original.map_or("", |h| h.alias.as_str()),
+                        &alias,
                         "e.g. production-web",
                         window,
                         cx,
@@ -397,6 +403,11 @@ impl RecordsEditor {
                     Edit::Host(h) => Some(h.clone()),
                     _ => None,
                 };
+                // A copy starts from the settings of the host it copies.
+                let base = match &self.edit {
+                    Edit::Host(h) | Edit::Duplicate(h) => Some(h.clone()),
+                    _ => None,
+                };
                 let details = self
                     .details
                     .as_ref()
@@ -404,8 +415,7 @@ impl RecordsEditor {
                     .unwrap_or_default();
                 // A setting left to the Group keeps the host's own saved value.
                 let own = |field| {
-                    original
-                        .as_ref()
+                    base.as_ref()
                         .filter(|_| details.inherit.contains(&field))
                         .map(|host| &host.draft)
                 };
@@ -439,7 +449,12 @@ impl RecordsEditor {
                 } else {
                     PasswordChange::Keep
                 };
-                Ok(Save::Host(original, draft, details, auth, change))
+                Ok(match &self.edit {
+                    Edit::Duplicate(source) => {
+                        Save::Duplicate(source.clone(), draft, details, auth, change)
+                    }
+                    _ => Save::Host(original, draft, details, auth, change),
+                })
             }
             Fields::Key(input) => {
                 let name = input.read(cx).value().to_string();
@@ -475,6 +490,13 @@ enum Save {
         HostAuthentication,
         PasswordChange,
     ),
+    Duplicate(
+        Box<EditableHost>,
+        HostDraft,
+        HostDetails,
+        HostAuthentication,
+        PasswordChange,
+    ),
     Retry(HostPasswordTarget, PasswordChange),
     GenerateKey(
         String,
@@ -494,6 +516,10 @@ impl Save {
                     core.save_host_details(original.as_deref(), &draft, &details, auth)?;
                 Ok(change.apply(core, target))
             }
+            Self::Duplicate(source, draft, details, auth, change) => {
+                let target = core.duplicate_host(&source, &draft, &details, auth)?;
+                Ok(change.apply(core, target))
+            }
             Self::Retry(target, change) => Ok(change.apply(core, target)),
             Self::GenerateKey(name, target, algorithm, comment, passphrase) => core
                 .generate_selected_key(&name, &target, algorithm, &comment, passphrase)
@@ -503,3 +529,15 @@ impl Save {
     }
 }
 
+/// The name a copy of the host named `alias` takes: `alias-copy`, numbered when that is taken, as the web interface names it.
+fn copy_alias(alias: &str, snapshot: &LibrarySnapshot) -> String {
+    let taken = |name: &str| snapshot.hosts.iter().any(|host| host.draft.alias == name);
+    let base = format!("{alias}-copy");
+    let mut name = base.clone();
+    let mut suffix = 2;
+    while taken(&name) {
+        name = format!("{base}-{suffix}");
+        suffix += 1;
+    }
+    name
+}

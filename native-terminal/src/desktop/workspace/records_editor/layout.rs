@@ -116,7 +116,23 @@ impl RecordsEditor {
         if self.password_visible(cx) {
             authentication = self.password_controls(authentication, cx);
         }
+        // A copy says where its settings came from, and that a password is not copied with them.
+        let copied = match &self.edit {
+            Edit::Duplicate(source) => Some(
+                div().flex_none().text_size(rems(0.75)).text_color(cx.theme().muted_foreground).child(format!(
+                    "Copied settings from {}.{}",
+                    source.draft.alias,
+                    if source.own_auth == lunport_service::desktop_core::AuthKind::Password {
+                        " Enter a password again when connecting or save one below."
+                    } else {
+                        ""
+                    }
+                )),
+            ),
+            _ => None,
+        };
         let mut body = body
+            .children(copied)
             .child(connection.child(reach))
             .child(authentication)
             .child(self.jump_controls(ui::form_box("Advanced SSH settings", cx), cx))
@@ -173,10 +189,11 @@ impl Render for RecordsEditor {
         // Whether a saved record has nothing left to save. A record that is not saved yet has no answer.
         let saved = match &self.edit {
             Edit::Host(_) | Edit::Key(_) => Some(self.unchanged(cx) && !self.password.pending()),
-            Edit::NewHost | Edit::NewKey => None,
+            Edit::NewHost | Edit::Duplicate(_) | Edit::NewKey => None,
         };
         let (symbol, title): (_, SharedString) = match &self.edit {
             Edit::NewHost => ("server", "New host".into()),
+            Edit::Duplicate(_) => ("server", "Duplicate host".into()),
             Edit::Host(host) => ("server", host.draft.alias.clone().into()),
             Edit::NewKey => ("key-round", "New key".into()),
             Edit::Key(key) => ("key-round", key.name.clone().into()),
@@ -240,7 +257,7 @@ impl Render for RecordsEditor {
             "Working…"
         } else {
             match self.edit {
-                Edit::NewHost => "Create host",
+                Edit::NewHost | Edit::Duplicate(_) => "Create host",
                 Edit::NewKey => "Generate key",
                 Edit::Host(_) | Edit::Key(_) => "Save changes",
             }

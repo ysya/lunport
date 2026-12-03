@@ -27,6 +27,8 @@ pub(crate) enum Open {
     Host(String, bool),
     Database(String),
     EditHost(String),
+    /// A new host that starts from the settings of the saved host with this id.
+    DuplicateHost(String),
     EditDatabase(String),
     NewHost,
     NewDatabase,
@@ -435,6 +437,7 @@ pub(crate) fn preview(document: &str, cx: &mut App) {
     // An editor opens in the drawer once the library has been read.
     let editor = match document {
         "host" | "host-end" => Some(Open::EditHost(HOST.into())),
+        "host-duplicate" => Some(Open::DuplicateHost(HOST.into())),
         "new-host" => Some(Open::NewHost),
         "new-key" => Some(Open::NewKey),
         "group" => Some(Open::EditGroup(GROUP.into())),
@@ -459,7 +462,7 @@ pub(crate) fn preview(document: &str, cx: &mut App) {
         "new-database" => Open::NewDatabase,
         "ports" => Open::DatabasePorts,
         _ => {
-            eprintln!("Preview documents: details, keys, databases, activity, tunnels, new-tunnel, cloud…, sync…, settings…, ask-…, hosts-group, hosts-selecting, hosts-attention, collapsed, host, host-end, new-host, new-key, group, new-group, workspace…, new-database, ports.");
+            eprintln!("Preview documents: details, keys, databases, activity, tunnels, new-tunnel, cloud…, sync…, settings…, ask-…, hosts-group, hosts-selecting, hosts-attention, collapsed, host, host-end, host-duplicate, new-host, new-key, group, new-group, workspace…, new-database, ports.");
             return;
         }
     };
@@ -1014,6 +1017,10 @@ impl Connections {
             Open::NewKey | Open::Key(_) => return self.open_key(action, window, cx),
             Open::EditHost(id) => match snapshot.hosts.iter().find(|host| &host.id == id) {
                 Some(host) => Edit::Host(Box::new(host.clone())),
+                None => return Some(action),
+            },
+            Open::DuplicateHost(id) => match snapshot.hosts.iter().find(|host| &host.id == id) {
+                Some(host) => Edit::Duplicate(Box::new(host.clone())),
                 None => return Some(action),
             },
             _ => return Some(action),
