@@ -6,7 +6,7 @@ use gpui::{Div, ElementId, FontWeight, Stateful, rems};
 use gpui_component::{
     ActiveTheme, Selectable, Sizable,
     button::{Button, ButtonVariants},
-    menu::DropdownMenu,
+    menu::{DropdownMenu, PopupMenuItem},
 };
 
 /// The name the cards share, so that a card's own actions appear while the pointer is over that card.
@@ -220,8 +220,20 @@ impl Connections {
                     .ghost()
                     .small()
                     .icon(ui::icon("ellipsis"))
+                    .tooltip("More options")
                     .dropdown_menu_with_anchor(gpui::Corner::TopRight, |menu, _, _| {
-                        menu.menu_with_icon("Reload", ui::icon("rotate-cw"), Box::new(ReloadLibrary))
+                        menu.menu_with_icon("Refresh connections", ui::icon("rotate-cw"), Box::new(ReloadLibrary))
+                            .item(PopupMenuItem::new("Toggle theme").icon(ui::icon("sun-moon")).on_click(|_, _, cx| {
+                                if let Err(error) = settings::toggle_theme(cx) {
+                                    eprintln!("Could not change the theme: {error}");
+                                }
+                            }))
+                            .separator()
+                            .item(
+                                PopupMenuItem::new("AI access (MCP)")
+                                    .icon(ui::icon("bot"))
+                                    .on_click(|_, _, cx| settings::open_ai_access(cx)),
+                            )
                     }),
             );
         div()
@@ -772,14 +784,71 @@ impl Connections {
         if entries.is_some_and(|rows| owned && !rows.editable) {
             bar = bar.child("Reconnect the sync account to edit this library.");
         }
-        bar.child(div().flex_1()).children(entries.map(|rows| {
-            format!(
-                "{} hosts · {} databases · {} keys",
-                rows.hosts.len(),
-                rows.catalog.databases.len(),
-                rows.keys.len()
+        bar.child(div().flex_1()).children(owned.then(|| self.terminal_options(cx)))
+    }
+
+    /// Where connections open, as the status bar's menu offers it: Lunport, the system's default terminal or an installed one,
+    /// and whether an external one opens a new tab.
+    fn terminal_options(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let chosen = settings::terminal_choice(cx);
+        let new_tab = settings::new_tab_connect(cx);
+        let terminals = self.terminals.clone();
+        let name: SharedString = match chosen.as_deref() {
+            Some("lunport") => "Lunport".into(),
+            Some(id) => terminals
+                .iter()
+                .find(|terminal| terminal.id == id)
+                .map_or_else(|| "System default terminal".into(), |terminal| terminal.label.clone().into()),
+            None => "System default terminal".into(),
+        };
+        let supports_tab = chosen
+            .as_deref()
+            .is_some_and(|id| terminals.iter().any(|terminal| terminal.id == id && terminal.supports_new_tab));
+        let in_app = chosen.as_deref() == Some("lunport");
+        let muted = cx.theme().muted_foreground;
+        Button::new("terminal-options")
+            .ghost()
+            .xsmall()
+            .tooltip("Connection options")
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(rems(0.5))
+                    .text_size(rems(0.7))
+                    .text_color(muted)
+                    .child(ui::icon("terminal").size(rems(0.875)))
+                    .child(div().max_w(rems(10.)).truncate().child(name))
+                    .child(ui::icon("chevron-down").size(rems(0.75))),
             )
-        }))
+            .dropdown_menu_with_anchor(gpui::Corner::BottomRight, move |menu, _, _| {
+                let choose = |label: SharedString, id: Option<String>, checked: bool| {
+                    PopupMenuItem::new(label).checked(checked).on_click(move |_, _, cx| {
+                        if let Err(error) = settings::set_terminal_choice(id.clone(), cx) {
+                            eprintln!("Could not save the terminal choice: {error}");
+                        }
+                    })
+                };
+                let mut menu = menu
+                    .min_w(px(240.))
+                    .label("Open connections in")
+                    .item(choose("Lunport (in app)".into(), Some("lunport".into()), in_app))
+                    .item(choose("System default terminal".into(), None, chosen.is_none()));
+                for terminal in &terminals {
+                    let checked = chosen.as_deref() == Some(terminal.id.as_str());
+                    menu = menu.item(choose(terminal.label.clone().into(), Some(terminal.id.clone()), checked));
+                }
+                menu.separator().item(
+                    PopupMenuItem::new("Open in a new tab")
+                        .checked(in_app || new_tab)
+                        .disabled(!supports_tab)
+                        .on_click(move |_, _, cx| {
+                            if let Err(error) = settings::set_new_tab_connect(!new_tab, cx) {
+                                eprintln!("Could not save the new-tab choice: {error}");
+                            }
+                        }),
+                )
+            })
     }
 }
 

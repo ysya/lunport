@@ -158,6 +158,44 @@ pub(crate) fn show_host_tags(cx: &App) -> bool {
         .unwrap_or(true)
 }
 
+/// The terminal SSH connections open in: `lunport` for Lunport's own, none for the system's default, or an installed one's id.
+#[cfg(feature = "owned-core")]
+pub(crate) fn terminal_choice(cx: &App) -> Option<String> {
+    cx.global::<Settings>()
+        .document
+        .values
+        .terminal_id
+        .clone()
+        .unwrap_or_else(|| Some("lunport".into()))
+}
+
+/// Whether an external terminal opens each connection in a new tab of its window.
+#[cfg(feature = "owned-core")]
+pub(crate) fn new_tab_connect(cx: &App) -> bool {
+    cx.global::<Settings>().document.values.new_tab_connect.unwrap_or(false)
+}
+
+#[cfg(feature = "owned-core")]
+pub(crate) fn set_terminal_choice(id: Option<String>, cx: &mut App) -> Result<(), String> {
+    preferences::change(cx, |values| values.terminal_id = Some(id))
+}
+
+#[cfg(feature = "owned-core")]
+pub(crate) fn set_new_tab_connect(on: bool, cx: &mut App) -> Result<(), String> {
+    preferences::change(cx, |values| values.new_tab_connect = Some(on))
+}
+
+/// Switches to the light or dark mode the windows do not show now, as the web interface's Toggle theme does.
+pub(crate) fn toggle_theme(cx: &mut App) -> Result<(), String> {
+    let mode = if cx.theme().mode.is_dark() { Mode::Light } else { Mode::Dark };
+    preferences::change(cx, |values| values.theme = Some(mode))
+}
+
+/// Opens the Settings window on its AI access category.
+pub(crate) fn open_ai_access(cx: &mut App) {
+    open_at(Some(Category::Ai), cx);
+}
+
 /// Whether an SSH terminal whose connection dropped connects again without being asked.
 pub(crate) fn auto_reconnect(cx: &App) -> bool {
     cx.global::<Settings>()

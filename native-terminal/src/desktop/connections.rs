@@ -842,6 +842,8 @@ struct Connections {
     tags_open: bool,
     drawer: Option<Drawer>,
     group: Option<GroupDialog>,
+    /// The terminals installed on this computer that connections can open in.
+    terminals: Vec<lunport_service::desktop_core::system::TerminalInfo>,
     /// The pages that are views of their own, each made when it is first shown and kept while the window is open.
     pages: std::collections::HashMap<Page, LibraryPage>,
 }
@@ -909,6 +911,7 @@ impl Connections {
             tags_open: true,
             drawer: None,
             group: None,
+            terminals: lunport_service::desktop_core::system::detect_terminals(),
             pages: Default::default(),
         };
         view.refresh(cx);
