@@ -1,14 +1,14 @@
 //! This device's AI access, laid out as the web interface's AI access settings: whether local AI tools may use Lunport, the hosts,
 //! Groups and databases they may reach, how their requests are reviewed, how a tool is connected, and the latest AI activity.
 use super::Settings;
-use super::activity::{entry_time, result, title};
+use super::activity::{entry_time, result, shown, title};
 use crate::ui;
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Div, ElementId, Entity, FontWeight, Hsla,
     SharedString, Subscription, Window, div, prelude::*, relative, rems,
 };
 use gpui_component::{
-    ActiveTheme, Disableable, IndexPath,
+    ActiveTheme, Disableable, IndexPath, Sizable,
     button::ButtonVariants,
     checkbox::Checkbox,
     input::{Input, InputEvent, InputState},
@@ -121,11 +121,6 @@ fn terminal_setup(executable: &str, client: SetupClient) -> Option<String> {
         format!("'{}'", executable.replace('\'', "'\\''"))
     };
     Some(format!("{command} lunport -- {quoted} --mcp"))
-}
-
-/// Text from the library or a client on one line, with anything that could hide in it written out.
-fn shown(text: &str) -> String {
-    text.escape_debug().to_string()
 }
 
 /// A part of the AI access settings.
@@ -1482,6 +1477,7 @@ impl AiAccess {
         let body = ui::dialog_body("ai-risk-body").child(
             div().text_size(rems(0.875)).line_height(relative(1.4)).child(
                 Checkbox::new("ai-risk-understood")
+                    .small()
                     .checked(acknowledged)
                     .label("I understand that Auto-log can change or expose data without per-operation review.")
                     .on_click(cx.listener(|this, checked: &bool, _, cx| {

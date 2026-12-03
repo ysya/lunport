@@ -107,10 +107,30 @@ const NO_EXIT: &str = "No exit status was recorded.";
 fn ending(entry: &McpAuditEntry) -> ((Kind, String), String) {
     let failed = |label: &str, sentence: String| ((Kind::Failed, label.to_owned()), sentence);
     match entry.ended.as_deref() {
-        Some("canceled") => return failed("Canceled while running", "Ran, then the request was canceled.".into()),
-        Some("timed_out") => return failed("Timed out", "Ran until its time limit and was stopped.".into()),
-        Some("truncated") => return failed("Output limit reached", "Ran until the output limit and was stopped.".into()),
-        Some("disconnected") => return failed("Connection lost", "Ran, then the connection was lost.".into()),
+        Some("canceled") => {
+            return failed(
+                "Canceled while running",
+                "Ran, then the request was canceled.".into(),
+            );
+        }
+        Some("timed_out") => {
+            return failed(
+                "Timed out",
+                "Ran until its time limit and was stopped.".into(),
+            );
+        }
+        Some("truncated") => {
+            return failed(
+                "Output limit reached",
+                "Ran until the output limit and was stopped.".into(),
+            );
+        }
+        Some("disconnected") => {
+            return failed(
+                "Connection lost",
+                "Ran, then the connection was lost.".into(),
+            );
+        }
         _ => {}
     }
     if entry.ended.as_deref() == Some("signaled") || entry.signal.is_some() {
@@ -125,7 +145,10 @@ fn ending(entry: &McpAuditEntry) -> ((Kind, String), String) {
             (Kind::Failed, format!("Failed · exit {code}")),
             format!("Ran and exited with code {code}."),
         ),
-        (Some("exited"), Some(0)) => ((Kind::Succeeded, "Succeeded".into()), "Ran and exited with code 0.".into()),
+        (Some("exited"), Some(0)) => (
+            (Kind::Succeeded, "Succeeded".into()),
+            "Ran and exited with code 0.".into(),
+        ),
         _ => ((Kind::Unknown, "Result unavailable".into()), NO_EXIT.into()),
     }
 }
@@ -180,7 +203,10 @@ pub(super) fn action(entry: &McpAuditEntry) -> Action {
     } else if outcome.starts_with("transport_")
         || matches!(
             outcome,
-            "host_created" | "host_creation_not_completed" | "host_updated" | "host_update_not_completed"
+            "host_created"
+                | "host_creation_not_completed"
+                | "host_updated"
+                | "host_update_not_completed"
         )
     {
         Action::Change
@@ -194,12 +220,26 @@ type Columns = [&'static str; 3];
 
 fn host_titles(outcome: &str) -> Option<Columns> {
     Some(match outcome {
-        "host_created" | "host_creation_not_completed" => ["Created host ", "Proposed a new host ", "Could not create host "],
-        "host_updated" | "host_update_not_completed" => ["Updated host ", "Proposed changes to host ", "Could not update host "],
-        "transport_set" | "transport_not_set" => ["Saved the route of ", "Proposed a route for ", "Could not save the route of "],
-        "transport_removed" | "transport_not_removed" => {
-            ["Removed the route of ", "Proposed removing the route of ", "Could not remove the route of "]
-        }
+        "host_created" | "host_creation_not_completed" => [
+            "Created host ",
+            "Proposed a new host ",
+            "Could not create host ",
+        ],
+        "host_updated" | "host_update_not_completed" => [
+            "Updated host ",
+            "Proposed changes to host ",
+            "Could not update host ",
+        ],
+        "transport_set" | "transport_not_set" => [
+            "Saved the route of ",
+            "Proposed a route for ",
+            "Could not save the route of ",
+        ],
+        "transport_removed" | "transport_not_removed" => [
+            "Removed the route of ",
+            "Proposed removing the route of ",
+            "Could not remove the route of ",
+        ],
         "host_key_verified" | "host_key_not_verified" => [
             "Verified the server key of ",
             "Asked to verify the server key of ",
@@ -211,7 +251,9 @@ fn host_titles(outcome: &str) -> Option<Columns> {
 
 /// The verb before "tunnel" or "database".
 fn named_verbs(outcome: &str) -> Option<Columns> {
-    let action = outcome.strip_prefix("tunnel_").or_else(|| outcome.strip_prefix("database_"))?;
+    let action = outcome
+        .strip_prefix("tunnel_")
+        .or_else(|| outcome.strip_prefix("database_"))?;
     Some(match action {
         "created" | "not_created" => ["Created", "Proposed", "Could not create"],
         "updated" | "not_updated" => ["Updated", "Proposed changes to", "Could not update"],
@@ -219,7 +261,9 @@ fn named_verbs(outcome: &str) -> Option<Columns> {
         "started" | "not_started" => ["Started", "Asked to start", "Could not start"],
         "starting" => ["Starting", "Asked to start", "Could not start"],
         "stopped" => ["Stopped", "Stopped", "Stopped"],
-        "queried" | "not_queried" if outcome.starts_with("database_") => ["Queried", "Asked to query", "Could not query"],
+        "queried" | "not_queried" if outcome.starts_with("database_") => {
+            ["Queried", "Asked to query", "Could not query"]
+        }
         "executed" | "not_executed" if outcome.starts_with("database_") => {
             ["Wrote to", "Asked to write to", "Could not write to"]
         }
@@ -253,14 +297,19 @@ pub(super) fn title(entry: &McpAuditEntry, kind: Kind) -> (String, String) {
             };
         }
         return match &entry.tunnel {
-            Some(tunnel) => (format!("{} tunnel {} through ", verbs[column], shown(tunnel)), host),
+            Some(tunnel) => (
+                format!("{} tunnel {} through ", verbs[column], shown(tunnel)),
+                host,
+            ),
             None => (format!("{} tunnel ", verbs[column]), host),
         };
     }
     let words = match entry.outcome.as_str() {
-        "scp_uploaded" | "scp_not_uploaded" => {
-            ["Uploaded a file to ", "Asked to upload a file to ", "Could not upload a file to "]
-        }
+        "scp_uploaded" | "scp_not_uploaded" => [
+            "Uploaded a file to ",
+            "Asked to upload a file to ",
+            "Could not upload a file to ",
+        ],
         "scp_downloaded" | "scp_not_downloaded" => [
             "Downloaded a file from ",
             "Asked to download a file from ",
@@ -296,7 +345,11 @@ fn review_sentence(entry: &McpAuditEntry) -> &'static str {
         Some(McpReview::NoAnswer) => "Lunport’s window got no answer.",
         Some(McpReview::AutoLog) => match action(entry) {
             Action::Tunnel => "Auto-log: started without per-tunnel review.",
-            _ if matches!(entry.outcome.as_str(), "database_queried" | "database_not_queried") => {
+            _ if matches!(
+                entry.outcome.as_str(),
+                "database_queried" | "database_not_queried"
+            ) =>
+            {
                 "Auto-log: queried without per-query review."
             }
             Action::Database => "Auto-log: started without per-database review.",
@@ -332,7 +385,9 @@ fn result_sentence(entry: &McpAuditEntry, kind: Kind, label: &str) -> String {
         };
     }
     if let Some(page) = starting(&entry.outcome) {
-        return format!("Still connecting when Lunport answered; the {page} page shows how it went.");
+        return format!(
+            "Still connecting when Lunport answered; the {page} page shows how it went."
+        );
     }
     if ran_command(entry) {
         return ending(entry).1;
@@ -401,9 +456,23 @@ pub(super) fn entry_time(entry: &McpAuditEntry) -> u64 {
     }
 }
 
-/// Text from the library or a client, with anything that could hide in it written out.
-fn shown(text: &str) -> String {
-    text.escape_debug().to_string()
+/// Text from the library or a client, with anything that could hide in it written out: control characters, and the marks that
+/// are not drawn but change how the text around them reads. Quotes and other printable characters stay as they are.
+pub(super) fn shown(text: &str) -> String {
+    let mut written = String::with_capacity(text.len());
+    for character in text.chars() {
+        if character.is_control()
+            || matches!(
+                character,
+                '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}'
+            )
+        {
+            written.extend(character.escape_debug());
+        } else {
+            written.push(character);
+        }
+    }
+    written
 }
 
 /// What narrows the page, apart from the search.
@@ -417,8 +486,14 @@ struct Filters {
 
 /// Whether the entry passes every filter (the result chip too, unless `ignore_kind`).
 fn matches(entry: &McpAuditEntry, search: &str, filters: &Filters, ignore_kind: bool) -> bool {
-    if filters.client.as_ref().is_some_and(|client| *client != observed_client(entry))
-        || filters.host.as_ref().is_some_and(|host| *host != host_key(entry))
+    if filters
+        .client
+        .as_ref()
+        .is_some_and(|client| *client != observed_client(entry))
+        || filters
+            .host
+            .as_ref()
+            .is_some_and(|host| *host != host_key(entry))
         || filters.action.is_some_and(|wanted| action(entry) != wanted)
     {
         return false;
@@ -490,20 +565,27 @@ fn picker<T: Clone + 'static>(
     cx: &mut Context<Activity>,
 ) -> Picker<T> {
     let items = std::iter::once(Choice(all.into(), None))
-        .chain(options.into_iter().map(|(label, value)| Choice(label.into(), Some(value))))
+        .chain(
+            options
+                .into_iter()
+                .map(|(label, value)| Choice(label.into(), Some(value))),
+        )
         .collect::<Vec<_>>();
     cx.new(|cx| SelectState::new(items, Some(IndexPath::new(0)), window, cx))
 }
 
 impl Activity {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search actions, hosts or clients…"));
+        let search = cx
+            .new(|cx| InputState::new(window, cx).placeholder("Search actions, hosts or clients…"));
         let clients = picker("All clients", [], window, cx);
         let hosts = picker("All hosts", [], window, cx);
         let actions = picker(
             "All actions",
-            ACTIONS.iter().enumerate().map(|(index, (_, label))| ((*label).to_owned(), index)),
+            ACTIONS
+                .iter()
+                .enumerate()
+                .map(|(index, (_, label))| ((*label).to_owned(), index)),
             window,
             cx,
         );
@@ -514,24 +596,33 @@ impl Activity {
                     cx.notify();
                 }
             }),
-            cx.subscribe(&clients, |this, _, event: &SelectEvent<Vec<Choice<String>>>, cx| {
-                let SelectEvent::Confirm(value) = event;
-                this.filters.client = value.clone().flatten();
-                this.shown = PAGE;
-                cx.notify();
-            }),
-            cx.subscribe(&hosts, |this, _, event: &SelectEvent<Vec<Choice<String>>>, cx| {
-                let SelectEvent::Confirm(value) = event;
-                this.filters.host = value.clone().flatten();
-                this.shown = PAGE;
-                cx.notify();
-            }),
-            cx.subscribe(&actions, |this, _, event: &SelectEvent<Vec<Choice<usize>>>, cx| {
-                let SelectEvent::Confirm(value) = event;
-                this.filters.action = value.flatten().map(|index| ACTIONS[index].0);
-                this.shown = PAGE;
-                cx.notify();
-            }),
+            cx.subscribe(
+                &clients,
+                |this, _, event: &SelectEvent<Vec<Choice<String>>>, cx| {
+                    let SelectEvent::Confirm(value) = event;
+                    this.filters.client = value.clone().flatten();
+                    this.shown = PAGE;
+                    cx.notify();
+                },
+            ),
+            cx.subscribe(
+                &hosts,
+                |this, _, event: &SelectEvent<Vec<Choice<String>>>, cx| {
+                    let SelectEvent::Confirm(value) = event;
+                    this.filters.host = value.clone().flatten();
+                    this.shown = PAGE;
+                    cx.notify();
+                },
+            ),
+            cx.subscribe(
+                &actions,
+                |this, _, event: &SelectEvent<Vec<Choice<usize>>>, cx| {
+                    let SelectEvent::Confirm(value) = event;
+                    this.filters.action = value.flatten().map(|index| ACTIONS[index].0);
+                    this.shown = PAGE;
+                    cx.notify();
+                },
+            ),
         ];
         let mut panel = Self {
             busy: false,
@@ -628,7 +719,11 @@ impl Activity {
                 .and_then(|chosen| options.iter().position(|(value, _)| *value == chosen))
                 .map_or(0, |position| position + 1);
             let items = std::iter::once(Choice(all.into(), None))
-                .chain(options.into_iter().map(|(value, label)| Choice(label.into(), Some(value))))
+                .chain(
+                    options
+                        .into_iter()
+                        .map(|(value, label)| Choice(label.into(), Some(value))),
+                )
                 .collect();
             picker.update(cx, |state, cx| {
                 state.set_items(items, window, cx);
@@ -638,50 +733,79 @@ impl Activity {
         refill(
             &self.clients,
             "All clients",
-            clients.iter().map(|name| (name.clone(), name.clone())).collect(),
+            clients
+                .iter()
+                .map(|name| (name.clone(), name.clone()))
+                .collect(),
             self.filters.client.clone(),
             window,
             cx,
         );
-        refill(&self.hosts, "All hosts", hosts.clone(), self.filters.host.clone(), window, cx);
+        refill(
+            &self.hosts,
+            "All hosts",
+            hosts.clone(),
+            self.filters.host.clone(),
+            window,
+            cx,
+        );
         self.offered = (clients, hosts);
     }
 
     fn clear_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.filters = Filters::default();
         self.shown = PAGE;
-        self.search.update(cx, |input, cx| input.set_value("", window, cx));
+        self.search
+            .update(cx, |input, cx| input.set_value("", window, cx));
         for picker in [&self.clients, &self.hosts] {
-            picker.update(cx, |state, cx| state.set_selected_index(Some(IndexPath::new(0)), window, cx));
+            picker.update(cx, |state, cx| {
+                state.set_selected_index(Some(IndexPath::new(0)), window, cx)
+            });
         }
-        self.actions
-            .update(cx, |state, cx| state.set_selected_index(Some(IndexPath::new(0)), window, cx));
+        self.actions.update(cx, |state, cx| {
+            state.set_selected_index(Some(IndexPath::new(0)), window, cx)
+        });
         cx.notify();
     }
 
     fn chips(&self, search: &str, cx: &mut Context<Self>) -> Div {
         let mut counts = [0usize; 5];
-        for entry in self.entries.iter().filter(|entry| matches(entry, search, &self.filters, true)) {
+        for entry in self
+            .entries
+            .iter()
+            .filter(|entry| matches(entry, search, &self.filters, true))
+        {
             counts[0] += 1;
-            if let Some(position) = CHIPS.iter().position(|(kind, _)| *kind == Some(result(entry).0)) {
+            if let Some(position) = CHIPS
+                .iter()
+                .position(|(kind, _)| *kind == Some(result(entry).0))
+            {
                 counts[position] += 1;
             }
         }
         let mut row = div().flex().flex_wrap().gap(rems(0.5));
         for (index, (kind, label)) in CHIPS.into_iter().enumerate() {
             let chosen = self.filters.kind == kind;
-            row = row.child(chip(index, label, counts[index], chosen, cx).on_click(cx.listener(
-                move |this, _, _, cx| {
-                    this.filters.kind = kind;
-                    this.shown = PAGE;
-                    cx.notify();
-                },
-            )));
+            row = row.child(
+                chip(index, label, counts[index], chosen, cx).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.filters.kind = kind;
+                        this.shown = PAGE;
+                        cx.notify();
+                    },
+                )),
+            );
         }
         row
     }
 
-    fn entry(&self, key: String, entry: &McpAuditEntry, now: u64, cx: &mut Context<Self>) -> AnyElement {
+    fn entry(
+        &self,
+        key: String,
+        entry: &McpAuditEntry,
+        now: u64,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = cx.theme();
         let (muted, border, card_ground) = (theme.muted_foreground, theme.border, theme.group_box);
         let (kind, label) = result(entry);
@@ -750,26 +874,32 @@ impl Activity {
                             .child(format!("{before}{host}")),
                     )
                     .when(!entry.command.is_empty(), |column| {
-                        column.child(
-                            small(shown(&entry.command))
-                                .truncate()
-                                .font_family(mono),
-                        )
+                        column.child(small(shown(&entry.command)).truncate().font_family(mono))
                     })
-                    .children(entry.stop.as_ref().and_then(|stop| stop.reason.as_deref()).map(|reason| small(shown(reason))))
+                    .children(
+                        entry
+                            .stop
+                            .as_ref()
+                            .and_then(|stop| stop.reason.as_deref())
+                            .map(|reason| small(shown(reason))),
+                    )
                     .child(small(meta)),
             )
-            .child(tinted_badge(label.clone(), (kind != Kind::Unknown).then_some(color), cx))
+            .child(tinted_badge(
+                label.clone(),
+                (kind != Kind::Unknown).then_some(color),
+                cx,
+            ))
             .child(
-                div()
-                    .flex_none()
-                    .p(rems(0.25))
-                    .m(rems(-0.25))
-                    .child(
-                        ui::icon(if expanded { "chevron-up" } else { "chevron-down" })
-                            .size(rems(1.))
-                            .text_color(muted),
-                    ),
+                div().flex_none().p(rems(0.25)).m(rems(-0.25)).child(
+                    ui::icon(if expanded {
+                        "chevron-up"
+                    } else {
+                        "chevron-down"
+                    })
+                    .size(rems(1.))
+                    .text_color(muted),
+                ),
             );
         let mut card = div()
             .min_w_0()
@@ -814,11 +944,22 @@ impl Activity {
                 .flex()
                 .items_start()
                 .gap(rems(1.))
-                .child(div().flex_none().w(rems(DETAIL_LABEL)).text_color(muted).child(name))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(rems(DETAIL_LABEL))
+                        .text_color(muted)
+                        .child(name),
+                )
                 .child(div().flex_1().min_w_0().child(value))
         };
         let text = |value: String| div().child(value).into_any_element();
-        let code = |value: String| div().font_family(mono.clone()).child(value).into_any_element();
+        let code = |value: String| {
+            div()
+                .font_family(mono.clone())
+                .child(value)
+                .into_any_element()
+        };
         let when = |ms: u64| {
             recorded_time(ms, now).map_or_else(|| "Time unavailable".to_owned(), |time| time.full)
         };
@@ -873,7 +1014,11 @@ impl Activity {
                 ))
                 .child(row(
                     "Exit code",
-                    text(entry.exit_code.map_or("Not reported".into(), |code| code.to_string())),
+                    text(
+                        entry
+                            .exit_code
+                            .map_or("Not reported".into(), |code| code.to_string()),
+                    ),
                 ));
             if let Some(signal) = &entry.signal {
                 grid = grid.child(row("Signal", text(shown(signal))));
@@ -933,15 +1078,24 @@ fn attribution(entry: &McpAuditEntry, cx: &Context<Activity>) -> Div {
             .map(|value| shown(&value.chars().take(100).collect::<String>()))
     };
     let info = &entry.client_info;
-    let client = [claimed(&info.title), claimed(&info.name), claimed(&info.version)]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(" · ");
+    let client = [
+        claimed(&info.title),
+        claimed(&info.name),
+        claimed(&info.version),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" · ");
     let requester = if entry.requested_by.is_empty() {
         "Unknown".to_owned()
     } else {
-        entry.requested_by.iter().map(|name| shown(name)).collect::<Vec<_>>().join(" → ")
+        entry
+            .requested_by
+            .iter()
+            .map(|name| shown(name))
+            .collect::<Vec<_>>()
+            .join(" → ")
     };
     let id = entry
         .requester_id
@@ -956,7 +1110,11 @@ fn attribution(entry: &McpAuditEntry, cx: &Context<Activity>) -> Div {
         .child(format!("Observed requester: {requester}{id}"))
         .child(format!(
             "Self-reported client: {}",
-            if client.is_empty() { "Unknown" } else { &client }
+            if client.is_empty() {
+                "Unknown"
+            } else {
+                &client
+            }
         ))
 }
 
@@ -985,7 +1143,6 @@ fn tinted_badge(label: String, color: Option<Hsla>, cx: &App) -> Div {
         .child(label)
 }
 
-
 /// One of the filters' selects, at the width and height the web interface gives them.
 fn filter_select<S: Styled + IntoElement>(select: S) -> Div {
     div()
@@ -995,12 +1152,25 @@ fn filter_select<S: Styled + IntoElement>(select: S) -> Div {
 }
 
 /// One of the result filters: a rounded chip with its count, filled with the primary colour when chosen.
-fn chip(index: usize, label: &'static str, count: usize, chosen: bool, cx: &App) -> gpui::Stateful<Div> {
+fn chip(
+    index: usize,
+    label: &'static str,
+    count: usize,
+    chosen: bool,
+    cx: &App,
+) -> gpui::Stateful<Div> {
     let theme = cx.theme();
     let (foreground, hover) = (theme.foreground, theme.muted);
-    let text = if chosen { theme.primary_foreground } else { theme.muted_foreground };
+    let text = if chosen {
+        theme.primary_foreground
+    } else {
+        theme.muted_foreground
+    };
     div()
-        .id(ElementId::NamedInteger("activity-result".into(), index as u64))
+        .id(ElementId::NamedInteger(
+            "activity-result".into(),
+            index as u64,
+        ))
         .h(rems(1.75))
         .px(rems(0.75))
         .flex()
@@ -1012,17 +1182,29 @@ fn chip(index: usize, label: &'static str, count: usize, chosen: bool, cx: &App)
         .text_size(rems(0.75))
         .font_weight(FontWeight::MEDIUM)
         .text_color(text)
-        .when(chosen, |chip| chip.border_color(theme.primary).bg(theme.primary))
+        .when(chosen, |chip| {
+            chip.border_color(theme.primary).bg(theme.primary)
+        })
         .when(!chosen, |chip| {
             chip.border_color(theme.border)
                 .hover(move |chip| chip.bg(hover).text_color(foreground))
         })
         .child(label)
-        .child(div().text_color(ui::mix(text, gpui::transparent_black(), 0.8)).child(count.to_string()))
+        .child(
+            div()
+                .text_color(ui::mix(text, gpui::transparent_black(), 0.8))
+                .child(count.to_string()),
+        )
 }
 
 /// What the page shows in place of a list: a dashed box around a symbol, a heading, a line and what to do next.
-fn empty_box(icon: &str, heading: &'static str, hint: &'static str, button: AnyElement, cx: &App) -> Div {
+fn empty_box(
+    icon: &str,
+    heading: &'static str,
+    hint: &'static str,
+    button: AnyElement,
+    cx: &App,
+) -> Div {
     let theme = cx.theme();
     div()
         .flex()
@@ -1035,7 +1217,11 @@ fn empty_box(icon: &str, heading: &'static str, hint: &'static str, button: AnyE
         .border_dashed()
         .border_color(theme.border)
         .rounded(rems(0.7))
-        .child(ui::icon(icon).size(rems(1.75)).text_color(theme.muted_foreground))
+        .child(
+            ui::icon(icon)
+                .size(rems(1.75))
+                .text_color(theme.muted_foreground),
+        )
         .child(div().font_weight(FontWeight::MEDIUM).child(heading))
         .child(
             div()
@@ -1076,7 +1262,10 @@ impl Render for Activity {
         ));
         if let Some(error) = &self.audit_error {
             page = page.child(ui::alert(
-                format!("Audit persistence error: {}. Completed commands are not retried.", shown(error)),
+                format!(
+                    "Audit persistence error: {}. Completed commands are not retried.",
+                    shown(error)
+                ),
                 None,
                 cx,
             ));
@@ -1129,7 +1318,12 @@ impl Render for Activity {
                     .flex_wrap()
                     .items_center()
                     .gap(rems(0.75))
-                    .child(div().flex_1().min_w(rems(12.)).child(ui::search_field(&self.search, cx)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(rems(12.))
+                            .child(ui::search_field(&self.search, cx)),
+                    )
                     .child(filter_select(Select::new(&self.clients)))
                     .child(filter_select(Select::new(&self.hosts)))
                     .child(filter_select(Select::new(&self.actions))),
@@ -1168,8 +1362,10 @@ impl Render for Activity {
             // Consecutive entries of the same day under that day's heading; the entries are newest first already.
             let mut groups: Vec<(String, Vec<AnyElement>)> = vec![];
             for (key, entry) in visible.iter().take(self.shown) {
-                let day = recorded_time(entry_time(entry), now)
-                    .map_or_else(|| "Time unavailable".to_owned(), |time: RecordedTime| time.day);
+                let day = recorded_time(entry_time(entry), now).map_or_else(
+                    || "Time unavailable".to_owned(),
+                    |time: RecordedTime| time.day,
+                );
                 let card = self.entry(key.clone(), entry, now, cx);
                 match groups.last_mut() {
                     Some((label, cards)) if *label == day => cards.push(card),
@@ -1252,24 +1448,26 @@ mod preview {
             .as_millis() as u64;
         let minutes = |count: u64| now.saturating_sub(count * 60_000);
         let day = 24 * 60;
-        let entry = |id: &str, alias: &str, command: &str, outcome: &str, ago: u64, took: u64| McpAuditEntry {
-            client: "mcp".into(),
-            id: id.into(),
-            host_id: (!alias.is_empty()).then(|| "00000000000000a2".into()),
-            alias: alias.into(),
-            command: command.into(),
-            outcome: outcome.into(),
-            requested_by: vec!["Terminal".into(), "Claude Code".into()],
-            requester_id: Some("4242".into()),
-            client_info: McpClientInfo {
-                name: Some("claude-code".into()),
-                title: Some("Claude Code".into()),
-                version: Some("1".into()),
-            },
-            at_ms: minutes(ago) - took,
-            completed_at_ms: minutes(ago),
-            review: Some(McpReview::Approved),
-            ..Default::default()
+        let entry = |id: &str, alias: &str, command: &str, outcome: &str, ago: u64, took: u64| {
+            McpAuditEntry {
+                client: "mcp".into(),
+                id: id.into(),
+                host_id: (!alias.is_empty()).then(|| "00000000000000a2".into()),
+                alias: alias.into(),
+                command: command.into(),
+                outcome: outcome.into(),
+                requested_by: vec!["Terminal".into(), "Claude Code".into()],
+                requester_id: Some("4242".into()),
+                client_info: McpClientInfo {
+                    name: Some("claude-code".into()),
+                    title: Some("Claude Code".into()),
+                    version: Some("1".into()),
+                },
+                at_ms: minutes(ago) - took,
+                completed_at_ms: minutes(ago),
+                review: Some(McpReview::Approved),
+                ..Default::default()
+            }
         };
         let stop = |kind, window, reason: &str| {
             Some(McpStop {
@@ -1292,7 +1490,14 @@ mod preview {
             McpAuditEntry {
                 ended: Some("exited".into()),
                 exit_code: Some(3),
-                ..entry("preview-nginx", "web-1", "systemctl status nginx", "allowed", 19, 900)
+                ..entry(
+                    "preview-nginx",
+                    "web-1",
+                    "systemctl status nginx",
+                    "allowed",
+                    19,
+                    900,
+                )
             },
             McpAuditEntry {
                 ended: Some("exited".into()),
@@ -1306,13 +1511,27 @@ mod preview {
                 review: Some(McpReview::AutoLog),
                 mode: ApprovalMode::AutoLog,
                 requested_by: vec!["Terminal".into(), "Codex".into()],
-                ..entry("preview-query", "", "select count(*) from orders", "database_queried", 35, 600)
+                ..entry(
+                    "preview-query",
+                    "",
+                    "select count(*) from orders",
+                    "database_queried",
+                    35,
+                    600,
+                )
             },
             McpAuditEntry {
                 tunnel: Some("Metrics".into()),
                 review: Some(McpReview::AutoLog),
                 mode: ApprovalMode::AutoLog,
-                ..entry("preview-metrics", "web-2", "", "tunnel_starting", day + 60, 90_000)
+                ..entry(
+                    "preview-metrics",
+                    "web-2",
+                    "",
+                    "tunnel_starting",
+                    day + 60,
+                    90_000,
+                )
             },
             McpAuditEntry {
                 stop: stop(
@@ -1320,13 +1539,31 @@ mod preview {
                     Some(McpWindow::ServerKey),
                     "The server key of web-2 was denied in Lunport's trust window; nothing was saved.",
                 ),
-                ..entry("preview-release", "web-2", "cat /etc/os-release", "allowed", day + 90, 14_000)
+                ..entry(
+                    "preview-release",
+                    "web-2",
+                    "cat /etc/os-release",
+                    "allowed",
+                    day + 90,
+                    14_000,
+                )
             },
             McpAuditEntry {
                 host_id: None,
                 review: Some(McpReview::NoAnswer),
-                stop: stop(McpStopKind::NoAnswer, Some(McpWindow::Approval), "Host creation approval timed out."),
-                ..entry("preview-host", "web-3", "", "host_creation_not_completed", day + 120, 120_000)
+                stop: stop(
+                    McpStopKind::NoAnswer,
+                    Some(McpWindow::Approval),
+                    "Host creation approval timed out.",
+                ),
+                ..entry(
+                    "preview-host",
+                    "web-3",
+                    "",
+                    "host_creation_not_completed",
+                    day + 120,
+                    120_000,
+                )
             },
         ]
     }
@@ -1347,6 +1584,12 @@ mod tests {
         }
     }
 
+    #[test]
+    fn text_keeps_its_quotes_and_writes_out_what_would_hide() {
+        assert_eq!(shown("Lunport's \"key\""), "Lunport's \"key\"");
+        assert_eq!(shown("web-1\nweb-2\u{202e}"), "web-1\\nweb-2\\u{202e}");
+    }
+
     fn only(kind: Option<Kind>, action: Option<Action>) -> Filters {
         Filters {
             kind,
@@ -1364,7 +1607,10 @@ mod tests {
         assert_eq!(result(&ran), (Kind::Succeeded, "Succeeded".into()));
         ran.exit_code = Some(3);
         assert_eq!(result(&ran), (Kind::Failed, "Failed · exit 3".into()));
-        assert_eq!(result_sentence(&ran, Kind::Failed, "Failed · exit 3"), "Ran and exited with code 3.");
+        assert_eq!(
+            result_sentence(&ran, Kind::Failed, "Failed · exit 3"),
+            "Ran and exited with code 3."
+        );
         ran.stop = Some(McpStop {
             kind: McpStopKind::Refused,
             window: Some(McpWindow::ServerKey),
@@ -1385,16 +1631,28 @@ mod tests {
     #[test]
     fn a_title_names_the_action_and_its_host_by_what_became_of_it() {
         let ran = entry("allowed");
-        assert_eq!(title(&ran, Kind::Succeeded), ("Ran a command on ".into(), "web-1".into()));
+        assert_eq!(
+            title(&ran, Kind::Succeeded),
+            ("Ran a command on ".into(), "web-1".into())
+        );
         assert_eq!(title(&ran, Kind::NotRun).0, "Asked to run a command on ");
         let mut tunnel = entry("tunnel_started");
         tunnel.tunnel = Some("Database".into());
-        assert_eq!(title(&tunnel, Kind::Succeeded).0, "Started tunnel Database through ");
+        assert_eq!(
+            title(&tunnel, Kind::Succeeded).0,
+            "Started tunnel Database through "
+        );
         let mut query = entry("database_queried");
         query.database = Some("Orders".into());
         query.alias.clear();
-        assert_eq!(title(&query, Kind::Succeeded), ("Queried database Orders".into(), String::new()));
-        assert_eq!(title(&entry("host_creation_not_completed"), Kind::NotRun).0, "Proposed a new host ");
+        assert_eq!(
+            title(&query, Kind::Succeeded),
+            ("Queried database Orders".into(), String::new())
+        );
+        assert_eq!(
+            title(&entry("host_creation_not_completed"), Kind::NotRun).0,
+            "Proposed a new host "
+        );
         assert_eq!(observed_client(&ran), "An unidentified AI client");
     }
 
@@ -1408,12 +1666,27 @@ mod tests {
         assert_eq!(action(&entry("allowed")), Action::Command);
         let saved = entry("tunnel_started");
         assert!(matches(&saved, "", &Filters::default(), false));
-        assert!(matches(&saved, " WEB ", &only(Some(Kind::Succeeded), Some(Action::Tunnel)), false));
+        assert!(matches(
+            &saved,
+            " WEB ",
+            &only(Some(Kind::Succeeded), Some(Action::Tunnel)),
+            false
+        ));
         assert!(!matches(&saved, "", &only(Some(Kind::Failed), None), false));
         assert!(matches(&saved, "", &only(Some(Kind::Failed), None), true));
-        assert!(!matches(&saved, "", &only(None, Some(Action::Command)), false));
+        assert!(!matches(
+            &saved,
+            "",
+            &only(None, Some(Action::Command)),
+            false
+        ));
         assert!(!matches(&saved, "database", &Filters::default(), false));
-        assert!(matches(&saved, "started tunnel", &Filters::default(), false));
+        assert!(matches(
+            &saved,
+            "started tunnel",
+            &Filters::default(),
+            false
+        ));
         let client = Filters {
             client: Some("An unidentified AI client".into()),
             host: Some("alias:web-1".into()),
