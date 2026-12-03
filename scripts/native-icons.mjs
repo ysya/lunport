@@ -23,7 +23,7 @@ const ICONS = {
   "key-round": "key-round", link: "link", loader: "loader", "loader-circle": "loader-circle", lock: "lock",
   maximize: "maximize", menu: "menu", minimize: "minimize", minus: "minus", monitor: "monitor", moon: "moon", palette: "palette",
   "panel-bottom": "panel-bottom", "panel-left": "panel-left", "panel-left-close": "panel-left-close",
-  "panel-left-open": "panel-left-open", "panel-right": "panel-right", pencil: "pencil", play: "play", plus: "plus",
+  "panel-left-open": "panel-left-open", "panel-right": "panel-right", pencil: "pencil", "pencil-line": "pencil-line", play: "play", plus: "plus",
   "refresh-cw": "refresh-cw", "rotate-cw": "rotate-cw", search: "search", server: "server", settings: "settings", "settings-2": "settings-2",
   shield: "shield", "shield-check": "shield-check", "sliders-horizontal": "sliders-horizontal", "sort-ascending": "arrow-up-narrow-wide", "sort-descending": "arrow-down-wide-narrow", square: "square",
   "square-terminal": "square-terminal", star: "star", sun: "sun", "sun-moon": "sun-moon", tag: "tag", terminal: "terminal", "trash-2": "trash-2",

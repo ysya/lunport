@@ -16,6 +16,7 @@ use gpui::{
 use gpui_component::input::{Input, InputEvent, InputState};
 
 mod hosts;
+mod keys;
 mod render;
 mod smoke;
 pub(crate) use smoke::run as smoke;
@@ -406,7 +407,6 @@ pub(crate) fn preview(document: &str, cx: &mut App) {
             }))
         }
         "hosts-attention" => return cx.defer(library(|view| view.scope = Scope::NeedsAttention)),
-        "keys" => return cx.defer(library(|view| view.page = Page::Keys)),
         "databases" => return cx.defer(library(|view| view.page = Page::Databases)),
         "activity" => return shown(Open::Activity, cx),
         "collapsed" => return cx.defer(library(|view| view.navigation_collapsed = true)),
@@ -418,6 +418,9 @@ pub(crate) fn preview(document: &str, cx: &mut App) {
     }
     if let Some(state) = document.strip_prefix("ask-") {
         return crate::approval::preview(state, cx);
+    }
+    if document.starts_with("key") {
+        return keys::preview(document, cx);
     }
     if document.contains("tunnel") {
         return shown(Open::Tunnels, cx);
@@ -548,11 +551,17 @@ struct GroupRow {
     hosts: usize,
 }
 
+/// A saved SSH key as its row and its details show it.
+#[derive(Clone)]
 struct KeyCard {
     id: String,
     name: String,
-    detail: String,
+    kind: String,
+    fingerprint: String,
+    public_key: String,
     available: bool,
+    /// The names of the hosts that sign in with the key.
+    used_by: Vec<String>,
 }
 
 struct Entries {
@@ -706,10 +715,13 @@ impl Entries {
                         .keys
                         .iter()
                         .map(|key| KeyCard {
-                            detail: format!("{} · {}", key.kind, key.fingerprint),
-                            available: key.available,
                             id: key.id.clone(),
                             name: key.name.clone(),
+                            kind: key.kind.clone(),
+                            fingerprint: key.fingerprint.clone(),
+                            public_key: key.public_key().to_owned(),
+                            available: key.available,
+                            used_by: keys::used_by(&snapshot.hosts, &key.id),
                         })
                         .collect(),
                     snapshot: Some(snapshot),
@@ -844,6 +856,8 @@ struct Connections {
     group: Option<GroupDialog>,
     /// The terminals installed on this computer that connections can open in.
     terminals: Vec<lunport_service::desktop_core::system::TerminalInfo>,
+    /// The Keys page's search, chosen key and open dialog.
+    keys: keys::KeysState,
     /// The pages that are views of their own, each made when it is first shown and kept while the window is open.
     pages: std::collections::HashMap<Page, LibraryPage>,
 }
@@ -912,6 +926,7 @@ impl Connections {
             drawer: None,
             group: None,
             terminals: lunport_service::desktop_core::system::detect_terminals(),
+            keys: keys::KeysState::new(window, cx),
             pages: Default::default(),
         };
         view.refresh(cx);
@@ -995,13 +1010,9 @@ impl Connections {
         }
         let edit = match &action {
             Open::NewHost => Edit::NewHost,
-            Open::NewKey => Edit::NewKey,
+            Open::NewKey | Open::Key(_) => return self.open_key(action, window, cx),
             Open::EditHost(id) => match snapshot.hosts.iter().find(|host| &host.id == id) {
                 Some(host) => Edit::Host(Box::new(host.clone())),
-                None => return Some(action),
-            },
-            Open::Key(id) => match snapshot.keys.iter().find(|key| &key.id == id) {
-                Some(key) => Edit::Key(Box::new(key.clone())),
                 None => return Some(action),
             },
             _ => return Some(action),
@@ -1103,6 +1114,7 @@ impl Connections {
     /// Whether one of the window's pages or its editor is in the middle of a change.
     fn saving(&self, cx: &App) -> bool {
         self.pages.values().any(|page| page.busy(cx))
+            || self.keys.busy
             || self
                 .drawer
                 .as_ref()

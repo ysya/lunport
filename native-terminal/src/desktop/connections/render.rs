@@ -318,94 +318,6 @@ impl Connections {
         (((available + gap) / (card + gap)).floor() as u16).max(1)
     }
 
-    fn keys_page(&self, entries: &Entries, query: &str, cx: &mut Context<Self>) -> Div {
-        let shown: Vec<(usize, &KeyCard)> = entries
-            .keys
-            .iter()
-            .enumerate()
-            .filter(|(_, key)| matches_text(query, &[&key.name, &key.detail]))
-            .collect();
-        let mut actions = div().flex().items_center().gap(rems(0.5));
-        if entries.editable {
-            actions = actions.child(self.create_button("new-key", "New key", Open::NewKey, cx));
-        }
-        let header = self.page_header(ui::page_title("Keys", Some(shown.len()), cx), actions);
-        let theme = cx.theme();
-        let (border, muted, danger, hover) = (theme.border, theme.muted_foreground, theme.danger, theme.accent);
-        let body = if shown.is_empty() {
-            ui::empty_state(
-                "key-round",
-                "No SSH keys",
-                "Generate or import a key to sign in to your hosts.",
-                cx,
-            )
-            .into_any_element()
-        } else {
-            div()
-                .border_t_1()
-                .border_color(border)
-                .children(shown.into_iter().map(|(index, key)| {
-                    let id = key.id.clone();
-                    div()
-                        .id(ElementId::NamedInteger("key".into(), index as u64))
-                        .min_h(rems(3.75))
-                        .px(rems(0.8))
-                        .py(rems(0.7))
-                        .flex()
-                        .items_center()
-                        .gap(rems(0.8))
-                        .border_b_1()
-                        .border_color(border)
-                        .hover(move |row| row.bg(hover))
-                        .when(entries.editable, |row| {
-                            row.cursor_pointer().on_click(cx.listener(move |this, _, window, cx| {
-                                this.launch(Open::Key(id.clone()), window, cx)
-                            }))
-                        })
-                        .child(ui::icon("key-round").text_color(muted))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(rems(0.9))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .child(key.name.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(rems(0.75))
-                                        .text_color(muted)
-                                        .child(key.detail.clone()),
-                                ),
-                        )
-                        .when(!key.available, |row| {
-                            row.child(div().text_size(rems(0.75)).text_color(danger).child("Unavailable"))
-                        })
-                }))
-                .into_any_element()
-        };
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .child(header)
-            .child(self.toolbar(cx))
-            .child(
-                div()
-                    .id("keys-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .px(rems(ui::PAGE_INSET))
-                    .pb(rems(2.))
-                    .child(body),
-            )
-    }
-
     fn databases_page(&self, entries: &Entries, owned: bool, query: &str, width: gpui::Pixels, window: &Window, cx: &mut Context<Self>) -> Div {
         let shown: Vec<_> = entries
             .catalog
@@ -881,7 +793,7 @@ impl Render for Connections {
             _ if own.is_some() => page = page.child(div().flex_1().min_h_0().children(own)),
             Some(rows) => {
                 page = page.child(div().flex_1().min_h_0().child(match self.page {
-                    Page::Keys => self.keys_page(rows, &query, cx),
+                    Page::Keys => self.keys_page(rows, window, cx),
                     Page::Databases => self.databases_page(rows, owned, &query, page_width, window, cx),
                     _ => self.hosts_page(rows, &query, page_width, window, cx),
                 }));
