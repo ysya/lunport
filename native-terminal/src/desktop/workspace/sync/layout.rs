@@ -9,10 +9,12 @@ use gpui_component::ActiveTheme;
 
 /// The column of a page that walks through a task: as wide as the window allows up to 54 rems, scrolling at the window's edge.
 pub(in crate::workspace) fn workflow_page(id: impl Into<ElementId>, content: impl IntoIterator<Item = AnyElement>) -> Stateful<Div> {
+    // A width of its own, narrowed only by a narrower window, rather than a share of the page: the page scrolls, so a share
+    // would be measured against what the column holds and the column would be only as wide as its widest line.
     div().id(id).size_full().overflow_y_scroll().child(
         div()
-            .w_full()
-            .max_w(rems(54.))
+            .w(rems(54.))
+            .max_w_full()
             .flex()
             .flex_col()
             .gap(rems(1.5))

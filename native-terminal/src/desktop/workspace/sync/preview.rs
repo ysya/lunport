@@ -6,6 +6,8 @@ use super::{devices::DeviceRow, *};
 pub(super) struct Preview {
     pub(super) accounts: Option<Vec<DeviceRow>>,
     pub(super) members: Option<Vec<DeviceRow>>,
+    /// Where the page is scrolled to, so a state further down than the window shows can be looked at.
+    pub(super) scroll: gpui::ScrollHandle,
 }
 
 /// A configured library whose encrypted sync is ready on this device.
@@ -42,7 +44,7 @@ fn ready() -> Status {
 }
 
 impl SyncDocument {
-    /// The page in the state the preview names after `sync`: `-ready`, `-failure`, `-conflicts`, `-devices`, `-cooldown`,
+    /// The page in the state the preview names after `sync`: `-ready`, `-failure`, `-conflicts`, `-devices` (scrolled to its lists), `-cooldown`,
     /// `-setup`, `-revoked` or `-reconnecting`. `sync` alone is the preview library's own state: sync not set up.
     pub(in super::super) fn preview(&mut self, state: &str, _: &mut Window, cx: &mut Context<Self>) {
         let mut status = ready();
@@ -119,6 +121,8 @@ impl SyncDocument {
                         authorization_epoch: "1".into(),
                     })))),
                 ]);
+                // The lists are under the settings, past the window's height.
+                preview.scroll.scroll_to_bottom();
             }
             _ => return,
         }

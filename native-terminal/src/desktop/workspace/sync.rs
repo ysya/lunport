@@ -11,7 +11,7 @@ use super::library_files::{LibraryFiles, TransferEvent};
 use crate::ui;
 use gpui::{
     AnyElement, AnyWindowHandle, App, Context, Entity, FocusHandle, FontWeight, PromptLevel,
-    SharedString, Subscription, Window, div, prelude::*, relative, rems,
+    SharedString, Subscription, Window, div, prelude::*, px, rems,
 };
 use gpui_component::{
     ActiveTheme, Disableable,
@@ -599,9 +599,7 @@ impl Render for SyncDocument {
         let body: AnyElement = match self.status.clone() {
             None => {
                 let failed = self.error.is_some();
-                ui::notice(cx)
-                    .w_full()
-                    .max_w(rems(48.))
+                let notice = ui::notice(cx)
                     .gap(rems(0.75))
                     .child(if failed {
                         "Could not load sync status. Your local library is still available."
@@ -618,8 +616,8 @@ impl Render for SyncDocument {
                                     view.refresh(cx);
                                 })),
                         )
-                    })
-                    .into_any_element()
+                    });
+                notice.w(rems(48.)).max_w_full().into_any_element()
             }
             Some(s) if !s.available => text(
                 "Central account sync is unavailable in this build. Your local library remains available without signing in.",
@@ -630,8 +628,13 @@ impl Render for SyncDocument {
             Some(s) => self.account_card(&s, window, cx).into_any_element(),
         };
         let transfer = self.transfer.as_ref().map(|(files, _)| files.clone());
-        workflow_page("sync-document", [header.into_any_element(), body])
-            .track_focus(&self.focus)
+        let page = workflow_page("sync-document", [header.into_any_element(), body]);
+        #[cfg(debug_assertions)]
+        let page = match &self.preview {
+            Some(preview) => page.track_scroll(&preview.scroll),
+            None => page,
+        };
+        page.track_focus(&self.focus)
             .children(transfer)
     }
 }
@@ -685,6 +688,7 @@ impl SyncDocument {
             )
             .child(
                 div()
+                    .flex_1()
                     .min_w_0()
                     .child(
                         div()
@@ -697,9 +701,11 @@ impl SyncDocument {
                         div().mt(rems(0.25)).child(small(service.escape_debug().to_string(), cx))
                     })),
             );
+        // As wide as the web interface's card, and narrower only in a narrower window. A width of its own, rather than one
+        // taken from the column, lets its text wrap at the width it is drawn at.
         let mut card = layout::card(cx)
-            .w_full()
-            .max_w(rems(48.))
+            .w(rems(48.))
+            .max_w_full()
             .gap(rems(1.25))
             .child(top);
         if !s.configured {

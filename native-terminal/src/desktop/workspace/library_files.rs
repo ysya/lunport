@@ -47,6 +47,9 @@ pub(super) struct LibraryFiles {
     /// Whether the preview fills the saved workspaces and pending imports, which the page then does not read.
     #[cfg(debug_assertions)]
     previewing: bool,
+    /// The preview's hold on the page's scrolling, which keeps it at its end where a state names that.
+    #[cfg(debug_assertions)]
+    end: Option<gpui::ScrollHandle>,
 }
 
 /// What the dialog of saved workspaces and exports asks of the page that opened it.
@@ -116,6 +119,8 @@ impl LibraryFiles {
             sources_open: false,
             #[cfg(debug_assertions)]
             previewing: false,
+            #[cfg(debug_assertions)]
+            end: None,
         };
         view.refresh(cx);
         view
@@ -938,7 +943,8 @@ fn ui_box(cx: &App) -> gpui::Div {
 
 #[cfg(debug_assertions)]
 impl LibraryFiles {
-    /// The page in the state the preview names after `import`: `-review` previews a synthetic SSH configuration, `-done` has
+    /// The page in the state the preview names after `import`: `-review` previews a synthetic SSH configuration (scrolled to
+    /// the import's buttons as `-review-end`), `-done` has
     /// finished an import, `-pending` holds an interrupted one, and `-transfer` opens the dialog of saved workspaces with two of
     /// them. `import` alone is the page with nothing chosen.
     pub(super) fn preview_state(&mut self, state: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -951,7 +957,14 @@ impl LibraryFiles {
             modified_ms: None,
             error: None,
         };
-        match state.trim_start_matches("import").trim_start_matches('-') {
+        // The preview's library is read-only, so its own list of pending imports cannot be read: each state shows its own.
+        self.previewing = true;
+        let state = state.trim_start_matches("import").trim_start_matches('-');
+        if let Some(state) = state.strip_suffix("-end") {
+            self.end = Some(gpui::ScrollHandle::new());
+            return self.preview_state(state, window, cx);
+        }
+        match state {
             "review" => {
                 let folder = std::env::temp_dir().join("lunport-preview-import");
                 let path = folder.join("config");
@@ -971,7 +984,6 @@ impl LibraryFiles {
             }
             "done" => self.receipt = Some((2, 1, 0)),
             "pending" => {
-                self.previewing = true;
                 self.pending = vec![PendingImport {
                     import_id: "f".repeat(32),
                     phase: "committing".into(),
@@ -981,7 +993,6 @@ impl LibraryFiles {
                 }];
             }
             "transfer" => {
-                self.previewing = true;
                 self.loaded = true;
                 self.transfer = true;
                 self.workspaces = vec![
@@ -1001,8 +1012,17 @@ impl Render for LibraryFiles {
         if self.dialog_only {
             return div().children(dialog).into_any_element();
         }
-        workflow_page("library-files", self.page(cx))
-            .track_focus(&self.focus)
+        let page = workflow_page("library-files", self.page(cx));
+        // The review arrives after the page is first drawn, so the preview asks for the end each time.
+        #[cfg(debug_assertions)]
+        let page = match &self.end {
+            Some(end) => {
+                end.scroll_to_bottom();
+                page.track_scroll(end)
+            }
+            None => page,
+        };
+        page.track_focus(&self.focus)
             .children(dialog)
             .into_any_element()
     }

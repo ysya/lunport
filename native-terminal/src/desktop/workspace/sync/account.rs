@@ -127,17 +127,17 @@ impl SyncDocument {
         let ready = !password.is_empty()
             && (!setup || (password.chars().count() >= 12 && password == confirmation));
         let expected = s.clone();
+        // As wide as the web interface's form, and narrower only in a narrower card. A width of its own, rather than one
+        // taken from the card, lets its notes wrap at the width they are drawn at.
         let mut form = div()
-            .max_w(rems(32.))
+            .w(rems(32.))
+            .max_w_full()
             .flex()
             .flex_col()
-            .items_start()
             .gap(rems(0.75))
-            .child(ui::field("Sync unlock password", ui::field_size(Input::new(&first)).disabled(net)).w_full());
+            .child(ui::field("Sync unlock password", ui::field_size(Input::new(&first)).disabled(net)));
         if setup {
-            form = form.child(
-                ui::field("Confirm sync unlock password", ui::field_size(Input::new(&second)).disabled(net)).w_full(),
-            );
+            form = form.child(ui::field("Confirm sync unlock password", ui::field_size(Input::new(&second)).disabled(net)));
         }
         form = form.child(text(
             if setup {
@@ -153,8 +153,8 @@ impl SyncDocument {
         if setup {
             form = form.child(small("Save this password in a password manager. Passkey sign-in cannot recover a forgotten sync password.", cx));
         }
-        card.child(
-            form.child(
+        card.child(div().child(
+            form.child(div().flex().child(
                 ui::button(
                     "submit-password",
                     None,
@@ -169,7 +169,7 @@ impl SyncDocument {
                 .primary()
                 .disabled(net || !ready)
                 .on_click(cx.listener(move |view, _, _, cx| view.submit_password(expected.clone(), cx))),
-            ),
-        )
+            )),
+        ))
     }
 }

@@ -91,17 +91,25 @@ fn comparison(head: &'static str, rows: Vec<(String, String, String)>, cx: &App)
     let theme = cx.theme();
     let line = theme.border;
     let count = rows.len();
+    // The setting takes a quarter of the row and each version half of the rest, as the web interface's fixed table does.
+    let share = |cell: Div, grow: f32| {
+        let mut cell = cell.flex_basis(px(0.)).min_w_0().p(rems(0.5));
+        cell.style().flex_grow = Some(grow);
+        cell
+    };
     let cells = |first: Div, local: Div, remote: Div| {
         div()
+            .flex_none()
             .flex()
             .items_start()
-            .child(first.w(relative(0.25)).flex_none().p(rems(0.5)))
-            .child(local.flex_1().min_w_0().p(rems(0.5)))
-            .child(remote.flex_1().min_w_0().p(rems(0.5)))
+            .child(share(first, 2.))
+            .child(share(local, 3.))
+            .child(share(remote, 3.))
     };
     let table = div()
         .id(head)
-        .w_full()
+        .flex()
+        .flex_col()
         .max_h(rems(18.))
         .overflow_y_scroll()
         .border_1()
@@ -123,7 +131,8 @@ fn comparison(head: &'static str, rows: Vec<(String, String, String)>, cx: &App)
             )
             .when(index + 1 < count, |row| row.border_b_1().border_color(line))
         }));
-    div().w_full().child(table)
+    // In a row the table's width is settled before its cells wrap, so its height counts every wrapped line.
+    div().flex().child(table.flex_1().min_w_0())
 }
 
 /// How the two versions of a record differ, or why the difference is not shown.
@@ -328,15 +337,15 @@ impl SyncDocument {
             && token == &row.token
         {
             let (expected, id, token, field) = (s.clone(), id.clone(), token.clone(), field.clone());
-            area = area.child(
+            area = area.child(div().child(
                 div()
-                    .max_w(rems(32.))
+                    .w(rems(32.))
+                    .max_w_full()
                     .flex()
                     .flex_col()
-                    .items_start()
                     .gap(rems(0.75))
-                    .child(ui::field("New host name", ui::field_size(Input::new(&field)).disabled(net)).w_full())
-                    .child(
+                    .child(ui::field("New host name", ui::field_size(Input::new(&field)).disabled(net)))
+                    .child(div().flex().child(
                         ui::small_button("create-conflict-copy", None, "Confirm version")
                             .primary()
                             .disabled(net)
@@ -353,8 +362,8 @@ impl SyncDocument {
                                     view.run(expected, SyncAction::ResolveConflict { id, token, choice: ConflictChoice::CopyRemote, alias: Some(alias) }, cx);
                                 });
                             })),
-                    ),
-            );
+                    )),
+            ));
         }
         area
     }
