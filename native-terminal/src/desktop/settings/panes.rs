@@ -385,6 +385,7 @@ fn theme_picker(cx: &App) -> Div {
     );
     let ring = theme.ring;
     div()
+        .flex_none()
         .mt(rems(1.))
         .grid()
         .grid_cols(3)

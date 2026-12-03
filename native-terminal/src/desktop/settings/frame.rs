@@ -31,6 +31,7 @@ pub(crate) fn section(
 ) -> Div {
     let theme = cx.theme();
     div()
+        .flex_none()
         .min_w_0()
         .flex()
         .flex_col()
@@ -65,6 +66,7 @@ pub(crate) fn group(rows: impl IntoIterator<Item = AnyElement>, cx: &App) -> Div
     let theme = cx.theme();
     let border = theme.border;
     div()
+        .flex_none()
         .min_w_0()
         .flex()
         .flex_col()
