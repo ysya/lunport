@@ -366,7 +366,6 @@ impl Connections {
             .child(ui::icon("key-round").size(rems(1.25)))
             .child(
                 div()
-                    .text_size(rems(1.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.foreground)
                     .child(if searching { "No matching keys" } else { "No key references yet." }),
@@ -647,37 +646,54 @@ fn status_label(key: &KeyCard) -> &'static str {
 }
 
 /// Shows the Keys page in the state a preview document names: `keys`, `keys-empty`, `key` (a key's details), `key-import`,
-/// `key-rename`, `key-delete` or `key-deploy`. The preview library has no keys, so the page lists two made up here.
+/// `key-rename`, `key-delete` or `key-deploy`, once the library has been read. The preview library has no keys, so the page
+/// lists two made up here.
 #[cfg(debug_assertions)]
 pub(super) fn preview(document: &str, cx: &mut App) {
     let document = document.to_owned();
-    cx.defer(move |cx| {
-        let Some((handle, view)) = cx.global::<Windows>().connections.clone() else {
-            return;
-        };
-        let _ = handle.update(cx, |_, window, cx| {
-            let _ = view.update(cx, |view, cx| {
-                view.show(Page::Keys, window, cx);
-                let cards = if document == "keys-empty" { Vec::new() } else { preview_cards() };
-                let first = cards.first().map(|key| key.id.clone());
-                view.keys.preview = Some(cards);
-                match document.as_str() {
-                    "key" => view.keys.selected = first,
-                    "key-import" => view.add_key(false, window, cx),
-                    "key-rename" | "key-delete" | "key-deploy" => {
-                        let id = first.unwrap_or_default();
-                        view.keys.selected = Some(id.clone());
-                        match document.as_str() {
-                            "key-rename" => view.rename_key(&id, window, cx),
-                            "key-delete" => view.delete_key(&id, window, cx),
-                            _ => view.deploy_key(&id, window, cx),
-                        }
-                    }
-                    _ => {}
-                }
-                cx.notify();
+    cx.spawn(async move |cx| {
+        for _ in 0..400 {
+            cx.background_executor().timer(std::time::Duration::from_millis(25)).await;
+            let shown = cx.update(|cx| {
+                let Some((handle, view)) = cx.global::<Windows>().connections.clone() else {
+                    return false;
+                };
+                let Some(view) = view.upgrade().filter(|view| view.read(cx).entries.is_some()) else {
+                    return false;
+                };
+                let _ = handle.update(cx, |_, window, cx| show_preview(&view, &document, window, cx));
+                true
             });
-        });
+            if shown.unwrap_or(true) {
+                break;
+            }
+        }
+    })
+    .detach();
+}
+
+#[cfg(debug_assertions)]
+fn show_preview(view: &Entity<Connections>, document: &str, window: &mut Window, cx: &mut App) {
+    view.update(cx, |view, cx| {
+        view.show(Page::Keys, window, cx);
+        let cards = if document == "keys-empty" { Vec::new() } else { preview_cards() };
+        let first = cards.first().map(|key| key.id.clone());
+        view.keys.preview = Some(cards);
+        match document {
+            "key" => view.keys.selected = first,
+            "key-import" => view.add_key(false, window, cx),
+            "key-rename" | "key-delete" | "key-deploy" => {
+                let id = first.unwrap_or_default();
+                view.keys.selected = Some(id.clone());
+                match document {
+                    "key-rename" => view.rename_key(&id, window, cx),
+                    "key-delete" => view.delete_key(&id, window, cx),
+                    _ => view.deploy_key(&id, window, cx),
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
     });
 }
 

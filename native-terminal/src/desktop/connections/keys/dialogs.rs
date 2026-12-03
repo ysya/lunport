@@ -563,9 +563,11 @@ impl Connections {
                     .cursor_pointer()
                     .on_click(toggle)
                     .child(Checkbox::new("force-key-deletion-box").checked(force).disabled(busy).mt(rems(0.15)))
-                    .child(text(
-                        "Force deletion even if hosts or Groups use this key, including other libraries.".into(),
-                    )),
+                    .child(
+                        text("Force deletion even if hosts or Groups use this key, including other libraries.".into())
+                            .flex_1()
+                            .min_w_0(),
+                    ),
             )
             .child(
                 div()
