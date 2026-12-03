@@ -44,6 +44,8 @@ fn set_visible(window: &mut Window, visible: bool) -> bool {
 
 pub(super) struct Hidden {
     pub handle: gpui::AnyWindowHandle,
+    /// Hidden only because closing it would have ended an owner that still had to serve.
+    pub kept: bool,
     #[cfg(target_os = "linux")]
     x11_id: Option<u32>,
 }
@@ -61,12 +63,19 @@ impl Hidden {
                 window.minimize_window();
                 None
             };
-            Some(Self { handle, x11_id })
+            Some(Self {
+                handle,
+                kept: false,
+                x11_id,
+            })
         }
         #[cfg(not(target_os = "linux"))]
         {
             let _ = cx;
-            set_visible(window, false).then_some(Self { handle })
+            set_visible(window, false).then_some(Self {
+                handle,
+                kept: false,
+            })
         }
     }
     pub fn show(&self, window: &mut Window) -> bool {

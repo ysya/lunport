@@ -107,5 +107,9 @@ for ((attempt=0; attempt<60; attempt++)); do
   if ! wmctrl -lp | awk -v id="$window" '$1 == id {found=1} END { exit !found }'; then break; fi
   sleep 0.1
 done
-kill -0 "$window_pid"
+if ! kill -0 "$window_pid" 2>/dev/null; then
+  echo "The background owner ended when its Connections window closed." >&2
+  find "$XDG_DATA_HOME" -name 'app.log*' -exec tail -n 40 {} + >&2 || true
+  exit 1
+fi
 echo "Verified foreground window handoff, a human CLI background launch, and one persistent Records owner."

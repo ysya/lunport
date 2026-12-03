@@ -50,7 +50,7 @@ impl Listener {
                         Event::Requests => crate::ai_request::sync(cx),
                         Event::Disconnected(id) => {
                             display(id, None, cx);
-                            if cx.windows().is_empty() && should_quit(cx) {
+                            if crate::system::only_kept_windows(cx) && should_quit(cx) {
                                 cx.quit();
                             }
                         }

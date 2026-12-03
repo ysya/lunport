@@ -349,14 +349,30 @@ fn restore_hidden(cx: &mut App) {
     });
 }
 
+/// Whether closing `window` would end an owner that must go on serving. GPUI ends the application with its last window on Linux,
+/// so an owner that was started for a client, or that a client still uses, keeps that window, hidden.
+#[cfg(target_os = "linux")]
+fn must_outlive(window: &Window, cx: &App) -> bool {
+    let handle = Window::window_handle(window);
+    cx.windows().iter().all(|other| *other == handle) && !crate::human_cli::should_quit(cx)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn must_outlive(_: &Window, _: &App) -> bool {
+    false
+}
+
 /// Called on native close and shortcut close so the same session remains open.
 pub(crate) fn background(window: &mut Window, cx: &mut App) -> bool {
     let Some(system) = cx.try_global::<System>() else {
         return false;
     };
-    if !settings::os_preferences(cx).1 || !(system.tray_active || system.shortcut_active) {
+    let close_to_tray =
+        settings::os_preferences(cx).1 && (system.tray_active || system.shortcut_active);
+    if !close_to_tray && !must_outlive(window, cx) {
         return false;
     }
+    let system = cx.global::<System>();
     if system
         .hidden
         .iter()
@@ -364,12 +380,21 @@ pub(crate) fn background(window: &mut Window, cx: &mut App) -> bool {
     {
         return true;
     }
-    let Some(hidden) = visibility::Hidden::hide(window, cx) else {
+    let Some(mut hidden) = visibility::Hidden::hide(window, cx) else {
         return false;
     };
+    hidden.kept = !close_to_tray;
     cx.global_mut::<System>().hidden.push(hidden);
     connections::sync_focus(cx);
     true
+}
+
+/// Whether no window is left but those kept so that the owner could go on serving. Once nobody needs the owner, it may quit.
+pub(crate) fn only_kept_windows(cx: &App) -> bool {
+    let kept = cx.try_global::<System>().map(|system| &system.hidden);
+    cx.windows().iter().all(|window| {
+        kept.is_some_and(|hidden| hidden.iter().any(|h| h.kept && h.handle == *window))
+    })
 }
 
 #[cfg(target_os = "linux")]
