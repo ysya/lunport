@@ -10,7 +10,7 @@ pub(in super::super) fn smoke(window: &mut Window, cx: &mut App) {
         b"Host web-1\n  HostName web-1.example.com\n  Port 2222\n",
     )
     .unwrap();
-    let document = cx.new(|cx| LibraryFiles::new(core, cx));
+    let document = cx.new(|cx| LibraryFiles::new(core, window, cx));
     window.replace_root(cx, |window, cx| {
         gpui_component::Root::new(document.clone(), window, cx)
     });

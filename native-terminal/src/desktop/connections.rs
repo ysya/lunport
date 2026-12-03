@@ -439,6 +439,9 @@ pub(crate) fn preview(document: &str, cx: &mut App) {
     if document.starts_with("sync") {
         return shown(Open::Sync, cx);
     }
+    if document.starts_with("import") {
+        return shown(Open::LibraryFiles, cx);
+    }
     // An editor opens in the drawer once the library has been read.
     let editor = match document {
         "host" | "host-end" => Some(Open::EditHost(HOST.into())),
@@ -465,7 +468,7 @@ pub(crate) fn preview(document: &str, cx: &mut App) {
     let action = match document {
         name if name.starts_with("workspace") => Open::Workspace,
         _ => {
-            eprintln!("Preview documents: details, keys, databases, activity, tunnels, new-tunnel, cloud…, sync…, settings…, ask-…, hosts-group, hosts-selecting, hosts-attention, collapsed, host, host-end, host-duplicate, new-host, new-key, group, new-group, workspace…, databases-empty, database, database-server, new-database, new-database-postgres, new-database-cloud, new-database-error, database-edit, database-edit-cloud, database-edit-tested, ports.");
+            eprintln!("Preview documents: details, keys, databases, activity, tunnels, new-tunnel, cloud…, sync…, import…, settings…, ask-…, hosts-group, hosts-selecting, hosts-attention, collapsed, host, host-end, host-duplicate, new-host, new-key, group, new-group, workspace…, databases-empty, database, database-server, new-database, new-database-postgres, new-database-cloud, new-database-error, database-edit, database-edit-cloud, database-edit-tested, ports.");
             return;
         }
     };
@@ -807,6 +810,8 @@ enum Page {
     Databases,
     Cloud,
     Sync,
+    /// Importing hosts and Groups, with the dialog of saved workspaces and exports.
+    LibraryFiles,
 }
 
 /// The hosts the browse column narrows the page to.
@@ -1148,6 +1153,7 @@ impl Connections {
                 Page::Tunnels => Some(pages::tunnels(core, cx)),
                 Page::Cloud => Some(pages::cloud(core, runtime, None, window, cx)),
                 Page::Sync => Some(pages::sync(core, window, cx)),
+                Page::LibraryFiles => Some(pages::library_files(core, window, cx)),
                 Page::Activity => Some(LibraryPage::idle(settings::activity_page(window, cx))),
                 Page::Hosts | Page::Keys | Page::Databases => None,
             };
@@ -1169,6 +1175,7 @@ impl Connections {
             Open::Tunnels if owned => Page::Tunnels,
             Open::Cloud | Open::CloudRoute(_) if owned => Page::Cloud,
             Open::Sync if owned => Page::Sync,
+            Open::LibraryFiles if owned => Page::LibraryFiles,
             Open::Activity if owned => Page::Activity,
             _ => return Some(action),
         };

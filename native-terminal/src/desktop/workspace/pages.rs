@@ -1,5 +1,5 @@
 //! The library's own pages, made for the library window to show beside its navigation.
-use super::{cloud::CloudDocument, sync::SyncDocument, tunnels::TunnelDocument};
+use super::{cloud::CloudDocument, library_files::LibraryFiles, sync::SyncDocument, tunnels::TunnelDocument};
 use gpui::{AnyView, App, AppContext, Window};
 use lunport_service::desktop_core::DesktopCore;
 use std::sync::Arc;
@@ -52,7 +52,16 @@ pub(crate) fn sync(core: Arc<DesktopCore>, window: &mut Window, cx: &mut App) ->
     let view = cx.new(|cx| SyncDocument::new(core, window, cx));
     LibraryPage {
         view: view.clone().into(),
-        busy: Box::new(move |cx| view.read(cx).busy()),
+        busy: Box::new(move |cx| view.read(cx).saving(cx)),
+    }
+}
+
+/// The page that imports hosts and Groups, with the dialog of saved workspaces and exports.
+pub(crate) fn library_files(core: Arc<DesktopCore>, window: &mut Window, cx: &mut App) -> LibraryPage {
+    let view = cx.new(|cx| LibraryFiles::new(core, window, cx));
+    LibraryPage {
+        view: view.clone().into(),
+        busy: Box::new(move |cx| view.read(cx).busy),
     }
 }
 
@@ -68,7 +77,11 @@ pub(crate) fn preview(page: &LibraryPage, state: &str, window: &mut Window, cx: 
         Ok(view) => return view.update(cx, |view, cx| view.preview(state, window, cx)),
         Err(view) => view,
     };
-    if let Ok(view) = view.downcast::<SyncDocument>() {
-        view.update(cx, |view, cx| view.preview(state, window, cx));
+    let view = match view.downcast::<SyncDocument>() {
+        Ok(view) => return view.update(cx, |view, cx| view.preview(state, window, cx)),
+        Err(view) => view,
+    };
+    if let Ok(view) = view.downcast::<LibraryFiles>() {
+        view.update(cx, |view, cx| view.preview_state(state, window, cx));
     }
 }

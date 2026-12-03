@@ -4,259 +4,513 @@ use gpui::Div;
 use lunport_service::desktop_core::sync_ui::{
     Conflict, ConflictChoice, MigrationReview, migration_available,
 };
-use serde_json::Value;
-use std::collections::BTreeSet;
+use serde_json::{Map, Value};
 
 #[derive(Default)]
 pub(super) struct Reviews {
     pub(super) conflicts: Vec<Conflict>,
     pub(super) migration: Option<MigrationReview>,
-    copy: Option<(String, String, Entity<InputState>)>,
+    pub(super) copy: Option<(String, String, Entity<InputState>)>,
+    /// Whether the conflicts and the library setup's progress were asked for since the account was observed.
+    pub(super) conflicts_asked: bool,
+    pub(super) progress_asked: bool,
+    /// Whether the person agreed to sync the complete library the review shows.
+    pub(super) acknowledged: bool,
 }
+
+/// The catalog's title, as the web interface names it in a conflict.
+const CATALOG_TITLE: &str = "Tunnels, routes, databases and collections";
 
 fn display(value: Option<&Value>) -> String {
     match value {
         None | Some(Value::Null) => "—".into(),
+        Some(Value::String(text)) if text.is_empty() => "—".into(),
         Some(Value::String(text)) => text.escape_debug().to_string(),
+        Some(Value::Array(items)) if items.iter().all(Value::is_string) => {
+            let joined = items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|item| item.escape_debug().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            if joined.is_empty() { "—".into() } else { joined }
+        }
         Some(value) => value.to_string().escape_debug().to_string(),
     }
 }
 
-fn diff_fields(row: &Conflict, mut form: Div) -> Div {
-    if let Some(review) = &row.catalog {
-        if let Some(message) = &review.over {
-            form = form.child(message.clone());
-        }
-        if review.items.is_empty() {
-            return form.child("Waiting for the next sync round.");
-        }
-        for item in &review.items {
-            // CatalogReview contains only the public items changed differently on both devices.
-            if let Ok(item) = serde_json::to_value(item) {
-                let label = display(item.get("kind"));
-                let key = display(item.get("id").or(item.get("host_id")).or(item.get("scope")));
-                form = form
-                    .child(format!("{label} · {key}"))
-                    .child(format!("This device  {}", display(item.get("local"))))
-                    .child(format!("Synced  {}", display(item.get("remote"))));
+/// A setting's name as the comparison shows it.
+fn label(field: &str) -> String {
+    match field {
+        "alias" => "Host name",
+        "hostname" => "Address",
+        "port" => "Port",
+        "user" => "User",
+        "auth" => "Authentication",
+        "key_id" => "SSH key",
+        "jump" => "Jump hosts",
+        "group_id" => "Group",
+        "parent_id" => "Parent Group",
+        "name" => "Name",
+        "tags" => "Tags",
+        "notes" => "Notes",
+        "fingerprint" => "Fingerprint",
+        "type" => "Key type",
+        "keepalive_secs" => "Keepalive interval",
+        "keepalive_max_missed" => "Missed keepalives",
+        "connect_timeout_secs" => "Connection timeout",
+        other => return other.replace('_', " "),
+    }
+    .into()
+}
+
+/// A version's settings, with its defaults and their authentication spread among them and its internal fields left out.
+fn entries(value: Option<&Value>) -> Map<String, Value> {
+    let Some(Value::Object(object)) = value else {
+        return Map::new();
+    };
+    let mut rest = object.clone();
+    for field in ["schema", "host_key", "imported"] {
+        rest.remove(field);
+    }
+    if let Some(Value::Object(defaults)) = rest.remove("defaults") {
+        for (field, item) in defaults {
+            match (field.as_str(), item) {
+                ("authentication", Value::Object(authentication)) => rest.extend(authentication),
+                (_, item) => {
+                    rest.insert(field, item);
+                }
             }
         }
-        return form;
     }
-    let left = row.local.as_ref().and_then(Value::as_object);
-    let right = row.remote.as_ref().and_then(Value::as_object);
-    let fields: BTreeSet<_> = left
+    rest
+}
+
+/// A table of three columns: what differs, this device's version and the synced version.
+fn comparison(head: &'static str, rows: Vec<(String, String, String)>, cx: &App) -> Div {
+    let theme = cx.theme();
+    let line = theme.border;
+    let count = rows.len();
+    let cells = |first: Div, local: Div, remote: Div| {
+        div()
+            .flex()
+            .items_start()
+            .child(first.w(relative(0.25)).flex_none().p(rems(0.5)))
+            .child(local.flex_1().min_w_0().p(rems(0.5)))
+            .child(remote.flex_1().min_w_0().p(rems(0.5)))
+    };
+    let table = div()
+        .id(head)
+        .w_full()
+        .max_h(rems(18.))
+        .overflow_y_scroll()
+        .border_1()
+        .border_color(line)
+        .rounded(rems(0.4))
+        .text_size(rems(0.75))
+        .child(
+            cells(div().child(head), div().child("This device"), div().child("Synced version"))
+                .border_b_1()
+                .border_color(line)
+                .bg(theme.muted)
+                .font_weight(FontWeight::SEMIBOLD),
+        )
+        .children(rows.into_iter().enumerate().map(move |(index, (setting, local, remote))| {
+            cells(
+                div().font_weight(FontWeight::MEDIUM).child(setting),
+                div().child(local),
+                div().child(remote),
+            )
+            .when(index + 1 < count, |row| row.border_b_1().border_color(line))
+        }));
+    div().w_full().child(table)
+}
+
+/// How the two versions of a record differ, or why the difference is not shown.
+fn difference(row: &Conflict, cx: &App) -> Div {
+    if let Some(review) = &row.catalog {
+        if review.items.is_empty() {
+            return text(
+                review
+                    .over
+                    .clone()
+                    .unwrap_or_else(|| "Lunport combines both devices’ changes on the next sync.".into()),
+                true,
+                cx,
+            );
+        }
+        // The catalog's review holds only the public items both devices changed differently.
+        let rows = review
+            .items
+            .iter()
+            .filter_map(|item| serde_json::to_value(item).ok())
+            .map(|item| {
+                let kind = display(item.get("kind"));
+                let key = display(item.get("id").or(item.get("host_id")).or(item.get("scope")));
+                let side = |name| match item.get(name) {
+                    None | Some(Value::Null) => "Removed".to_owned(),
+                    value => display(value),
+                };
+                (format!("{kind} {key}"), side("local"), side("remote"))
+            })
+            .collect();
+        return div()
+            .flex()
+            .flex_col()
+            .gap(rems(0.5))
+            .child(text("Another device changed the same items at the same time. When you choose, Lunport keeps every other change from both devices. Until then, changes to tunnels, routes, databases, search scopes, grant memory and collections wait on this device.", false, cx))
+            .child(comparison("Item", rows, cx))
+            .children(review.over.clone().map(|over| text(over, false, cx)));
+    }
+    let (left, right) = (entries(row.local.as_ref()), entries(row.remote.as_ref()));
+    let mut fields: Vec<&String> = left.keys().chain(right.keys()).collect();
+    fields.sort();
+    fields.dedup();
+    let rows: Vec<_> = fields
         .into_iter()
-        .chain(right)
-        .flat_map(|object| object.keys())
+        .filter(|field| left.get(*field) != right.get(*field))
+        .map(|field| {
+            (
+                label(field),
+                if row.local_deleted { "Deleted".into() } else { display(left.get(field)) },
+                if row.remote_deleted { "Deleted".into() } else { display(right.get(field)) },
+            )
+        })
         .collect();
-    if fields.is_empty() {
-        return form.child(
-            "The versions differ in protected material. Private keys and passwords stay hidden.",
+    if rows.is_empty() {
+        return text(
+            if row.kind == "password" {
+                if row.database {
+                    "Saved database passwords differ. Choose which version to keep; passwords are never displayed."
+                } else {
+                    "Saved SSH passwords differ. Choose which version to keep; passwords are never displayed."
+                }
+            } else if row.kind == "key" {
+                "Private key material differs. It stays inside Lunport and is never displayed."
+            } else {
+                "The saved versions differ in protected metadata. Review the choice before continuing."
+            },
+            true,
+            cx,
         );
     }
-    for field in fields {
-        if matches!(field.as_str(), "schema" | "host_key" | "imported") {
-            continue;
-        }
-        let a = left.and_then(|v| v.get(field));
-        let b = right.and_then(|v| v.get(field));
-        if a != b {
-            form = form.child(format!(
-                "{}\nThis device  {}\nSynced  {}",
-                field.escape_debug(),
-                display(a),
-                display(b)
-            ));
-        }
-    }
-    form
+    comparison("Setting", rows, cx)
 }
 
 impl SyncDocument {
-    pub(super) fn review_controls(
-        &self,
-        mut form: Div,
-        s: &Status,
-        net: bool,
-        cx: &Context<Self>,
-    ) -> Div {
+    /// The conflicts to review and the encrypted library's setup.
+    pub(super) fn review_controls(&mut self, mut card: Div, s: &Status, cx: &mut Context<Self>) -> Div {
+        let net = self.busy() || s.cooldown_seconds > 0 || s.login_pending;
         if s.can_sync && s.conflicts > 0 {
-            let expected = s.clone();
-            form = form.child(button(
-                "review-conflicts",
-                "Review sync conflicts",
-                net,
-                cx,
-                move |v, _, cx| {
-                    v.reviews.conflicts.clear();
-                    v.reviews.copy = None;
-                    v.run(expected.clone(), SyncAction::Conflicts, cx);
-                },
-            ));
-            for row in &self.reviews.conflicts {
-                let name = row.name.escape_debug().to_string();
-                form = form.child(format!(
-                    "{name} · {} · synced revision {}",
-                    row.kind, row.remote_revision
-                ));
-                if row.local_deleted {
-                    form = form.child("Deleted on this device");
-                }
-                if row.remote_deleted {
-                    form = form.child("Deleted in the synced version");
-                }
-                form = diff_fields(row, form);
-                if !row.can_resolve {
-                    form = form.child("Sync must verify the pending write receipt before this record can be resolved.");
-                    continue;
-                }
-                for (choice, label, permitted) in [
-                    (
-                        ConflictChoice::Local,
-                        "Keep this device’s version…",
-                        row.catalog.as_ref().is_none_or(|c| c.can_local),
-                    ),
-                    (
-                        ConflictChoice::Remote,
-                        "Use synced version…",
-                        row.can_remote,
-                    ),
-                    (ConflictChoice::CopyRemote, "Keep both hosts…", row.can_copy),
-                ] {
-                    if !permitted {
-                        continue;
-                    }
-                    let (expected, id, token, name) =
-                        (s.clone(), row.id.clone(), row.token.clone(), name.clone());
-                    let detail = if row.catalog.is_some() {
-                        "The selected side wins for every colliding item shown. Other compatible changes are merged."
-                    } else if matches!(choice, ConflictChoice::Local) {
-                        "The version on this device will replace the synced version."
-                    } else {
-                        "The reviewed synced version will replace this device’s current record."
-                    };
-                    form = form.child(button(SharedString::from(format!("{label}-{id}")), label, net, cx, move |v, w, cx| {
+            card = card.child(self.conflicts(s, net, cx));
+        }
+        if migration_available(s) {
+            card = card.child(self.migration(s, net, cx));
+        }
+        card
+    }
+
+    fn conflicts(&mut self, s: &Status, net: bool, cx: &mut Context<Self>) -> Div {
+        let expected = s.clone();
+        let mut area = boxed(0.5, cx)
+            .gap(rems(0.75))
+            .child(subheading("Review sync conflicts"))
+            .child(text("Choose the version to use, or keep a host copy. Before applying your choice, Lunport keeps an encrypted local recovery snapshot. Unrelated records continue syncing.", true, cx));
+        if self.reviews.conflicts.is_empty() && self.working {
+            area = area.child("Loading verified versions…");
+        }
+        for index in 0..self.reviews.conflicts.len() {
+            let shown = self.conflict(index, &self.reviews.conflicts[index], s, net, cx);
+            area = area.child(shown);
+        }
+        area.child(
+            div().flex().child(
+                ui::small_button("review-conflicts", None, "Refresh conflicts")
+                    .ghost()
+                    .disabled(net)
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.reviews.conflicts.clear();
+                        view.reviews.copy = None;
+                        view.run(expected.clone(), SyncAction::Conflicts, cx);
+                    })),
+            ),
+        )
+    }
+
+    fn conflict(&self, index: usize, row: &Conflict, s: &Status, net: bool, cx: &mut Context<Self>) -> Div {
+        let name = row.name.escape_debug().to_string();
+        let title = if row.catalog.is_some() {
+            CATALOG_TITLE.to_owned()
+        } else if row.kind == "password" && row.database {
+            name.clone()
+        } else {
+            format!("{name} · {}", if row.kind == "password" { "SSH password" } else { row.kind.as_str() })
+        };
+        let mut area = boxed(0.4, cx)
+            .gap(rems(0.5))
+            .child(div().text_size(rems(0.875)).font_weight(FontWeight::MEDIUM).child(title));
+        if row.catalog.is_none() {
+            if row.local_deleted {
+                area = area.child(text("Deleted on this device", false, cx));
+            }
+            if row.remote_deleted {
+                area = area.child(text("Deleted on another device", false, cx));
+            }
+        }
+        area = area.child(difference(row, cx));
+        if !row.can_resolve {
+            area = area.child(text("Sync must verify the pending write receipt before this conflict can be resolved.", true, cx));
+        } else if row.catalog.is_none() && !row.can_remote {
+            area = area.child(text("This record contains key material or library structure. You can retain this device’s version; previous encrypted versions remain in history. Private keys are never displayed here.", true, cx));
+        }
+        let choices = match &row.catalog {
+            Some(catalog) => vec![
+                (ConflictChoice::Local, "Keep this device’s versions…", catalog.can_local),
+                (ConflictChoice::Remote, "Use the synced versions…", catalog.can_remote),
+            ],
+            None => vec![
+                (ConflictChoice::Local, "Keep this device’s version…", true),
+                (ConflictChoice::Remote, "Use synced version…", row.can_remote),
+                (ConflictChoice::CopyRemote, "Keep both hosts…", row.can_copy),
+            ],
+        };
+        let catalog = row.catalog.is_some();
+        let mut buttons = div().flex().flex_wrap().gap(rems(0.5));
+        for (number, (choice, label, permitted)) in choices.into_iter().enumerate() {
+            if !permitted {
+                continue;
+            }
+            let (expected, id, token, name) = (s.clone(), row.id.clone(), row.token.clone(), name.clone());
+            buttons = buttons.child(
+                ui::small_button(gpui::ElementId::NamedInteger("conflict-choice".into(), (index * 4 + number) as u64), None, label)
+                    .outline()
+                    .disabled(net || !row.can_resolve)
+                    .on_click(cx.listener(move |view, _, window, cx| {
                         if matches!(choice, ConflictChoice::CopyRemote) {
                             let alias = format!("{name}-copy");
-                            let field = cx.new(|cx| InputState::new(w, cx).default_value(alias));
-                            v.reviews.copy = Some((id.clone(), token.clone(), field));
+                            let field = cx.new(|cx| InputState::new(window, cx).default_value(alias));
+                            view.reviews.copy = Some((id.clone(), token.clone(), field));
                             cx.notify();
                             return;
                         }
-                        let detail = format!("{name}\n\n{detail} Lunport keeps an encrypted local recovery snapshot.");
+                        let (title, detail) = if catalog {
+                            (
+                                if matches!(choice, ConflictChoice::Local) {
+                                    "Keep this device’s versions of these items?"
+                                } else {
+                                    "Use the synced versions of these items?"
+                                },
+                                format!("{CATALOG_TITLE}\n\nEvery other change from both devices stays. Previous versions are kept in an encrypted local recovery snapshot on this device."),
+                            )
+                        } else {
+                            (
+                                "Use this version?",
+                                format!(
+                                    "{name}\n\n{} Previous versions are kept in an encrypted local recovery snapshot on this device.",
+                                    if matches!(choice, ConflictChoice::Local) {
+                                        "Your current device’s version will replace the synced version for this record."
+                                    } else {
+                                        "The reviewed synced version will replace this device’s current record."
+                                    }
+                                ),
+                            )
+                        };
                         let (expected, id, token) = (expected.clone(), id.clone(), token.clone());
-                        v.confirm("Apply the reviewed version?", &detail, "Apply version", w, cx, move |v, cx| {
-                            v.run(expected, SyncAction::ResolveConflict { id, token, choice, alias: None }, cx);
+                        view.confirm(title, &detail, "Confirm version", window, cx, move |view, cx| {
+                            view.run(expected, SyncAction::ResolveConflict { id, token, choice, alias: None }, cx);
                         });
-                    }));
-                }
-                if let Some((id, token, field)) = &self.reviews.copy
-                    && id == &row.id
-                    && token == &row.token
-                {
-                    let (expected, id, token, field) =
-                        (s.clone(), id.clone(), token.clone(), field.clone());
-                    form = form.child("New host name").child(Input::new(&field).disabled(net))
-                        .child(button("create-conflict-copy", "Confirm host copy…", net, cx, move |v, w, cx| {
-                            let alias = field.read(cx).value().to_string();
-                            if alias.trim().is_empty() || alias.chars().count() > 128 {
-                                v.error = Some("Enter a host name of up to 128 characters.".into()); cx.notify(); return;
-                            }
-                            let (expected, id, token) = (expected.clone(), id.clone(), token.clone());
-                            let detail = format!("Keep the local host and create {} using the synced settings. Verify its authentication before connecting. Previous versions are kept in an encrypted local recovery snapshot.", alias.escape_debug());
-                            v.confirm("Keep both host versions?", &detail, "Create host copy", w, cx, move |v, cx| {
-                                v.run(expected, SyncAction::ResolveConflict { id, token, choice: ConflictChoice::CopyRemote, alias: Some(alias) }, cx);
-                            });
-                        }));
-                }
-            }
-        }
-        if !migration_available(s) {
-            return form;
-        }
-        let expected = s.clone();
-        form = form.child("Encrypted library setup").child(button(
-            "review-progress",
-            "Check library progress",
-            net,
-            cx,
-            move |v, _, cx| v.run(expected.clone(), SyncAction::MigrationStatus, cx),
-        ));
-        let Some(prepared) = &self.reviews.migration else {
-            return form;
-        };
-        let progress = &prepared.progress;
-        form = form.child(format!(
-            "{} · {} of {} staged · {} verified",
-            progress.phase, progress.staged, progress.total, progress.verified
-        ));
-        if progress.legacy_sources {
-            return form.child(
-                "This setup requires the retired chain service. Your local files are retained.",
+                    })),
             );
         }
+        area = area.child(buttons);
+        if let Some((id, token, field)) = &self.reviews.copy
+            && id == &row.id
+            && token == &row.token
+        {
+            let (expected, id, token, field) = (s.clone(), id.clone(), token.clone(), field.clone());
+            area = area.child(
+                div()
+                    .max_w(rems(32.))
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap(rems(0.75))
+                    .child(ui::field("New host name", ui::field_size(Input::new(&field)).disabled(net)).w_full())
+                    .child(
+                        ui::small_button("create-conflict-copy", None, "Confirm version")
+                            .primary()
+                            .disabled(net)
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                let alias = field.read(cx).value().to_string();
+                                if alias.trim().is_empty() || alias.chars().count() > 128 {
+                                    view.set_error("Enter a host name of up to 128 characters.", true);
+                                    cx.notify();
+                                    return;
+                                }
+                                let (expected, id, token) = (expected.clone(), id.clone(), token.clone());
+                                let detail = format!("{}\n\nKeep this device’s host and create a separate host using the synced settings. Assign and verify its authentication before connecting. Previous versions are kept in an encrypted local recovery snapshot on this device.", alias.escape_debug());
+                                view.confirm("Keep both host versions?", &detail, "Confirm version", window, cx, move |view, cx| {
+                                    view.run(expected, SyncAction::ResolveConflict { id, token, choice: ConflictChoice::CopyRemote, alias: Some(alias) }, cx);
+                                });
+                            })),
+                    ),
+            );
+        }
+        area
+    }
+
+    /// The setup of the encrypted library: its progress, the review of what it will hold, and the agreement to sync it.
+    fn migration(&mut self, s: &Status, net: bool, cx: &mut Context<Self>) -> Div {
+        let theme = cx.theme();
+        let line = theme.border;
+        let progress = self.reviews.migration.as_ref().map(|prepared| prepared.progress.clone());
+        let mut area = div()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap(rems(0.75))
+            .pt(rems(1.))
+            .border_t_1()
+            .border_color(line)
+            .child(subheading(if s.needs_reconciliation {
+                "Reconcile restored library"
+            } else if progress.as_ref().is_some_and(|p| p.mode == "join") {
+                "Connect this device"
+            } else {
+                "Enable encrypted library sync"
+            }))
+            .child(match progress.as_ref().map(|p| p.phase) {
+                None => "Checking saved migration progress.",
+                Some("idle") => "Review the complete library before enabling encrypted sync.",
+                Some("capturing") => "Preparing and verifying the complete source snapshot.",
+                Some("waiting") => "Waiting for the existing encrypted library to become available.",
+                Some("review") => "Your complete library is ready for review.",
+                Some("staging") => "Uploading the confirmed encrypted library.",
+                Some("reading") => "Reading back and verifying the committed library.",
+                Some("publishing") => "Finishing the protected local library transaction.",
+                Some(_) => "The encrypted library is connected.",
+            });
+        if s.needs_reconciliation {
+            area = area.child("Review the restored history before merging it with your encrypted library. Original files stay preserved; sync resumes after the merge is verified.");
+        }
+        let Some(progress) = progress else {
+            let expected = s.clone();
+            return area.child(
+                ui::small_button("review-progress", None, "Check library progress")
+                    .ghost()
+                    .disabled(net)
+                    .on_click(cx.listener(move |view, _, _, cx| view.run(expected.clone(), SyncAction::MigrationStatus, cx))),
+            );
+        };
+        if progress.mode == "publish" && !progress.approved {
+            area = area.child("Original local data and saved progress are retained until this library setup finishes.");
+        }
+        if progress.legacy_sources {
+            return area.child("This saved setup requires the retired chain service and cannot continue. Your local files are retained. Start a new Records workspace, import hosts from the old local sync-state.json, then enable encrypted library sync.");
+        }
+        if progress.mode == "join" && progress.phase == "waiting" {
+            area = area.child("Verify the existing encrypted library before connecting this device. Any local data will be reviewed as a separate merge before upload.");
+        }
+        if progress.total > 0 {
+            area = area.child(if progress.mode == "join" {
+                format!("{} of {} records verified · {} local records merged", progress.verified, progress.total, progress.staged)
+            } else {
+                format!("{} of {} records staged · {} verified by readback", progress.staged, progress.total, progress.verified)
+            });
+        }
         if progress.phase == "complete" {
-            return form;
+            return area;
         }
         if progress.approved {
             let expected = s.clone();
-            return form.child(button(
-                "continue-library",
-                "Continue library sync",
-                net,
-                cx,
-                move |v, _, cx| v.run(expected.clone(), SyncAction::ContinueMigration, cx),
-            ));
+            return area.child(
+                ui::button("continue-library", None, "Continue library sync")
+                    .primary()
+                    .disabled(net)
+                    .on_click(cx.listener(move |view, _, _, cx| view.run(expected.clone(), SyncAction::ContinueMigration, cx))),
+            );
         }
-        let Some(preview) = &prepared.review else {
+        let review = self.reviews.migration.as_ref().and_then(|prepared| prepared.review.as_ref());
+        let Some(preview) = review.filter(|preview| !preview.approved) else {
             let expected = s.clone();
-            return form.child(button(
-                "prepare-library",
-                "Prepare library review",
-                net,
-                cx,
-                move |v, _, cx| v.run(expected.clone(), SyncAction::PrepareMigration, cx),
-            ));
+            return area.child(
+                ui::button(
+                    "prepare-library",
+                    None,
+                    match progress.phase {
+                        "idle" => "Prepare library review",
+                        "review" => "Review complete library",
+                        _ => "Continue preparing",
+                    },
+                )
+                .primary()
+                .disabled(net)
+                .on_click(cx.listener(move |view, _, _, cx| view.run(expected.clone(), SyncAction::PrepareMigration, cx))),
+            );
         };
         let summary = &preview.summary;
-        form = form.child(format!(
-            "{} hosts · {} groups · {} collections · {} private key versions · {} history records",
-            summary.hosts,
-            summary.groups,
-            summary.collections,
-            summary.private_key_versions,
-            summary.history_records
-        ));
-        for key in &summary.key_versions {
-            let retained = if key.retained {
-                " · Retained version"
-            } else {
-                ""
-            };
-            let protection = if key.has_passphrase {
-                " · Passphrase protected"
-            } else {
-                ""
-            };
-            form = form.child(format!(
-                "{} · {} · {}{retained}{protection}\n{}",
-                key.name.escape_debug(),
-                key.key_type.escape_debug(),
-                key.storage,
-                key.fingerprint.escape_debug()
+        area = area
+            .child(format!("{} hosts · {} Groups · {} collections", summary.hosts, summary.groups, summary.collections))
+            .child(format!(
+                "{} managed private key versions and {} history records are included. Older retained versions stay in the encrypted history.",
+                summary.private_key_versions, summary.history_records
             ));
+        if !summary.key_versions.is_empty() {
+            area = area.child(
+                div()
+                    .id("included-keys")
+                    .w_full()
+                    .max_h(rems(16.))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(rems(0.5))
+                    .children(summary.key_versions.iter().map(|key| {
+                        boxed(0.25, cx)
+                            .p(rems(0.5))
+                            .w_full()
+                            .child(format!("{}{}", key.name.escape_debug(), if key.retained { " (retained version)" } else { "" }))
+                            .child(div().font_family(ui::mono(cx)).text_size(rems(0.75)).child(key.fingerprint.escape_debug().to_string()))
+                            .child(format!(
+                                "{} · {}",
+                                key.key_type.escape_debug(),
+                                match (key.storage, key.has_passphrase) {
+                                    ("managed", true) => "Managed key, passphrase protected",
+                                    ("managed", false) => "Managed key",
+                                    ("hardware", _) => "Hardware key reference",
+                                    _ => "External agent reference",
+                                }
+                            ))
+                    })),
+            );
         }
-        if preview.approved || progress.phase != "review" {
-            return form;
+        area = area.child("Managed SSH private keys are encrypted before upload and become available on your approved devices. Hardware and external agent keys remain public references. Saved SSH passwords are encrypted with your library. Key passphrases stay on this device.");
+        if progress.phase != "review" {
+            return area;
         }
+        let acknowledged = self.reviews.acknowledged;
         let (expected, ticket) = (s.clone(), preview.ticket.clone());
         let generation = self.review_generation;
-        form.child(button("confirm-library", "Confirm library sync…", net, cx, move |v, w, cx| {
-            let (expected, ticket) = (expected.clone(), ticket.clone());
-            v.confirm("Sync the complete reviewed library?", "I agree to sync this complete library, including saved SSH passwords and the managed SSH private keys shown, to my approved devices. Key passphrases stay on this device.", "Agree and sync", w, cx, move |v, cx| {
-                if v.review_generation == generation { v.run(expected, SyncAction::ConfirmMigration(ticket), cx); }
-            });
-        }))
+        area.child(
+            gpui_component::checkbox::Checkbox::new("acknowledge-library")
+                .label("I agree to sync this complete library, including saved SSH passwords and the managed SSH private keys shown above, to my approved devices.")
+                .checked(acknowledged)
+                .disabled(net)
+                .on_click(cx.listener(|view, checked: &bool, _, cx| {
+                    view.reviews.acknowledged = *checked;
+                    cx.notify();
+                })),
+        )
+        .child(
+            ui::button("confirm-library", None, "Confirm library sync")
+                .primary()
+                .disabled(net || !acknowledged)
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    if view.review_generation == generation && view.reviews.acknowledged {
+                        view.reviews.acknowledged = false;
+                        view.run(expected.clone(), SyncAction::ConfirmMigration(ticket.clone()), cx);
+                    }
+                })),
+        )
     }
 }

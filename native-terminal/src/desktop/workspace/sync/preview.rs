@@ -1,0 +1,131 @@
+//! The page's states for the preview, with a synthetic account in memory: the preview's library has none.
+use super::{devices::DeviceRow, *};
+
+/// What the preview shows in place of what the account would answer. While it is set, the page reads no status of its own.
+#[derive(Default)]
+pub(super) struct Preview {
+    pub(super) accounts: Option<Vec<DeviceRow>>,
+    pub(super) members: Option<Vec<DeviceRow>>,
+}
+
+/// A configured library whose encrypted sync is ready on this device.
+fn ready() -> Status {
+    Status {
+        observation: "1".into(),
+        available: true,
+        configured: true,
+        phase: "active".into(),
+        automatic_phase: "ready",
+        service: Some("https://sync.example.com".into()),
+        account_id: Some("a".repeat(64)),
+        device_id: Some("b".repeat(32)),
+        has_session: true,
+        account_authenticated: true,
+        needs_recovery: false,
+        reconnect_available: false,
+        replacement_pending: false,
+        needs_reconciliation: false,
+        can_sync: true,
+        login_pending: false,
+        root_fingerprint: Some("c".repeat(64)),
+        membership_head: Some("d".repeat(64)),
+        authorization_epoch: Some("1".into()),
+        pending: 0,
+        conflicts: 0,
+        error: None,
+        cooldown_seconds: 0,
+        cooldown_until_ms: None,
+        syncing: false,
+        connecting: false,
+        automatic_sync: true,
+    }
+}
+
+impl SyncDocument {
+    /// The page in the state the preview names after `sync`: `-ready`, `-failure`, `-conflicts`, `-devices`, `-cooldown`,
+    /// `-setup`, `-revoked` or `-reconnecting`. `sync` alone is the preview library's own state: sync not set up.
+    pub(in super::super) fn preview(&mut self, state: &str, _: &mut Window, cx: &mut Context<Self>) {
+        let mut status = ready();
+        let mut preview = Preview::default();
+        match state.trim_start_matches("sync").trim_start_matches('-') {
+            "ready" => {}
+            "failure" => status.error = Some("Invalid central sync protocol data.".into()),
+            "cooldown" => status.cooldown_seconds = 25,
+            "setup" => {
+                status.phase = "setup".into();
+                status.automatic_phase = "password_setup";
+                status.root_fingerprint = None;
+                status.membership_head = None;
+                status.can_sync = false;
+            }
+            "revoked" | "reconnecting" => {
+                let revoked = state.ends_with("revoked");
+                status.phase = if revoked { "revoked" } else { "active" }.into();
+                status.automatic_phase = if revoked { "password_recovery" } else { "connecting" };
+                status.needs_recovery = true;
+                status.connecting = !revoked;
+                status.can_sync = !revoked;
+            }
+            "conflicts" => {
+                status.conflicts = 1;
+                self.reviews.conflicts = vec![lunport_service::desktop_core::sync_ui::Conflict {
+                    id: "1".repeat(64),
+                    token: "2".repeat(64),
+                    kind: "host".into(),
+                    name: "web-1".into(),
+                    database: false,
+                    local: Some(serde_json::json!({ "hostname": "web-1.example.com", "port": 22, "user": "frank" })),
+                    remote: Some(serde_json::json!({ "hostname": "web-2.example.com", "port": 2222, "user": "frank" })),
+                    local_deleted: false,
+                    remote_deleted: false,
+                    remote_revision: "3".into(),
+                    can_resolve: true,
+                    can_remote: true,
+                    can_copy: true,
+                    catalog: None,
+                }];
+            }
+            "devices" => {
+                self.settings_open = true;
+                self.membership_open = true;
+                use super::devices::Revoke;
+                use lunport_service::desktop_core::sync_ui::{AccountSelection, MembershipSelection};
+                let device = |name: &str, current: bool, state, code: String, revoke| DeviceRow {
+                    name: name.into(),
+                    current,
+                    state,
+                    code,
+                    revoke,
+                };
+                let other = "e".repeat(32);
+                preview.accounts = Some(vec![
+                    device("frank@laptop", true, "Active", format!("Device ID: {}", "b".repeat(32)), Some(("Revoke device…", Revoke::Account(AccountSelection {
+                        device: "b".repeat(32),
+                        authorization_epoch: "1".into(),
+                        created_at_ms: "1".into(),
+                    })))),
+                    device("web-1", false, "Active", format!("Device ID: {other}"), Some(("Revoke device…", Revoke::Account(AccountSelection {
+                        device: other.clone(),
+                        authorization_epoch: "1".into(),
+                        created_at_ms: "2".into(),
+                    })))),
+                ]);
+                preview.members = Some(vec![
+                    device("frank@laptop", true, "Approved", "SHA256:ExampleOnly".into(), None),
+                    device("web-1", false, "Approved", "SHA256:ExampleSecond".into(), Some(("Revoke device…", Revoke::Member(MembershipSelection {
+                        device: other,
+                        fingerprint: "SHA256:ExampleSecond".into(),
+                        membership_head: "d".repeat(64),
+                        authorization_epoch: "1".into(),
+                    })))),
+                ]);
+            }
+            _ => return,
+        }
+        self.reviews.conflicts_asked = true;
+        self.reviews.progress_asked = true;
+        self.status = Some(status);
+        self.preview = Some(preview);
+        cx.notify();
+    }
+}

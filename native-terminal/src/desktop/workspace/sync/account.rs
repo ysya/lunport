@@ -1,170 +1,175 @@
+//! Signing in, the account service, and the sync unlock password.
 use super::*;
 
 impl SyncDocument {
-    pub(super) fn account_controls(
+    /// The service the page signs in to: the configured one, or the address typed for a new account.
+    pub(super) fn origin(&self, s: &Status, cx: &App) -> String {
+        s.service.clone().unwrap_or_else(|| {
+            self.service
+                .read(cx)
+                .value()
+                .trim()
+                .trim_end_matches('/')
+                .into()
+        })
+    }
+
+    /// The server address typed in the settings of a configured library, when it is not the library's own.
+    pub(super) fn new_origin(&self, cx: &App) -> Option<String> {
+        self.change_origin
+            .as_ref()
+            .map(|field| field.read(cx).value().trim().trim_end_matches('/').to_owned())
+    }
+
+    /// Whether the settings name another server than the library's.
+    pub(super) fn server_changed(&self, s: &Status, cx: &App) -> bool {
+        s.service.is_some() && self.new_origin(cx).is_some_and(|origin| Some(&origin) != s.service.as_ref())
+    }
+
+    /// Signs in to a new account with `method`, first asking the server which methods it offers when that is not known yet.
+    pub(super) fn sign_in(
         &mut self,
-        mut form: gpui::Div,
+        status: Status,
+        method: LoginMethod,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let origin = self.origin(&status, cx);
+        if let Some((known, passkey, oidc)) = self.methods.clone().filter(|m| m.0 == origin) {
+            let offered = match method {
+                LoginMethod::Passkey => passkey,
+                LoginMethod::Oidc => oidc,
+            };
+            if offered {
+                self.request_login(status, known, Some(method), window, cx);
+            } else {
+                self.set_error("This server does not offer that sign-in method.", true);
+                cx.notify();
+            }
+            return;
+        }
+        self.methods = None;
+        self.sign_in_after_discovery = Some((window.window_handle(), method));
+        self.run(status, SyncAction::Discover(origin), cx);
+    }
+
+    /// The field of the library's account service in its settings, which changes server when it names another.
+    pub(super) fn server_settings(
+        &mut self,
+        area: gpui::Div,
         s: &Status,
-        net: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let busy = self.busy();
-        if let Some(op) = self.browser.clone() {
-            form = form.child(button(
-                "cancel-login",
-                "Cancel browser authentication",
-                false,
-                cx,
-                move |_, _, _| op.cancel(),
-            ));
-        } else if !s.configured || !s.account_authenticated || !s.has_session {
-            let service = s.service.clone().unwrap_or_else(|| {
-                self.service
-                    .read(cx)
-                    .value()
-                    .trim()
-                    .trim_end_matches('/')
-                    .into()
-            });
-            if !s.configured && s.service.is_none() {
-                form = form
-                    .child("Account service")
-                    .child(Input::new(&self.service).disabled(busy));
-            }
-            if s.configured {
-                let expected = s.clone();
-                form = form.child(button(
-                    "sign-in",
-                    "Sign in again",
-                    net,
-                    cx,
-                    move |v, w, cx| v.request_login(expected.clone(), service.clone(), None, w, cx),
-                ));
-            } else {
-                form = form.child("Signing in enables encrypted sync for saved passwords and managed SSH private keys.");
-                let expected = s.clone();
-                // Read the current field when clicked, even if editing did not re-render the parent document.
-                form = form.child(button(
-                    "discover",
-                    "Check sign-in methods",
-                    net,
-                    cx,
-                    move |v, _, cx| {
-                        let origin = expected.service.clone().unwrap_or_else(|| {
-                            v.service
-                                .read(cx)
-                                .value()
-                                .trim()
-                                .trim_end_matches('/')
-                                .into()
-                        });
-                        v.methods = None;
-                        v.run(expected.clone(), SyncAction::Discover(origin), cx);
-                    },
-                ));
-                if let Some((origin, passkey, oidc)) =
-                    self.methods.clone().filter(|m| m.0 == service)
-                {
-                    for (supported, label, method) in [
-                        (
-                            passkey,
-                            "Sign in and sync with Passkey",
-                            LoginMethod::Passkey,
-                        ),
-                        (oidc, "Sign in and sync with provider", LoginMethod::Oidc),
-                    ] {
-                        if supported {
-                            let expected = s.clone();
-                            let origin = origin.clone();
-                            form = form.child(button(label, label, net, cx, move |v, w, cx| {
-                                let current = expected.service.clone().unwrap_or_else(|| {
-                                    v.service
-                                        .read(cx)
-                                        .value()
-                                        .trim()
-                                        .trim_end_matches('/')
-                                        .into()
-                                });
-                                if current == origin {
-                                    v.request_login(
-                                        expected.clone(),
-                                        origin.clone(),
-                                        Some(method),
-                                        w,
-                                        cx,
-                                    );
-                                } else {
-                                    v.methods = None;
-                                    v.error =
-                                        Some("Check sign-in methods for the new address.".into());
-                                    cx.notify();
-                                }
-                            }));
-                        }
+        let Some(service) = s.service.clone().filter(|_| s.configured) else {
+            return area;
+        };
+        let field = self
+            .change_origin
+            .get_or_insert_with(|| {
+                let field = cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder("https://sync.example.com")
+                        .default_value(service)
+                });
+                cx.subscribe(&field, |_, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        cx.notify();
                     }
+                })
+                .detach();
+                field
+            })
+            .clone();
+        let locked = self.busy() || s.login_pending || self.browser.is_some();
+        area.child(
+            ui::field("Account service", ui::field_size(Input::new(&field)).disabled(locked)).w_full(),
+        )
+    }
+
+    /// The sync unlock password: set on the first device, entered on the others.
+    pub(super) fn password_form(
+        &mut self,
+        card: gpui::Div,
+        s: &Status,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let phase = s.automatic_phase;
+        let setup = phase == "password_setup";
+        let unlock = phase == "password_unlock" || phase == "password_recovery";
+        let login = self.browser.is_some() || s.login_pending;
+        if !(setup || unlock) || login || self.server_changed(s, cx) {
+            return card;
+        }
+        let recovering = phase == "password_recovery" || (phase == "connecting" && attention(s));
+        let net = self.busy() || s.cooldown_seconds > 0 || s.login_pending;
+        let (first, second) = self
+            .passwords
+            .get_or_insert_with(|| {
+                let fields = (
+                    cx.new(|cx| InputState::new(window, cx).masked(true)),
+                    cx.new(|cx| InputState::new(window, cx).masked(true)),
+                );
+                for field in [&fields.0, &fields.1] {
+                    cx.subscribe(field, |_, _, event: &InputEvent, cx| {
+                        if matches!(event, InputEvent::Change) {
+                            cx.notify();
+                        }
+                    })
+                    .detach();
                 }
-            }
+                fields
+            })
+            .clone();
+        let password = first.read(cx).value().to_string();
+        let confirmation = second.read(cx).value().to_string();
+        let ready = !password.is_empty()
+            && (!setup || (password.chars().count() >= 12 && password == confirmation));
+        let expected = s.clone();
+        let mut form = div()
+            .max_w(rems(32.))
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap(rems(0.75))
+            .child(ui::field("Sync unlock password", ui::field_size(Input::new(&first)).disabled(net)).w_full());
+        if setup {
+            form = form.child(
+                ui::field("Confirm sync unlock password", ui::field_size(Input::new(&second)).disabled(net)).w_full(),
+            );
         }
-        if matches!(
-            s.automatic_phase,
-            "password_setup" | "password_recovery" | "password_unlock"
-        ) {
-            let (first, second) = self.passwords.get_or_insert_with(|| {
-                (
-                    cx.new(|cx| InputState::new(window, cx).masked(true)),
-                    cx.new(|cx| InputState::new(window, cx).masked(true)),
-                )
-            });
-            let setup = s.automatic_phase == "password_setup";
-            form = form
-                .child("Sync unlock password")
-                .child(Input::new(first).disabled(net));
+        form = form.child(text(
             if setup {
-                form = form.child("Confirm sync unlock password").child(Input::new(second).disabled(net))
-                    .child("Use at least 12 characters and save this password. Account sign-in cannot recover it.");
-            }
-            let expected = s.clone();
-            let label = match s.automatic_phase {
-                "password_setup" => "Set password and sync",
-                "password_recovery" => "Reconnect and sync",
-                _ => "Unlock and sync",
-            };
-            form = form.child(button(
-                "submit-password",
-                label,
-                net,
-                cx,
-                move |v, _, cx| v.submit_password(expected.clone(), cx),
-            ));
+                "Use at least 12 characters. Enter this same password once on each new device. It is processed in Lunport and never sent to your server."
+            } else if recovering {
+                "Your local library stays here. If local changes need merging, you can review them before sync resumes."
+            } else {
+                "After unlocking, this device will sync automatically."
+            },
+            true,
+            cx,
+        ));
+        if setup {
+            form = form.child(small("Save this password in a password manager. Passkey sign-in cannot recover a forgotten sync password.", cx));
         }
-        if s.has_session && !s.automatic_sync {
-            let expected = s.clone();
-            form = form.child(button("enable-automatic", "Enable automatic sync…", net, cx, move |v, w, cx| {
-                let expected = expected.clone();
-                v.confirm("Enable automatic encrypted sync?", "Sync this library, including saved passwords and managed SSH private keys, to your approved devices.", "Enable sync", w, cx, move |v, cx| v.run(expected, SyncAction::EnableAutomatic, cx));
-            }));
-        }
-        if s.has_session || s.account_authenticated {
-            let expected = s.clone();
-            form = form.child(button(
-                "refresh-account",
-                "Refresh account",
-                net,
-                cx,
-                move |v, _, cx| v.run(expected.clone(), SyncAction::RefreshAccount, cx),
-            ));
-            if s.has_session && (s.automatic_phase == "ready" || s.error.is_some()) {
-                let expected = s.clone();
-                form = form.child(button(
-                    "sync-now",
-                    "Sync now",
-                    net || s.syncing,
-                    cx,
-                    move |v, _, cx| v.run(expected.clone(), SyncAction::SyncNow, cx),
-                ));
-            }
-        }
-        self.separate_controls(form, s, window, cx)
+        card.child(
+            form.child(
+                ui::button(
+                    "submit-password",
+                    None,
+                    if setup {
+                        "Set password and sync"
+                    } else if recovering {
+                        "Reconnect and sync"
+                    } else {
+                        "Unlock and sync"
+                    },
+                )
+                .primary()
+                .disabled(net || !ready)
+                .on_click(cx.listener(move |view, _, _, cx| view.submit_password(expected.clone(), cx))),
+            ),
+        )
     }
 }
