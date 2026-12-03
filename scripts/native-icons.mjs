@@ -29,7 +29,7 @@ const ICONS = {
   "square-terminal": "square-terminal", star: "star", sun: "sun", "sun-moon": "sun-moon", tag: "tag", terminal: "terminal", "trash-2": "trash-2",
   "triangle-alert": "triangle-alert", upload: "upload", user: "user", "window-close": "x", "window-maximize": "square",
   "window-minimize": "minus", "window-restore": "copy", "arrow-down-a-z": "arrow-down-a-z", "folder-input": "folder-input",
-  "folder-plus": "folder-plus",
+  "folder-plus": "folder-plus", "lock-open": "lock-open",
 };
 
 const escaped = value => String(value).replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
