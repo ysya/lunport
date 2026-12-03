@@ -1,6 +1,7 @@
 //! The icons the native interface draws, written by scripts/native-icons.mjs. Do not edit by hand.
 pub(super) const ICONS: &[(&str, &[u8])] = &[
     ("icons/arrow-down-a-z.svg", include_bytes!("../../../assets/icons/arrow-down-a-z.svg")),
+    ("icons/arrow-down-to-line.svg", include_bytes!("../../../assets/icons/arrow-down-to-line.svg")),
     ("icons/arrow-down.svg", include_bytes!("../../../assets/icons/arrow-down.svg")),
     ("icons/arrow-left-right.svg", include_bytes!("../../../assets/icons/arrow-left-right.svg")),
     ("icons/arrow-left.svg", include_bytes!("../../../assets/icons/arrow-left.svg")),
@@ -37,6 +38,7 @@ pub(super) const ICONS: &[(&str, &[u8])] = &[
     ("icons/file-text.svg", include_bytes!("../../../assets/icons/file-text.svg")),
     ("icons/file.svg", include_bytes!("../../../assets/icons/file.svg")),
     ("icons/folder-closed.svg", include_bytes!("../../../assets/icons/folder-closed.svg")),
+    ("icons/folder-cog.svg", include_bytes!("../../../assets/icons/folder-cog.svg")),
     ("icons/folder-input.svg", include_bytes!("../../../assets/icons/folder-input.svg")),
     ("icons/folder-open.svg", include_bytes!("../../../assets/icons/folder-open.svg")),
     ("icons/folder-plus.svg", include_bytes!("../../../assets/icons/folder-plus.svg")),
@@ -54,6 +56,7 @@ pub(super) const ICONS: &[(&str, &[u8])] = &[
     ("icons/menu.svg", include_bytes!("../../../assets/icons/menu.svg")),
     ("icons/minimize.svg", include_bytes!("../../../assets/icons/minimize.svg")),
     ("icons/minus.svg", include_bytes!("../../../assets/icons/minus.svg")),
+    ("icons/monitor.svg", include_bytes!("../../../assets/icons/monitor.svg")),
     ("icons/moon.svg", include_bytes!("../../../assets/icons/moon.svg")),
     ("icons/palette.svg", include_bytes!("../../../assets/icons/palette.svg")),
     ("icons/panel-bottom.svg", include_bytes!("../../../assets/icons/panel-bottom.svg")),
@@ -70,6 +73,7 @@ pub(super) const ICONS: &[(&str, &[u8])] = &[
     ("icons/server.svg", include_bytes!("../../../assets/icons/server.svg")),
     ("icons/settings-2.svg", include_bytes!("../../../assets/icons/settings-2.svg")),
     ("icons/settings.svg", include_bytes!("../../../assets/icons/settings.svg")),
+    ("icons/shield-check.svg", include_bytes!("../../../assets/icons/shield-check.svg")),
     ("icons/shield.svg", include_bytes!("../../../assets/icons/shield.svg")),
     ("icons/sliders-horizontal.svg", include_bytes!("../../../assets/icons/sliders-horizontal.svg")),
     ("icons/sort-ascending.svg", include_bytes!("../../../assets/icons/sort-ascending.svg")),

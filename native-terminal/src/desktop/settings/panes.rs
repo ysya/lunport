@@ -1,0 +1,658 @@
+//! The categories whose preferences this window keeps itself: General, Appearance, the terminal part of Connections, and About.
+use super::{Mode, Settings, SettingsView, appearance, frame, frame::Activate};
+use crate::ui;
+use gpui::{
+    AnyElement, App, Context, Div, FontWeight, Window, div, prelude::*, px, relative, rems,
+};
+use gpui_component::{ActiveTheme, select::Select};
+use lunport_terminal_replay::colors::{Preset, preset};
+use std::rc::Rc;
+
+/// The color themes in the order the web interface offers them.
+const THEMES: [&str; 6] = [
+    "lunport",
+    "nord",
+    "dracula",
+    "catppuccin",
+    "tokyo-night",
+    "solarized",
+];
+
+/// The line under a color theme's name.
+fn theme_description(id: &str) -> String {
+    static PRESETS: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+    PRESETS
+        .get_or_init(|| {
+            serde_json::from_str(include_str!("../../../../src/lib/color-presets.json"))
+                .expect("valid built-in color themes")
+        })
+        .get(id)
+        .and_then(|theme| theme["description"].as_str())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// The product's own words, as the web interface's About shows them.
+pub(super) fn product() -> &'static serde_json::Value {
+    static PRODUCT: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+    PRODUCT.get_or_init(|| {
+        serde_json::from_str(include_str!("../../../../src/brand/product.json"))
+            .expect("product metadata")
+    })
+}
+
+fn activate(change: impl Fn(&mut App) + 'static) -> Activate {
+    Rc::new(move |_, cx| change(cx))
+}
+
+/// A switch that saves `edit` with the value it is turned to.
+fn preference_switch(
+    id: &'static str,
+    on: bool,
+    edit: impl Fn(&mut super::preferences::Values, bool) + 'static,
+    cx: &App,
+) -> AnyElement {
+    frame::switch(
+        id,
+        on,
+        false,
+        move |_, cx| SettingsView::change(cx, |values| edit(values, !on)),
+        cx,
+    )
+}
+
+impl SettingsView {
+    pub(super) fn appearance_pane(&mut self, cx: &mut Context<Self>) -> Div {
+        let prefs = cx.global::<Settings>().prefs;
+        let values = cx.global::<Settings>().document.values.clone();
+        let modes = frame::segmented(
+            "settings-mode",
+            [
+                ("monitor", "System", Mode::System),
+                ("sun", "Light", Mode::Light),
+                ("moon", "Dark", Mode::Dark),
+            ]
+            .into_iter()
+            .map(|(icon, label, mode)| {
+                (
+                    icon,
+                    label,
+                    prefs.mode == mode,
+                    activate(move |cx| Self::change(cx, |v| v.theme = Some(mode))),
+                )
+            })
+            .collect(),
+            cx,
+        );
+        let view = cx.weak_entity();
+        let credits = frame::disclosure(
+            "theme-credits",
+            "Theme credits",
+            self.show_theme_credits,
+            move |_, cx| {
+                let _ = view.update(cx, |view, cx| {
+                    view.show_theme_credits = !view.show_theme_credits;
+                    cx.notify();
+                });
+            },
+            cx,
+        );
+        let muted = cx.theme().muted_foreground;
+        let color_theme = frame::section(
+            "Color theme",
+            Some("Choose a palette for Lunport and its in-app terminal. External terminals keep their own themes."),
+            true,
+            cx,
+        )
+        .child(frame::group(
+            [frame::row(
+                "Appearance",
+                Some("System follows your OS light or dark mode.".into()),
+                modes,
+                cx,
+            )],
+            cx,
+        ))
+        .child(theme_picker(cx))
+        .child(
+            div()
+                .mt(rems(0.9))
+                .flex()
+                .flex_col()
+                .text_size(rems(0.7))
+                .text_color(muted)
+                .child(credits)
+                .when(self.show_theme_credits, |details| {
+                    details.child(
+                        div()
+                            .id("theme-notices")
+                            .max_h(rems(12.))
+                            .overflow_y_scroll()
+                            .mt(rems(0.6))
+                            .text_size(rems(0.65))
+                            .line_height(relative(1.6))
+                            .child(include_str!("../../../../src/lib/theme-notices.txt")),
+                    )
+                }),
+        );
+        let tags = values.show_host_tags.unwrap_or(true);
+        let display = frame::section("Display", Some("Text size scales the whole interface."), false, cx)
+            .child(frame::group(
+                [
+                    frame::row(
+                        "Text size",
+                        None,
+                        frame::select_size(Select::new(&self.text_size)),
+                        cx,
+                    ),
+                    frame::row(
+                        "Motion",
+                        Some("System follows your OS preference for reduced motion.".into()),
+                        frame::select_size(Select::new(&self.motion)),
+                        cx,
+                    ),
+                    frame::row(
+                        "Show tags in host list",
+                        Some("Show tags alongside hosts in the list.".into()),
+                        preference_switch("set-show-host-tags", tags, |v, on| v.show_host_tags = Some(on), cx),
+                        cx,
+                    ),
+                ],
+                cx,
+            ));
+        frame::pane().child(color_theme).child(display)
+    }
+
+    pub(super) fn connections_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let mut pane = frame::pane();
+        #[cfg(feature = "owned-core")]
+        let tools = self.tools.clone();
+        #[cfg(feature = "owned-core")]
+        if let Some(tools) = &tools {
+            pane = pane.child(tools.update(cx, |tools, cx| tools.terminal_section(window, cx)));
+        }
+        let first = !cfg!(feature = "owned-core") || cx.global::<Settings>().owner.is_none();
+        let blink = cx.global::<Settings>().document.values.terminal_cursor_blink.unwrap_or(true);
+        let confirm = super::confirm_terminal_close(cx);
+        let reconnects = super::auto_reconnect(cx);
+        let terminal = frame::section(
+            "In-app terminal",
+            Some("Colors follow Appearance. Search with ⌘F / Ctrl+F, switch sessions with Ctrl+Tab, and zoom with ⌘ / Ctrl + or −."),
+            first,
+            cx,
+        )
+        .child(frame::group(
+            [
+                frame::row(
+                    "Terminal text size",
+                    Some("Applies to all in-app terminal tabs without reconnecting.".into()),
+                    frame::select_size(Select::new(&self.terminal_size)),
+                    cx,
+                ),
+                frame::row(
+                    "Blink cursor",
+                    Some("Reduced-motion preferences take priority.".into()),
+                    preference_switch("set-terminal-cursor", blink, |v, on| v.terminal_cursor_blink = Some(on), cx),
+                    cx,
+                ),
+                frame::row(
+                    "Confirm before closing a terminal",
+                    Some("Ask before ending a connected or connecting in-app session.".into()),
+                    preference_switch(
+                        "set-terminal-close-confirmation",
+                        confirm,
+                        |v, on| v.confirm_terminal_close = Some(on),
+                        cx,
+                    ),
+                    cx,
+                ),
+                frame::row(
+                    "Scrollback per new terminal",
+                    Some("How much output a terminal opened from now on keeps to scroll back through.".into()),
+                    frame::select_size(Select::new(&self.scrollback)),
+                    cx,
+                ),
+                frame::row(
+                    "Automatically reconnect",
+                    Some("Connect an SSH terminal again when its connection drops.".into()),
+                    preference_switch(
+                        "set-terminal-reconnect",
+                        reconnects,
+                        |v, on| v.terminal_auto_reconnect = Some(on),
+                        cx,
+                    ),
+                    cx,
+                ),
+            ],
+            cx,
+        ))
+        .child(frame::footnote(
+            "Switching tabs keeps SSH connected. Closing a tab, reloading the workspace, quitting or installing an update ends its session. Reconnect starts a new shell.",
+            cx,
+        ).mt(rems(0.75)));
+        pane = pane.child(terminal);
+        #[cfg(feature = "owned-core")]
+        if let Some(tools) = &tools {
+            pane = pane.child(tools.update(cx, |tools, cx| tools.known_hosts_section(cx)));
+        }
+        let _ = window;
+        pane
+    }
+
+    pub(super) fn about_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let (name, version) = super::product_version(cx);
+        let product = product();
+        let theme = cx.theme();
+        let (muted, primary) = (theme.muted_foreground, theme.primary);
+        let brand = div()
+            .flex()
+            .items_center()
+            .gap(rems(1.))
+            .child(
+                div()
+                    .size(rems(4.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(rems(1.))
+                    .bg(ui::mix(primary, gpui::transparent_black(), 0.1))
+                    .child(ui::icon("lunport").size(rems(2.5)).text_color(primary)),
+            )
+            .child(
+                div()
+                    .child(
+                        div()
+                            .text_size(rems(1.25))
+                            .line_height(relative(1.4))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(name),
+                    )
+                    .child(
+                        div()
+                            .mt(rems(0.25))
+                            .text_size(rems(0.875))
+                            .text_color(muted)
+                            .child(product["tagline"].as_str().unwrap_or_default().to_owned()),
+                    )
+                    .child(
+                        div()
+                            .mt(rems(0.25))
+                            .text_size(rems(0.75))
+                            .text_color(muted)
+                            .child(format!("Version {version}")),
+                    ),
+            );
+        let repository = product["repository"].as_str().unwrap_or_default().to_owned();
+        let links = [
+            ("Project", "Source code and the getting started guide.", "GitHub", ""),
+            ("Release notes", "Changes and downloads for each version.", "View releases", "/releases"),
+            ("Report an issue", "Share a problem or suggest an improvement.", "Open issues", "/issues"),
+            (
+                "License",
+                product["license"].as_str().unwrap_or_default(),
+                "View license",
+                "/blob/main/LICENSE",
+            ),
+        ]
+        .map(|(label, description, button, page)| {
+            let url = format!("{repository}{page}");
+            frame::row(
+                label,
+                Some(description.to_owned().into()),
+                ui::small_button(gpui::ElementId::Name(format!("about-{button}").into()), None, button)
+                    .outline()
+                    .child(ui::icon("external-link").size(rems(0.875)))
+                    .on_click(move |_, _, cx| cx.open_url(&url)),
+                cx,
+            )
+        });
+        let view = cx.weak_entity();
+        let credits = frame::disclosure(
+            "terminal-credits",
+            "Terminal credits and licenses",
+            self.show_terminal_credits,
+            move |_, cx| {
+                let _ = view.update(cx, |view, cx| {
+                    view.show_terminal_credits = !view.show_terminal_credits;
+                    cx.notify();
+                });
+            },
+            cx,
+        );
+        let mut pane = div()
+            .flex()
+            .flex_col()
+            .gap(rems(1.5))
+            .child(brand)
+            .child(
+                div()
+                    .max_w(rems(32.))
+                    .text_size(rems(0.875))
+                    .line_height(relative(1.625))
+                    .text_color(muted)
+                    .child(product["description"].as_str().unwrap_or_default().to_owned()),
+            );
+        #[cfg(feature = "owned-core")]
+        if let Some(tools) = self.tools.clone() {
+            pane = pane.children(tools.update(cx, |tools, cx| tools.installation(window, cx)));
+        }
+        let _ = window;
+        pane.child(
+            frame::section("Project & support", None, false, cx).child(frame::group(links, cx)),
+        )
+        .child(frame::footnote(
+            product["copyright"].as_str().unwrap_or_default().to_owned(),
+            cx,
+        ))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .text_size(rems(0.75))
+                .text_color(muted)
+                .child(credits)
+                .when(self.show_terminal_credits, |details| {
+                    details.child(
+                        div()
+                            .id("terminal-notices")
+                            .max_h(rems(16.))
+                            .overflow_y_scroll()
+                            .mt(rems(0.75))
+                            .text_size(px(11.))
+                            .child(include_str!("../../../../src/lib/terminal-notices.txt")),
+                    )
+                }),
+        )
+    }
+}
+
+/// The color themes as cards: a small picture of the window in the theme's colors over its name and what it is like.
+fn theme_picker(cx: &App) -> Div {
+    let selected = appearance::current(cx).0;
+    let theme = cx.theme();
+    let dark = theme.mode.is_dark();
+    let (border, card, primary, muted, hover) = (
+        theme.border,
+        theme.group_box,
+        theme.primary,
+        theme.muted_foreground,
+        theme.muted_foreground,
+    );
+    let ring = theme.ring;
+    div()
+        .mt(rems(1.))
+        .grid()
+        .grid_cols(3)
+        .gap(rems(0.7))
+        .children(THEMES.into_iter().map(move |id| {
+            let palette = preset(Some(id));
+            let chosen = std::ptr::eq(selected, palette);
+            frame::choice(
+                gpui::ElementId::Name(format!("color-theme-{id}").into()),
+                activate(move |cx| SettingsView::change(cx, |v| v.color_theme = Some(id.into()))),
+            )
+            .min_w_0()
+            .overflow_hidden()
+            .border_1()
+            .rounded(rems(0.5))
+            .bg(card)
+            .when(chosen, |option| {
+                option.border_color(primary).shadow(vec![gpui::BoxShadow {
+                    color: primary,
+                    offset: gpui::point(px(0.), px(0.)),
+                    blur_radius: px(0.),
+                    spread_radius: px(1.),
+                }])
+            })
+            .when(!chosen, |option| {
+                option
+                    .border_color(border)
+                    .hover(move |option| option.border_color(hover))
+                    .focus(move |option| option.border_color(ring))
+            })
+            .child(theme_preview(palette, dark, border))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(rems(0.4))
+                    .py(rems(0.6))
+                    .px(rems(0.65))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(rems(0.15))
+                            .child(
+                                div()
+                                    .text_size(rems(0.8))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(palette.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(rems(0.7))
+                                    .text_color(muted)
+                                    .child(theme_description(id)),
+                            ),
+                    )
+                    .when(chosen, |caption| {
+                        caption.child(ui::icon("check").size(rems(1.)).flex_none().text_color(primary))
+                    }),
+            )
+        }))
+}
+
+/// A window in miniature, in a theme's own colors for the current mode.
+fn theme_preview(palette: &Preset, dark: bool, line: gpui::Hsla) -> Div {
+    let c = palette.surfaces.get(dark);
+    let color = |value: u32| -> gpui::Hsla { gpui::rgb(value).into() };
+    let (primary, muted, foreground, border, card) = (
+        color(c.primary.0),
+        color(c.muted_foreground.0),
+        color(c.foreground.0),
+        color(c.border.0),
+        color(c.card.0),
+    );
+    let bar = |first: bool| {
+        div()
+            .h(rems(0.2))
+            .rounded(rems(1.))
+            .bg(if first { primary } else { muted.opacity(0.6) })
+    };
+    let tile = |first: bool| {
+        div()
+            .h(rems(1.1))
+            .flex_1()
+            .border_1()
+            .border_color(if first { primary } else { border })
+            .rounded(rems(0.2))
+            .bg(card)
+    };
+    div()
+        .h(rems(3.6))
+        .flex()
+        .gap(rems(0.55))
+        .border_b_1()
+        .border_color(line)
+        .bg(color(c.background.0))
+        .child(
+            div()
+                .w(relative(0.25))
+                .flex()
+                .flex_col()
+                .justify_center()
+                .gap(rems(0.3))
+                .p(rems(0.5))
+                .bg(color(c.sidebar.0))
+                .child(bar(true))
+                .child(bar(false))
+                .child(bar(false)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .justify_center()
+                .gap(rems(0.45))
+                .pr(rems(0.55))
+                .child(div().w(relative(0.5)).h(rems(0.25)).rounded(rems(1.)).bg(foreground))
+                .child(div().flex().gap(rems(0.3)).child(tile(true)).child(tile(false))),
+        )
+}
+
+/// The General category: startup and the window, quick connect, and the language.
+#[cfg(feature = "owned-core")]
+pub(super) fn general(cx: &mut App) -> Div {
+    let (tray, close, hotkey) = super::os_preferences(cx);
+    let integration = crate::system::integration(cx);
+    let allowed = lunport_service::app_profile::CURRENT.allows_os_integrations();
+    let login = integration.as_ref().and_then(|system| system.login);
+    let login_busy = integration.as_ref().is_some_and(|system| system.login_busy);
+    let theme = cx.theme();
+    let muted = theme.muted_foreground;
+    let set = move |next: (bool, bool, bool)| {
+        move |_: &mut Window, cx: &mut App| crate::system::set_preferences(next.0, next.1, next.2, cx)
+    };
+    let mut startup = vec![
+        frame::row(
+            if cfg!(target_os = "macos") {
+                "Show menu bar icon"
+            } else {
+                "Show system tray icon"
+            },
+            None,
+            frame::switch("set-tray", tray, false, set((!tray, close, hotkey)), cx),
+            cx,
+        ),
+        frame::row(
+            "Keep running after closing Connections and Workspace",
+            None,
+            frame::switch(
+                "set-close-to-tray",
+                close,
+                !(tray || hotkey || close),
+                set((tray, !close, hotkey)),
+                cx,
+            ),
+            cx,
+        ),
+        frame::row(
+            "Launch at login",
+            Some(if allowed {
+                "Reflects your system startup settings.".into()
+            } else {
+                "OS startup integration is unavailable in development builds.".into()
+            }),
+            frame::switch(
+                "set-launch-login",
+                login == Some(true),
+                !allowed || login.is_none() || login_busy,
+                move |_, cx| crate::system::refresh_login(login.map(|on| !on), cx),
+                cx,
+            ),
+            cx,
+        ),
+    ];
+    if allowed && login.is_none() && !login_busy {
+        startup.push(frame::row(
+            "Login item status is unknown",
+            None,
+            ui::small_button("retry-login-item", None, "Retry")
+                .outline()
+                .on_click(|_, _, cx| crate::system::refresh_login(None, cx)),
+            cx,
+        ));
+    }
+    let mut startup_section = frame::section("Startup & window", None, true, cx).child(frame::group(startup, cx));
+    if let Some(system) = &integration {
+        if system.tray_missing {
+            startup_section = startup_section.child(
+                frame::footnote("The desktop panel is not displaying a system tray.", cx).mt(rems(0.5)),
+            );
+        }
+        for error in &system.errors {
+            startup_section = startup_section.child(ui::alert(error.clone(), None, cx).mt(rems(0.5)));
+        }
+    }
+    let shortcut = integration
+        .as_ref()
+        .and_then(|system| system.portal_trigger.clone())
+        .unwrap_or_else(|| {
+            if cfg!(target_os = "macos") {
+                "⌥⌘K".into()
+            } else {
+                "Ctrl+Alt+K".into()
+            }
+        });
+    let key = div()
+        .px(rems(0.375))
+        .py(rems(0.125))
+        .border_1()
+        .border_color(theme.border)
+        .rounded(rems(0.25))
+        .bg(theme.muted)
+        .font_family(ui::mono(cx))
+        .text_size(rems(0.75))
+        .text_color(muted)
+        .child(shortcut);
+    let quick = frame::section(
+        "Quick connect",
+        Some("Brings Lunport to the front with the command palette open, from any app."),
+        false,
+        cx,
+    )
+    .child(frame::group(
+        [frame::row(
+            "Global quick-connect hotkey",
+            None,
+            div()
+                .flex()
+                .items_center()
+                .gap(rems(0.625))
+                .child(key)
+                .child(frame::switch("set-global-hotkey", hotkey, false, set((tray, close, !hotkey)), cx)),
+            cx,
+        )],
+        cx,
+    ));
+    let language = frame::section(
+        "Language",
+        Some("More languages are planned. SSH keywords always stay in English."),
+        false,
+        cx,
+    )
+    .child(frame::group(
+        [frame::row(
+            "Language",
+            None,
+            div().text_size(rems(0.875)).text_color(muted).child("English"),
+            cx,
+        )],
+        cx,
+    ));
+    frame::pane().child(startup_section).child(quick).child(language)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_color_theme_is_offered_once_with_its_description() {
+        let offered: std::collections::BTreeSet<_> = THEMES.into_iter().collect();
+        let built_in: std::collections::BTreeSet<_> =
+            lunport_terminal_replay::colors::presets().map(|(id, _)| id).collect();
+        assert_eq!(offered, built_in);
+        assert_eq!(offered.len(), THEMES.len());
+        for id in THEMES {
+            assert!(!theme_description(id).is_empty(), "{id}");
+        }
+        assert!(product()["tagline"].is_string() && product()["copyright"].is_string());
+    }
+}

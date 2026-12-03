@@ -17,8 +17,7 @@ use global_hotkey::{
     GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
     hotkey::{Code, HotKey, Modifiers},
 };
-use gpui::{App, Global, Window, div, prelude::*};
-use gpui_component::{Disableable, button::Button};
+use gpui::{App, Global, Window};
 use lunport_service::desktop_core::{DesktopCore, system::RecordTrayItem};
 use std::sync::Arc;
 
@@ -469,76 +468,47 @@ pub(crate) fn refresh_login(desired: Option<bool>, cx: &mut App) {
     cx.refresh_windows();
 }
 
-pub(crate) fn controls(cx: &mut App) -> gpui::Div {
-    let (tray, close, hotkey) = settings::os_preferences(cx);
-    let mut panel = div()
-        .flex()
-        .flex_col()
-        .items_start()
-        .gap_2()
-        .child("Desktop integration");
-    for (label, on, next, enabled) in [
-        ("Show system tray icon", tray, (!tray, close, hotkey), true),
-        (
-            "Keep running when closing windows",
-            close,
-            (tray, !close, hotkey),
-            tray || hotkey || close,
-        ),
-        (
-            "Global quick-connect shortcut",
-            hotkey,
-            (tray, close, !hotkey),
-            true,
-        ),
-    ] {
-        panel = panel.child(
-            Button::new(label)
-                .label(format!("{} · {}", label, if on { "On" } else { "Off" }))
-                .disabled(!enabled)
-                .on_click(move |_, _, cx| {
-                    if let Err(error) = settings::set_os_preferences(next.0, next.1, next.2, cx)
-                        && cx.has_global::<System>()
-                    {
-                        cx.global_mut::<System>().tray_error = Some(error);
-                    }
-                    cx.refresh_windows();
-                }),
-        );
-    }
-    if let Some(system) = cx.try_global::<System>() {
+/// What the Settings window shows of the desktop integration beside the saved preferences: the login item, the system tray and
+/// the quick-connect shortcut, and what went wrong with them.
+pub(crate) struct Integration {
+    /// Whether Lunport opens at login, while that is known.
+    pub login: Option<bool>,
+    pub login_busy: bool,
+    /// The tray icon was made, but the desktop panel shows no system tray.
+    pub tray_missing: bool,
+    /// The shortcut the desktop portal assigned to quick connect.
+    pub portal_trigger: Option<String>,
+    pub errors: Vec<String>,
+}
+
+pub(crate) fn integration(cx: &App) -> Option<Integration> {
+    let system = cx.try_global::<System>()?;
+    Some(Integration {
+        login: system.login,
+        login_busy: system.login_busy,
+        tray_missing: system.tray_created && !system.panel_available,
         #[cfg(target_os = "linux")]
-        if let Some(trigger) = &system.portal_trigger {
-            panel = panel.child(format!("Quick Connect · {trigger}"));
-        }
-        if system.tray_created && !system.panel_available {
-            panel = panel.child("The desktop panel is not displaying a system tray.");
-        }
-        if lunport_service::app_profile::CURRENT.allows_os_integrations() {
-            let desired = system.login.map(|value| !value);
-            let label = match (system.login_busy, system.login) {
-                (true, _) => "Launch at login · Checking…",
-                (_, Some(true)) => "Launch at login · On",
-                (_, Some(false)) => "Launch at login · Off",
-                (_, None) => "Retry login item status",
-            };
-            panel = panel.child(
-                Button::new("login-item")
-                    .label(label)
-                    .disabled(system.login_busy)
-                    .on_click(move |_, _, cx| refresh_login(desired, cx)),
-            );
-        }
-        for error in [
+        portal_trigger: system.portal_trigger.clone(),
+        #[cfg(not(target_os = "linux"))]
+        portal_trigger: None,
+        errors: [
             &system.tray_error,
             &system.shortcut_error,
             &system.login_error,
         ]
         .into_iter()
         .flatten()
-        {
-            panel = panel.child(error.clone());
-        }
+        .cloned()
+        .collect(),
+    })
+}
+
+/// Saves the tray, close and shortcut preferences, keeping what could not be applied for the Settings window to show.
+pub(crate) fn set_preferences(tray: bool, close: bool, hotkey: bool, cx: &mut App) {
+    if let Err(error) = settings::set_os_preferences(tray, close, hotkey, cx)
+        && cx.has_global::<System>()
+    {
+        cx.global_mut::<System>().tray_error = Some(error);
     }
-    panel
+    cx.refresh_windows();
 }

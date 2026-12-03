@@ -1,9 +1,24 @@
-use gpui::{App, Context, Entity, Global, Window, div, prelude::*};
-use gpui_component::button::Button;
+use crate::ui;
+use gpui::{
+    Animation, AnimationExt, App, Context, Div, Entity, FontWeight, Global, Hsla, SharedString,
+    Transformation, Window, div, percentage, prelude::*, relative, rems,
+};
+use gpui_component::{
+    ActiveTheme, Disableable, IndexPath,
+    button::ButtonVariants,
+    select::{Select, SelectEvent, SelectState},
+};
 use lunport_service::{
     app_profile::CURRENT,
     desktop_core::updates::{self, Channel, Offer, Staged},
 };
+
+/// What failed: looking for an update, or getting and installing it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Check,
+    Install,
+}
 
 enum State {
     Idle,
@@ -12,12 +27,14 @@ enum State {
     Available(Channel, Offer),
     Downloading(Channel),
     OnQuit(Channel, Staged),
-    Failed(String),
+    Failed(Stage, String),
 }
 
 struct Controller {
     state: State,
     changing_workspace: bool,
+    /// Whether a preview shows the states updates have where the Development profile has none.
+    preview: bool,
 }
 struct Updates(Entity<Controller>);
 impl Global for Updates {}
@@ -29,6 +46,7 @@ fn manager(cx: &mut App) -> Entity<Controller> {
     let controller = cx.new(|_| Controller {
         state: State::Idle,
         changing_workspace: false,
+        preview: false,
     });
     cx.set_global(Updates(controller.clone()));
     let weak = controller.downgrade();
@@ -72,6 +90,48 @@ pub(crate) fn cancel_workspace_change(cx: &mut App) {
     });
 }
 
+/// Whether an update is available or under way, which the Settings window marks beside Updates.
+pub(crate) fn needs_attention(cx: &App) -> bool {
+    cx.try_global::<Updates>().is_some_and(|updates| {
+        matches!(
+            updates.0.read(cx).state,
+            State::Available(..) | State::Downloading(_) | State::OnQuit(..)
+        )
+    })
+}
+
+/// Draws `view` again whenever the state of updates changes.
+pub(crate) fn watch<V: 'static>(cx: &mut Context<V>) {
+    let controller = manager(cx);
+    cx.observe(&controller, |_, _, cx| cx.notify()).detach();
+}
+
+/// The Updates category in the state a preview names: `updates-available`, `update-progress`, `updates-failed`, or idle.
+#[cfg(debug_assertions)]
+pub(crate) fn preview(state: &str, cx: &mut App) {
+    let channel = selected(cx);
+    let state = match state {
+        "updates-available" => State::Available(
+            channel,
+            Offer {
+                version: "2.3.0".into(),
+                notes: "## Settings\n- The Settings window is laid out as the web interface's.\n- Known hosts open in a dialog of their own.".into(),
+            },
+        ),
+        "update-progress" => State::Downloading(channel),
+        "updates-failed" => State::Failed(
+            Stage::Check,
+            "The release server could not be reached.".into(),
+        ),
+        _ => State::Idle,
+    };
+    manager(cx).update(cx, |controller, cx| {
+        controller.preview = true;
+        controller.state = state;
+        cx.notify();
+    });
+}
+
 fn selected(cx: &App) -> Channel {
     match crate::settings::update_preferences(cx).1 {
         "beta" => Channel::Beta,
@@ -104,7 +164,7 @@ impl Controller {
                     match result {
                         Ok(Some(offer)) => State::Available(channel, offer),
                         Ok(None) => State::Current(channel),
-                        Err(reason) => State::Failed(reason),
+                        Err(reason) => State::Failed(Stage::Check, reason),
                     }
                 };
                 cx.notify();
@@ -139,7 +199,7 @@ impl Controller {
                 } else {
                     match result {
                         Ok(update) => State::OnQuit(channel, update),
-                        Err(reason) => State::Failed(reason),
+                        Err(reason) => State::Failed(Stage::Install, reason),
                     }
                 };
                 cx.notify();
@@ -155,6 +215,7 @@ pub(crate) fn preferences_ready(cx: &mut App) {
     if std::env::var_os("LUNPORT_NATIVE_UPDATE_FAILED").is_some() {
         controller.update(cx, |this, cx| {
             this.state = State::Failed(
+                Stage::Install,
                 "Installation did not complete. Check for updates to try again.".into(),
             );
             cx.notify();
@@ -164,121 +225,409 @@ pub(crate) fn preferences_ready(cx: &mut App) {
     }
 }
 
+/// The Updates category of the Settings window: the installed version, the state of updates and their preferences.
 pub(crate) struct UpdatePanel {
     controller: Entity<Controller>,
-}
-impl UpdatePanel {
-    pub(crate) fn new(cx: &mut Context<Self>) -> Self {
-        let controller = manager(cx);
-        cx.observe(&controller, |_, _, cx| cx.notify()).detach();
-        Self { controller }
-    }
+    channel: Entity<SelectState<Vec<&'static str>>>,
+    show_notes: bool,
 }
 
-impl Render for UpdatePanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut panel = div().flex().flex_col().items_start().gap_2();
-        if !CURRENT.allows_os_integrations() {
-            return panel.child("Software updates are disabled in the Development profile.");
+impl UpdatePanel {
+    pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let controller = manager(cx);
+        cx.observe(&controller, |_, _, cx| cx.notify()).detach();
+        let current = crate::settings::update_preferences(cx).1;
+        let channel = cx.new(|cx| {
+            SelectState::new(
+                vec!["Stable", "Beta"],
+                Some(IndexPath::new(usize::from(current == "beta"))),
+                window,
+                cx,
+            )
+        });
+        cx.subscribe_in(
+            &channel,
+            window,
+            |this, _, event: &SelectEvent<Vec<&'static str>>, _, cx| {
+                let SelectEvent::Confirm(Some(choice)) = event else {
+                    return;
+                };
+                let next = if *choice == "Beta" { "beta" } else { "stable" };
+                if next == crate::settings::update_preferences(cx).1 {
+                    return;
+                }
+                let result = crate::settings::set_update_channel(next, cx);
+                this.controller.update(cx, |manager, cx| {
+                    manager.state = result.map_or_else(
+                        |error| State::Failed(Stage::Check, error),
+                        |_| State::Idle,
+                    );
+                    cx.notify();
+                });
+            },
+        )
+        .detach();
+        Self {
+            controller,
+            channel,
+            show_notes: false,
         }
-        let (automatic, channel_name) = crate::settings::update_preferences(cx);
-        let channel = selected(cx);
-        let state = &self.controller.read(cx).state;
-        let busy = matches!(
-            state,
-            State::Checking(_) | State::Downloading(_) | State::OnQuit(..)
+    }
+
+    /// The card that says where updates stand and what can be done next.
+    fn status(&self, allowed: bool, cx: &mut Context<Self>) -> Div {
+        let theme = cx.theme();
+        let (muted, primary, success, danger) = (
+            theme.muted_foreground,
+            theme.primary,
+            theme.success,
+            theme.danger,
         );
-        let mut controls = div().flex().flex_wrap().gap_2();
-        if !busy {
-            let next = if channel_name == "beta" {
-                "stable"
-            } else {
-                "beta"
-            };
-            controls = controls.child(
-                Button::new("change-channel")
-                    .label(format!("Switch to {next}"))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let result = crate::settings::set_update_channel(next, cx);
-                        this.controller.update(cx, |manager, cx| {
-                            manager.state = result.map_or_else(State::Failed, |_| State::Idle);
-                            cx.notify();
-                        });
-                    })),
+        let channel_name = |channel: Channel| match channel {
+            Channel::Stable => "Stable",
+            Channel::Beta => "Beta",
+        };
+        let selected_channel = channel_name(selected(cx));
+        let state = &self.controller.read(cx).state;
+        let spinning = matches!(state, State::Checking(_) | State::Downloading(_));
+        let (icon, color): (&str, Hsla) = match state {
+            State::Checking(_) | State::Downloading(_) => ("loader-circle", theme.foreground),
+            State::Current(_) => ("check", success),
+            State::Failed(..) => ("circle-alert", danger),
+            State::Available(..) => ("arrow-down-to-line", primary),
+            _ => ("rotate-cw", primary),
+        };
+        let title: SharedString = if !allowed {
+            "Updates are unavailable in development builds".into()
+        } else {
+            match state {
+                State::Checking(_) => "Checking for updates…".into(),
+                State::Current(_) => "You’re up to date".into(),
+                State::Available(_, offer) => format!("Version {} is available", offer.version).into(),
+                State::Downloading(c) => {
+                    format!("Downloading and verifying the {} update…", channel_label(*c)).into()
+                }
+                State::OnQuit(..) => "Ready to install when you quit".into(),
+                State::Failed(Stage::Install, _) => "Couldn’t install the update".into(),
+                State::Failed(Stage::Check, _) => "Couldn’t check for updates".into(),
+                State::Idle => "Check for a new version".into(),
+            }
+        };
+        let description: Option<SharedString> = allowed.then(|| match state {
+            State::Available(..) => {
+                "The update installs when you quit Lunport, which ends active SSH sessions.".into()
+            }
+            State::Downloading(_) => "Lunport keeps working while the update downloads.".into(),
+            State::OnQuit(c, _) => format!(
+                "The verified {} update will install and reopen Lunport when you quit.",
+                channel_label(*c)
+            )
+            .into(),
+            State::Failed(..) => "Check your connection and try again.".into(),
+            State::Current(c) => {
+                format!("No newer release is available on the {} channel.", channel_name(*c)).into()
+            }
+            State::Checking(c) => {
+                format!("Looking for releases on the {} channel.", channel_name(*c)).into()
+            }
+            _ => format!("Looking for releases on the {selected_channel} channel.").into(),
+        });
+        let symbol = ui::icon(icon).size(rems(1.)).text_color(color);
+        let symbol = div().mt(rems(0.125)).flex_none().child(if spinning {
+            symbol
+                .with_animation(
+                    "update-spinner",
+                    Animation::new(std::time::Duration::from_secs(1)).repeat(),
+                    |icon, delta| icon.transform(Transformation::rotate(percentage(delta))),
+                )
+                .into_any_element()
+        } else {
+            symbol.into_any_element()
+        });
+        let mut inner = div()
+            .flex()
+            .flex_col()
+            .gap(rems(0.75))
+            .p(rems(1.))
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(rems(0.625))
+                    .child(symbol)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(rems(0.875))
+                                    .line_height(relative(1.375))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(title),
+                            )
+                            .children(description.map(|description| {
+                                div()
+                                    .mt(rems(0.25))
+                                    .text_size(rems(0.75))
+                                    .line_height(relative(1.625))
+                                    .text_color(muted)
+                                    .child(description)
+                            })),
+                    ),
+            );
+        if allowed && matches!(state, State::Downloading(_)) {
+            // The download reports no figures, so the bar shows a part of its length while it lasts.
+            inner = inner.child(
+                div()
+                    .mt(rems(0.25))
+                    .h(rems(0.25))
+                    .w_full()
+                    .overflow_hidden()
+                    .rounded_full()
+                    .bg(theme.foreground.opacity(0.15))
+                    .child(
+                        div()
+                            .h_full()
+                            .w(relative(0.35))
+                            .rounded_full()
+                            .bg(primary)
+                            .with_animation(
+                                "update-progress",
+                                Animation::new(std::time::Duration::from_millis(2000)).repeat(),
+                                |bar, delta| bar.opacity(0.5 + 0.5 * (delta * std::f32::consts::TAU).cos().abs()),
+                            ),
+                    ),
             );
         }
-        controls = controls.child(
-            Button::new("automatic-updates")
-                .label(if automatic {
-                    "Turn off automatic checks"
-                } else {
-                    "Turn on automatic checks"
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Err(error) = crate::settings::set_auto_check(!automatic, cx) {
-                        this.controller.update(cx, |manager, cx| {
-                            manager.state = State::Failed(error);
-                            cx.notify();
-                        });
-                    }
-                    cx.notify();
-                })),
-        );
-        panel = panel
-            .child(format!("Update channel · {channel_name}"))
-            .child(controls);
-        match state {
-            State::Checking(c) => panel = panel.child(format!("Checking {}…", channel_label(*c))),
-            State::Current(c) if *c == channel => panel = panel.child("You're up to date."),
-            State::Available(c, offer) if *c == channel => {
-                panel = panel
-                    .child(format!("Version {} is available", offer.version))
-                    .child(offer.notes.clone())
-                    .child(
-                        Button::new("prepare-update")
-                            .label("Download and install on quit")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.controller
-                                    .update(cx, |manager, cx| manager.download(cx))
-                            })),
-                    );
-            }
-            State::Downloading(c) => {
-                panel = panel.child(format!(
-                    "Downloading and verifying the {} update…",
-                    channel_label(*c)
-                ))
-            }
-            State::OnQuit(c, _) => {
-                panel = panel
-                    .child(format!(
-                        "The verified {} update will install and reopen Lunport when you quit.",
-                        channel_label(*c)
-                    ))
-                    .child(
-                        Button::new("cancel-update")
-                            .label("Cancel installation")
+        if let State::Failed(_, reason) = state {
+            inner = inner.child(
+                div()
+                    .p(rems(0.625))
+                    .rounded(rems(0.4))
+                    .bg(danger.opacity(0.05))
+                    .text_size(rems(0.75))
+                    .line_height(relative(1.625))
+                    .text_color(danger)
+                    .child(reason.clone()),
+            );
+        }
+        if allowed {
+            let mut buttons = div().flex().flex_wrap().items_center().gap(rems(0.5));
+            match state {
+                State::OnQuit(..) => {
+                    buttons = buttons.child(
+                        ui::small_button("cancel-update", None, "Cancel installation")
+                            .outline()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.controller.update(cx, |manager, cx| {
                                     manager.state = State::Idle;
                                     cx.notify();
                                 });
                             })),
+                    );
+                }
+                State::Downloading(_) => {}
+                _ => {
+                    let available = matches!(state, State::Available(..));
+                    if available {
+                        buttons = buttons.child(
+                            ui::small_button("prepare-update", None, "Download and install on quit")
+                                .primary()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.controller.update(cx, |manager, cx| manager.download(cx))
+                                })),
+                        );
+                    }
+                    let checking = matches!(state, State::Checking(_));
+                    let check = ui::small_button(
+                        "check-updates",
+                        None,
+                        if checking {
+                            "Checking…"
+                        } else if matches!(state, State::Failed(..)) {
+                            "Try again"
+                        } else {
+                            "Check for updates"
+                        },
                     )
-            }
-            State::Failed(reason) => panel = panel.child(reason.clone()),
-            _ => {}
-        }
-        if !busy {
-            panel = panel.child(
-                Button::new("check-updates")
-                    .label("Check for updates")
+                    .disabled(checking)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.controller.update(cx, |manager, cx| manager.check(cx))
-                    })),
-            );
+                    }));
+                    buttons = buttons.child(if available { check.outline() } else { check });
+                }
+            }
+            inner = inner.child(buttons);
         }
-        panel
+        let notes = match state {
+            State::Available(_, offer) if allowed && !offer.notes.trim().is_empty() => {
+                Some((offer.version.clone(), offer.notes.clone()))
+            }
+            _ => None,
+        };
+        let show_notes = self.show_notes;
+        let view = cx.weak_entity();
+        // A notice's box, with its parts reaching its edges.
+        div()
+            .flex()
+            .flex_col()
+            .border_1()
+            .border_color(theme.border)
+            .rounded(rems(0.6))
+            .bg(ui::mix(theme.muted, theme.group_box, 0.35))
+            .text_size(rems(0.85))
+            .line_height(relative(1.6))
+            .overflow_hidden()
+            .child(inner)
+            .children(notes.map(|(version, notes)| {
+                let foreground = theme.foreground;
+                div()
+                    .px(rems(1.))
+                    .py(rems(0.75))
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .text_size(rems(0.75))
+                    .child(
+                        div()
+                            .id("update-notes")
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(rems(0.25))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(
+                                ui::icon(if show_notes { "chevron-down" } else { "chevron-right" })
+                                    .size(rems(0.75)),
+                            )
+                            .child(format!("What’s new in {version}"))
+                            .on_click(move |_, _, cx| {
+                                let _ = view.update(cx, |view, cx| {
+                                    view.show_notes = !view.show_notes;
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                    .when(show_notes, |details| {
+                        details.child(
+                            div()
+                                .mt(rems(0.75))
+                                .flex()
+                                .flex_col()
+                                .gap(rems(0.5))
+                                .line_height(relative(1.625))
+                                .text_color(muted)
+                                .children(notes.lines().filter(|line| !line.trim().is_empty()).map(
+                                    move |line| {
+                                        let heading = line.trim_start().starts_with('#');
+                                        let text = line.trim_start_matches('#').trim_start();
+                                        let text = match text.strip_prefix("- ").or_else(|| text.strip_prefix("* ")) {
+                                            Some(item) => format!("• {item}"),
+                                            None => text.to_owned(),
+                                        };
+                                        div()
+                                            .when(heading, |line| {
+                                                line.pt(rems(0.25))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(foreground)
+                                            })
+                                            .child(text)
+                                    },
+                                )),
+                        )
+                    })
+            }))
+    }
+}
+
+impl Render for UpdatePanel {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let preview = self.controller.read(cx).preview;
+        let allowed = CURRENT.allows_os_integrations() || preview;
+        let (automatic, channel_name) = crate::settings::update_preferences(cx);
+        let shown = if channel_name == "beta" { "Beta" } else { "Stable" };
+        if self.channel.read(cx).selected_value() != Some(&shown) {
+            self.channel
+                .update(cx, |state, cx| state.set_selected_value(&shown, window, cx));
+        }
+        let busy = matches!(
+            self.controller.read(cx).state,
+            State::Checking(_) | State::Downloading(_) | State::OnQuit(..)
+        );
+        let (name, version) = crate::settings::product_version(cx);
+        let muted = cx.theme().muted_foreground;
+        let header = div()
+            .flex()
+            .items_center()
+            .gap(rems(0.75))
+            .child(crate::settings::symbol("lunport", cx))
+            .child(
+                div()
+                    .child(
+                        div()
+                            .text_size(rems(1.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(name),
+                    )
+                    .child(
+                        div()
+                            .text_size(rems(0.75))
+                            .text_color(muted)
+                            .child(format!("Installed version {version}")),
+                    ),
+            );
+        let status = self.status(allowed, cx);
+        let controller = self.controller.clone();
+        let preferences = crate::settings::section("Update preferences", None, false, cx)
+            .child(crate::settings::group(
+                [
+                    crate::settings::row(
+                        "Release channel",
+                        None,
+                        Select::new(&self.channel)
+                            .w(rems(6.))
+                            .h(rems(2.))
+                            .text_size(rems(0.875))
+                            .disabled(!allowed || busy),
+                        cx,
+                    ),
+                    crate::settings::row(
+                        "Check automatically",
+                        Some("Check at launch and while Lunport is running.".into()),
+                        crate::settings::switch(
+                            "set-auto-update",
+                            allowed && automatic,
+                            !allowed,
+                            move |_, cx| {
+                                if let Err(error) = crate::settings::set_auto_check(!automatic, cx) {
+                                    controller.update(cx, |manager, cx| {
+                                        manager.state = State::Failed(Stage::Check, error);
+                                        cx.notify();
+                                    });
+                                }
+                                cx.refresh_windows();
+                            },
+                            cx,
+                        ),
+                        cx,
+                    ),
+                ],
+                cx,
+            ))
+            .child(
+                crate::settings::footnote(
+                    "Beta includes preview releases. Switching to Stable keeps your installed version until a newer stable release is available.",
+                    cx,
+                )
+                .mt(rems(0.5)),
+            );
+        div()
+            .flex()
+            .flex_col()
+            .gap(rems(1.25))
+            .child(header)
+            .child(status)
+            .child(preferences)
     }
 }
 

@@ -1,4 +1,7 @@
 mod appearance;
+mod frame;
+mod navigation;
+mod panes;
 mod preferences;
 #[cfg(feature = "owned-core")]
 pub(crate) use preferences::external_terminal;
@@ -6,11 +9,21 @@ pub(crate) use preferences::external_terminal;
 mod tools;
 
 use super::paint::TerminalStyle;
+use crate::ui;
 use gpui::{
-    AnyWindowHandle, App, Bounds, ClickEvent, Context, FocusHandle, Global, KeyBinding,
-    SharedString, TitlebarOptions, Window, WindowAppearance, WindowBounds, WindowOptions, actions,
-    div, prelude::*, px, rgb, size,
+    AnyWindowHandle, App, Bounds, Context, Entity, FocusHandle, Global, KeyBinding, SharedString,
+    TitlebarOptions, WeakEntity, Window, WindowAppearance, WindowBounds, WindowOptions, actions,
+    div, prelude::*, px, relative, rems, size,
 };
+use gpui_component::{
+    ActiveTheme, IndexPath,
+    input::{Input, InputEvent, InputState},
+    select::{SelectEvent, SelectItem, SelectState},
+};
+// The Updates category is laid out with the same blocks as the others.
+#[cfg(feature = "owned-core")]
+pub(crate) use frame::{footnote, group, row, section, switch, symbol};
+use navigation::Category;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -56,13 +69,18 @@ struct Settings {
     system: WindowAppearance,
     system_reduced_motion: bool,
     window: Option<AnyWindowHandle>,
+    /// The Settings window's view, while it is open.
+    view: Option<WeakEntity<SettingsView>>,
+    /// The category the window shows, kept while the application runs as the web interface keeps it.
+    category: Category,
     document: preferences::Document,
     notice: Option<String>,
     #[cfg(feature = "owned-core")]
     load_error: Option<String>,
     #[cfg(feature = "owned-core")]
     owner: Option<std::sync::Arc<lunport_service::desktop_core::DesktopCore>>,
-    about: String,
+    product: String,
+    version: String,
 }
 
 impl Global for Settings {}
@@ -255,7 +273,10 @@ pub(crate) fn init(_source: &crate::workspace::Source, cx: &mut App) {
         },
         system: cx.window_appearance(),
         window: None,
-        about: format!("{product} · Version {version}"),
+        view: None,
+        category: Category::first(),
+        product: product.to_owned(),
+        version: version.to_owned(),
     });
     #[cfg(feature = "owned-core")]
     preferences::load(cx);
@@ -287,13 +308,64 @@ pub(crate) fn activity_page(window: &mut Window, cx: &mut App) -> gpui::AnyView 
     tools::activity_page(window, cx)
 }
 
-/// The Settings window in the state the preview names after `settings`.
+/// The Settings window in the state the preview names after `settings`: the category of that name, or the first one.
 #[cfg(all(debug_assertions, feature = "owned-core"))]
-pub(crate) fn preview(_state: &str, cx: &mut App) {
-    open(cx);
+pub(crate) fn preview(state: &str, cx: &mut App) {
+    let category = match state {
+        "appearance" => Category::Appearance,
+        "connections" | "terminal" | "known-hosts" => Category::Connections,
+        "local-data" => Category::LocalData,
+        "ai" => Category::Ai,
+        "diagnostics" => Category::Diagnostics,
+        "about" => Category::About,
+        _ if state.starts_with("update") => Category::Updates,
+        _ => Category::General,
+    };
+    if category == Category::Updates {
+        crate::updates::preview(state, cx);
+    }
+    open_at(Some(category), cx);
+    if state == "known-hosts" {
+        with_view(cx, |view, window, cx| view.show_known_hosts(window, cx));
+    }
+}
+
+/// Runs `change` on the Settings window's view once the window has opened.
+#[cfg(all(debug_assertions, feature = "owned-core"))]
+fn with_view(
+    cx: &mut App,
+    change: impl FnOnce(&mut SettingsView, &mut Window, &mut Context<SettingsView>) + 'static,
+) {
+    cx.spawn(async move |cx| {
+        for _ in 0..200 {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(25))
+                .await;
+            let shown = cx.update(|cx| {
+                let settings = cx.global::<Settings>();
+                settings.window.zip(settings.view.clone().and_then(|v| v.upgrade()))
+            });
+            if let Ok(Some((handle, view))) = shown {
+                let _ = handle.update(cx, |_, window, cx| {
+                    view.update(cx, |view, cx| change(view, window, cx))
+                });
+                break;
+            }
+        }
+    })
+    .detach();
 }
 
 pub(crate) fn open(cx: &mut App) {
+    open_at(None, cx);
+}
+
+/// Opens the Settings window, or raises the open one, on `category` or on the category it showed last.
+pub(crate) fn open_at(category: Option<Category>, cx: &mut App) {
+    if let Some(category) = category.filter(|category| category.available()) {
+        cx.global_mut::<Settings>().category = category;
+        cx.refresh_windows();
+    }
     #[cfg(feature = "owned-core")]
     crate::system::refresh_login(None, cx);
     // Let the input event release its window before trying to raise that same window.
@@ -315,14 +387,16 @@ pub(crate) fn open(cx: &mut App) {
                 .ok()
                 .flatten()
         });
-        let bounds = Bounds::centered(display, size(px(540.), px(425.)), cx);
+        let bounds = Bounds::centered(display, size(px(900.), px(680.)), cx);
         match cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 display_id: display,
-                window_min_size: Some(size(px(420.), px(300.))),
+                window_min_size: Some(size(px(640.), px(500.))),
+                // The window's own buttons stand over the top of the window on macOS, as they do in the web interface.
                 titlebar: Some(TitlebarOptions {
                     title: Some("Settings".into()),
+                    appears_transparent: cfg!(target_os = "macos"),
                     ..Default::default()
                 }),
                 ..crate::window_options()
@@ -330,34 +404,9 @@ pub(crate) fn open(cx: &mut App) {
             |window, cx| {
                 window.set_window_title("Settings");
                 watch_window(window);
-                let view = cx.new(|cx| {
-                    let focus = cx.focus_handle();
-                    focus.focus(window);
-                    SettingsView {
-                        focus,
-                        show_theme_credits: false,
-                        #[cfg(feature = "owned-core")]
-                        tools: cx
-                            .global::<Settings>()
-                            .owner
-                            .is_some()
-                            .then(|| cx.new(tools::Tools::new)),
-                        #[cfg(feature = "owned-core")]
-                        updates: cx
-                            .global::<Settings>()
-                            .owner
-                            .is_some()
-                            .then(|| cx.new(crate::updates::UpdatePanel::new)),
-                    }
-                });
-                #[cfg(feature = "owned-core")]
-                {
-                    cx.new(|cx| gpui_component::Root::new(view, window, cx))
-                }
-                #[cfg(not(feature = "owned-core"))]
-                {
-                    view
-                }
+                let view = cx.new(|cx| SettingsView::new(window, cx));
+                cx.global_mut::<Settings>().view = Some(view.downgrade());
+                cx.new(|cx| gpui_component::Root::new(view, window, cx))
             },
         ) {
             Ok(handle) => cx.global_mut::<Settings>().window = Some(handle.into()),
@@ -366,235 +415,530 @@ pub(crate) fn open(cx: &mut App) {
     });
 }
 
+/// An option of one of the window's selects: its name, a detail beside it, and the value it stands for.
+#[derive(Clone)]
+struct Choice<T> {
+    label: SharedString,
+    detail: Option<SharedString>,
+    value: T,
+}
+
+impl<T: Clone> SelectItem for Choice<T> {
+    type Value = T;
+    fn title(&self) -> SharedString {
+        match &self.detail {
+            Some(detail) => format!("{} {detail}", self.label).into(),
+            None => self.label.clone(),
+        }
+    }
+    fn display_title(&self) -> Option<gpui::AnyElement> {
+        self.detail.as_ref().map(|detail| {
+            div()
+                .flex()
+                .items_baseline()
+                .gap(rems(0.25))
+                .child(self.label.clone())
+                .child(div().text_size(rems(0.75)).opacity(0.65).child(detail.clone()))
+                .into_any_element()
+        })
+    }
+    fn render(&self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        div()
+            .flex()
+            .items_baseline()
+            .gap(rems(0.25))
+            .child(self.label.clone())
+            .children(
+                self.detail
+                    .clone()
+                    .map(|detail| div().text_size(rems(0.75)).opacity(0.65).child(detail)),
+            )
+    }
+    fn value(&self) -> &T {
+        &self.value
+    }
+}
+
+type Choices<T> = Entity<SelectState<Vec<Choice<T>>>>;
+
+/// A select's state over `options`, with `selected` chosen.
+fn choices<T: Clone + PartialEq + 'static>(
+    options: impl IntoIterator<Item = (SharedString, Option<SharedString>, T)>,
+    selected: &T,
+    window: &mut Window,
+    cx: &mut App,
+) -> Choices<T> {
+    let items: Vec<_> = options
+        .into_iter()
+        .map(|(label, detail, value)| Choice {
+            label,
+            detail,
+            value,
+        })
+        .collect();
+    let index = items
+        .iter()
+        .position(|item| &item.value == selected)
+        .map(IndexPath::new);
+    cx.new(|cx| SelectState::new(items, index, window, cx))
+}
+
+/// Shows `value` in the select when something else changed the preference it stands for.
+fn sync_choice<T: Clone + PartialEq + 'static>(
+    state: &Choices<T>,
+    value: &T,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if state.read(cx).selected_value() != Some(value) {
+        state.update(cx, |state, cx| state.set_selected_value(value, window, cx));
+    }
+}
+
+/// Saves what a select chose with `edit`.
+fn on_choice<T: Clone + PartialEq + 'static>(
+    state: &Choices<T>,
+    edit: impl Fn(&mut preferences::Values, T) + 'static,
+    window: &mut Window,
+    cx: &mut Context<SettingsView>,
+) {
+    cx.subscribe_in(
+        state,
+        window,
+        move |_, _, event: &SelectEvent<Vec<Choice<T>>>, _, cx| {
+            if let SelectEvent::Confirm(Some(value)) = event {
+                let value = value.clone();
+                SettingsView::change(cx, |values| edit(values, value));
+            }
+        },
+    )
+    .detach();
+}
+
 struct SettingsView {
     focus: FocusHandle,
+    search: Entity<InputState>,
+    /// Empties the search at the next frame, after a result or a category was chosen.
+    clear_search: bool,
     show_theme_credits: bool,
+    show_terminal_credits: bool,
+    text_size: Choices<u8>,
+    motion: Choices<&'static str>,
+    terminal_size: Choices<u8>,
+    scrollback: Choices<u8>,
     #[cfg(feature = "owned-core")]
-    updates: Option<gpui::Entity<crate::updates::UpdatePanel>>,
+    updates: Option<Entity<crate::updates::UpdatePanel>>,
     #[cfg(feature = "owned-core")]
-    tools: Option<gpui::Entity<tools::Tools>>,
+    tools: Option<Entity<tools::Tools>>,
 }
 
-fn choice(
-    label: &'static str,
-    selected: bool,
-    colors: Palette,
-    activate: impl Fn(&mut App) + 'static,
-) -> impl IntoElement {
-    let activate = std::rc::Rc::new(activate);
-    let click = activate.clone();
-    div()
-        .key_context("SettingsChoice")
-        .id(label)
-        .tab_index(0)
-        .cursor_pointer()
-        .rounded_md()
-        .px_3()
-        .py_1()
-        .border_1()
-        .border_color(rgb(colors.border))
-        .bg(rgb(if selected {
-            colors.selected
-        } else {
-            colors.surface
-        }))
-        .hover(move |d| d.bg(rgb(colors.hover)))
-        .focus(move |d| d.border_color(rgb(colors.text)))
-        .on_action(move |_: &ActivateChoice, _, cx| activate(cx))
-        .on_click(move |event, _, cx| {
-            if matches!(event, ClickEvent::Mouse(_)) {
-                click(cx);
-            }
-        })
-        .child(label)
-}
-
-fn row(label: &'static str, controls: impl IntoElement, colors: Palette) -> impl IntoElement {
-    div()
-        .id(label)
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap_3()
-        .py_2()
-        .border_b_1()
-        .border_color(rgb(colors.border))
-        .child(label)
-        .child(controls)
-}
+/// The interface text sizes, by the web interface's names.
+const TEXT_SIZES: [(u8, &str); 5] = [
+    (13, "Small"),
+    (14, "Compact"),
+    (15, "Default"),
+    (16, "Large"),
+    (17, "Larger"),
+];
 
 impl SettingsView {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        focus.focus(window);
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search settings…"));
+        cx.subscribe_in(&search, window, |this, _, event: &InputEvent, _, cx| {
+            match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => {
+                    let query = this.search.read(cx).value().to_string();
+                    if let Some(first) = navigation::search(&query).first() {
+                        let category = first.category;
+                        this.navigate(category, cx);
+                    }
+                }
+                _ => {}
+            }
+        })
+        .detach();
+        let values = cx.global::<Settings>().document.values.clone();
+        let prefs = cx.global::<Settings>().prefs;
+        let text_size = choices(
+            TEXT_SIZES.map(|(size, name)| (name.into(), Some(format!("{size}px").into()), size)),
+            &values.font_size.unwrap_or(15),
+            window,
+            cx,
+        );
+        on_choice(&text_size, |v, size| v.font_size = Some(size), window, cx);
+        let motion = choices(
+            [("System", "system"), ("Reduced", "reduced")]
+                .map(|(label, value)| (label.into(), None, value)),
+            &motion_value(&values),
+            window,
+            cx,
+        );
+        on_choice(&motion, |v, motion| v.motion = Some(motion.into()), window, cx);
+        let terminal_size = choices(
+            (10..=24).map(|size| (format!("{size} px").into(), None, size)),
+            &prefs.font_size,
+            window,
+            cx,
+        );
+        on_choice(
+            &terminal_size,
+            |v, size| v.terminal_font_size = Some(size),
+            window,
+            cx,
+        );
+        let scrollback = choices(
+            [1, 4, 8].map(|mib| (format!("{mib} MiB").into(), None, mib)),
+            &prefs.history_mib,
+            window,
+            cx,
+        );
+        on_choice(&scrollback, |v, mib| v.scrollback_mib = Some(mib), window, cx);
+        #[cfg(feature = "owned-core")]
+        let owned = cx.global::<Settings>().owner.is_some();
+        #[cfg(feature = "owned-core")]
+        let tools = owned.then(|| cx.new(|cx| tools::Tools::new(window, cx)));
+        #[cfg(feature = "owned-core")]
+        if let Some(tools) = &tools {
+            cx.observe(tools, |_, _, cx| cx.notify()).detach();
+        }
+        #[cfg(feature = "owned-core")]
+        crate::updates::watch(cx);
+        Self {
+            focus,
+            search,
+            clear_search: false,
+            show_theme_credits: false,
+            show_terminal_credits: false,
+            text_size,
+            motion,
+            terminal_size,
+            scrollback,
+            #[cfg(feature = "owned-core")]
+            updates: owned.then(|| cx.new(|cx| crate::updates::UpdatePanel::new(window, cx))),
+            #[cfg(feature = "owned-core")]
+            tools,
+        }
+    }
+
     fn change(cx: &mut App, edit: impl FnOnce(&mut preferences::Values)) {
         if let Err(error) = preferences::change(cx, edit) {
             cx.global_mut::<Settings>().notice = Some(error);
             cx.refresh_windows();
         }
     }
+
+    /// Shows `category`, leaving any search.
+    fn navigate(&mut self, category: Category, cx: &mut Context<Self>) {
+        cx.global_mut::<Settings>().category = category;
+        self.clear_search = true;
+        cx.notify();
+    }
+
+    #[cfg(all(debug_assertions, feature = "owned-core"))]
+    fn show_known_hosts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tools) = &self.tools {
+            tools.update(cx, |tools, cx| tools.preview_known_hosts(window, cx));
+        }
+    }
+
+    /// Shows in each select the preference it stands for, after an import or another window changed it.
+    fn sync_choices(&self, window: &mut Window, cx: &mut App) {
+        let values = cx.global::<Settings>().document.values.clone();
+        let prefs = cx.global::<Settings>().prefs;
+        sync_choice(&self.text_size, &values.font_size.unwrap_or(15), window, cx);
+        sync_choice(&self.motion, &motion_value(&values), window, cx);
+        sync_choice(&self.terminal_size, &prefs.font_size, window, cx);
+        sync_choice(&self.scrollback, &prefs.history_mib, window, cx);
+    }
+
+    fn sidebar(&self, current: Category, searching: bool, cx: &mut Context<Self>) -> gpui::Div {
+        let theme = cx.theme();
+        let attention = cfg!(feature = "owned-core") && updates_need_attention(cx);
+        let mut navigation = div().id("settings-categories").flex_1().min_h_0().overflow_y_scroll();
+        for (index, group) in navigation::GROUPS.into_iter().enumerate() {
+            let members: Vec<_> = Category::ALL
+                .into_iter()
+                .filter(|category| category.group() == group && category.available())
+                .collect();
+            if members.is_empty() {
+                continue;
+            }
+            let mut block = div()
+                .when(index > 0, |block| block.mt(rems(1.15)))
+                .child(frame::navigation_heading(group, cx));
+            for category in members {
+                let view = cx.weak_entity();
+                block = block.child(frame::navigation_item(
+                    gpui::ElementId::Name(format!("settings-category-{}", category.label()).into()),
+                    category.icon(),
+                    category.label(),
+                    !searching && category == current,
+                    category == Category::Updates && attention,
+                    std::rc::Rc::new(move |_, cx| {
+                        let _ = view.update(cx, |view, cx| view.navigate(category, cx));
+                    }),
+                    cx,
+                ));
+            }
+            navigation = navigation.child(block);
+        }
+        div()
+            .w(rems(frame::NAVIGATION_WIDTH))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(rems(0.9))
+            .py(rems(0.9))
+            .px(rems(0.65))
+            .border_r_1()
+            .border_color(theme.border)
+            .bg(theme.sidebar)
+            .child(
+                Input::new(&self.search)
+                    .tab_index(1)
+                    .h(rems(2.25))
+                    .text_size(rems(0.8))
+                    .prefix(ui::icon("search").size(rems(0.875)).text_color(theme.muted_foreground)),
+            )
+            .child(navigation)
+    }
+
+    fn results(&mut self, query: &str, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = cx.theme();
+        let results = navigation::search(query);
+        if results.is_empty() {
+            return div()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(rems(0.65))
+                .py(rems(2.))
+                .text_size(rems(0.85))
+                .text_color(theme.muted_foreground)
+                .child(
+                    div()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.foreground)
+                        .child("No matching settings"),
+                )
+                .child("Try a preference name such as “theme”, “terminal” or “logs”.")
+                .child(
+                    ui::small_button("clear-settings-search", None, "Clear search")
+                        .outline()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.search.update(cx, |search, cx| {
+                                search.set_value("", window, cx);
+                                search.focus(window, cx);
+                            });
+                            cx.notify();
+                        })),
+                )
+                .into_any_element();
+        }
+        let (border, hover, muted) = (theme.border, theme.muted, theme.muted_foreground);
+        div()
+            .flex()
+            .flex_col()
+            .gap(rems(0.5))
+            .children(results.into_iter().enumerate().map(|(index, entry)| {
+                let category = entry.category;
+                let view = cx.weak_entity();
+                frame::choice(
+                    gpui::ElementId::NamedInteger("settings-result".into(), index as u64),
+                    std::rc::Rc::new(move |_, cx| {
+                        let _ = view.update(cx, |view, cx| view.navigate(category, cx));
+                    }),
+                )
+                .flex()
+                .items_center()
+                .gap(rems(1.))
+                .p(rems(0.9))
+                .border_1()
+                .border_color(border)
+                .rounded(rems(0.4))
+                .hover(move |result| result.bg(hover))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(rems(0.3))
+                        .child(div().text_size(rems(0.7)).text_color(muted).child(category.label()))
+                        .child(
+                            div()
+                                .text_size(rems(0.85))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .child(entry.title),
+                        )
+                        .child(
+                            div()
+                                .text_size(rems(0.75))
+                                .line_height(relative(1.5))
+                                .text_color(muted)
+                                .child(entry.detail),
+                        ),
+                )
+                .child(ui::icon("arrow-right").size(rems(1.)).flex_none())
+            }))
+            .into_any_element()
+    }
+
+    fn category(&mut self, category: Category, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        match category {
+            Category::Appearance => self.appearance_pane(cx).into_any_element(),
+            Category::Connections => self.connections_pane(window, cx).into_any_element(),
+            Category::About => self.about_pane(window, cx).into_any_element(),
+            #[cfg(feature = "owned-core")]
+            Category::General => panes::general(cx).into_any_element(),
+            #[cfg(feature = "owned-core")]
+            Category::Updates => match &self.updates {
+                Some(panel) => panel.clone().into_any_element(),
+                None => div().into_any_element(),
+            },
+            #[cfg(feature = "owned-core")]
+            Category::LocalData | Category::Ai | Category::Diagnostics => match &self.tools {
+                Some(tools) => tools.update(cx, |tools, cx| tools.pane(category, window, cx)),
+                None => div().into_any_element(),
+            },
+            #[cfg(not(feature = "owned-core"))]
+            _ => div().into_any_element(),
+        }
+    }
+}
+
+fn motion_value(values: &preferences::Values) -> &'static str {
+    if values.motion.as_deref() == Some("reduced") {
+        "reduced"
+    } else {
+        "system"
+    }
+}
+
+#[cfg(feature = "owned-core")]
+fn updates_need_attention(cx: &App) -> bool {
+    crate::updates::needs_attention(cx)
+}
+
+#[cfg(not(feature = "owned-core"))]
+fn updates_need_attention(_: &App) -> bool {
+    false
 }
 
 impl Render for SettingsView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = palette(cx);
-        let prefs = cx.global::<Settings>().prefs;
-        let about = SharedString::from(cx.global::<Settings>().about.clone());
-        let mut modes = div().flex().gap_1();
-        for (label, mode) in [
-            ("System", Mode::System),
-            ("Light", Mode::Light),
-            ("Dark", Mode::Dark),
-        ] {
-            modes = modes.child(choice(label, prefs.mode == mode, colors, move |cx| {
-                Self::change(cx, |v| v.theme = Some(mode));
-            }));
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.clear_search) {
+            self.search.update(cx, |search, cx| search.set_value("", window, cx));
         }
-        let values = &cx.global::<Settings>().document.values;
-        let selected = appearance::current(cx).0;
-        let mut themes = div().flex().flex_wrap().gap_1();
-        for (id, preset) in lunport_terminal_replay::colors::presets() {
-            themes = themes.child(choice(
-                &preset.name,
-                std::ptr::eq(selected, preset),
-                colors,
-                move |cx| {
-                    Self::change(cx, |v| v.color_theme = Some(id.into()));
-                },
-            ));
-        }
-        let reduced = values.motion.as_deref() == Some("reduced");
-        let motion = div()
-            .flex()
-            .gap_1()
-            .child(choice("System", !reduced, colors, |cx| {
-                Self::change(cx, |v| v.motion = Some("system".into()))
-            }))
-            .child(choice("Reduced", reduced, colors, |cx| {
-                Self::change(cx, |v| v.motion = Some("reduced".into()))
-            }));
-        let tags = values.show_host_tags.unwrap_or(true);
-        let host_tags = choice(if tags { "On" } else { "Off" }, tags, colors, move |cx| {
-            Self::change(cx, |v| v.show_host_tags = Some(!tags))
-        });
-        let blink = values.terminal_cursor_blink.unwrap_or(true);
-        let cursor = choice(if blink { "On" } else { "Off" }, blink, colors, move |cx| {
-            Self::change(cx, |v| v.terminal_cursor_blink = Some(!blink))
-        });
-        let view = cx.weak_entity();
-        let credits = choice(
-            "Theme credits",
-            self.show_theme_credits,
-            colors,
-            move |cx| {
-                let _ = view.update(cx, |view, cx| {
-                    view.show_theme_credits = !view.show_theme_credits;
-                    cx.notify();
-                });
-            },
-        );
-        let ui_size = ui_font_size(cx);
-        let mut ui_sizes = div().flex().gap_1();
-        for (label, size) in [("13", 13), ("14", 14), ("15", 15), ("16", 16), ("17", 17)] {
-            ui_sizes = ui_sizes.child(choice(label, size == ui_size, colors, move |cx| {
-                Self::change(cx, |v| v.font_size = Some(size));
-            }));
-        }
-        let confirm = confirm_terminal_close(cx);
-        let confirm_close = choice(
-            if confirm { "On" } else { "Off" },
-            confirm,
-            colors,
-            move |cx| {
-                Self::change(cx, |v| v.confirm_terminal_close = Some(!confirm));
-            },
-        );
-        let reconnects = auto_reconnect(cx);
-        let reconnect = choice(
-            if reconnects { "On" } else { "Off" },
-            reconnects,
-            colors,
-            move |cx| {
-                Self::change(cx, |v| v.terminal_auto_reconnect = Some(!reconnects));
-            },
-        );
-        let font = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .when(prefs.font_size > 10, |d| {
-                d.child(choice("−", false, colors, move |cx| {
-                    let size = prefs.font_size.saturating_sub(1).max(10);
-                    Self::change(cx, |v| v.terminal_font_size = Some(size));
-                }))
-            })
-            .child(format!("{} px", prefs.font_size))
-            .when(prefs.font_size < 24, |d| {
-                d.child(choice("+", false, colors, move |cx| {
-                    let size = (prefs.font_size + 1).min(24);
-                    Self::change(cx, |v| v.terminal_font_size = Some(size));
-                }))
-            });
-        let mut history = div().flex().gap_1();
-        for (label, mib) in [("1 MiB", 1), ("4 MiB", 4), ("8 MiB", 8)] {
-            history = history.child(choice(label, prefs.history_mib == mib, colors, move |cx| {
-                Self::change(cx, |v| v.scrollback_mib = Some(mib));
-            }));
-        }
+        self.sync_choices(window, cx);
+        let current = cx.global::<Settings>().category;
+        let current = if current.available() { current } else { Category::first() };
+        let query = self.search.read(cx).value().trim().to_owned();
+        let searching = !query.is_empty();
+        let (title, description): (SharedString, SharedString) = if searching {
+            (
+                "Search results".into(),
+                format!("{} matching sections", navigation::search(&query).len()).into(),
+            )
+        } else {
+            (current.label().into(), current.description().into())
+        };
+        let content = if searching {
+            self.results(&query, cx)
+        } else {
+            self.category(current, window, cx)
+        };
+        let notice = cx.global::<Settings>().notice.clone();
+        let sidebar = self.sidebar(current, searching, cx);
+        #[cfg(feature = "owned-core")]
+        let layer = self
+            .tools
+            .clone()
+            .and_then(|tools| tools.update(cx, |tools, cx| tools.known_hosts_layer(window, cx)));
+        #[cfg(not(feature = "owned-core"))]
+        let layer: Option<gpui::AnyElement> = None;
+        let theme = cx.theme();
+        let header = div()
+            .flex_none()
+            .pt(rems(1.2))
+            .px(rems(1.5))
+            .pb(rems(1.))
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .w_full()
+                    .max_w(rems(68.))
+                    .mx_auto()
+                    .child(
+                        div()
+                            .text_size(rems(1.15))
+                            .line_height(relative(1.4))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .mt(rems(0.3))
+                            .text_size(rems(0.8))
+                            .line_height(relative(1.5))
+                            .text_color(theme.muted_foreground)
+                            .child(description),
+                    ),
+            );
         let body = div()
             .id("settings-content")
-            .size_full()
+            .flex_1()
+            .min_h_0()
             .overflow_y_scroll()
-            .p_5()
-            .bg(rgb(colors.background))
-            .text_color(rgb(colors.text))
-            .text_sm()
+            .pt(rems(1.3))
+            .px(rems(1.5))
+            .pb(rems(1.5))
+            .child(
+                div()
+                    .w_full()
+                    .max_w(rems(68.))
+                    .mx_auto()
+                    .flex()
+                    .flex_col()
+                    .gap(rems(1.))
+                    .children(notice.map(|notice| ui::alert(notice, None, cx)))
+                    .child(content),
+            );
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(theme.background)
+            .text_color(theme.foreground)
             .key_context("Settings")
             .track_focus(&self.focus)
             .on_action(|_: &CloseSettings, window, _| window.remove_window())
             .on_action(|_: &NextControl, window, _| window.focus_next())
             .on_action(|_: &PreviousControl, window, _| window.focus_prev())
-            .child(div().text_lg().child("Appearance"))
-            .child(row("Color mode", modes, colors))
-            .child(row("Interface text size (px)", ui_sizes, colors))
-            .child(row("Color theme", themes, colors))
-            .child(credits)
-            .when(self.show_theme_credits, |d| {
-                d.child(
-                    div()
-                        .text_sm()
-                        .child(include_str!("../../../src/lib/theme-notices.txt")),
-                )
-            })
-            .child(row("Motion", motion, colors))
-            .child(row("Show tags in host list", host_tags, colors))
-            .child(div().mt_4().text_lg().child("Terminal"))
-            .child(row("Font size", font, colors))
-            .child(row("Blink cursor", cursor, colors))
-            .child(row("Scrollback per new terminal", history, colors))
-            .child(row(
-                "Confirm before closing a terminal",
-                confirm_close,
-                colors,
-            ))
-            .child(row("Automatically reconnect", reconnect, colors))
-            .when_some(cx.global::<Settings>().notice.clone(), |d, notice| {
-                d.child(div().mt_2().text_color(rgb(colors.error)).child(notice))
-            });
-        #[cfg(feature = "owned-core")]
-        let body = body
-            .when(self.updates.is_some(), |d| {
-                d.child(crate::system::controls(cx))
-            })
-            .when_some(self.updates.clone(), |d, panel| {
-                d.child(div().mt_4().text_lg().child("Updates"))
-                    .child(panel)
-            });
-        #[cfg(feature = "owned-core")]
-        let body = body.when_some(self.tools.clone(), |d, tools| d.child(tools));
-        let body = body
-            .child(div().mt_4().text_lg().child("About"))
-            .child(div().mt_1().text_color(rgb(colors.muted)).child(about));
-        #[cfg(all(feature = "owned-core", target_os = "macos"))]
-        let body = body.children(crate::installation::settings_entry(cx));
-        body
+            // The strip the window's own buttons stand in on macOS.
+            .when(cfg!(target_os = "macos"), |root| root.child(div().flex_none().h(px(28.))))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .child(sidebar)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .child(header)
+                            .child(body),
+                    ),
+            )
+            .children(layer)
     }
 }
 
@@ -623,6 +967,12 @@ pub(crate) fn set_update_channel(channel: &str, cx: &mut App) -> Result<(), Stri
         _ => return Err("Unknown update channel.".into()),
     };
     preferences::change(cx, |values| values.update_channel = Some(channel))
+}
+
+/// The installed product's name and version, as the About and Updates categories show them.
+pub(crate) fn product_version(cx: &App) -> (String, String) {
+    let settings = cx.global::<Settings>();
+    (settings.product.clone(), settings.version.clone())
 }
 
 #[cfg(feature = "owned-core")]
@@ -673,6 +1023,8 @@ pub(crate) fn smoke(window: &mut Window, cx: &mut App) {
     } else {
         "ctrl-,"
     };
+    // Settings opens on the category it showed last; this user last chose Appearance, whose first control is the color mode.
+    cx.global_mut::<Settings>().category = Category::Appearance;
     assert!(window.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx));
     cx.defer(move |cx| {
         let settings = cx.global::<Settings>().window.expect("Settings opened from the workspace");
