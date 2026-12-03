@@ -318,6 +318,7 @@ pub(super) fn navigation_heading(label: &'static str, cx: &App) -> Div {
 }
 
 /// The square tile a product mark or a symbol sits on beside a heading.
+#[cfg(feature = "owned-core")]
 pub(crate) fn symbol(icon: &str, cx: &App) -> Div {
     let theme = cx.theme();
     div()
@@ -343,6 +344,7 @@ pub(crate) fn footnote(text: impl Into<SharedString>, cx: &App) -> Div {
 }
 
 /// What a panel shows while it reads, has nothing, or failed to read.
+#[cfg(feature = "owned-core")]
 pub(super) fn task_state(text: impl Into<SharedString>, cx: &App) -> Div {
     div()
         .flex()

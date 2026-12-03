@@ -171,7 +171,10 @@ impl SettingsView {
         if let Some(tools) = &tools {
             pane = pane.child(tools.update(cx, |tools, cx| tools.terminal_section(window, cx)));
         }
-        let first = !cfg!(feature = "owned-core") || cx.global::<Settings>().owner.is_none();
+        #[cfg(feature = "owned-core")]
+        let first = tools.is_none();
+        #[cfg(not(feature = "owned-core"))]
+        let first = true;
         let blink = cx.global::<Settings>().document.values.terminal_cursor_blink.unwrap_or(true);
         let confirm = super::confirm_terminal_close(cx);
         let reconnects = super::auto_reconnect(cx);
@@ -320,6 +323,7 @@ impl SettingsView {
             },
             cx,
         );
+        #[cfg_attr(not(feature = "owned-core"), allow(unused_mut))]
         let mut pane = div()
             .flex()
             .flex_col()
