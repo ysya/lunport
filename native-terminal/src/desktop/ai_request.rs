@@ -1,6 +1,12 @@
 //! An AI client's request that waits for the person, reviewed as it was when its window opened. Only this window answers it.
-use gpui::{AnyWindowHandle, App, Context, Global, Window, div, prelude::*, rgb};
-use gpui_component::{Disableable, button::Button};
+//! The window is laid out as the web interface's approval dialog: its heading, the request in a column that scrolls, and the
+//! buttons in a bar under it.
+use crate::ui;
+use gpui::{
+    AnyWindowHandle, App, Context, Div, FontWeight, Global, Hsla, SharedString, Window, div,
+    prelude::*, relative, rems,
+};
+use gpui_component::{ActiveTheme, Disableable, button::ButtonVariants};
 use lunport_service::desktop_core::{DesktopCore, ai::McpPendingRequest};
 use std::{
     sync::Arc,
@@ -178,7 +184,8 @@ fn now_ms() -> u64 {
 }
 
 struct RequestView {
-    core: Arc<DesktopCore>,
+    /// The owner that answers the request; none for a preview, whose answer goes nowhere.
+    core: Option<Arc<DesktopCore>>,
     request: McpPendingRequest,
     ticking: bool,
     armed: bool,
@@ -195,13 +202,28 @@ impl RequestView {
         if self.sent || (allow && (!self.armed || self.expired())) {
             return;
         }
-        match self.core.answer_ai_request(&self.request.id, allow) {
+        let answered = match &self.core {
+            Some(core) => core.answer_ai_request(&self.request.id, allow),
+            None => Ok(()),
+        };
+        match answered {
             Ok(()) => self.sent = true,
             Err(error) => self.error = Some(error),
         }
         cx.notify();
-        cx.defer(sync);
+        if self.core.is_some() {
+            cx.defer(sync);
+        }
     }
+}
+
+/// A line of the request's small text.
+fn line(text: impl Into<SharedString>, color: Hsla) -> Div {
+    div()
+        .text_size(rems(0.75))
+        .line_height(rems(1.))
+        .text_color(color)
+        .child(text.into())
 }
 
 impl Render for RequestView {
@@ -230,7 +252,13 @@ impl Render for RequestView {
             })
             .detach();
         }
-        let colors = crate::settings::palette(cx);
+        let theme = cx.theme();
+        let (muted, foreground, danger, border) = (
+            theme.muted_foreground,
+            theme.foreground,
+            theme.danger,
+            theme.border,
+        );
         let request = &self.request;
         let proposal = request.host_proposal.as_ref();
         let kind = proposal.map(|p| p.kind.as_str());
@@ -238,20 +266,21 @@ impl Render for RequestView {
         let transfer = matches!(kind, Some("scp_upload" | "scp_download"));
         let sudo = kind == Some("sudo_exec");
         let sql = matches!(kind, Some("query_database" | "execute_database"));
-        let muted = |text: String| div().text_sm().text_color(rgb(colors.muted)).child(text);
-        let mut panel = div()
-            .id("ai-request")
-            .size_full()
-            .overflow_y_scroll()
-            .p_3()
-            .bg(rgb(colors.surface))
+
+        // What the request is about, where it goes and who asked, in a tinted box.
+        let mut target = div()
+            .flex_none()
             .flex()
             .flex_col()
-            .gap_2()
-            .child(div().text_lg().child(words.title))
-            .child(muted(words.description.into()));
+            .gap(rems(0.25))
+            .px(rems(0.75))
+            .py(rems(0.5))
+            .border_1()
+            .border_color(border)
+            .rounded(rems(0.5))
+            .bg(theme.muted.opacity(0.3));
         if words.subject == Subject::Database {
-            panel = panel.child(format!("Database: {}", reveal(&request.alias)));
+            target = target.child(line(format!("Database: {}", reveal(&request.alias)), foreground));
         } else {
             let id = if words.subject == Subject::NewHost {
                 "New record · AI access remains off".to_owned()
@@ -260,11 +289,14 @@ impl Render for RequestView {
             };
             let user = request.user.as_deref().map(|user| format!("{}@", reveal(user))).unwrap_or_default();
             let port = request.port.as_deref().map(|port| format!(":{}", reveal(port))).unwrap_or_default();
-            panel = panel
-                .child(format!("Host: {} · {id}", reveal(&request.alias)))
-                .child(format!(
-                    "Resolved: {user}{}{port}",
-                    reveal(request.hostname.as_deref().unwrap_or(&request.alias))
+            target = target
+                .child(line(format!("Host: {} · {id}", reveal(&request.alias)), foreground))
+                .child(line(
+                    format!(
+                        "Resolved: {user}{}{port}",
+                        reveal(request.hostname.as_deref().unwrap_or(&request.alias))
+                    ),
+                    foreground,
                 ));
         }
         if proposal.is_none() || transfer || sudo {
@@ -273,7 +305,7 @@ impl Render for RequestView {
             } else {
                 request.route.iter().map(|hop| reveal(hop)).collect::<Vec<_>>().join(" → ")
             };
-            panel = panel.child(format!("Route: {route}"));
+            target = target.child(line(format!("Route: {route}"), foreground));
         }
         let requester = if request.requested_by.is_empty() {
             "Unknown".to_owned()
@@ -287,61 +319,164 @@ impl Render for RequestView {
             .flatten()
             .map(|value| reveal(&value.chars().take(100).collect::<String>()))
             .collect();
-        panel = panel
-            .child(muted(format!("Observed requester: {requester}{requester_id}")))
-            .child(muted(format!(
-                "Self-reported client: {}",
-                if reported.is_empty() { "Unknown".to_owned() } else { reported.join(" · ") }
-            )));
-        if let Some(proposal) = proposal.filter(|_| !sudo) {
-            for (label, value) in &proposal.settings {
-                let value = if value.is_empty() { "None".to_owned() } else { reveal(value) };
-                panel = panel.child(format!("{}: {value}", reveal(label)));
-            }
-        }
-        if proposal.is_none() || sudo || sql {
-            panel = panel
-                .child(muted(if sql { "SQL statement" } else { "Remote command" }.into()))
-                .child(
-                    div()
-                        .p_2()
-                        .border_1()
-                        .border_color(rgb(colors.border))
-                        .font_family("monospace")
-                        .text_sm()
-                        .children(request.command.split('\n').map(|line| div().child(reveal(line)))),
-                );
-        }
-        panel = panel.child(muted(words.note.into()));
-        let expired = self.expired();
-        if expired && !self.sent {
-            panel = panel.child(
+        target = target.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(rems(0.25))
+                .child(line(format!("Observed requester: {requester}{requester_id}"), muted))
+                .child(line(
+                    format!(
+                        "Self-reported client: {}",
+                        if reported.is_empty() { "Unknown".to_owned() } else { reported.join(" · ") }
+                    ),
+                    muted,
+                )),
+        );
+
+        let mut body = div()
+            .id("ai-request-body")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(rems(1.))
+            .pt(rems(0.1))
+            .px(rems(ui::EDITOR_INSET))
+            .pb(rems(1.25))
+            .child(target);
+        let settings = proposal.filter(|_| !sudo).map(|p| p.settings.as_slice()).unwrap_or_default();
+        if proposal.is_some() && !sudo && !sql {
+            // A record's settings, a label beside each value.
+            body = body.child(
                 div()
-                    .text_color(rgb(colors.error))
-                    .child("This request expired. Ask the client to start a fresh request."),
-            );
-        }
-        panel
-            .when_some(self.error.clone(), |panel, error| {
-                panel.child(div().text_color(rgb(colors.error)).child(error))
-            })
-            .child(
-                div()
+                    .flex_none()
                     .flex()
-                    .gap_2()
+                    .flex_col()
+                    .gap(rems(0.5))
+                    .p(rems(0.75))
+                    .border_1()
+                    .border_color(border)
+                    .rounded(rems(0.5))
+                    .text_size(rems(0.75))
+                    .line_height(rems(1.))
+                    .children(settings.iter().map(|(label, value)| {
+                        let value = if value.is_empty() { "None".to_owned() } else { reveal(value) };
+                        div()
+                            .flex()
+                            .gap(rems(0.75))
+                            .child(div().w(relative(1. / 3.)).flex_none().text_color(muted).child(reveal(label)))
+                            .child(div().flex_1().min_w_0().child(value))
+                    })),
+            );
+        } else {
+            let mut command = div().flex_none().flex().flex_col().gap(rems(0.375));
+            if sql {
+                command = command.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(rems(0.25))
+                        .p(rems(0.75))
+                        .border_1()
+                        .border_color(border)
+                        .rounded(rems(0.5))
+                        .text_size(rems(0.75))
+                        .line_height(rems(1.))
+                        .children(settings.iter().map(|(label, value)| {
+                            div()
+                                .flex()
+                                .gap(rems(0.5))
+                                .child(div().flex_none().text_color(muted).child(format!("{}:", reveal(label))))
+                                .child(div().min_w_0().child(reveal(value)))
+                        })),
+                );
+            }
+            body = body.child(
+                command
                     .child(
-                        Button::new("deny-ai-request")
-                            .label("Deny")
-                            .disabled(self.sent)
-                            .on_click(cx.listener(|this, _, _, cx| this.answer(false, cx))),
+                        line(if sql { "SQL statement" } else { "Remote command" }, muted)
+                            .font_weight(FontWeight::MEDIUM),
                     )
                     .child(
-                        Button::new("allow-ai-request")
-                            .label(words.button)
-                            .disabled(self.sent || !self.armed || expired)
-                            .on_click(cx.listener(|this, _, _, cx| this.answer(true, cx))),
+                        div()
+                            .id("ai-request-command")
+                            .max_h(rems(14.))
+                            .overflow_y_scroll()
+                            .p(rems(0.75))
+                            .border_1()
+                            .border_color(border)
+                            .rounded(rems(0.5))
+                            .bg(theme.muted.opacity(0.4))
+                            .font_family(ui::mono(cx))
+                            .text_size(rems(0.75))
+                            .line_height(relative(1.625))
+                            .text_color(foreground)
+                            .children(request.command.split('\n').map(|line| div().child(reveal(line)))),
                     ),
+            );
+        }
+        body = body.child(line(words.note, muted));
+        let expired = self.expired();
+        if expired && !self.sent {
+            body = body.child(line("This request expired. Ask the client to start a fresh request.", danger));
+        }
+        body = body.when_some(self.error.clone(), |body, error| body.child(line(error, danger)));
+
+        let header = div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(rems(0.4))
+            .pt(rems(1.3))
+            .pl(rems(ui::EDITOR_INSET))
+            .pr(rems(2.7))
+            .pb(rems(1.1))
+            .child(ui::icon("shield-alert").size(rems(1.25)).text_color(theme.warning))
+            .child(
+                div()
+                    .text_size(rems(1.15))
+                    .line_height(relative(1.4))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(words.title),
             )
+            .child(
+                div()
+                    .text_size(rems(0.8))
+                    .line_height(relative(1.6))
+                    .text_color(muted)
+                    .child(words.description),
+            );
+        let footer = ui::dialog_footer(
+            div()
+                .child(
+                    ui::button("deny-ai-request", None, "Deny")
+                        .outline()
+                        .disabled(self.sent)
+                        .on_click(cx.listener(|this, _, _, cx| this.answer(false, cx))),
+                )
+                .child(
+                    ui::button("allow-ai-request", None, if self.sent { "Sending…" } else { words.button })
+                        .primary()
+                        .disabled(self.sent || !self.armed || expired)
+                        .on_click(cx.listener(|this, _, _, cx| this.answer(true, cx))),
+                ),
+            cx,
+        );
+        let theme = cx.theme();
+        div()
+            .id("ai-request")
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .bg(theme.popover)
+            .text_color(theme.popover_foreground)
+            .text_size(rems(0.875))
+            .child(header)
+            .child(body)
+            .child(footer)
     }
 }
 
@@ -372,9 +507,21 @@ pub(crate) fn sync(cx: &mut App) {
         return;
     };
     let id = request.id.clone();
-    let closing = (core.clone(), id.clone());
+    if let Ok(handle) = open(Some(core), request, cx) {
+        cx.global_mut::<Shown>().0 = Some((id, handle));
+        cx.activate(true);
+    }
+}
+
+/// Opens the window of one request. Closing it answers no.
+fn open(
+    core: Option<Arc<DesktopCore>>,
+    request: McpPendingRequest,
+    cx: &mut App,
+) -> Result<AnyWindowHandle, String> {
+    let closing = core.clone().map(|core| (core, request.id.clone()));
     let bounds = gpui::Bounds::centered(None, gpui::size(gpui::px(600.), gpui::px(520.)), cx);
-    let opened = cx.open_window(
+    cx.open_window(
         gpui::WindowOptions {
             window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
             window_min_size: Some(gpui::size(gpui::px(420.), gpui::px(320.))),
@@ -387,10 +534,11 @@ pub(crate) fn sync(cx: &mut App) {
         move |window, cx| {
             window.set_window_title("AI request");
             crate::settings::watch_window(window);
-            // Closing the window answers no.
             window.on_window_should_close(cx, move |_, cx| {
-                let _ = closing.0.answer_ai_request(&closing.1, false);
-                cx.defer(sync);
+                if let Some((core, id)) = &closing {
+                    let _ = core.answer_ai_request(id, false);
+                    cx.defer(sync);
+                }
                 true
             });
             let view = cx.new(|_| RequestView {
@@ -403,10 +551,79 @@ pub(crate) fn sync(cx: &mut App) {
             });
             cx.new(|cx| gpui_component::Root::new(view, window, cx))
         },
-    );
-    if let Ok(handle) = opened {
-        cx.global_mut::<Shown>().0 = Some((id, handle.into()));
-        cx.activate(true);
+    )
+    .map(Into::into)
+    .map_err(|error| error.to_string())
+}
+
+/// An AI client's request in the state the preview names, with made-up data and no owner to answer it.
+#[cfg(debug_assertions)]
+pub(crate) fn preview(state: &str, cx: &mut App) {
+    use lunport_service::desktop_core::ai::{McpClientInfo, McpHostProposal};
+    let proposal = |kind: &str, settings: &[(&str, &str)]| {
+        Some(McpHostProposal {
+            kind: kind.into(),
+            settings: settings.iter().map(|(label, value)| (label.to_string(), value.to_string())).collect(),
+        })
+    };
+    let mut request = McpPendingRequest {
+        id: "preview-request".into(),
+        alias: "web-1".into(),
+        host_id: Some("00000000000000a1".into()),
+        command: "sudo systemctl status nginx --no-pager\njournalctl -u nginx --since \"10 min ago\" | tail -n 20".into(),
+        hostname: Some("web-1.example.com".into()),
+        user: Some("frank_example_com".into()),
+        port: Some("22".into()),
+        requested_by: vec!["claude".into(), "node".into()],
+        requester_id: Some("pid 4242".into()),
+        client_info: McpClientInfo {
+            name: Some("claude-code".into()),
+            title: Some("Claude Code".into()),
+            version: Some("2.1.0".into()),
+        },
+        requested_at_ms: now_ms(),
+        ..Default::default()
+    };
+    match state {
+        "ai-request" => {
+            request.host_id = None;
+            request.command = String::new();
+            request.host_proposal = proposal(
+                "create_host",
+                &[
+                    ("Alias", "web-1"),
+                    ("Hostname", "web-1.example.com"),
+                    ("User", "frank_example_com"),
+                    ("Port", "22"),
+                    ("Group", "Operations"),
+                    ("Jump host", ""),
+                ],
+            );
+        }
+        "ai-sudo" => {
+            request.command = "systemctl restart nginx".into();
+            request.host_proposal = proposal("sudo_exec", &[]);
+        }
+        "ai-sql" => {
+            request.alias = "orders".into();
+            request.command = "SELECT id, status, created_at\nFROM orders\nWHERE status = 'failed'\nORDER BY created_at DESC\nLIMIT 50;".into();
+            request.host_proposal = proposal("query_database", &[("Engine", "PostgreSQL"), ("Through", "web-1")]);
+        }
+        "ai-tunnel" => {
+            request.command = String::new();
+            request.host_proposal = proposal(
+                "start_tunnel",
+                &[("Forward", "Local localhost:15432 → db.example.com:5432"), ("Listener", "This computer only")],
+            );
+        }
+        _ => {}
+    }
+    match open(None, request, cx) {
+        // In front of the library window, so that it is drawn as it changes.
+        Ok(handle) => {
+            let _ = handle.update(cx, |_, window, _| window.activate_window());
+        }
+        Err(error) => eprintln!("Could not open the preview of {state}: {error}"),
     }
 }
 
@@ -427,7 +644,7 @@ pub(crate) fn smoke(window: &mut Window, cx: &mut App) {
     };
     let owner = core.clone();
     let view = cx.new(|_| RequestView {
-        core: owner,
+        core: Some(owner),
         request,
         ticking: false,
         armed: false,

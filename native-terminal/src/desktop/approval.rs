@@ -1168,6 +1168,10 @@ pub(crate) fn preview(state: &str, cx: &mut App) {
             json!({ "justification": "Investigate the failed deploy on web-1", "minutes": 120, "capped_from": 240 }),
             ai.clone(),
         ),
+        // The AI client's own request has a window of its own.
+        "ai-approval" | "ai-request" | "ai-sudo" | "ai-sql" | "ai-tunnel" => {
+            return crate::ai_request::preview(state, cx);
+        }
         _ => {
             eprintln!("No preview of {state} yet.");
             return;
