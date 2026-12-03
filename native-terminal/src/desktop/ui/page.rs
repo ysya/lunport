@@ -32,9 +32,22 @@ pub(crate) fn page_header(
     actions: Option<Div>,
     cx: &App,
 ) -> Div {
+    page_header_under(None, title, count, description, actions, cx)
+}
+
+/// A page's header with the trail of where the page is above its title.
+pub(crate) fn page_header_under(
+    breadcrumb: Option<AnyElement>,
+    title: impl Into<SharedString>,
+    count: Option<usize>,
+    description: Option<SharedString>,
+    actions: Option<Div>,
+    cx: &App,
+) -> Div {
     let muted = cx.theme().muted_foreground;
     let heading = div()
         .min_w_0()
+        .children(breadcrumb)
         .child(
             div()
                 .flex()

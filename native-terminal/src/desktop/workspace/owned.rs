@@ -151,7 +151,7 @@ impl Workspace {
             "add-group",
             "Add Group",
             false,
-            cx.listener(|this, _, window, cx| this.edit_group(None, window, cx)),
+            cx.listener(|this, _, window, cx| this.edit_group(None, None, window, cx)),
         ));
         list = list
             .child(button(

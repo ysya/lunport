@@ -15,6 +15,7 @@ use gpui::{
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 
+mod hosts;
 mod render;
 mod smoke;
 pub(crate) use smoke::run as smoke;
@@ -31,8 +32,11 @@ pub(crate) enum Open {
     Key(String),
     NewKey,
     HostFiles(String),
-    NewGroup,
+    /// A new Group, inside the Group with this id or at the top level.
+    NewGroup(Option<String>),
     EditGroup(String),
+    /// Importing and exporting hosts and Groups.
+    LibraryFiles,
     Sync,
     Tunnels,
     /// The record of what AI clients did.
@@ -318,6 +322,8 @@ pub(crate) fn smoke_launcher(
 pub(crate) fn preview(document: &str, cx: &mut App) {
     // The preview library's second host: in a Group, with a jump host, tags and notes.
     const HOST: &str = "00000000000000a2";
+    // The Group that host is in.
+    const GROUP: &str = "00000000000000b1";
     // A page or a selection of Connections itself.
     let library = |change: fn(&mut Connections)| {
         move |cx: &mut App| {
@@ -352,7 +358,20 @@ pub(crate) fn preview(document: &str, cx: &mut App) {
         })
     };
     match document {
-        "details" => return cx.defer(library(|view| view.selected = Some(HOST.into()))),
+        "details" => {
+            return cx.defer(library(|view| {
+                view.selected = Some(HOST.into());
+                view.inspected = Some(HOST.into());
+            }))
+        }
+        "hosts-group" => return cx.defer(library(|view| view.scope = Scope::Group(GROUP.into()))),
+        "hosts-selecting" => {
+            return cx.defer(library(|view| {
+                view.selecting = true;
+                view.checked.insert(HOST.into());
+            }))
+        }
+        "hosts-attention" => return cx.defer(library(|view| view.scope = Scope::NeedsAttention)),
         "keys" => return cx.defer(library(|view| view.page = Page::Keys)),
         "databases" => return cx.defer(library(|view| view.page = Page::Databases)),
         "activity" => return shown(Open::Activity, cx),
@@ -495,6 +514,10 @@ struct HostCard {
     tags: Vec<String>,
     /// Whether the host has what a connection needs.
     ready: bool,
+    /// What keeps it from connecting, when something does.
+    readiness: &'static str,
+    /// Whether it is reached through Google Cloud IAP.
+    iap: bool,
     port: u16,
     authentication: String,
     notes: String,
@@ -504,7 +527,10 @@ struct HostCard {
 struct GroupRow {
     id: String,
     name: String,
-    depth: usize,
+    parent: Option<String>,
+    /// The names of the Groups it is in and its own, outermost first.
+    path: String,
+    /// The hosts directly in it.
     hosts: usize,
 }
 
@@ -627,6 +653,8 @@ impl Entries {
                         group: host.group_id.clone(),
                         tags: host.details.tags.clone(),
                         ready: host.ready,
+                        readiness: host.readiness,
+                        iap: host.iap_route,
                         port: host.effective_port,
                         authentication: host.auth_label.clone(),
                         notes: host.details.notes.clone(),
@@ -636,11 +664,16 @@ impl Entries {
                     .groups
                     .ordered()
                     .into_iter()
-                    .map(|(depth, group)| GroupRow {
+                    .map(|(_, group)| GroupRow {
                         id: group.group.id.clone(),
                         name: group.group.payload.name.clone(),
-                        depth,
-                        hosts: snapshot.groups.subtree_size(group).1,
+                        parent: group.group.payload.parent_id.clone(),
+                        path: path(Some(group.group.id.as_str())),
+                        hosts: snapshot
+                            .hosts
+                            .iter()
+                            .filter(|host| host.group_id.as_deref() == Some(group.group.id.as_str()))
+                            .count(),
                     })
                     .collect();
                 Ok(Self {
@@ -689,6 +722,8 @@ impl Entries {
                     path: String::new(),
                     tags: Vec::new(),
                     ready: true,
+                    readiness: "Ready",
+                    iap: false,
                     port: 22,
                     authentication: String::new(),
                     notes: String::new(),
@@ -752,19 +787,9 @@ impl Scope {
             Self::NeedsAttention => !host.ready,
             Self::Ungrouped => host.group.is_none(),
             Self::Tag(tag) => host.tags.contains(tag),
-            // A Group lists the hosts of the Groups inside it too: they follow it in the ordered rows, one level deeper or more.
+            // A Group lists the hosts directly in it; its subgroups are in the browse column.
             Self::Group(id) => {
-                let Some(start) = groups.iter().position(|group| &group.id == id) else {
-                    return false;
-                };
-                let depth = groups[start].depth;
-                let inside = groups[start + 1..]
-                    .iter()
-                    .take_while(|group| group.depth > depth)
-                    .map(|group| group.id.as_str());
-                host.group.as_deref().is_some_and(|group| {
-                    group == id || inside.clone().any(|inner| inner == group)
-                })
+                groups.iter().any(|group| &group.id == id) && host.group.as_deref() == Some(id.as_str())
             }
         }
     }
@@ -778,8 +803,18 @@ struct Connections {
     error: Option<String>,
     page: Page,
     scope: Scope,
-    /// The host whose details the page shows beside its cards.
+    /// The host whose card is chosen.
     selected: Option<String>,
+    /// The host whose details the page shows over its right edge.
+    inspected: Option<String>,
+    /// The Groups of the browse column whose subgroups are shown.
+    expanded: std::collections::HashSet<String>,
+    /// Whether the cards are being chosen to organise several hosts at once, and which are.
+    selecting: bool,
+    checked: std::collections::BTreeSet<String>,
+    /// The dialog that moves, tags or deletes hosts, and what went wrong the last time one was applied.
+    organize: Option<hosts::Organize>,
+    organize_error: Option<String>,
     /// The field that narrows the browse column's Groups and tags.
     find: Entity<InputState>,
     navigation_collapsed: bool,
@@ -841,6 +876,12 @@ impl Connections {
             page: Page::Hosts,
             scope: Scope::All,
             selected: None,
+            inspected: None,
+            expanded: Default::default(),
+            selecting: false,
+            checked: Default::default(),
+            organize: None,
+            organize_error: None,
             find,
             navigation_collapsed: false,
             groups_open: true,
@@ -889,6 +930,14 @@ impl Connections {
                         {
                             view.selected = None;
                         }
+                        if view
+                            .inspected
+                            .as_ref()
+                            .is_some_and(|id| !entries.hosts.iter().any(|host| &host.id == id))
+                        {
+                            view.inspected = None;
+                        }
+                        view.checked.retain(|id| entries.hosts.iter().any(|host| &host.id == id));
                         view.entries = Some(entries);
                     }
                     Err(error) => {
@@ -980,6 +1029,7 @@ impl Connections {
     fn show(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         self.page = page;
         self.selected = None;
+        self.inspected = None;
         if !self.pages.contains_key(&page)
             && let Source::Owned { core, runtime } = cx.global::<Windows>().source.clone()
         {
@@ -1086,6 +1136,8 @@ mod tests {
             path: String::new(),
             tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
             ready,
+            readiness: if ready { "Ready" } else { "Needs key" },
+            iap: false,
             port: 22,
             authentication: "SSH key".into(),
             notes: String::new(),
@@ -1094,18 +1146,25 @@ mod tests {
 
     #[test]
     fn the_browse_column_narrows_hosts_by_group_tag_and_readiness() {
-        let group = |id: &str, depth| GroupRow {
+        let group = |id: &str, parent: Option<&str>| GroupRow {
             id: id.into(),
             name: id.into(),
-            depth,
+            parent: parent.map(str::to_owned),
+            path: id.into(),
             hosts: 0,
         };
-        let groups = [group("operations", 0), group("europe", 1), group("development", 0)];
+        let groups = [
+            group("operations", None),
+            group("europe", Some("operations")),
+            group("development", None),
+        ];
         let inner = host("web-1", Some("europe"), &["prod"], true);
         let outer = host("web-2", Some("development"), &[], false);
         let loose = host("web-3", None, &["prod", "web"], true);
         assert!(Scope::All.holds(&loose, &groups));
-        assert!(Scope::Group("operations".into()).holds(&inner, &groups));
+        // A Group lists the hosts directly in it, not those of its subgroups.
+        assert!(!Scope::Group("operations".into()).holds(&inner, &groups));
+        assert!(Scope::Group("europe".into()).holds(&inner, &groups));
         assert!(!Scope::Group("operations".into()).holds(&outer, &groups));
         assert!(Scope::Group("development".into()).holds(&outer, &groups));
         assert!(!Scope::Group("removed".into()).holds(&inner, &groups));

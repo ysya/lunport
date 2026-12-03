@@ -57,6 +57,8 @@ pub struct EditableHost {
     pub key_id: Option<String>,
     pub password_auth: bool,
     pub ready: bool,
+    /// What keeps the host from connecting, in the web interface's words: "Ready" when nothing does.
+    pub readiness: &'static str,
     generation: u64,
     invocation: Option<Invocation>,
     pub(super) revision: RecordRevision,
@@ -200,6 +202,13 @@ impl DesktopCore {
                         id: row.host.id,
                         ready: row.group_error.is_none()
                             && row.readiness == repo::HostReadiness::Ready,
+                        readiness: match &row.readiness {
+                            _ if row.group_error.is_some() => "Needs review",
+                            repo::HostReadiness::Ready => "Ready",
+                            repo::HostReadiness::NeedsKey(_) => "Needs key",
+                            repo::HostReadiness::KeyConflict(_) => "Key conflict",
+                            repo::HostReadiness::NeedsReview => "Needs review",
+                        },
                         password_auth: row.effective_payload.auth == AuthKind::Password,
                         generation,
                         invocation: invocation.clone(),

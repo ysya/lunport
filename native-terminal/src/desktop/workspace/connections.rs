@@ -36,8 +36,9 @@ impl Workspace {
                 self.open_database(&id, window, cx)
             }
             Open::NewHost if editable => self.edit(Edit::NewHost, window, cx),
-            Open::NewGroup if editable => self.edit_group(None, window, cx),
-            Open::EditGroup(id) if editable => self.edit_group(Some(&id), window, cx),
+            Open::NewGroup(parent) if editable => self.edit_group(None, parent.as_deref(), window, cx),
+            Open::EditGroup(id) if editable => self.edit_group(Some(&id), None, window, cx),
+            Open::LibraryFiles => self.open_library_files(window, cx),
             Open::HostFiles(id) if self.library.hosts().iter().any(|h| h.id == id) => {
                 self.open_host_files(&id, window, cx)
             }

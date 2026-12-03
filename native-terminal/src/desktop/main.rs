@@ -211,7 +211,14 @@ fn run() -> Result<(), String> {
             system::init(core.clone(), cx);
             if !hidden {
                 connections::open(None, cx);
-                cx.activate(true);
+                // A preview is looked at beside other work, so it leaves the keyboard where it was.
+                #[cfg(debug_assertions)]
+                let preview = args.first().is_some_and(|flag| flag == "--preview");
+                #[cfg(not(debug_assertions))]
+                let preview = false;
+                if !preview {
+                    cx.activate(true);
+                }
             }
             // The preview can start on one of the Workspace's documents.
             #[cfg(debug_assertions)]

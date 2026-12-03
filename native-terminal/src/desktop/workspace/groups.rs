@@ -54,12 +54,17 @@ impl GroupEditor {
         snapshot: &LibrarySnapshot,
         original: Option<GroupView>,
         scope: HostScope,
+        parent: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let draft = original
-            .as_ref()
-            .map_or_else(new_group, |g| g.group.payload.clone());
+        let draft = original.as_ref().map_or_else(
+            || GroupPayload {
+                parent_id: parent.map(str::to_owned),
+                ..new_group()
+            },
+            |g| g.group.payload.clone(),
+        );
         let mut parents = vec![("Top level".to_string(), None)];
         parents.extend(
             snapshot
@@ -454,7 +459,7 @@ impl Workspace {
                         false,
                         cx.listener({
                             let id = id.clone();
-                            move |this, _, window, cx| this.edit_group(Some(&id), window, cx)
+                            move |this, _, window, cx| this.edit_group(Some(&id), None, window, cx)
                         }),
                     )),
                 );
@@ -530,6 +535,7 @@ impl Workspace {
     pub(super) fn edit_group(
         &mut self,
         id: Option<&str>,
+        parent: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -558,7 +564,7 @@ impl Workspace {
         let title = group
             .as_ref()
             .map_or_else(|| "Add Group".into(), |g| g.group.payload.name.clone());
-        let view = cx.new(|cx| GroupEditor::new(core.clone(), snapshot, group, scope, window, cx));
+        let view = cx.new(|cx| GroupEditor::new(core.clone(), snapshot, group, scope, parent, window, cx));
         let id = self.next_id;
         self.next_id += 1;
         cx.subscribe_in(&view, window, move |this, _, _: &Saved, window, cx| {
