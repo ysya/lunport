@@ -1114,7 +1114,7 @@ impl Connections {
     /// Whether one of the window's pages or its editor is in the middle of a change.
     fn saving(&self, cx: &App) -> bool {
         self.pages.values().any(|page| page.busy(cx))
-            || self.keys.busy
+            || self.keys.working()
             || self
                 .drawer
                 .as_ref()

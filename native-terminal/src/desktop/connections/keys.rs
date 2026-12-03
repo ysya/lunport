@@ -25,9 +25,7 @@ pub(super) struct KeysState {
     selected: Option<String>,
     dialog: Option<KeyDialog>,
     /// Whether a change of a key is being saved.
-    pub(super) busy: bool,
-    /// What went wrong outside a dialog.
-    error: Option<String>,
+    busy: bool,
     /// The keys the preview shows in place of the library's, which has none.
     #[cfg(debug_assertions)]
     preview: Option<Vec<KeyCard>>,
@@ -47,10 +45,14 @@ impl KeysState {
             selected: None,
             dialog: None,
             busy: false,
-            error: None,
             #[cfg(debug_assertions)]
             preview: None,
         }
+    }
+
+    /// Whether a key is being saved, or its public half previewed or installed on a host.
+    pub(super) fn working(&self) -> bool {
+        self.busy || matches!(&self.dialog, Some(KeyDialog::Deploy(deploy)) if deploy.busy())
     }
 }
 
@@ -261,9 +263,6 @@ impl Connections {
             .pb(rems(2.))
             .flex()
             .flex_col();
-        if let Some(error) = &self.keys.error {
-            body = body.child(task_error(error.clone(), cx).mb(rems(1.)));
-        }
         // The sync summary offers to set sync up only while sync is not configured.
         if let Some((text, _)) = entries.sync.as_ref().filter(|(_, action)| *action != "Set up sync") {
             body = body.child(
@@ -456,20 +455,16 @@ impl Connections {
         let (border, card, muted) = (theme.border, theme.group_box, theme.muted_foreground);
         let family = ui::mono(cx);
         let locked = self.keys.busy || !entries.editable;
-        let section = |title: &'static str| {
+        let frame = || {
             div()
                 .mt(rems(1.25))
                 .pt(rems(1.25))
                 .border_t_1()
                 .border_color(border)
                 .text_size(rems(0.8))
-                .child(
-                    div()
-                        .mb(rems(0.8))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(title),
-                )
         };
+        let heading = |title: &'static str| div().mb(rems(0.8)).font_weight(FontWeight::SEMIBOLD).child(title);
+        let section = |title: &'static str| frame().child(heading(title));
         let field = |name: &'static str, value: String| {
             div()
                 .flex()
@@ -518,7 +513,8 @@ impl Connections {
                 .disabled(self.keys.busy)
                 .on_click(move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(public.clone()))),
         );
-        let mut availability = section("Availability and sync");
+        // The ways to bring a missing private key back come before the section's heading.
+        let mut availability = frame();
         if !key.available {
             availability = availability.child(
                 div()
@@ -540,7 +536,7 @@ impl Connections {
                     ),
             );
         }
-        availability = availability.child(
+        availability = availability.child(heading("Availability and sync")).child(
             div()
                 .flex()
                 .flex_col()
