@@ -1,4 +1,5 @@
 use super::*;
+use gpui::App;
 
 pub(in super::super) fn smoke(window: &mut Window, cx: &mut App) {
     let (core, directory) = lunport_service::desktop_core::sync_ui::isolated_sync_smoke().unwrap();
@@ -14,6 +15,7 @@ pub(in super::super) fn smoke(window: &mut Window, cx: &mut App) {
         document.update(cx, |v, cx| {
             let f = Form::new(Some(rule.clone()), &hosts, window, cx);
             assert_eq!(f.read(cx).unwrap(), rule);
+            assert!(f.unchanged(cx));
             v.form = Some(f);
             cx.notify();
         });

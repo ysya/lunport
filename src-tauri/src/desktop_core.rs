@@ -42,7 +42,7 @@ pub use records::{
     KeyAlgorithm, KeyDeletion, KeyDestination, KeySummary, LibrarySnapshot, ReviewedDeployment,
 };
 #[doc(hidden)]
-pub use records::isolated_hosts_smoke;
+pub use records::{isolated_hosts_smoke, isolated_preview};
 
 pub struct DesktopCore {
     runtime: SyncRuntime,

@@ -20,7 +20,7 @@ pub use credentials::{HostAuthentication, HostPasswordTarget, HostPasswordValue}
 pub use details::{host_problem, tags_from_text, HostDetails, InheritedSettings};
 pub use key_management::{KeyAlgorithm, KeyDeletion};
 #[doc(hidden)]
-pub use smoke::isolated_hosts_smoke;
+pub use smoke::{isolated_hosts_smoke, isolated_preview};
 pub use ssh_actions::{
     DeploymentPreview, DeploymentResult, HostOperation, Outcome as DeployOutcome,
     ReviewedDeployment,

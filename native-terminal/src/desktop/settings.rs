@@ -281,6 +281,12 @@ pub(crate) fn init(_source: &crate::workspace::Source, cx: &mut App) {
     cx.on_action(|_: &OpenSettings, cx| open(cx));
 }
 
+/// The record of what AI clients did, as a page for the library window.
+#[cfg(feature = "owned-core")]
+pub(crate) fn activity_page(window: &mut Window, cx: &mut App) -> gpui::AnyView {
+    tools::activity_page(window, cx)
+}
+
 pub(crate) fn open(cx: &mut App) {
     #[cfg(feature = "owned-core")]
     crate::system::refresh_login(None, cx);

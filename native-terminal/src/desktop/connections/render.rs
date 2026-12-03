@@ -4,7 +4,7 @@ use super::*;
 use crate::ui;
 use gpui::{AnyElement, Div, ElementId, FontWeight, Stateful, rems};
 use gpui_component::{
-    ActiveTheme, Sizable,
+    ActiveTheme, Selectable, Sizable,
     button::{Button, ButtonVariants},
     menu::DropdownMenu,
 };
@@ -43,10 +43,10 @@ impl Connections {
         let (sidebar, border, primary) = (theme.sidebar, theme.border, theme.primary);
         let collapsed = self.navigation_collapsed;
         let mac = cfg!(target_os = "macos");
-        let page = |this: &mut Self, page: Page, cx: &mut Context<Self>| {
-            this.page = page;
-            this.selected = None;
-            cx.notify();
+        let page = |page: Page| {
+            move |this: &mut Self, _: &gpui::ClickEvent, window: &mut Window, cx: &mut Context<Self>| {
+                this.show(page, window, cx)
+            }
         };
         let group = |heading: &'static str, cx: &App| {
             let column = div().flex().flex_col().gap(rems(0.25));
@@ -66,7 +66,7 @@ impl Connections {
                 collapsed,
                 cx,
             )
-            .on_click(cx.listener(move |this, _, _, cx| page(this, Page::Hosts, cx))),
+            .on_click(cx.listener(page(Page::Hosts))),
         );
         if owned {
             library = library
@@ -80,26 +80,34 @@ impl Connections {
                         collapsed,
                         cx,
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| page(this, Page::Keys, cx))),
+                    .on_click(cx.listener(page(Page::Keys))),
                 )
                 .child(
-                    ui::navigation_item("open-ai", "bot", "AI activity", None, false, collapsed, cx)
-                        .on_click(|_, _, cx| settings::open(cx)),
+                    ui::navigation_item(
+                        "page-activity",
+                        "bot",
+                        "AI activity",
+                        None,
+                        self.page == Page::Activity,
+                        collapsed,
+                        cx,
+                    )
+                    .on_click(cx.listener(page(Page::Activity))),
                 );
         }
         let mut connections = group("Connections", cx);
         if owned {
             connections = connections.child(
                 ui::navigation_item(
-                    "open-tunnels",
+                    "page-tunnels",
                     "arrow-left-right",
                     "Tunnels",
                     None,
-                    false,
+                    self.page == Page::Tunnels,
                     collapsed,
                     cx,
                 )
-                .on_click(cx.listener(|this, _, window, cx| this.launch(Open::Tunnels, window, cx))),
+                .on_click(cx.listener(page(Page::Tunnels))),
             );
         }
         connections = connections.child(
@@ -112,7 +120,7 @@ impl Connections {
                 collapsed,
                 cx,
             )
-            .on_click(cx.listener(move |this, _, _, cx| page(this, Page::Databases, cx))),
+            .on_click(cx.listener(page(Page::Databases))),
         );
         let mut sections = div()
             .flex_1()
@@ -126,8 +134,16 @@ impl Connections {
             .child(connections);
         if owned {
             sections = sections.child(group("Cloud", cx).child(
-                ui::navigation_item("open-cloud", "cloud", "Google Cloud", None, false, collapsed, cx)
-                    .on_click(cx.listener(|this, _, window, cx| this.launch(Open::Cloud, window, cx))),
+                ui::navigation_item(
+                    "page-cloud",
+                    "cloud",
+                    "Google Cloud",
+                    None,
+                    self.page == Page::Cloud,
+                    collapsed,
+                    cx,
+                )
+                .on_click(cx.listener(page(Page::Cloud))),
             ));
         }
         // The product's name has a row of its own under the window's buttons on macOS.
@@ -185,6 +201,7 @@ impl Connections {
                     .small()
                     .icon(ui::icon("cloud"))
                     .label("Sync")
+                    .selected(self.page == Page::Sync)
                     .tooltip("Open Sync")
                     .on_click(cx.listener(|this, _, window, cx| this.launch(Open::Sync, window, cx))),
             );
@@ -1218,12 +1235,15 @@ impl Render for Connections {
                     .child(error.clone()),
             );
         }
+        // A page that is a view of its own reads what it shows itself.
+        let own = self.pages.get(&self.page).map(|page| page.view.clone());
         match entries {
+            _ if own.is_some() => page = page.child(div().flex_1().min_h_0().children(own)),
             Some(rows) => {
                 page = page.child(div().flex_1().min_h_0().child(match self.page {
-                    Page::Hosts => self.hosts_page(rows, &query, page_width, window, cx),
                     Page::Keys => self.keys_page(rows, &query, cx),
                     Page::Databases => self.databases_page(rows, owned, &query, page_width, window, cx),
+                    _ => self.hosts_page(rows, &query, page_width, window, cx),
                 }));
                 let chosen = self
                     .selected

@@ -1,0 +1,65 @@
+//! The library's own pages, made for the library window to show beside its navigation.
+use super::{cloud::CloudDocument, sync::SyncDocument, tunnels::TunnelDocument};
+use gpui::{AnyView, App, AppContext, Window};
+use lunport_service::desktop_core::DesktopCore;
+use std::sync::Arc;
+use tokio::runtime::Handle;
+
+/// A page and whether it is in the middle of a change that closing the program would cut short.
+pub(crate) struct LibraryPage {
+    pub(crate) view: AnyView,
+    busy: Box<dyn Fn(&App) -> bool>,
+}
+
+impl LibraryPage {
+    /// A page that only reads.
+    pub(crate) fn idle(view: AnyView) -> Self {
+        Self {
+            view,
+            busy: Box::new(|_| false),
+        }
+    }
+
+    pub(crate) fn busy(&self, cx: &App) -> bool {
+        (self.busy)(cx)
+    }
+}
+
+pub(crate) fn tunnels(core: Arc<DesktopCore>, cx: &mut App) -> LibraryPage {
+    let view = cx.new(|cx| TunnelDocument::new(core, cx));
+    LibraryPage {
+        view: view.clone().into(),
+        busy: Box::new(move |cx| view.read(cx).saving()),
+    }
+}
+
+/// The Google Cloud page. With `host` it opens on that host's route.
+pub(crate) fn cloud(
+    core: Arc<DesktopCore>,
+    runtime: Handle,
+    host: Option<&str>,
+    window: &mut Window,
+    cx: &mut App,
+) -> LibraryPage {
+    let view = CloudDocument::open(core, runtime, host, window, cx);
+    LibraryPage {
+        view: view.clone().into(),
+        busy: Box::new(move |cx| view.read(cx).busy()),
+    }
+}
+
+pub(crate) fn sync(core: Arc<DesktopCore>, window: &mut Window, cx: &mut App) -> LibraryPage {
+    let view = cx.new(|cx| SyncDocument::new(core, window, cx));
+    LibraryPage {
+        view: view.clone().into(),
+        busy: Box::new(move |cx| view.read(cx).busy()),
+    }
+}
+
+/// Puts a page in the state the preview names, where the page has one of that name.
+#[cfg(debug_assertions)]
+pub(crate) fn preview(page: &LibraryPage, state: &str, window: &mut Window, cx: &mut App) {
+    if let Ok(view) = page.view.clone().downcast::<TunnelDocument>() {
+        view.update(cx, |view, cx| view.preview(state, window, cx));
+    }
+}

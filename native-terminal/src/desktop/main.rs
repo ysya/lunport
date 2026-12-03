@@ -92,7 +92,7 @@ fn run() -> Result<(), String> {
         // The interface on a synthetic library that exists in memory only, for looking at it without a profile.
         #[cfg(all(debug_assertions, feature = "owned-core"))]
         [flag, ..] if flag == "--preview" && args.len() <= 2 => {
-            let (core, directory) = lunport_service::desktop_core::isolated_hosts_smoke()?;
+            let (core, directory) = lunport_service::desktop_core::isolated_preview()?;
             core.keep_ai_access_unsaved();
             // The library's folder lasts as long as the process.
             std::mem::forget(directory);

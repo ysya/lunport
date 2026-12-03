@@ -82,6 +82,44 @@ pub fn isolated_hosts_smoke() -> Result<(Arc<DesktopCore>, tempfile::TempDir), S
     Ok((core, root))
 }
 
+/// The smoke library with what the interface preview lists besides hosts and Groups: two tunnel rules through `web-1`.
+fn preview_library() -> Result<SyncStateV3, AppError> {
+    use crate::ssh::forward::{ForwardKind, ForwardSpec};
+    use crate::sync::tunnel_rules::{self, TunnelRule};
+    let mut state = library()?;
+    for (id, name, kind, port, target) in [
+        ("00000000000000c1", "Orders database", ForwardKind::Local, 15432, ("127.0.0.1", 5432)),
+        ("00000000000000c2", "Browser proxy", ForwardKind::Dynamic, 1080, ("", 0)),
+    ] {
+        let rule = TunnelRule {
+            id: id.into(),
+            name: name.into(),
+            host_id: WEB_1.into(),
+            forward: ForwardSpec {
+                kind,
+                bind_address: "127.0.0.1".into(),
+                port,
+                target_host: target.0.into(),
+                target_port: target.1,
+            },
+        };
+        state = tunnel_rules::set(&state, None, id, None, Some(rule), 1)
+            .map_err(|e| AppError::Other(e.to_string()))?;
+    }
+    Ok(state)
+}
+
+/// A disposable owner for looking at the interface: the smoke library, and saved records for the pages that list other kinds.
+#[doc(hidden)]
+pub fn isolated_preview() -> Result<(Arc<DesktopCore>, tempfile::TempDir), String> {
+    let probe = record_runtime::StartupProbe::Records {
+        state: Box::new(preview_library().map_err(|e| e.to_string())?),
+        fresh: true,
+    };
+    let (core, _, root) = crate::desktop_core::sync_ui::isolated_owner(probe)?;
+    Ok((core, root))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -103,5 +141,14 @@ mod tests {
         let inherited = host.inherited.as_ref().unwrap();
         assert_eq!(inherited.user, "ops");
         assert_eq!(inherited.source(InheritedField::User), Some("Operations"));
+    }
+
+    #[test]
+    fn the_preview_library_adds_tunnel_rules_to_the_smoke_library() {
+        let (core, _root) = isolated_preview().unwrap();
+        assert_eq!(core.snapshot().unwrap().hosts.len(), 2);
+        let tunnels = core.tunnel_catalog().unwrap();
+        let names: Vec<_> = tunnels.rows.iter().map(|row| row.view.rule.name.as_str()).collect();
+        assert_eq!(names, ["Orders database", "Browser proxy"]);
     }
 }

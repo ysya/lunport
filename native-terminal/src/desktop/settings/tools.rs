@@ -15,6 +15,10 @@ pub(super) fn smoke_ai_access(
     cx.new(|cx| ai_access::AiAccess::smoke(core, window, cx)).into()
 }
 
+pub(super) fn activity_page(window: &mut Window, cx: &mut gpui::App) -> gpui::AnyView {
+    cx.new(|cx| activity::Activity::new(window, cx)).into()
+}
+
 pub(super) struct Tools {
     busy: bool,
     status: Option<String>,

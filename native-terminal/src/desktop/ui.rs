@@ -3,6 +3,8 @@
 // The library window's building blocks have no user in a build without the owned core.
 #![cfg_attr(not(feature = "owned-core"), allow(dead_code))]
 mod icons;
+mod page;
+pub(crate) use page::*;
 
 use gpui::{App, Div, FontWeight, Hsla, SharedString, Stateful, div, prelude::*, px, rems};
 use gpui_component::{ActiveTheme, Icon};

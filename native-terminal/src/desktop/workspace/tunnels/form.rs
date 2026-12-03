@@ -1,6 +1,8 @@
 use super::super::choices::{Choices, choices};
-use gpui::{App, Entity, Window, div, prelude::*};
+use crate::ui;
+use gpui::{App, Entity, Window, div, prelude::*, rems};
 use gpui_component::{
+    ActiveTheme,
     input::{Input, InputState},
     select::Select,
 };
@@ -8,6 +10,8 @@ use lunport_service::desktop_core::tunnels::{ForwardKind, ForwardSpec, TunnelRul
 
 pub(super) struct Form {
     pub(super) original: Option<TunnelRule>,
+    /// What the fields held when the editor opened.
+    baseline: TunnelRule,
     name: Entity<InputState>,
     host: Choices<String>,
     kind: Choices<ForwardKind>,
@@ -38,7 +42,7 @@ impl Form {
         window: &mut Window,
         cx: &mut App,
     ) -> Self {
-        let rule = original.clone().unwrap_or_else(new_rule);
+        let mut rule = original.clone().unwrap_or_else(new_rule);
         let mut items: Vec<_> = hosts
             .iter()
             .map(|(id, name)| (name.clone(), id.clone()))
@@ -54,21 +58,31 @@ impl Form {
             items.push(("Saved host unavailable".into(), id.clone()));
         }
         let host = choices(items, selected.as_ref(), window, cx);
+        if let Some(id) = &selected {
+            rule.host_id = id.clone();
+        }
+        let baseline = rule.clone();
         let kind = choices(
             [
-                ("Local", ForwardKind::Local),
-                ("Remote", ForwardKind::Remote),
-                ("Dynamic (SOCKS5)", ForwardKind::Dynamic),
+                ("Local — access a remote service", ForwardKind::Local),
+                ("Remote — access a service on this computer", ForwardKind::Remote),
+                ("SOCKS5 — proxy through the SSH host", ForwardKind::Dynamic),
             ],
             Some(&rule.forward.kind),
             window,
             cx,
         );
+        let name = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Production database")
+                .default_value(rule.name)
+        });
         let mut input =
             |value: String| cx.new(|cx| InputState::new(window, cx).default_value(value));
         Self {
             original,
-            name: input(rule.name),
+            baseline,
+            name,
             host,
             kind,
             bind: input(rule.forward.bind_address),
@@ -121,38 +135,79 @@ impl Form {
         })
     }
 
-    pub(super) fn render(&self, busy: bool, cx: &App) -> gpui::Div {
+    /// Whether the fields still hold what the editor opened with.
+    pub(super) fn unchanged(&self, cx: &App) -> bool {
+        self.read(cx).is_ok_and(|rule| rule == self.baseline)
+    }
+
+    /// The editor's fields, in the web interface's order.
+    pub(super) fn render(&self, busy: bool, cx: &App) -> Vec<gpui::AnyElement> {
+        let theme = cx.theme();
         let text = |label: &'static str, input: &Entity<InputState>| {
+            ui::field(label, ui::field_size(Input::new(input)).disabled(busy))
+        };
+        let pair = |first: gpui::Div, second: gpui::Div| {
             div()
                 .flex()
-                .flex_col()
-                .gap_1()
-                .child(label)
-                .child(Input::new(input).disabled(busy))
+                .gap(rems(0.75))
+                .child(first.flex_1())
+                .child(second.w(rems(7.)).flex_none())
         };
         let kind = self.kind.read(cx).selected_value().copied();
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(text("Name", &self.name))
-            .child("SSH host")
-            .child(Select::new(&self.host).disabled(busy))
-            .child("Forwarding type")
-            .child(Select::new(&self.kind).disabled(busy))
-            .child(text(
-                if kind == Some(ForwardKind::Remote) {
-                    "Listen address on SSH host"
+        let remote = kind == Some(ForwardKind::Remote);
+        let mut fields = vec![
+            text("Name", &self.name).into_any_element(),
+            ui::field("SSH host", ui::field_size(Select::new(&self.host)).disabled(busy))
+                .into_any_element(),
+            ui::field("Type", ui::field_size(Select::new(&self.kind)).disabled(busy))
+                .into_any_element(),
+            pair(
+                text(
+                    if remote {
+                        "Listen address on SSH host"
+                    } else {
+                        "Listen address on this computer"
+                    },
+                    &self.bind,
+                ),
+                text("Listen port", &self.port),
+            )
+            .into_any_element(),
+            ui::hint(
+                if remote {
+                    "127.0.0.1 listens on loopback. Port 0 chooses an available port. The SSH server must permit remote forwarding."
                 } else {
-                    "Listen address on this computer"
+                    "127.0.0.1 listens on loopback. Port 0 chooses an available port."
                 },
-                &self.bind,
-            ))
-            .child(text("Listen port (0 for automatic)", &self.port))
-            .when(kind != Some(ForwardKind::Dynamic), |form| {
-                form.child(text("Destination host", &self.destination))
-                    .child(text("Destination port", &self.target_port))
-            })
+                cx,
+            )
+            .into_any_element(),
+        ];
+        fields.push(if kind == Some(ForwardKind::Dynamic) {
+            div()
+                .p(rems(0.75))
+                .rounded(rems(0.5))
+                .bg(ui::mix(theme.muted, gpui::transparent_black(), 0.5))
+                .text_size(rems(0.875))
+                .line_height(gpui::relative(1.45))
+                .text_color(theme.muted_foreground)
+                .child("Set your browser or tool to use this SOCKS5 address. Destination names are resolved through the SSH host.")
+                .into_any_element()
+        } else {
+            pair(
+                text(
+                    if remote {
+                        "Destination from this computer"
+                    } else {
+                        "Destination from SSH host"
+                    },
+                    &self.destination,
+                ),
+                text("Destination port", &self.target_port),
+            )
+            .into_any_element()
+        });
+        fields
     }
     pub(super) fn watch_kind(
         &self,

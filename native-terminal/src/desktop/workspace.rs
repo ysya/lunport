@@ -16,6 +16,8 @@ mod host_files;
 mod library_files;
 #[cfg(feature = "owned-core")]
 pub(crate) mod owned;
+#[cfg(feature = "owned-core")]
+pub(crate) mod pages;
 mod reconnect;
 #[cfg(feature = "owned-core")]
 mod records_editor;

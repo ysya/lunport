@@ -3,7 +3,10 @@
 use crate::{
     backend::{self, Catalog, Host},
     databases, settings,
-    workspace::{Closed, Connect, Edit, ManageIap, RecordsEditor, Saved, Source, Workspace},
+    workspace::{
+        Closed, Connect, Edit, ManageIap, RecordsEditor, Saved, Source, Workspace,
+        pages::{self, LibraryPage},
+    },
 };
 use gpui::{
     AnyWindowHandle, App, Bounds, Context, DisplayId, Entity, Global, KeyBinding, SharedString,
@@ -32,6 +35,8 @@ pub(crate) enum Open {
     EditGroup(String),
     Sync,
     Tunnels,
+    /// The record of what AI clients did.
+    Activity,
     DatabasePorts,
     Cloud,
     /// The Google Cloud page, at the route of the host with this id.
@@ -104,10 +109,21 @@ pub(crate) fn init(source: Source, cx: &mut App) {
 }
 
 pub(crate) fn workspace_is_saving(cx: &App) -> bool {
-    cx.try_global::<Windows>()
-        .and_then(|windows| windows.workspace.as_ref())
+    let Some(windows) = cx.try_global::<Windows>() else {
+        return false;
+    };
+    let workspace = windows
+        .workspace
+        .as_ref()
         .and_then(|(_, view)| view.upgrade())
-        .is_some_and(|workspace| workspace.read(cx).saving_other_documents(cx))
+        .is_some_and(|workspace| workspace.read(cx).saving_other_documents(cx));
+    // A page of the library window can be in the middle of a change too.
+    let library = windows
+        .connections
+        .as_ref()
+        .and_then(|(_, view)| view.upgrade())
+        .is_some_and(|view| view.read(cx).saving(cx));
+    workspace || library
 }
 
 pub(crate) fn register_workspace(window: &Window, view: &Entity<Workspace>, cx: &mut App) {
@@ -318,10 +334,31 @@ pub(crate) fn preview(document: &str, cx: &mut App) {
             }
         }
     };
+    // A page the library window makes when it is first shown, in the state the document names.
+    let state = document.to_owned();
+    let shown = move |action: Open, cx: &mut App| {
+        cx.defer(move |cx| {
+            let Some((handle, view)) = cx.global::<Windows>().connections.clone() else {
+                return;
+            };
+            let _ = handle.update(cx, |_, window, cx| {
+                view.update(cx, |view, cx| {
+                    view.launch(action, window, cx);
+                    if let Some(page) = view.pages.get(&view.page) {
+                        pages::preview(page, &state, window, cx);
+                    }
+                })
+            });
+        })
+    };
     match document {
         "details" => return cx.defer(library(|view| view.selected = Some(HOST.into()))),
         "keys" => return cx.defer(library(|view| view.page = Page::Keys)),
         "databases" => return cx.defer(library(|view| view.page = Page::Databases)),
+        "activity" => return shown(Open::Activity, cx),
+        "tunnels" | "new-tunnel" => return shown(Open::Tunnels, cx),
+        "cloud" => return shown(Open::Cloud, cx),
+        "sync" => return shown(Open::Sync, cx),
         "collapsed" => return cx.defer(library(|view| view.navigation_collapsed = true)),
         _ => {}
     }
@@ -370,12 +407,9 @@ pub(crate) fn preview(document: &str, cx: &mut App) {
     let action = match document {
         "workspace" => Open::Workspace,
         "new-database" => Open::NewDatabase,
-        "tunnels" => Open::Tunnels,
         "ports" => Open::DatabasePorts,
-        "cloud" => Open::Cloud,
-        "sync" => Open::Sync,
         _ => {
-            eprintln!("Preview documents: details, keys, databases, collapsed, host, host-end, new-host, new-key, workspace, new-database, tunnels, ports, cloud, sync.");
+            eprintln!("Preview documents: details, keys, databases, activity, tunnels, new-tunnel, cloud, sync, collapsed, host, host-end, new-host, new-key, workspace, new-database, ports.");
             return;
         }
     };
@@ -668,11 +702,15 @@ impl HostCard {
 }
 
 /// The library page the window shows.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Page {
     Hosts,
     Keys,
+    Activity,
+    Tunnels,
     Databases,
+    Cloud,
+    Sync,
 }
 
 /// The hosts the browse column narrows the page to.
@@ -726,6 +764,8 @@ struct Connections {
     groups_open: bool,
     tags_open: bool,
     drawer: Option<Drawer>,
+    /// The pages that are views of their own, each made when it is first shown and kept while the window is open.
+    pages: std::collections::HashMap<Page, LibraryPage>,
 }
 
 impl Connections {
@@ -784,6 +824,7 @@ impl Connections {
             groups_open: true,
             tags_open: true,
             drawer: None,
+            pages: Default::default(),
         };
         view.refresh(cx);
         view
@@ -904,9 +945,65 @@ impl Connections {
         cx.notify();
     }
 
-    /// Opens `action`: a host or a key to edit in this window's drawer, anything else in the Workspace.
+    /// Whether one of the window's pages or its editor is in the middle of a change.
+    fn saving(&self, cx: &App) -> bool {
+        self.pages.values().any(|page| page.busy(cx))
+            || self
+                .drawer
+                .as_ref()
+                .is_some_and(|drawer| drawer.editor.read(cx).saving())
+    }
+
+    /// Shows one of the window's pages, making the view of a page that has one the first time.
+    fn show(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        self.page = page;
+        self.selected = None;
+        if !self.pages.contains_key(&page)
+            && let Source::Owned { core, runtime } = cx.global::<Windows>().source.clone()
+        {
+            let made = match page {
+                Page::Tunnels => Some(pages::tunnels(core, cx)),
+                Page::Cloud => Some(pages::cloud(core, runtime, None, window, cx)),
+                Page::Sync => Some(pages::sync(core, window, cx)),
+                Page::Activity => Some(LibraryPage::idle(settings::activity_page(window, cx))),
+                Page::Hosts | Page::Keys | Page::Databases => None,
+            };
+            if let Some(made) = made {
+                self.pages.insert(page, made);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Shows the page `action` asks for, and gives back an action that is not for one of the window's pages.
+    fn page_of(&mut self, action: Open, window: &mut Window, cx: &mut Context<Self>) -> Option<Open> {
+        let owned = matches!(cx.global::<Windows>().source, Source::Owned { .. });
+        let page = match &action {
+            Open::Tunnels if owned => Page::Tunnels,
+            Open::Cloud | Open::CloudRoute(_) if owned => Page::Cloud,
+            Open::Sync if owned => Page::Sync,
+            Open::Activity if owned => Page::Activity,
+            _ => return Some(action),
+        };
+        // A host's route opens the page on that route, unless the page is in the middle of a change.
+        if let (Open::CloudRoute(host), Source::Owned { core, runtime }) =
+            (&action, cx.global::<Windows>().source.clone())
+            && !self.pages.get(&Page::Cloud).is_some_and(|page| page.busy(cx))
+        {
+            let made = pages::cloud(core, runtime, Some(host), window, cx);
+            self.pages.insert(Page::Cloud, made);
+        }
+        self.show(page, window, cx);
+        None
+    }
+
+    /// Opens `action`: a host or a key to edit in this window's drawer, a page of the library in this window, anything else in
+    /// the Workspace.
     fn launch(&mut self, action: Open, window: &mut Window, cx: &mut Context<Self>) {
         let Some(action) = self.edit(action, window, cx) else {
+            return;
+        };
+        let Some(action) = self.page_of(action, window, cx) else {
             return;
         };
         let display = window.display(cx).map(|d| d.id());

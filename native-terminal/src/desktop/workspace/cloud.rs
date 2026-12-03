@@ -387,6 +387,42 @@ impl CloudDocument {
     }
 }
 
+impl CloudDocument {
+    /// The document, reading what it shows first: the accounts, or with `host_id` the route of that host.
+    pub(super) fn open(
+        core: Arc<DesktopCore>,
+        runtime: Handle,
+        host_id: Option<&str>,
+        w: &mut Window,
+        cx: &mut App,
+    ) -> Entity<Self> {
+        let doc = cx.new(|cx| CloudDocument::new(core, runtime, w, cx));
+        if let Some(host) = host_id {
+            let host = host.to_owned();
+            doc.update(cx, |v, cx| {
+                v.entry_host = Some(host.clone());
+                v.page = Page::Hosts;
+                v.run(false, w, cx, move |core, _, _, _| {
+                    let lib = core.cloud_library()?;
+                    if !lib.writable {
+                        return Err("The library is read-only.".into());
+                    }
+                    let saved = lib
+                        .hosts
+                        .iter()
+                        .find(|h| h.host.id == host)
+                        .cloned()
+                        .ok_or("The selected SSH host is unavailable.")?;
+                    Ok(Outcome::Host(lib, saved))
+                });
+            });
+        } else {
+            doc.update(cx, |v, cx| v.load(false, w, cx));
+        }
+        doc
+    }
+}
+
 impl Workspace {
     pub(super) fn open_cloud(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.open_cloud_document(None, w, cx);
@@ -409,34 +445,15 @@ impl Workspace {
         let Source::Owned { core, runtime } = &self.source else {
             return;
         };
-        let doc = cx.new(|cx| CloudDocument::new(core.clone(), runtime.clone(), w, cx));
-        let name = if let Some(host) = host_id {
-            let host = host.to_owned();
-            doc.update(cx, |v, cx| {
-                v.entry_host = Some(host.clone());
-                v.page = Page::Hosts;
-                v.run(false, w, cx, move |core, _, _, _| {
-                    let lib = core.cloud_library()?;
-                    if !lib.writable {
-                        return Err("The library is read-only.".into());
-                    }
-                    let saved = lib
-                        .hosts
-                        .iter()
-                        .find(|h| h.host.id == host)
-                        .cloned()
-                        .ok_or("The selected SSH host is unavailable.")?;
-                    Ok(Outcome::Host(lib, saved))
-                });
-            });
-            self.records
+        let doc = CloudDocument::open(core.clone(), runtime.clone(), host_id, w, cx);
+        let name = match host_id {
+            Some(_) => self
+                .records
                 .as_ref()
                 .and_then(|s| s.hosts.iter().find(|h| Some(h.id.as_str()) == host_id))
                 .map(|h| format!("IAP · {}", h.draft.alias))
-                .unwrap_or_else(|| "IAP route".into())
-        } else {
-            doc.update(cx, |v, cx| v.load(false, w, cx));
-            "Google Cloud".into()
+                .unwrap_or_else(|| "IAP route".into()),
+            None => "Google Cloud".into(),
         };
         let id = self.next_id;
         self.next_id += 1;
