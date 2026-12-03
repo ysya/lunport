@@ -16,7 +16,7 @@ use std::{
 
 pub use crate::session::{
     gcloud::AccountAction,
-    pam::{PamEntitlementView, PamOverview},
+    pam::{PamEntitlementView, PamOverview, PamRoleView, PamScopeView},
     transports::{GcloudAccountView, GcloudAccountsView, OsLoginProfileView, PamStatusView},
 };
 pub use crate::sync::{
@@ -45,6 +45,14 @@ pub struct CloudAccounts {
 pub struct PamCatalog {
     pub overview: PamOverview,
     library: Option<String>,
+}
+
+/// `ms` after the epoch as a clock time of this computer's day, `HH:MM`, for the line that says until when a grant is active.
+pub fn clock_time(ms: u64) -> String {
+    let time = std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms);
+    chrono::DateTime::<chrono::Local>::from(time)
+        .format("%H:%M")
+        .to_string()
 }
 
 impl DesktopCore {
