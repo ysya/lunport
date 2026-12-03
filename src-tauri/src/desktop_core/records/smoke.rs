@@ -106,6 +106,65 @@ fn preview_library() -> Result<SyncStateV3, AppError> {
         state = tunnel_rules::set(&state, None, id, None, Some(rule), 1)
             .map_err(|e| AppError::Other(e.to_string()))?;
     }
+    preview_databases(state)
+}
+
+/// Three saved databases for the Databases page: a Cloud SQL instance offered on a local port, a PostgreSQL server reached directly and
+/// one reached through `web-1`, one of each environment. None has a password.
+fn preview_databases(mut state: SyncStateV3) -> Result<SyncStateV3, AppError> {
+    use crate::sync::databases::{
+        self, DatabaseEngine, DatabaseEnvironment, DatabaseNetwork, SavedDatabase, ServerTarget,
+        TlsMode,
+    };
+    let server = |host: &str, tls| ServerTarget {
+        host: host.into(),
+        port: 5432,
+        user: "app".into(),
+        tls,
+        ca_pem: None,
+        options: None,
+    };
+    let base = |id: &str, name: &str, environment| SavedDatabase {
+        id: id.into(),
+        name: name.into(),
+        engine: DatabaseEngine::Postgres,
+        project: String::new(),
+        region: String::new(),
+        instance: String::new(),
+        environment,
+        network: DatabaseNetwork::Public,
+        via_host: None,
+        account: None,
+        default_database: "orders".into(),
+        pam: None,
+        local_port: None,
+        server: None,
+        file: None,
+    };
+    let cloud = SavedDatabase {
+        project: "acme-prod-123456".into(),
+        region: "asia-east1".into(),
+        instance: "orders-pg".into(),
+        account: Some("frank@example.com".into()),
+        local_port: Some(6543),
+        ..base("00000000000000d1", "Orders", DatabaseEnvironment::Prod)
+    };
+    let direct = SavedDatabase {
+        server: Some(server("db.example.com", TlsMode::Prefer)),
+        ..base("00000000000000d2", "Orders staging", DatabaseEnvironment::Staging)
+    };
+    let through = SavedDatabase {
+        network: DatabaseNetwork::Private,
+        via_host: Some(WEB_1.into()),
+        default_database: "warehouse".into(),
+        server: Some(server("db.internal.example.com", TlsMode::VerifyFull)),
+        ..base("00000000000000d3", "Warehouse", DatabaseEnvironment::Dev)
+    };
+    for database in [cloud, direct, through] {
+        let id = database.id.clone();
+        state = databases::set(&state, &id, None, Some(database), 1)
+            .map_err(|e| AppError::Other(e.to_string()))?;
+    }
     Ok(state)
 }
 
@@ -149,6 +208,29 @@ mod tests {
         assert_eq!(core.snapshot().unwrap().hosts.len(), 2);
         let tunnels = core.tunnel_catalog().unwrap();
         let names: Vec<_> = tunnels.rows.iter().map(|row| row.view.rule.name.as_str()).collect();
-        assert_eq!(names, ["Orders database", "Browser proxy"]);
+        // The catalog lists rules by name.
+        assert_eq!(names, ["Browser proxy", "Orders database"]);
+    }
+
+    #[test]
+    fn the_preview_library_adds_a_database_of_each_kind_and_environment() {
+        let (core, _root) = isolated_preview().unwrap();
+        let views = core.sql().database_views().unwrap();
+        let listed: Vec<_> = views
+            .iter()
+            .map(|view| (view.database.name.as_str(), view.database.kind(), view.environment))
+            .collect();
+        use crate::sync::databases::{DatabaseEnvironment as E, DatabaseKind as K};
+        assert_eq!(
+            listed,
+            [
+                ("Orders", K::CloudSql, E::Prod),
+                ("Orders staging", K::Postgres, E::Staging),
+                ("Warehouse", K::Postgres, E::Dev),
+            ]
+        );
+        assert_eq!(views[0].database.local_port, Some(6543));
+        assert_eq!(views[2].database.via_host.as_deref(), Some(WEB_1));
+        assert_eq!(core.snapshot().unwrap().databases.len(), 3);
     }
 }
