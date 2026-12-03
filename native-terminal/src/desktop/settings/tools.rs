@@ -27,6 +27,12 @@ pub(super) fn activity_page(window: &mut Window, cx: &mut gpui::App) -> gpui::An
     cx.new(|cx| activity::Activity::new(window, cx)).into()
 }
 
+/// The AI access settings in the state a preview names after `ai`.
+#[cfg(debug_assertions)]
+pub(super) fn preview_ai(state: &str, cx: &mut gpui::App) {
+    ai_access::preview(state, cx);
+}
+
 /// The AI access category's views, made when it is first shown.
 struct Ai {
     access: Option<Entity<ai_access::AiAccess>>,

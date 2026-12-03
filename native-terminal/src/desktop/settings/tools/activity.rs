@@ -234,7 +234,7 @@ fn named_verbs(outcome: &str) -> Option<Columns> {
 
 /// What the request was, by what became of it: the words before the host, and the host. An entry from before tunnels were named
 /// apart has the tunnel in its alias; a database on its public IP is reached through no host, so its title ends with its name.
-fn title(entry: &McpAuditEntry, kind: Kind) -> (String, String) {
+pub(super) fn title(entry: &McpAuditEntry, kind: Kind) -> (String, String) {
     let column = match kind {
         Kind::NotRun => 1,
         Kind::Error => 2,
@@ -393,7 +393,7 @@ fn names_host(entry: &McpAuditEntry) -> bool {
 }
 
 /// When the entry happened, as the page orders and groups it: its completion, else its request.
-fn entry_time(entry: &McpAuditEntry) -> u64 {
+pub(super) fn entry_time(entry: &McpAuditEntry) -> u64 {
     if entry.completed_at_ms > 0 {
         entry.completed_at_ms
     } else {

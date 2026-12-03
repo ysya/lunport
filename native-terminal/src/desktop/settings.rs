@@ -349,6 +349,9 @@ pub(crate) fn activity_page(window: &mut Window, cx: &mut App) -> gpui::AnyView 
 /// The Settings window in the state the preview names after `settings`: the category of that name, or the first one.
 #[cfg(all(debug_assertions, feature = "owned-core"))]
 pub(crate) fn preview(state: &str, cx: &mut App) {
+    if state.starts_with("ai-") {
+        return tools::preview_ai(state, cx);
+    }
     let category = match state {
         "appearance" => Category::Appearance,
         "connections" | "terminal" | "known-hosts" => Category::Connections,
