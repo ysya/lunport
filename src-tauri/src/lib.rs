@@ -5,6 +5,8 @@ pub mod legacy_identity;
 #[cfg(target_os = "macos")]
 mod about;
 pub mod cli;
+pub mod native_workspace;
+pub mod desktop_core;
 mod sync;
 pub use sync::central::controller::enabled as central_sync_available;
 mod config;
@@ -24,7 +26,7 @@ pub mod macos_health;
 #[cfg(target_os = "macos")]
 pub mod macos_install;
 pub mod mcp;
-mod mcp_setup;
+pub mod mcp_setup;
 mod os_auth;
 mod process;
 mod quick_connect;

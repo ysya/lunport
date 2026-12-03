@@ -104,3 +104,24 @@ fn a_failed_export_leaves_no_temporary_file() {
     let names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|entry| entry.unwrap().file_name()).collect();
     assert_eq!(names, vec![std::ffi::OsString::from("orders.csv")]);
 }
+
+#[test]
+fn concurrent_exports_preserve_adjacent_files_and_publish_whole_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("orders.csv");
+    let adjacent = dir.path().join(".orders.csv.lunport-tmp");
+    std::fs::write(&adjacent, "keep").unwrap();
+    let contents = ["one,".repeat(65536), "two,".repeat(65536)];
+    let start = std::sync::Barrier::new(contents.len());
+    std::thread::scope(|scope| {
+        for rows in &contents {
+            scope.spawn(|| {
+                start.wait();
+                write_replacing(&target, rows).unwrap();
+            });
+        }
+    });
+    assert!(contents.contains(&std::fs::read_to_string(target).unwrap()));
+    assert_eq!(std::fs::read_to_string(adjacent).unwrap(), "keep");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+}

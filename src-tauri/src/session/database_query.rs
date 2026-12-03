@@ -181,7 +181,7 @@ impl Drop for ReleaseOnDrop {
 
 /// `run_direct` on `upstream`. A Cloud SQL upstream is made for this request alone and simply dropped; any other is released after the
 /// statement, on every path, so that a route through a host closes its session.
-pub(super) async fn run_with_upstream(
+pub(crate) async fn run_with_upstream(
     upstream: Arc<dyn Upstream>,
     database: SavedDatabase,
     sql: String,

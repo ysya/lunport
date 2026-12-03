@@ -101,6 +101,9 @@ impl Service {
         Self::at_origin(None)
     }
     fn at_origin(logical: Option<&str>) -> Self {
+        Self::with_issuer(logical, "https://identity.test")
+    }
+    fn with_issuer(logical: Option<&str>, issuer: &str) -> Self {
         let mut server = mockito::Server::new();
         let origin = logical.map(str::to_owned).unwrap_or_else(|| server.url());
         let state = Arc::new(Mutex::new(Account {
@@ -109,7 +112,7 @@ impl Service {
             ..Default::default()
         }));
         let config = OidcConfig {
-            issuer: "https://identity.test".into(),
+            issuer: issuer.into(),
             client_id: "native".into(),
             scopes: vec![],
             audience: Some("api".into()),
@@ -290,6 +293,69 @@ impl Service {
         controller::establish(&d.env(), &self.origin, self.config.clone(), tokens, None).unwrap();
     }
 }
+#[test]
+fn explicit_foreground_resume_unlocks_the_selected_identity_and_preserves_refresh_replay_protection() {
+    use crate::error::AppError;
+    use crate::sync::env::{Keychain, SyncEnv};
+    use crate::sync::testkit::MemKeychain;
+
+    struct ForegroundOnly<'a>(&'a MemKeychain);
+    impl Keychain for ForegroundOnly<'_> {
+        fn get(&self, account: &str) -> Result<Option<String>, AppError> {
+            self.0.get(account)
+        }
+        fn set(&self, account: &str, value: &str) -> Result<(), AppError> {
+            self.0.set(account, value)
+        }
+        fn delete(&self, account: &str) -> Result<(), AppError> {
+            self.0.delete(account)
+        }
+    }
+
+    let mut provider = mockito::Server::new();
+    let issuer = provider.url();
+    provider.mock("GET", "/.well-known/openid-configuration")
+        .with_header("content-type", "application/json")
+        .with_body(json!({
+            "issuer": issuer, "authorization_endpoint": format!("{issuer}/authorize"),
+            "token_endpoint": format!("{issuer}/token"), "jwks_uri": format!("{issuer}/jwks"),
+            "response_types_supported": ["code"], "subject_types_supported": ["public"],
+            "id_token_signing_alg_values_supported": ["RS256"]
+        }).to_string()).create();
+    provider.mock("GET", "/jwks").with_header("content-type", "application/json")
+        .with_body(r#"{"keys":[]}"#).create();
+    let exchange = provider.mock("POST", "/token")
+        .match_body(mockito::Matcher::UrlEncoded("refresh_token".into(), "synthetic refresh".into()))
+        .with_header("content-type", "application/json")
+        .with_body(json!({"access_token":"renewed-access", "refresh_token":"renewed-refresh",
+            "token_type":"Bearer", "expires_in":300}).to_string()).expect(1).create();
+    let service = Service::with_issuer(None, &issuer);
+    let device = TestDevice::new("foreground", &TestClock::new());
+    service.login(&device);
+    bootstrap::prepare(&device.env()).unwrap();
+    let kit = bootstrap::reveal(&device.env()).unwrap();
+    bootstrap::confirm(&device.env(), &kit.root).unwrap();
+    let protected = ForegroundOnly(&device.keychain);
+    let env = SyncEnv { keychain: &protected, ..device.env() };
+    let profile = controller::context(&env).unwrap().profile.profile().unwrap();
+    device.runtime.core.lock().unwrap().central_session = None;
+    assert!(!controller::status(&env).unwrap().has_session);
+    assert!(controller::resume(&env, true).is_err());
+    assert!(controller::resume_foreground(&env).unwrap());
+    exchange.assert();
+    let status = controller::status(&env).unwrap();
+    assert!(status.has_session && status.account_authenticated && !status.needs_recovery);
+
+    // A cold resume uses the same foreground source for the saved refresh family.
+    device.runtime.core.lock().unwrap().central_session = None;
+    let slot = profile.slot("refresh");
+    let mut entry: Value = serde_json::from_str(&protected.get(&slot).unwrap().unwrap()).unwrap();
+    entry["state"] = json!("in_flight");
+    protected.set(&slot, &entry.to_string()).unwrap();
+    assert!(controller::resume_foreground(&env).unwrap_err().to_string().contains("previous credential renewal was interrupted"));
+    assert!(device.runtime.core.lock().unwrap().central_session.is_none());
+}
+
 #[test]
 fn fresh_sign_in_repairs_local_backoff_but_cannot_bypass_server_retry_after() {
     use super::{api::Reply, round};

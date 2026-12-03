@@ -19,7 +19,7 @@ pub(crate) const BUSY: &str = "Four connection checks are already running. Try a
 const DEADLINE: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Target {
+pub(crate) struct Target {
     hostname: String,
     port: u16,
     jump: Vec<String>,
@@ -40,30 +40,33 @@ pub struct ProbeResult {
     host_id: String,
     hostname: String,
     port: u16,
-    status: ProbeStatus,
-    latency_ms: Option<u64>,
-    elapsed_ms: u64,
-    checked_at_ms: u64,
+    pub(crate) status: ProbeStatus,
+    pub(crate) latency_ms: Option<u64>,
+    pub(crate) elapsed_ms: u64,
+    pub(crate) checked_at_ms: u64,
 }
 fn elapsed(start: Instant) -> u64 {
     start.elapsed().as_millis().min(u64::MAX as u128) as u64
 }
 
+/// The address a saved host is dialed at, read from the active library.
+pub(crate) fn saved_target(env: &crate::sync::env::SyncEnv, id: &str) -> Result<Target, AppError> {
+    let state = record_runtime::snapshot(env)?.0;
+    let view = repo::get_host(&state, id).map_err(|e| AppError::Other(e.to_string()))?;
+    if view.group_error.is_some() {
+        return Err(AppError::Other(
+            "Review the host’s group settings before checking its address.".into(),
+        ));
+    }
+    Ok(Target {
+        hostname: view.effective_payload.hostname,
+        port: view.effective_payload.port,
+        jump: view.effective_payload.jump,
+    })
+}
+
 fn target(app: &AppHandle, id: &str) -> Result<Target, AppError> {
-    engine::with_env(app, |env| {
-        let state = record_runtime::snapshot(env)?.0;
-        let view = repo::get_host(&state, id).map_err(|e| AppError::Other(e.to_string()))?;
-        if view.group_error.is_some() {
-            return Err(AppError::Other(
-                "Review the host’s group settings before checking its address.".into(),
-            ));
-        }
-        Ok(Target {
-            hostname: view.effective_payload.hostname,
-            port: view.effective_payload.port,
-            jump: view.effective_payload.jump,
-        })
-    })?
+    engine::with_env(app, |env| saved_target(env, id))?
 }
 
 async fn connect_addresses(addresses: Vec<SocketAddr>) -> (ProbeStatus, Option<u64>) {
@@ -113,19 +116,23 @@ async fn probe(hostname: &str, port: u16) -> (ProbeStatus, Option<u64>) {
         .unwrap_or((ProbeStatus::TimedOut, None))
 }
 
-#[tauri::command]
-pub async fn records_host_probe(app: AppHandle, host_id: String) -> Result<ProbeResult, AppError> {
+/// One bounded check of a saved host's port. `read` gives the host's address before and after the attempt,
+/// so a result for settings that changed meanwhile is reported as such.
+pub(crate) async fn check_saved(
+    host_id: String,
+    read: impl Fn(&str) -> Result<Target, AppError>,
+) -> Result<ProbeResult, AppError> {
     let _permit = CHECKS
         .try_acquire()
         .map_err(|_| AppError::Other(BUSY.into()))?;
-    let before = target(&app, &host_id)?;
+    let before = read(&host_id)?;
     let start = Instant::now();
     let (mut status, mut latency_ms) = if before.jump.is_empty() {
         probe(&before.hostname, before.port).await
     } else {
         (ProbeStatus::RequiresJump, None)
     };
-    if target(&app, &host_id).map_or(true, |current| current != before) {
+    if read(&host_id).map_or(true, |current| current != before) {
         status = ProbeStatus::SettingsChanged;
         latency_ms = None;
     }
@@ -142,6 +149,11 @@ pub async fn records_host_probe(app: AppHandle, host_id: String) -> Result<Probe
             .as_millis()
             .min(u64::MAX as u128) as u64,
     })
+}
+
+#[tauri::command]
+pub async fn records_host_probe(app: AppHandle, host_id: String) -> Result<ProbeResult, AppError> {
+    check_saved(host_id, |id| target(&app, id)).await
 }
 
 #[cfg(test)]

@@ -7,6 +7,7 @@
 //! `ConflictChoice`), and a migration that stops part way resumes from its journal (`journal`). The window's side is in `commands`.
 
 pub(crate) mod commands;
+pub use commands::{apply_folder_action, identity_migration_status, review_credentials, FolderAction, MigrationState, MigrationStatus};
 mod credentials;
 #[cfg(target_os = "macos")]
 mod credentials_adopt;
@@ -242,6 +243,30 @@ pub fn run_before_startup(entry: Entry, hidden: bool) -> Outcome {
         None => Report::of(Outcome::NotNeeded),
     };
     record(entry, report).outcome
+}
+
+/// Read-only counterpart to the data-root startup gate for catalog discovery.
+pub(crate) fn catalog_data_pending(root: &Path, profile: AppProfile) -> Result<bool, String> {
+    startup_pending(root, profile, |journal| !journal.is_done(Step::DataRoot))
+}
+
+/// Keep the Records writer behind the folder migration, including a concurrent restart.
+pub(crate) fn native_owner_pending(root: &Path, profile: AppProfile) -> Result<bool, String> {
+    startup_pending(root, profile, |journal| journal.outcome(&Step::FOLDERS) != Outcome::Completed)
+}
+
+fn startup_pending(root: &Path, profile: AppProfile, pending: impl FnOnce(&Journal) -> bool) -> Result<bool, String> {
+    let old = root.with_file_name(legacy_identity::of(profile).app_id);
+    let old_exists = match std::fs::symlink_metadata(old) {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e.to_string()),
+    };
+    match journal::read(root) {
+        Ok(Some(journal)) => Ok(pending(&journal)),
+        Ok(None) => Ok(old_exists),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// The migration for `roots`, which `run_before_startup` runs with this computer's folders.

@@ -223,7 +223,7 @@ impl McpRuntime {
     }
 
     /// The AI entries, newest first, unless the log is still at `since`.
-    pub(super) fn activity(&self, since: Option<u64>) -> McpActivityLog {
+    pub(crate) fn activity(&self, since: Option<u64>) -> McpActivityLog {
         let audit_error = self.audit.lock().unwrap().error.clone();
         let recent = self.recent.lock().unwrap();
         let revision = self.revision.load(Ordering::SeqCst);

@@ -17,6 +17,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 
 [features]
 development-profile = []
+bundled-maintenance = ["tauri/custom-protocol"]
 default = ["central-sync"]
 central-sync = []
 
@@ -109,6 +110,8 @@ tokio = { version = "1.52", features = ["rt-multi-thread", "macros", "net", "io-
 tokio-postgres = { version = "0.7.18", default-features = false }
 
 [dev-dependencies]
+tauri = { version = "2", features = ["test"] }
+lunport-terminal-replay = { path = "../native-terminal", default-features = false }
 ts-rs = "10"
 # A paused clock for the database console's Cancel tests.
 tokio = { version = "1.52", features = ["test-util"] }
@@ -124,6 +127,8 @@ rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "
 [target.'cfg(any(target_os = "macos", windows, target_os = "linux"))'.dependencies]
 tauri-plugin-updater = "2.10.1"
 tauri-plugin-autostart = "2.5.1"
+# Use the same login item format in the native desktop.
+auto-launch = "=0.5.0"
 tauri-plugin-global-shortcut = "2.3.2"
 tauri-plugin-single-instance = "~2.4.5"
 
@@ -163,7 +168,7 @@ secret-service = { version = "=5.1.0", features = ["rt-tokio-crypto-rust"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "=3.7.0"
 security-framework-sys = "=2.17.0"
-core-foundation = "=0.10.1"
+core-foundation = "0.10"
 plist = "=1.9.0"
 
 # 在 debug 建置裡產生 RSA 金鑰(vault::generate)要好幾分鐘;只替大數運算的套件開最佳化就降到幾秒(rsa 套件的 README 也這樣建議)。

@@ -47,7 +47,7 @@ const ENCRYPTION: &str = "Encryption failed: ";
 /// What leads the sentence of a test whose sign-in failed.
 const SIGN_IN: &str = "Sign-in failed: ";
 /// How long a test may take, apart from the time a host's login questions wait for the person, which have their own limits.
-const LIMIT: Duration = Duration::from_secs(30);
+pub(crate) const LIMIT: Duration = Duration::from_secs(30);
 /// How often a test looks whether it was cancelled or ran out of time.
 const POLL: Duration = Duration::from_millis(50);
 /// How long the client is given to say goodbye to the server once the test has its answer.
@@ -197,9 +197,9 @@ pub(crate) struct Tester {
 }
 
 impl Tester {
-    /// A tester built from its parts, for the tests against a real server, which reach it directly and ask no person anything.
-    #[cfg(test)]
-    pub(super) fn new(link: Arc<dyn HostLink>, library: Library, secrets: Arc<DatabaseSecrets>, logins: LoginsFor, make_owner: MakeOwner, limit: Duration) -> Tester {
+    /// A tester built from its parts: the native desktop's, whose hosts and questions are its own, and the tests', which reach a server
+    /// directly and ask no person anything.
+    pub(crate) fn new(link: Arc<dyn HostLink>, library: Library, secrets: Arc<DatabaseSecrets>, logins: LoginsFor, make_owner: MakeOwner, limit: Duration) -> Tester {
         Tester { link, library, secrets, logins, make_owner, limit }
     }
 

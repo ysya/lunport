@@ -39,7 +39,7 @@ impl SetupClient {
             Self::Vscode => "vscode",
         }
     }
-    pub(crate) fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Self::Codex => "Codex",
             Self::ClaudeCode => "Claude Code",
@@ -736,6 +736,55 @@ fn install_link(client: SetupClient, exe: &Path) -> Result<String, AppError> {
     }
 }
 
+/// Each AI client's setup as the Clients page lists it.
+pub fn setup_overview() -> Result<SetupOverview, AppError> {
+    overview()
+}
+
+/// The link that asks an external client (Cursor, VS Code) to install Lunport's server. Development installs nothing in other apps.
+pub fn setup_link(client: SetupClient) -> Result<String, AppError> {
+    let exe = executable()?;
+    if !crate::app_profile::CURRENT.allows_os_integrations() {
+        return Err(AppError::Other("Development does not install servers in external apps. Use the sandbox configuration preview.".into()));
+    }
+    install_link(client, &exe)
+}
+
+/// Adds Lunport's server to `client`'s own configuration file, keeping a backup of what it replaces. An external client is added
+/// through its link (`setup_link`).
+pub fn setup_add(client: SetupClient) -> Result<SetupResult, AppError> {
+    let exe = executable()?;
+    let path = client_path(client)?.ok_or_else(|| AppError::Other("Use manual setup for this client on this platform.".into()))?;
+    let before = read_config(&path)?;
+    let (after, ready) = configure(client, before.as_deref().unwrap_or(empty_config(client)), &exe)?;
+    if ready { return Ok(SetupResult { external: false, changed: false, backup_path: None }); }
+    let backups = backup_folder(&crate::fsutil::app_data_root()?, client);
+    let backup = commit(&path, before.as_deref(), &after, &backups)?;
+    Ok(SetupResult { external: false, changed: true, backup_path: backup.map(|p| p.to_string_lossy().into_owned()) })
+}
+
+/// A configuration file for manual setup: its suggested name, its extension and its contents.
+pub fn setup_file(format: SetupFormat) -> Result<(&'static str, &'static str, Vec<u8>), AppError> {
+    let exe = executable()?;
+    Ok(match format {
+        SetupFormat::Toml => ("lunport-mcp.toml", "toml", configure_toml(b"", &exe)?.0),
+        SetupFormat::Json => ("lunport-mcp.json", "json", configure_json(b"{}", &exe)?.0),
+        SetupFormat::Vscode => (
+            "lunport-vscode-mcp.json",
+            "json",
+            serde_json::to_vec_pretty(
+                &json!({"servers":{SERVER_ID:{"type":"stdio","command":exe,"args":["--mcp"]}}}),
+            )
+            .expect("JSON values serialize"),
+        ),
+    })
+}
+
+/// Whether `client` is added through an installation link rather than its configuration file.
+pub fn setup_is_external(client: SetupClient) -> bool {
+    client.external()
+}
+
 #[tauri::command]
 pub async fn mcp_setup_overview() -> Result<SetupOverview, AppError> {
     tauri::async_runtime::spawn_blocking(overview)
@@ -749,21 +798,14 @@ pub async fn mcp_setup_add(
     client: SetupClient,
 ) -> Result<SetupResult, AppError> {
     tauri::async_runtime::spawn_blocking(move || {
-        let exe = executable()?;
         if client.external() {
-            if !crate::app_profile::CURRENT.allows_os_integrations() { return Err(AppError::Other("Development does not install servers in external apps. Use the sandbox configuration preview.".into())); }
+            let link = setup_link(client)?;
             use tauri_plugin_opener::OpenerExt;
-            app.opener().open_url(install_link(client, &exe)?, None::<String>)
+            app.opener().open_url(link, None::<String>)
                 .map_err(|_| AppError::Other(format!("Could not open {}. Install it first, or use manual setup.", client.name())))?;
             return Ok(SetupResult { external: true, changed: false, backup_path: None });
         }
-        let path = client_path(client)?.ok_or_else(|| AppError::Other("Use manual setup for this client on this platform.".into()))?;
-        let before = read_config(&path)?;
-        let (after, ready) = configure(client, before.as_deref().unwrap_or(empty_config(client)), &exe)?;
-        if ready { return Ok(SetupResult { external: false, changed: false, backup_path: None }); }
-        let backups = backup_folder(&crate::fsutil::app_data_root()?, client);
-        let backup = commit(&path, before.as_deref(), &after, &backups)?;
-        Ok(SetupResult { external: false, changed: true, backup_path: backup.map(|p| p.to_string_lossy().into_owned()) })
+        setup_add(client)
     }).await.map_err(|_| AppError::Other("Client setup could not be completed.".into()))?
 }
 
@@ -773,19 +815,7 @@ pub async fn mcp_setup_export(
     format: SetupFormat,
 ) -> Result<Option<String>, AppError> {
     use tauri_plugin_dialog::DialogExt;
-    let exe = executable()?;
-    let (name, extension, bytes) = match format {
-        SetupFormat::Toml => ("lunport-mcp.toml", "toml", configure_toml(b"", &exe)?.0),
-        SetupFormat::Json => ("lunport-mcp.json", "json", configure_json(b"{}", &exe)?.0),
-        SetupFormat::Vscode => (
-            "lunport-vscode-mcp.json",
-            "json",
-            serde_json::to_vec_pretty(
-                &json!({"servers":{SERVER_ID:{"type":"stdio","command":exe,"args":["--mcp"]}}}),
-            )
-            .expect("JSON values serialize"),
-        ),
-    };
+    let (name, extension, bytes) = setup_file(format)?;
     let Some(picked) = app
         .dialog()
         .file()

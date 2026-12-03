@@ -146,6 +146,71 @@ The frontend suite (`pnpm test`) covers terminal transport ordering, binary data
 
 The tmux workspace discovers sessions over the authenticated SSH connection and starts a `tmux -C` client on a bidirectional SSH command channel. It uses the same broker lifetime and bounded WebView channel as a shell. The control parser routes bytes to per-pane renderers and captures the remote screen and recent history when a pane opens. Lunport remembers the session and pane identifiers per host. To exercise the workspace, use a disposable SSH account that runs the requested SSH exec command, with tmux on its command path and a session that can survive detach.
 
+### Native desktop workspace
+
+Quit the other Development desktop and run the GPUI workspace from the repository root:
+
+```bash
+pnpm dev:native
+```
+
+The GPUI process opens the Development library and owns its Records write lock. Start in **Connections** and search for a host, SSH key or database. Opening a selection creates or reuses **Workspace** on the same display. From Workspace you can create or edit hosts, Groups and databases, import or generate an SSH key, manage local SSH port forwards and review a saved host identity. **Unlock editing** resumes a saved sync account.
+
+The host editor saves tags, notes and jump hosts in order. For a host in a Group, select **Use group default** to take the user, port, authentication or jump hosts from the Group, or clear it to give the host its own value. **Check port** tests whether the saved TCP port answers from this computer without logging in. A host with an IAP route offers **Check through IAP** instead. In the Workspace list, use the arrows beside a Group to move it among the Groups that share its parent. **Sort groups by name** removes the custom order.
+
+When you add or edit a PostgreSQL database, paste a `postgresql://` URL into **Connection URL** to fill in the fields. A password in the URL moves to the password field and is saved with the database. **Test connection** checks the route, encryption and sign-in of the fields as they are, without saving. If the database is reached through a host, verify its key and answer its prompts below the test. A new Cloud SQL database lists the PostgreSQL instances of the project you enter. Choose one to fill in its region, instance and route. For a saved one, choose **Pick from Google Cloud** to list them.
+
+PostgreSQL connections that an earlier beta kept in a file of its own are saved as databases when the native owner opens the library, as [Usage](usage.md#connections-an-earlier-beta-kept-on-this-device) describes. A library that syncs waits for the first completed sync, and a start in the background waits for a window. While connections wait, the **Databases** list says so.
+
+Open **Sync** to sign in, review device access, resolve conflicts or work with the encrypted library. **Import / export** previews an OpenSSH configuration or a saved host and Group export before adding it to the active library. Development exports go in the active library’s `exports/` folder.
+
+Select a host to open a terminal. Verify the host key and answer authentication prompts in that terminal. **Dock below** places it below the previous document. **Maximize**, **Restore**, **Hide**, **Show terminal** and **Undock** retain its session. Select **tmux** next to a host to create or attach a remote session, then select a window or pane to direct your input. Press Command+F on macOS or Control+F elsewhere to search the terminal and its scrollback. An SSH connection that drops after its shell opened reconnects in the same tab or dock, keeping earlier output. Attempts wait 2, 5, 10, 20 and 30 seconds, then pause. Press Enter or choose **Retry now** to reconnect at once, or choose **Stop retrying**. A shell that exits, a refused login, a rejected host key and a first connection that fails wait for Enter or **Reconnect**. Use the tmux controls to create a window or split the selected pane. **Terminate window…** and **Terminate session…** ask before they stop the remote processes: a session left without windows ends, and a terminated session closes its tab. Closing a live terminal asks for confirmation. Closing a tmux tab detaches its client. The remote server's settings determine whether the session survives its last client. Control+Tab and Control+Shift+Tab cycle through tabs. Command+W on macOS or Control+Shift+W elsewhere closes the focused terminal or document.
+
+Select **Files** next to a host to browse its folders, upload one local file or download one file. Verify the host key and answer authentication prompts in that tab. Drag a file onto the folder to upload it. An upload asks before replacing a remote file, and a download never replaces a local file. A running transfer shows its progress and can be cancelled; finish or cancel it before closing the tab.
+
+Select a PostgreSQL or Cloud SQL for PostgreSQL database and choose **Open SQL console** to run read-only queries, browse its schema and page through results. The editor colours SQL and completes PostgreSQL keywords as you type. After **Schema** has read the catalog, it also completes schemas, the tables and views of `public` or of a schema you name, and the columns of a table or of its alias in the statement. Enter takes the selected entry and Escape closes the list. Run the selected SQL or the statement at the cursor. **Run all** executes up to 50 statements in order. Select a result to inspect it or cancel a running batch. In **Schema**, choose **Preview** on a table or view to read its first 200 rows while keeping your SQL draft. Select a row number to inspect its fields and copy a full value. Use **Export CSV** or **Export JSON** to save all retained rows of the displayed result. The console follows the saved route, including its SSH host. Cloud SQL requests the read-only lock when opening a tab. If the instance cannot provide the lock, the tab asks before opening a read-only session without that lock. Close the tab to release the database connection.
+
+In **Connections**, open **Cloud SQL ports** to start or stop a configured loopback port for an external SQL client. You can copy the connection details, rotate the local password, and review a time-limited unlock for new connections to a production database.
+
+**Settings** opens a separate window. On the first native launch, a short-lived WebView reads installed preferences from the matching profile. Changes made while the reader runs take precedence. New preferences are saved by the Rust owner. Open Settings to change appearance, terminal text size and scrollback, whether a dropped SSH terminal reconnects automatically, tray visibility, close-to-tray and the global quick-connect shortcut. The terminal cursor stops blinking when the system asks for reduced motion. On Linux that is the desktop portal's reduced-motion setting or a disabled GNOME animations setting. **Show tags in host list** shows or hides host tags in Connections and the Workspace list. Choose **Manage AI access and activity** to turn AI access on or off, choose Ask or Auto-log, set the single-file transfer limit, allow hosts, Groups and a database's Direct SQL, and add Lunport to a local AI tool. The same page lists this profile's recorded AI requests and follows new ones while it is open. Search them, or narrow them by result or kind of action. The shortcut opens Connections and focuses its search field. On Wayland, Settings shows the shortcut assigned by the desktop. Connections keeps its search when reopening a minimized launcher on a desktop that supplies no activation token. Close-to-tray requires an active shortcut or a visible system tray. Launch at login and signed application updates use the production profile.
+
+To build a Development app with the existing Tauri bundler on macOS, run `pnpm bundle:native --debug --bundles=app`. The GPUI app uses the Development bundle identifier and credential store. The production update flow uses the existing signing keys and checks the selected version and signature before offering to install on exit. On macOS, a start that could not finish renaming an app bundle installed under an earlier name opens **Finish the Lunport rename**. **Finish rename…** restarts the app to try again, and the review stays available under About in Settings.
+
+The native owner serves local AI tools itself. A tool starts the desktop executable with `--mcp`, which starts the owner in the background when none is running. A request that needs your approval opens an **AI request** window with the full command, paths, SQL or proposed change. A new or changed server key, a credential or a Privileged Access Manager grant on the way opens its own window and names the AI client. Closing a request's window denies it, and the client can never answer for you. A tunnel or database port that an AI client starts appears in the same panels as your own, where you can stop it.
+
+Each profile has one writable owner. Quit the native owner before returning to the regular Development desktop. To run the native terminal and catalog alongside the original Development service, use `pnpm dev:native --service`.
+
+```bash
+pnpm dev:native --build-only
+pnpm dev:native --smoke
+```
+
+The smoke run uses disposable data and real GPUI windows, so the display must be on. It exercises keyboard input, terminal resizing and docking, Connections search and Workspace reuse, host and database forms, SSH tunnels, host files, Sync, an AI request with the AI access page, and Settings.
+
+## Native terminal replay
+
+The standalone Rust prototype renders terminal recordings in a GPUI window. It opens the Vim and vi captures from the browser terminal regression suite by default. Run it from the repository root on macOS:
+
+```bash
+cargo run --locked --manifest-path native-terminal/Cargo.toml -- --four-panes
+```
+
+Each pane has its own VT parser. Space restarts playback. Omit `--four-panes` to open one pane per capture, or pass a JSON recording in the format of [the browser fixture](../tests/browser/fixtures/ubuntu-vim-startup.json). Add `--smoke` to exit after every pane paints the final frame. Playback uses recorded output only. The shipping app continues to use its embedded SSH renderer.
+
+Scroll inside a pane to read its history. Drag to select text, then use Command+C on macOS or Ctrl+Shift+C on Windows and Linux to copy it. A soft-wrapped line copies as one line.
+
+To compare four-pane output on macOS, install the frontend dependencies with `pnpm install --frozen-lockfile`, then run:
+
+```bash
+node native-terminal/bench/run.mjs --raw
+```
+
+Keep the display awake and the benchmark windows visible. The runner builds the GPUI binary in release mode and bundles the app's WTerm/Ghostty renderer for a standalone system WKWebView. Each opens the same four 102×31 grids. One workload replays the captured Vim or vi startup in all four panes. The other updates one status line while the other three panes keep their initial screens. Each run checks the final rows against the expected text.
+
+Updates are scheduled 37 ms apart. After 12 warmup updates the runner measures 90 updates per process and alternates engine order across four runs. The JSON reports actual arrival intervals, time until the terminal renderer finishes painting its scene or updating DOM and layout, and time until the following display callback. Physical display latency requires an external measurement.
+
+Memory is the macOS physical footprint after playback, including the WebKit host and its content, GPU and network processes when present. WTerm uses the app's 8 MiB scrollback setting per pane. The native terminal sizes its history by column count and cell size, up to 8,192 rows per pane. `--raw` includes each sample and per-process memory usage. Interactive input, transport latency and full application memory require separate measurements.
+
 ## Brand assets and compatibility
 
 The mark geometry lives in [lunport-mark.json](../src/brand/lunport-mark.json); [product.json](../src/brand/product.json) supplies the About copy. Regenerate native and web icons from the canonical geometry with:

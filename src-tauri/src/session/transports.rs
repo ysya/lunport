@@ -284,7 +284,7 @@ pub fn account_state(tokens: &dyn auth::TokenSource, account: &str) -> GcloudAcc
 }
 
 /// How long `gcp_accounts` waits for Google before it answers with what it has.
-const ACCOUNTS_BOUND: Duration = Duration::from_secs(20);
+pub(crate) const ACCOUNTS_BOUND: Duration = Duration::from_secs(20);
 
 /// gcloud's directory `dir` as the page and the account picker see it: whether it is there, its active account, and each account that
 /// holds credentials with its sign-in checked through `tokens`. Only an email address is an account here:
@@ -392,7 +392,7 @@ pub async fn probe_iap(target: &IapTarget, port: u16, tokens: Arc<dyn auth::Toke
 }
 
 /// What a check of one host's route is made of.
-struct Probe {
+pub(crate) struct Probe {
     target: IapTarget,
     port: u16,
     /// Whether the route requires a Privileged Access Manager grant, so that IAP's refusal can point to requesting one.
@@ -403,7 +403,7 @@ struct Probe {
 /// route names, as a connection takes them (`RecordDirectory`), and the port the host is saved with, its effective one, which a group
 /// may supply and a connection dials. A host whose group settings need review has no effective port to trust, so the check, like the
 /// port check, declines.
-fn probe_target(records: &SyncStateV3, host_id: &str) -> Result<Probe, String> {
+pub(crate) fn probe_target(records: &SyncStateV3, host_id: &str) -> Result<Probe, String> {
     let TransportKind::GcpIap { project, zone, instance, interface, account, pam, .. } = transports::get(records, host_id).ok_or("This host has no Google Cloud IAP route.")?.kind;
     let host = repo::get_host(records, host_id).map_err(|error| error.to_string())?;
     if host.group_error.is_some() {
@@ -566,6 +566,10 @@ pub async fn transports_iap_probe(app: tauri::AppHandle, window: tauri::WebviewW
     checked_host_id(&host_id)?;
     let tokens = app.state::<AppState>().gcp.tokens();
     let probe = tauri::async_runtime::spawn_blocking(move || probe_target_of(&app, &host_id)).await.map_err(|error| error.to_string())??;
+    probe_saved(probe, tokens).await
+}
+
+pub(crate) async fn probe_saved(probe: Probe, tokens: Arc<dyn auth::TokenSource>) -> Result<IapProbeView, String> {
     let _place = check_place()?;
     let view = probe_iap(&probe.target, probe.port, tokens, IAP_CHECK_BOUND).await;
     Ok(if probe.requires_grant { view.pointing_to_the_grant() } else { view })

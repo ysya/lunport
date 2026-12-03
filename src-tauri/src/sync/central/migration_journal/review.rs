@@ -9,28 +9,28 @@ use serde::{Deserialize, Serialize};
 const POLICY: &str = "personal-whole-library-v1";
 const CAP: usize = 32768;
 #[derive(Serialize)]
-pub(super) struct KeyVersion {
-    name: String,
-    fingerprint: String,
-    key_type: String,
-    has_passphrase: bool,
-    storage: &'static str,
-    retained: bool,
+pub struct KeyVersion {
+    pub name: String,
+    pub fingerprint: String,
+    pub key_type: String,
+    pub has_passphrase: bool,
+    pub storage: &'static str,
+    pub retained: bool,
 }
 #[derive(Serialize)]
-pub(super) struct Summary {
-    hosts: usize,
-    groups: usize,
-    collections: usize,
-    history_records: usize,
-    private_key_versions: usize,
-    key_versions: Vec<KeyVersion>,
+pub struct Summary {
+    pub hosts: usize,
+    pub groups: usize,
+    pub collections: usize,
+    pub history_records: usize,
+    pub private_key_versions: usize,
+    pub key_versions: Vec<KeyVersion>,
 }
 #[derive(Serialize)]
 pub struct Preview {
-    pub(in crate::sync::central) ticket: String,
-    approved: bool,
-    summary: Summary,
+    pub ticket: String,
+    pub approved: bool,
+    pub summary: Summary,
 }
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

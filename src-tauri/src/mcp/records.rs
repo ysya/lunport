@@ -1046,8 +1046,8 @@ pub(super) fn validate_method(method: &str) -> Result<(), String> {
     }
 }
 
-pub(crate) fn dispatch(
-    app: &AppHandle,
+pub(crate) fn dispatch<H: super::host::Host>(
+    host: &H,
     connector: &Connector<'_>,
     method: &str,
     params: &Value,
@@ -1055,10 +1055,11 @@ pub(crate) fn dispatch(
     cancel: &CancelToken,
 ) -> Result<Value, String> {
     use crate::sync::{record_repository as repo, record_runtime::RuntimeFormat};
-    let state = app.state::<AppState>();
+    let runtime = host.runtime();
     let records = {
-        let _lifecycle = state.sync.lifecycle.lock().unwrap();
-        let core = state.sync.core.lock().unwrap();
+        let sync = host.sync();
+        let _lifecycle = sync.lifecycle.lock().unwrap();
+        let core = sync.core.lock().unwrap();
         match core.format {
             RuntimeFormat::Records => core.records.clone().ok_or("Records workspace is unavailable")?,
             _ => return Err("Choose a workspace or resolve the blocked state first.".into()),
@@ -1071,169 +1072,106 @@ pub(crate) fn dispatch(
     let (params, grant) = take_grant(method, params)?;
     let params = &params;
     let context = RequestContext { grant, ..context };
-    let policy = state.mcp.policy.lock().unwrap().clone();
+    let policy = runtime.policy.lock().unwrap().clone();
     if !policy.enabled {
         return Err("MCP access is disabled in Lunport Settings → AI Access".into());
     }
-    state
-        .mcp
+    runtime
         .last_client_at_ms
         .store(unix_ms(), Ordering::Relaxed);
+    // A request that waits for the person: the desktop brings Lunport forward and shows it.
+    let approve = |request: &McpPendingRequest| {
+        runtime.wait_approval(request, cancel, APPROVAL_TIMEOUT, || host.announce(request))
+    };
+    let authorize = |policy: &McpPolicy, id: &str| permissions::authorize(host.sync(), policy, id);
     match method {
-        "create_host" => crate::sync::engine::with_env(app, |env| {
-            super::management::create(env, &state.mcp, params, context, cancel, &|request| {
-                state
-                    .mcp
-                    .wait_approval(request, cancel, APPROVAL_TIMEOUT, || {
-                        crate::show_main_window(app);
-                        let _ = app.emit("mcp://approval-requested", request);
-                    })
-            })
-        })
-        .map_err(|e| e.to_string())?,
-        "update_host" => crate::sync::engine::with_env(app, |env| {
-            super::management::update(env, &state.mcp, params, context, cancel, &|request| {
-                state
-                    .mcp
-                    .wait_approval(request, cancel, APPROVAL_TIMEOUT, || {
-                        crate::show_main_window(app);
-                        let _ = app.emit("mcp://approval-requested", request);
-                    })
-            })
-        })
-        .map_err(|e| e.to_string())?,
-        "set_transport" | "remove_transport" => crate::sync::engine::with_env(app, |env| {
-            let tool = if method == "set_transport" { super::management::set_transport } else { super::management::remove_transport };
-            tool(env, &state.mcp, params, context, cancel, &|request| {
-                state
-                    .mcp
-                    .wait_approval(request, cancel, APPROVAL_TIMEOUT, || {
-                        crate::show_main_window(app);
-                        let _ = app.emit("mcp://approval-requested", request);
-                    })
-            })
-        })
-        .map_err(|e| e.to_string())?,
-        "list_tunnels" => crate::sync::engine::with_env(app, |env| super::tunnels::list(env, &state.mcp, &state.session.tunnels))
+        "create_host" => host
+            .with_env(|env| super::management::create(env, runtime, params, context, cancel, &approve))
             .map_err(|e| e.to_string())?,
-        "create_tunnel" | "update_tunnel" | "delete_tunnel" => crate::sync::engine::with_env(app, |env| {
-            let tool = match method {
-                "create_tunnel" => super::tunnels::create,
-                "update_tunnel" => super::tunnels::update,
-                _ => super::tunnels::delete,
-            };
-            tool(env, &state.mcp, &state.session.tunnels, params, context, cancel, &|request| {
-                state
-                    .mcp
-                    .wait_approval(request, cancel, APPROVAL_TIMEOUT, || {
-                        crate::show_main_window(app);
-                        let _ = app.emit("mcp://approval-requested", request);
-                    })
-            })
-        })
-        .map_err(|e| e.to_string())?,
-        "start_tunnel" => crate::sync::engine::with_env(app, |env| {
-            // Lunport's native windows for what verifying the route's server keys may ask (a jump host's login, a grant), naming the AI
-            // client.
-            let owner = crate::session::auth_window::NativeOwner {
-                ai: Some(asker(&context, policy.approval_mode, Unreviewed::Tunnel)),
-                hub: state.session.auth_questions.clone(),
-                surface: Arc::new(crate::session::auth_window::TauriAuthSurface {
-                    app: app.clone(),
-                }),
-                request_id: context.id.clone(),
-                cancel: cancel.clone(),
-            };
-            super::tunnels::start(
-                env,
-                &state.mcp,
-                &state.session.tunnels,
-                connector,
-                &owner,
-                params,
-                context,
-                cancel,
-                &|request| {
-                    state
-                        .mcp
-                        .wait_approval(request, cancel, APPROVAL_TIMEOUT, || {
-                            crate::show_main_window(app);
-                            let _ = app.emit("mcp://approval-requested", request);
-                        })
-                },
-                &super::tunnels::launcher(app),
-            )
-        })
-        .map_err(|e| e.to_string())?,
-        "stop_tunnel" => crate::sync::engine::with_env(app, |env| {
-            super::tunnels::stop(env, &state.mcp, &state.session.tunnels, params, context, cancel)
-        })
-        .map_err(|e| e.to_string())?,
-        "list_databases" => crate::sync::engine::with_env(app, |env| super::databases::list(env, &state.mcp, &state.session.databases))
+        "update_host" => host
+            .with_env(|env| super::management::update(env, runtime, params, context, cancel, &approve))
             .map_err(|e| e.to_string())?,
-        "query_database" | "execute_database" => super::database_sql::run(app, &records, &policy, params, context, cancel, if method == "query_database" { crate::session::database_query::SqlMode::Read } else { crate::session::database_query::SqlMode::Write }),
-        "create_database" | "update_database" => crate::sync::engine::with_env(app, |env| {
-            let tool = if method == "create_database" { super::databases::create } else { super::databases::update };
-            tool(env, &state.mcp, &state.session.databases, params, context, cancel, &|request| {
-                state
-                    .mcp
-                    .wait_approval(request, cancel, APPROVAL_TIMEOUT, || {
-                        crate::show_main_window(app);
-                        let _ = app.emit("mcp://approval-requested", request);
-                    })
+        "set_transport" | "remove_transport" => host
+            .with_env(|env| {
+                let tool = if method == "set_transport" { super::management::set_transport } else { super::management::remove_transport };
+                tool(env, runtime, params, context, cancel, &approve)
             })
-        })
-        .map_err(|e| e.to_string())?,
-        "delete_database" => crate::sync::engine::with_env(app, |env| {
-            // The port password and the sign-in password go from where the Databases page keeps them, as the page's delete takes them.
-            super::databases::delete(env, &state.mcp, &state.session.databases, &crate::sync::env::OsKeychain, &state.session.database_secrets, params, context, cancel, &|request| {
-                state
-                    .mcp
-                    .wait_approval(request, cancel, APPROVAL_TIMEOUT, || {
-                        crate::show_main_window(app);
-                        let _ = app.emit("mcp://approval-requested", request);
-                    })
+            .map_err(|e| e.to_string())?,
+        "list_tunnels" => host
+            .with_env(|env| super::tunnels::list(env, runtime, host.tunnels()))
+            .map_err(|e| e.to_string())?,
+        "create_tunnel" | "update_tunnel" | "delete_tunnel" => host
+            .with_env(|env| {
+                let tool = match method {
+                    "create_tunnel" => super::tunnels::create,
+                    "update_tunnel" => super::tunnels::update,
+                    _ => super::tunnels::delete,
+                };
+                tool(env, runtime, host.tunnels(), params, context, cancel, &approve)
             })
-        })
-        .map_err(|e| e.to_string())?,
-        "start_database" => crate::sync::engine::with_env(app, |env| {
-            // Lunport's native windows for what verifying the route host's server keys may ask (a jump host's login, a grant), naming
-            // the AI client.
-            let owner = crate::session::auth_window::NativeOwner {
-                ai: Some(asker(&context, policy.approval_mode, Unreviewed::Database)),
-                hub: state.session.auth_questions.clone(),
-                surface: Arc::new(crate::session::auth_window::TauriAuthSurface {
-                    app: app.clone(),
-                }),
-                request_id: context.id.clone(),
-                cancel: cancel.clone(),
-            };
-            super::databases::start(
-                env,
-                &state.mcp,
-                &state.session.databases,
-                connector,
-                &owner,
-                params,
-                context,
-                cancel,
-                &|request| {
-                    state
-                        .mcp
-                        .wait_approval(request, cancel, APPROVAL_TIMEOUT, || {
-                            crate::show_main_window(app);
-                            let _ = app.emit("mcp://approval-requested", request);
-                        })
-                },
-                &super::databases::starter(app),
-                super::databases::START_WAIT,
-            )
-        })
-        .map_err(|e| e.to_string())?,
-        "stop_database" => crate::sync::engine::with_env(app, |env| {
-            super::databases::stop(env, &state.mcp, &state.session.databases, params, context, cancel)
-        })
-        .map_err(|e| e.to_string())?,
+            .map_err(|e| e.to_string())?,
+        "start_tunnel" => host
+            .with_env(|env| {
+                // Lunport's native windows for what verifying the route's server keys may ask (a jump host's login, a grant), naming
+                // the AI client.
+                let owner = host.owner(asker(&context, policy.approval_mode, Unreviewed::Tunnel), context.id.clone(), cancel.clone());
+                super::tunnels::start(
+                    env,
+                    runtime,
+                    host.tunnels(),
+                    connector,
+                    &owner,
+                    params,
+                    context,
+                    cancel,
+                    &approve,
+                    &super::tunnels::launcher(host),
+                )
+            })
+            .map_err(|e| e.to_string())?,
+        "stop_tunnel" => host
+            .with_env(|env| super::tunnels::stop(env, runtime, host.tunnels(), params, context, cancel))
+            .map_err(|e| e.to_string())?,
+        "list_databases" => host
+            .with_env(|env| super::databases::list(env, runtime, host.databases()))
+            .map_err(|e| e.to_string())?,
+        "query_database" | "execute_database" => super::database_sql::run(host, &records, &policy, params, context, cancel, if method == "query_database" { crate::session::database_query::SqlMode::Read } else { crate::session::database_query::SqlMode::Write }),
+        "create_database" | "update_database" => host
+            .with_env(|env| {
+                let tool = if method == "create_database" { super::databases::create } else { super::databases::update };
+                tool(env, runtime, host.databases(), params, context, cancel, &approve)
+            })
+            .map_err(|e| e.to_string())?,
+        "delete_database" => host
+            .with_env(|env| {
+                // The port password and the sign-in password go from where the Databases page keeps them, as the page's delete takes them.
+                super::databases::delete(env, runtime, host.databases(), host.credentials(), host.database_secrets(), params, context, cancel, &approve)
+            })
+            .map_err(|e| e.to_string())?,
+        "start_database" => host
+            .with_env(|env| {
+                // Lunport's native windows for what verifying the route host's server keys may ask (a jump host's login, a grant),
+                // naming the AI client.
+                let owner = host.owner(asker(&context, policy.approval_mode, Unreviewed::Database), context.id.clone(), cancel.clone());
+                super::databases::start(
+                    env,
+                    runtime,
+                    host.databases(),
+                    connector,
+                    &owner,
+                    params,
+                    context,
+                    cancel,
+                    &approve,
+                    // The Databases page's Start, for the database as the client read it; the windows on the way name the client.
+                    &|database, ai| host.start_database(database, ai),
+                    super::databases::START_WAIT,
+                )
+            })
+            .map_err(|e| e.to_string())?,
+        "stop_database" => host
+            .with_env(|env| super::databases::stop(env, runtime, host.databases(), params, context, cancel))
+            .map_err(|e| e.to_string())?,
         "verify_host_key" => {
             if params
                 .as_object()
@@ -1241,24 +1179,16 @@ pub(crate) fn dispatch(
             {
                 return Err("verify_host_key accepts only an AI-approved host ID or alias; it never accepts a trust answer from the client.".into());
             }
-            let owner = crate::session::auth_window::NativeOwner {
-                // Nothing runs after a verification: the windows only name the AI client.
-                ai: Some(ai_asker(&context, None)),
-                hub: state.session.auth_questions.clone(),
-                surface: Arc::new(crate::session::auth_window::TauriAuthSurface {
-                    app: app.clone(),
-                }),
-                request_id: context.id.clone(),
-                cancel: cancel.clone(),
-            };
+            // Nothing runs after a verification: the windows only name the AI client.
+            let owner = host.owner(ai_asker(&context, None), context.id.clone(), cancel.clone());
             super::management::verify(
-                &state.mcp,
+                runtime,
                 connector,
                 string_param(params, "alias")?,
                 context,
                 cancel,
                 &owner,
-                &|policy, id| permissions::authorize(&state, policy, id),
+                &authorize,
             )
         }
         "list_hosts" => {
@@ -1272,11 +1202,11 @@ pub(crate) fn dispatch(
         }
         "get_host" | "get_effective_config" => {
             let alias = string_param(params, "alias")?;
-            let host = repo::get_host(&records, alias)
+            let found = repo::get_host(&records, alias)
                 .or_else(|_| repo::find_by_alias(&records, alias))
                 .map_err(|e| e.to_string())?;
-            permissions::ensure_record(&policy, &records, &host.host.id)?;
-            metadata(&records, &host)
+            permissions::ensure_record(&policy, &records, &found.host.id)?;
+            metadata(&records, &found)
         }
         "ssh_exec" | "ssh_sudo_exec" => {
             let sudo = method == "ssh_sudo_exec";
@@ -1295,35 +1225,13 @@ pub(crate) fn dispatch(
                     .filter(|n| (1..=300).contains(n))
                     .ok_or("timeout_seconds must be an integer from 1 to 300")?,
             };
-            let owner = crate::session::auth_window::NativeOwner {
-                ai: Some(if sudo { ai_asker(&context, None) } else { asker(&context, policy.approval_mode, Unreviewed::Command) }),
-                hub: state.session.auth_questions.clone(),
-                surface: Arc::new(crate::session::auth_window::TauriAuthSurface {
-                    app: app.clone(),
-                }),
-                request_id: context.id.clone(),
-                cancel: cancel.clone(),
-            };
+            let owner = host.owner(
+                if sudo { ai_asker(&context, None) } else { asker(&context, policy.approval_mode, Unreviewed::Command) },
+                context.id.clone(),
+                cancel.clone(),
+            );
             let execute = if sudo { execute_sudo_context } else { execute_context };
-            execute(
-                &state.mcp,
-                connector,
-                alias,
-                command,
-                timeout,
-                cancel,
-                &owner,
-                &|request| {
-                    state
-                        .mcp
-                        .wait_approval(request, cancel, APPROVAL_TIMEOUT, || {
-                            crate::show_main_window(app);
-                            let _ = app.emit("mcp://approval-requested", request);
-                        })
-                },
-                context,
-                &|policy, id| permissions::authorize(&state, policy, id),
-            )
+            execute(runtime, connector, alias, command, timeout, cancel, &owner, &approve, context, &authorize)
         }
         "scp_upload" | "scp_download" => {
             let kind = if method == "scp_upload" { super::transfers::TransferKind::Upload } else { super::transfers::TransferKind::Download };
@@ -1334,20 +1242,9 @@ pub(crate) fn dispatch(
                 None => 300,
                 Some(value) => value.as_u64().filter(|seconds| (1..=3600).contains(seconds)).ok_or("timeout_seconds must be an integer from 1 to 3600")?,
             };
-            let owner = crate::session::auth_window::NativeOwner {
-                ai: Some(asker(&context, policy.approval_mode, Unreviewed::Transfer)),
-                hub: state.session.auth_questions.clone(),
-                surface: Arc::new(crate::session::auth_window::TauriAuthSurface { app: app.clone() }),
-                request_id: context.id.clone(),
-                cancel: cancel.clone(),
-            };
+            let owner = host.owner(asker(&context, policy.approval_mode, Unreviewed::Transfer), context.id.clone(), cancel.clone());
             super::transfers::execute_context(
-                &state.mcp, connector, kind, alias, local_path, remote_path, timeout, cancel, &owner,
-                &|request| state.mcp.wait_approval(request, cancel, APPROVAL_TIMEOUT, || {
-                    crate::show_main_window(app);
-                    let _ = app.emit("mcp://approval-requested", request);
-                }),
-                context, &|current, id| permissions::authorize(&state, current, id),
+                runtime, connector, kind, alias, local_path, remote_path, timeout, cancel, &owner, &approve, context, &authorize,
             )
         }
         _ => Err(format!("Unknown MCP method: {method}")),

@@ -283,7 +283,7 @@ fn grant_status(gcp: &dyn GcpClient, state: &SyncStateV3, id: &str) -> Result<Pa
 /// not an address is refused as the entitlement suggestions refuse it. Any other failure is its sentence, so that the dialog can say why
 /// the list is empty (the Cloud SQL Admin API not enabled in the project, a sign-in that expired). Blocks on the Admin API, so it runs on
 /// a blocking thread.
-fn list_instances(sql: &dyn SqlAdmin, account: Option<&str>, project: &str) -> Result<Vec<InstanceSummary>, String> {
+pub(crate) fn list_instances(sql: &dyn SqlAdmin, account: Option<&str>, project: &str) -> Result<Vec<InstanceSummary>, String> {
     checked_account(account)?;
     if !transports::is_project(project) {
         return Ok(Vec::new());
@@ -300,7 +300,7 @@ fn revealed(mut password: Zeroizing<String>) -> String {
 /// it into an app before the database has ever started. It is read under the edit lock a start holds, so that the password shown is the
 /// one the port is started with. A port that runs is handed it too: one whose password was removed from the keychain outside Lunport
 /// asks the new connections for the new one, as after a rotation, and one that holds it already is given the same one again.
-fn port_password(ports: &DatabasePorts, keychain: &dyn Keychain, id: &str, library: impl FnOnce() -> Result<SyncStateV3, String>) -> Result<String, String> {
+pub(crate) fn port_password(ports: &DatabasePorts, keychain: &dyn Keychain, id: &str, library: impl FnOnce() -> Result<SyncStateV3, String>) -> Result<String, String> {
     let _editing = ports.editing();
     let library = library()?;
     cloud_sql_only(&library, id)?;
@@ -313,7 +313,7 @@ fn port_password(ports: &DatabasePorts, keychain: &dyn Keychain, id: &str, libra
 /// Makes a new password for the database `id`'s port. The keychain keeps it first: when it cannot, the port goes on with the old one,
 /// which the page still shows. Then a port that runs asks it of the connections that come from now on, and those that are open go on. A
 /// port that does not run is given none: its next start reads the keychain.
-fn rotate_port_password(ports: &DatabasePorts, keychain: &dyn Keychain, id: &str, library: impl FnOnce() -> Result<SyncStateV3, String>) -> Result<String, String> {
+pub(crate) fn rotate_port_password(ports: &DatabasePorts, keychain: &dyn Keychain, id: &str, library: impl FnOnce() -> Result<SyncStateV3, String>) -> Result<String, String> {
     let _editing = ports.editing();
     let library = library()?;
     cloud_sql_only(&library, id)?;
@@ -330,6 +330,11 @@ fn rotate_port_password(ports: &DatabasePorts, keychain: &dyn Keychain, id: &str
 /// person was asked about, and counts from the moment they confirmed.
 fn unlock_writes(ports: &DatabasePorts, id: &str, method: UnlockMethod, confirmed_in_app: bool, confirm: impl FnOnce(&str) -> Result<bool, String>) -> Result<u64, String> {
     let checked = ports.unlockable(id)?;
+    unlock_checked(ports, &checked, method, confirmed_in_app, confirm)
+}
+
+pub(crate) fn unlock_checked(ports: &DatabasePorts, checked: &super::database_ports::Unlockable, method: UnlockMethod,
+    confirmed_in_app: bool, confirm: impl FnOnce(&str) -> Result<bool, String>) -> Result<u64, String> {
     let confirmed = match method {
         UnlockMethod::System => {
             confirm(&format!("unlock writes on {} (PROD) for {} minutes", label(checked.name()), WRITABLE_WINDOW.as_secs() / 60)) == Ok(true)
@@ -339,7 +344,7 @@ fn unlock_writes(ports: &DatabasePorts, id: &str, method: UnlockMethod, confirme
     if !confirmed {
         return Err(STAY_LOCKED.to_string());
     }
-    ports.unlock(&checked, ports.now())
+    ports.unlock(checked, ports.now())
 }
 
 /// The app's session broker, started when it is not yet: its gates are the ones hosts ask for a grant through, and a database's grant
@@ -361,7 +366,7 @@ fn unchanged(saved: &SavedDatabase, expected: Option<&SavedDatabase>) -> Result<
 
 /// The saved database `id` as a start reads it, provided it is still saved as `expected` when the request read one, is a Cloud SQL
 /// instance and has a local port.
-fn startable(state: &SyncStateV3, id: &str, expected: Option<&SavedDatabase>) -> Result<SavedDatabase, String> {
+pub(crate) fn startable(state: &SyncStateV3, id: &str, expected: Option<&SavedDatabase>) -> Result<SavedDatabase, String> {
     let database = saved(state, id)?;
     unchanged(&database, expected)?;
     if !database.is_cloud_sql() {

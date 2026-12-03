@@ -837,23 +837,22 @@ fn access_ended(policy: &McpPolicy, authorize: impl FnOnce(&McpPolicy) -> Result
 
 /// What starts a tunnel in the app for `start_tunnel`: the panel's launch, guarded by what the client was approved for, and stopped
 /// when the client's access to the tunnel's host ends.
-pub(super) fn launcher(app: &AppHandle) -> impl Fn(&TunnelRule, records::ApprovedTarget, ApprovalMode, AiAsker) -> Result<Arc<Entry>, String> + '_ {
+pub(super) fn launcher<H: super::host::Host>(host: &H) -> impl Fn(&TunnelRule, records::ApprovedTarget, ApprovalMode, AiAsker) -> Result<Arc<Entry>, String> + '_ {
     move |rule, approved, mode, asker| {
         let host_id = rule.host_id.clone();
-        let worker_app = app.clone();
+        let worker = host.clone();
         // Who asks in the windows the tunnel's connection opens: the client, in Auto-log that the tunnel then starts without review, and
         // the grant suggestion its call sent.
         let for_worker = asker.clone();
         let work: crate::session::tunnels::Work = Box::new(move |rule, entry, connector, owner, account, needs_grant| {
-            let state = worker_app.state::<AppState>();
-            let policy = || state.mcp.policy.lock().unwrap().clone();
-            let authorize = |policy: &McpPolicy| permissions::authorize(&state, policy, &host_id);
+            let policy = || worker.runtime().policy.lock().unwrap().clone();
+            let authorize = |policy: &McpPolicy| permissions::authorize(worker.sync(), policy, &host_id);
             let allowed = || may_connect(&policy(), mode, authorize);
             let revoked = || access_ended(&policy(), authorize);
             let ai = crate::session::tunnels::AiApproval { approved: &approved, asker: for_worker, allowed: &allowed, revoked: &revoked };
             crate::session::tunnels::run_for_ai(rule, entry, connector, owner, &ai, account, needs_grant)
         });
-        crate::session::tunnels::launch(app, rule, Some(asker), work)
+        host.launch_tunnel(rule, asker, work)
     }
 }
 

@@ -10,10 +10,10 @@ use tauri::Manager;
 const MAX_TRAY_ALIASES: usize = 25;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct RecordTrayItem {
-    id: String,
-    label: String,
-    enabled: bool,
+pub struct RecordTrayItem {
+    pub id: String,
+    pub label: String,
+    pub enabled: bool,
 }
 
 /// Only public menu data crosses threads. Native menus are created, replaced and dropped
@@ -69,7 +69,7 @@ fn route_ready(hosts: &[crate::sync::record_repository::HostView], id: &str) -> 
     }
 }
 
-fn tray_record_items(
+pub(crate) fn tray_record_items(
     state: &crate::sync::records_v3::SyncStateV3,
 ) -> Result<Vec<RecordTrayItem>, crate::sync::record_repository::RepositoryError> {
     use crate::sync::record::{record_key, RecordKind};
@@ -171,7 +171,7 @@ fn active_record_snapshot(
         .clone()
         .ok_or_else(|| crate::error::AppError::Other("record workspace is not initialized".into()))
 }
-fn record_connect_id(
+pub(crate) fn record_connect_id(
     state: &crate::sync::records_v3::SyncStateV3,
     id: &str,
 ) -> Result<String, crate::error::AppError> {

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Manager};
 
 use crate::error::AppError;
 use crate::fsutil;
@@ -25,6 +25,7 @@ pub(crate) mod records;
 mod adapter;
 mod databases;
 mod database_sql;
+pub(crate) mod host;
 mod management;
 mod permissions;
 mod tunnels;
@@ -228,6 +229,19 @@ pub struct McpRuntime {
     pub keep_alive: AtomicBool,
     next_request_id: AtomicU64,
     last_client_at_ms: AtomicU64,
+    policy_store: Mutex<PolicyStore>,
+}
+
+/// Where a change to the policy is saved.
+#[derive(Clone, Default)]
+enum PolicyStore {
+    /// The app's data folder.
+    #[default]
+    AppData,
+    /// The profile folder its owner opened (`open`).
+    File(PathBuf),
+    /// Nowhere: a library that exists in memory only.
+    Memory,
 }
 
 impl Default for McpRuntime {
@@ -243,6 +257,7 @@ impl Default for McpRuntime {
             keep_alive: AtomicBool::new(false),
             next_request_id: AtomicU64::new(1),
             last_client_at_ms: AtomicU64::new(0),
+            policy_store: Mutex::new(PolicyStore::AppData),
         }
     }
 }
@@ -321,7 +336,7 @@ impl McpRuntime {
     pub(crate) fn record_deployment(&self, entry: McpAuditEntry) -> Option<String> {
         self.record_result(entry)
     }
-    fn load_audit(&self,path:PathBuf) {
+    pub(crate) fn load_audit(&self,path:PathBuf) {
         let mut audit=self.audit.lock().unwrap();audit.path=Some(path.clone());
         match std::fs::File::open(&path).and_then(read_audit_bytes) {
             Ok(bytes) if bytes.len() as u64 <= AUDIT_READ_LIMIT=>{
@@ -425,8 +440,11 @@ fn policy_path() -> Result<PathBuf, AppError> {
 }
 
 fn load_policy() -> Result<McpPolicy, AppError> {
-    let path = policy_path()?;
-    match std::fs::read(&path) {
+    read_policy(&policy_path()?)
+}
+
+fn read_policy(path: &std::path::Path) -> Result<McpPolicy, AppError> {
+    match std::fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .map_err(|e| AppError::Other(format!("invalid MCP policy: {e}"))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(McpPolicy::default()),
@@ -434,10 +452,63 @@ fn load_policy() -> Result<McpPolicy, AppError> {
     }
 }
 
-fn save_policy(policy: &McpPolicy) -> Result<(), AppError> {
-    let bytes = serde_json::to_vec_pretty(policy)
-        .map_err(|e| AppError::Other(format!("cannot serialize MCP policy: {e}")))?;
-    fsutil::atomic_write(&policy_path()?, &bytes, 0o600)
+/// A host or database as the AI access page lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccessRow {
+    pub id: String,
+    pub name: String,
+    /// Allowed by its own grant: a host's AI access, a database's Direct SQL.
+    pub allowed: bool,
+    /// A host allowed through a Group it belongs to.
+    pub inherited: bool,
+}
+
+/// A Group as the AI access page lists it; its grant covers its current and future members.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupAccessRow {
+    pub id: String,
+    pub scope: crate::sync::records_v3::HostScope,
+    pub name: String,
+    pub allowed: bool,
+}
+
+/// The grants of the library as it was at `generation`; a Group's grant is refused once the library has moved on.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AccessRows {
+    pub generation: String,
+    pub hosts: Vec<AccessRow>,
+    pub groups: Vec<GroupAccessRow>,
+    pub databases: Vec<AccessRow>,
+}
+
+/// Saved grants belong to the current workspace. The active bridge has its own runtime status.
+pub struct LocalAccess {
+    pub enabled: bool,
+    pub mode: ApprovalMode,
+    pub limit_mib: u32,
+    pub hosts: Vec<String>,
+    pub groups: Vec<String>,
+    pub databases: Vec<String>,
+}
+
+pub(crate) fn saved_access(root: &std::path::Path, records: &crate::sync::records_v3::SyncStateV3) -> Result<LocalAccess, AppError> {
+    let policy = read_policy(&root.join("mcp-policy.json"))?;
+    let rows = crate::sync::record_repository::snapshot(records).map_err(|e| AppError::Other(e.to_string()))?;
+    let database_grants = permissions::active_databases(&policy, records);
+    let group_grants = permissions::active_groups(&policy, records);
+    let databases = crate::native_workspace::databases::summaries(records).map_err(AppError::Other)?
+        .into_iter().filter(|row| database_grants.contains(&row.id)).map(|row| row.name).collect();
+    Ok(LocalAccess {
+        enabled: policy.enabled,
+        mode: policy.approval_mode,
+        limit_mib: transfer_limit_mib(&policy),
+        groups: rows.groups.into_iter()
+            .filter(|row| group_grants.contains(&permissions::group_key(&row.group.scope, &row.group.id)))
+            .map(|row| row.group.payload.name).collect(),
+        hosts: rows.hosts.into_iter().filter(|row| policy.allowed_hosts.contains(&row.host.id))
+            .map(|row| row.host.payload.alias).collect(),
+        databases,
+    })
 }
 
 /// Load policy and start the authenticated local bridge for a desktop app instance.
@@ -537,6 +608,187 @@ fn display_safe_command(command: &str) -> bool {
         })
 }
 
+impl McpRuntime {
+    /// The policy and the audit log saved in the profile folder `root`, for the desktop that owns that profile. A corrupt policy fails
+    /// closed without preventing Lunport from opening.
+    pub(crate) fn open(root: &std::path::Path) -> Self {
+        let runtime = Self::default();
+        let path = root.join("mcp-policy.json");
+        *runtime.policy.lock().unwrap() = read_policy(&path).unwrap_or_default();
+        *runtime.policy_store.lock().unwrap() = PolicyStore::File(path);
+        runtime.load_audit(root.join("session-log.jsonl"));
+        runtime
+    }
+
+    /// A policy and a log kept in memory only, for a library that is.
+    pub(crate) fn unsaved() -> Self {
+        let runtime = Self::default();
+        *runtime.policy_store.lock().unwrap() = PolicyStore::Memory;
+        runtime
+    }
+
+    fn persist(&self, policy: &McpPolicy) -> Result<(), AppError> {
+        let path = match self.policy_store.lock().unwrap().clone() {
+            PolicyStore::File(path) => path,
+            PolicyStore::AppData => policy_path()?,
+            PolicyStore::Memory => return Ok(()),
+        };
+        let bytes = serde_json::to_vec_pretty(policy)
+            .map_err(|e| AppError::Other(format!("cannot serialize MCP policy: {e}")))?;
+        fsutil::atomic_write(&path, &bytes, 0o600)
+    }
+
+    /// The status as the AI access page reads it: the saved grants that still apply to the active library, and whether the bridge
+    /// serves clients (`serving`).
+    pub(crate) fn status_in(&self, sync: &crate::sync::runtime::SyncRuntime, serving: bool) -> McpStatus {
+        let mut status = self.status();
+        let core = sync.core.lock().unwrap();
+        if let Ok(records) = crate::sync::record_runtime::active_state(&core) {
+            let policy = self.policy.lock().unwrap();
+            status.allowed_groups = permissions::active_groups(&policy, records);
+            status.allowed_databases = permissions::active_databases(&policy, records);
+        }
+        status.bridge_active = serving && core.format == crate::sync::record_runtime::RuntimeFormat::Records;
+        status
+    }
+
+    pub(crate) fn set_transfer_limit(&self, max_transfer_mib: u32) -> Result<(), AppError> {
+        change_transfer_limit(&self.policy, max_transfer_mib, |policy| self.persist(policy))
+    }
+
+    pub(crate) fn set_approval_mode(&self, mode: ApprovalMode, risk_acknowledged: bool) -> Result<(), AppError> {
+        change_approval_mode(&self.policy, mode, risk_acknowledged, |policy| self.persist(policy))?;
+        self.cancel_records(None);
+        self.deny_all_pending();
+        Ok(())
+    }
+
+    pub(crate) fn set_enabled(&self, enabled: bool) -> Result<(), AppError> {
+        {
+            let mut policy = self.policy.lock().unwrap();
+            let mut next = policy.clone();
+            next.enabled = enabled;
+            self.persist(&next)?;
+            *policy = next;
+        }
+        if !enabled {
+            self.cancel_records(None);
+            self.deny_all_pending();
+        }
+        Ok(())
+    }
+
+    /// Allows or withdraws the host `id`. Withdrawing ends what the client runs on it and denies what waits for the person.
+    pub(crate) fn set_host_allowed(&self, sync: &crate::sync::runtime::SyncRuntime, id: &str, allowed: bool) -> Result<(), AppError> {
+        change_host_permission(&self.policy, id, allowed, || {
+            let _lifecycle = sync.lifecycle.lock().unwrap();
+            let records = sync.core.lock().unwrap().records.clone();
+            let records = records.ok_or_else(|| AppError::Other("Records workspace is unavailable".into()))?;
+            crate::sync::record_repository::get_host(&records, id)
+                .map_err(|error| AppError::Other(error.to_string()))?;
+            Ok(())
+        }, |policy| self.persist(policy))?;
+        if !allowed {
+            self.cancel_records(Some(id));
+            let denied: Vec<_> = {
+                let mut pending = self.pending.lock().unwrap();
+                let ids: Vec<_> = pending
+                    .iter()
+                    .filter(|(_, p)| if p.request.database_id.is_some() { p.request.host_id.as_deref() == Some(id) } else { p.request.alias == id })
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                ids.into_iter()
+                    .filter_map(|id| pending.remove(&id))
+                    .collect()
+            };
+            for request in denied {
+                let _ = request.decision.send(ApprovalDecision::Deny);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_database_allowed(&self, sync: &crate::sync::runtime::SyncRuntime, id: &str, allowed: bool) -> Result<(), AppError> {
+        {
+            let _lifecycle = sync.lifecycle.lock().unwrap();
+            let core = sync.core.lock().unwrap();
+            let records = crate::sync::record_runtime::active_state(&core)?;
+            if allowed && !crate::sync::databases::view(records).iter().any(|row| row.database.id == id) {
+                return Err(AppError::NotFound("Database is not saved in this library.".into()));
+            }
+            let key = permissions::database_key(records, id);
+            change_database_permission(&self.policy, &key, allowed, || Ok(()), |policy| self.persist(policy))?;
+        }
+        if !allowed {
+            self.cancel_database_sql(id);
+        }
+        Ok(())
+    }
+
+    /// Binds a Group's grant to the selected library and scope; a display name never authorizes.
+    pub(crate) fn set_group_allowed(
+        &self,
+        sync: &crate::sync::runtime::SyncRuntime,
+        group_id: &str,
+        scope: &crate::sync::records_v3::HostScope,
+        generation: &str,
+        allowed: bool,
+    ) -> Result<(), AppError> {
+        {
+            let _lifecycle = sync.lifecycle.lock().unwrap();
+            let core = sync.core.lock().unwrap();
+            let records = crate::sync::record_runtime::active_state(&core)?;
+            if generation != core.generation.to_string() {
+                return Err(AppError::Other("The library changed. Refresh AI Access and try again.".into()));
+            }
+            permissions::change_group(&self.policy, records, scope, group_id, allowed, |policy| self.persist(policy))?;
+        }
+        self.cancel_records(None);
+        self.deny_all_pending();
+        Ok(())
+    }
+
+    /// Every host, Group and database of the active library with what AI access it has, for a page that edits the grants.
+    pub(crate) fn access_rows(&self, sync: &crate::sync::runtime::SyncRuntime) -> Result<AccessRows, AppError> {
+        let _lifecycle = sync.lifecycle.lock().unwrap();
+        let core = sync.core.lock().unwrap();
+        let records = crate::sync::record_runtime::active_state(&core)?;
+        let policy = self.policy.lock().unwrap();
+        let failed = |error: crate::sync::record_repository::RepositoryError| AppError::Other(error.to_string());
+        let hosts = crate::sync::record_repository::list_hosts(records).map_err(failed)?.into_iter().map(|host| AccessRow {
+            allowed: policy.allowed_hosts.contains(&host.host.id),
+            inherited: !policy.allowed_hosts.contains(&host.host.id) && permissions::record_allowed(&policy, records, &host),
+            name: host.effective_payload.alias.clone(),
+            id: host.host.id,
+        }).collect();
+        let granted = permissions::active_groups(&policy, records);
+        let groups = crate::sync::record_groups::list_groups(records).map_err(|e| AppError::Other(e.to_string()))?.into_iter().map(|group| GroupAccessRow {
+            allowed: granted.contains(&permissions::group_key(&group.group.scope, &group.group.id)),
+            name: group.group.payload.name.clone(),
+            scope: group.group.scope.clone(),
+            id: group.group.id,
+        }).collect();
+        let direct = permissions::active_databases(&policy, records);
+        let databases = crate::sync::databases::view(records).into_iter().map(|row| AccessRow {
+            allowed: direct.contains(&row.database.id),
+            inherited: false,
+            name: row.database.name.clone(),
+            id: row.database.id,
+        }).collect();
+        Ok(AccessRows { generation: core.generation.to_string(), hosts, groups, databases })
+    }
+
+    /// The person's answer to a request that waits for them.
+    pub(crate) fn resolve(&self, request_id: &str, allow: bool) -> Result<(), AppError> {
+        self.resolve_approval(request_id, allow)
+    }
+
+    /// The requests that wait for the person, oldest first.
+    pub(crate) fn waiting(&self) -> Vec<McpPendingRequest> {
+        self.status().pending
+    }
+}
+
 #[tauri::command]
 pub fn mcp_status(window: tauri::WebviewWindow, state: tauri::State<AppState>) -> McpStatus {
     let mut status = status_for(&state);
@@ -552,17 +804,8 @@ pub fn mcp_activity(state: tauri::State<AppState>, since: Option<u64>) -> McpAct
     state.mcp.activity(since)
 }
 fn status_for(state:&AppState)->McpStatus{
-    let mut status=state.mcp.status();
-    {
-        let core = state.sync.core.lock().unwrap();
-        if let Ok(records) = crate::sync::record_runtime::active_state(&core) {
-            let policy = state.mcp.policy.lock().unwrap();
-            status.allowed_groups = permissions::active_groups(&policy, records);
-            status.allowed_databases = permissions::active_databases(&policy, records);
-        }
-    }
-    if state.sync.core.lock().unwrap().format==crate::sync::record_runtime::RuntimeFormat::Records {status.bridge_active=matches!(*state.session.status.lock().unwrap(),crate::session::app::BrokerStatus::Running);}
-    status
+    let serving = matches!(*state.session.status.lock().unwrap(),crate::session::app::BrokerStatus::Running);
+    state.mcp.status_in(&state.sync, serving)
 }
 
 fn change_approval_mode(policy:&Mutex<McpPolicy>,mode:ApprovalMode,acknowledged:bool,persist:impl FnOnce(&McpPolicy)->Result<(),AppError>)->Result<(),AppError>{
@@ -586,14 +829,14 @@ fn change_transfer_limit(policy: &Mutex<McpPolicy>, max_transfer_mib: u32, persi
 #[tauri::command]
 pub fn mcp_set_transfer_limit(window: tauri::WebviewWindow, state: tauri::State<AppState>, max_transfer_mib: u32) -> Result<McpStatus, AppError> {
     crate::desktop_windows::require_settings_access(window.label())?;
-    change_transfer_limit(&state.mcp.policy, max_transfer_mib, save_policy)?;
+    state.mcp.set_transfer_limit(max_transfer_mib)?;
     Ok(status_for(&state))
 }
 #[tauri::command]
 pub fn mcp_set_approval_mode(window: tauri::WebviewWindow, state:tauri::State<AppState>,approval_mode:ApprovalMode,risk_acknowledged:bool)->Result<McpStatus,AppError>{
     crate::desktop_windows::require_settings_access(window.label())?;
-    change_approval_mode(&state.mcp.policy,approval_mode,risk_acknowledged,save_policy)?;
-    state.mcp.cancel_records(None);state.mcp.deny_all_pending();Ok(status_for(&state))
+    state.mcp.set_approval_mode(approval_mode, risk_acknowledged)?;
+    Ok(status_for(&state))
 }
 
 #[tauri::command]
@@ -603,18 +846,7 @@ pub fn mcp_set_enabled(
     enabled: bool,
 ) -> Result<McpStatus, AppError> {
     crate::desktop_windows::require_settings_access(window.label())?;
-    let snapshot = {
-        let mut policy = state.mcp.policy.lock().unwrap();
-        let mut next = policy.clone();
-        next.enabled = enabled;
-        save_policy(&next)?;
-        *policy = next.clone();
-        next
-    };
-    if !snapshot.enabled {
-        state.mcp.cancel_records(None);
-        state.mcp.deny_all_pending();
-    }
+    state.mcp.set_enabled(enabled)?;
     Ok(status_for(&state))
 }
 
@@ -626,31 +858,7 @@ pub fn mcp_set_host_allowed(
     allowed: bool,
 ) -> Result<McpStatus, AppError> {
     crate::desktop_windows::require_settings_access(window.label())?;
-    change_host_permission(&state.mcp.policy, &alias, allowed, || {
-        let _lifecycle = state.sync.lifecycle.lock().unwrap();
-        let records = state.sync.core.lock().unwrap().records.clone();
-        let records = records.ok_or_else(|| AppError::Other("Records workspace is unavailable".into()))?;
-        crate::sync::record_repository::get_host(&records, &alias)
-            .map_err(|error| AppError::Other(error.to_string()))?;
-        Ok(())
-    }, save_policy)?;
-    if !allowed {
-        state.mcp.cancel_records(Some(&alias));
-        let denied: Vec<_> = {
-            let mut pending = state.mcp.pending.lock().unwrap();
-            let ids: Vec<_> = pending
-                .iter()
-                .filter(|(_, p)| if p.request.database_id.is_some() { p.request.host_id.as_deref() == Some(alias.as_str()) } else { p.request.alias == alias })
-                .map(|(id, _)| id.clone())
-                .collect();
-            ids.into_iter()
-                .filter_map(|id| pending.remove(&id))
-                .collect()
-        };
-        for request in denied {
-            let _ = request.decision.send(ApprovalDecision::Deny);
-        }
-    }
+    state.mcp.set_host_allowed(&state.sync, &alias, allowed)?;
     Ok(status_for(&state))
 }
 
@@ -662,19 +870,7 @@ pub fn mcp_set_database_allowed(
     allowed: bool,
 ) -> Result<McpStatus, AppError> {
     crate::desktop_windows::require_settings_access(window.label())?;
-    let _lifecycle = state.sync.lifecycle.lock().unwrap();
-    let core = state.sync.core.lock().unwrap();
-    let records = crate::sync::record_runtime::active_state(&core)?;
-    if allowed && !crate::sync::databases::view(records).iter().any(|row| row.database.id == id) {
-        return Err(AppError::NotFound("Database is not saved in this library.".into()));
-    }
-    let key = permissions::database_key(records, &id);
-    change_database_permission(&state.mcp.policy, &key, allowed, || Ok(()), save_policy)?;
-    drop(core);
-    drop(_lifecycle);
-    if !allowed {
-        state.mcp.cancel_database_sql(&id);
-    }
+    state.mcp.set_database_allowed(&state.sync, &id, allowed)?;
     Ok(status_for(&state))
 }
 
@@ -688,18 +884,7 @@ pub fn mcp_set_group_allowed(
     allowed: bool,
 ) -> Result<McpStatus, AppError> {
     crate::desktop_windows::require_settings_access(window.label())?;
-    // Bind grants to the selected library and scope; never authorize by a display name.
-    let _lifecycle = state.sync.lifecycle.lock().unwrap();
-    let core = state.sync.core.lock().unwrap();
-    let records = crate::sync::record_runtime::active_state(&core)?;
-    if generation != core.generation.to_string() {
-        return Err(AppError::Other("The library changed. Refresh AI Access and try again.".into()));
-    }
-    permissions::change_group(&state.mcp.policy, records, &scope, &group_id, allowed, save_policy)?;
-    drop(core);
-    drop(_lifecycle);
-    state.mcp.cancel_records(None);
-    state.mcp.deny_all_pending();
+    state.mcp.set_group_allowed(&state.sync, &group_id, &scope, &generation, allowed)?;
     Ok(status_for(&state))
 }
 
@@ -711,7 +896,7 @@ pub fn mcp_resolve_request(
     allow: bool,
 ) -> Result<(), AppError> {
     crate::desktop_windows::require_window(window.label(), crate::desktop_windows::WORKSPACE)?;
-    state.mcp.resolve_approval(&request_id,allow)
+    state.mcp.resolve(&request_id, allow)
 }
 
 fn receive_approval(

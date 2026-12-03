@@ -20,22 +20,22 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Serialize)]
 pub struct View {
-    id: String,
-    token: String,
-    kind: String,
-    name: String,
+    pub id: String,
+    pub token: String,
+    pub kind: String,
+    pub name: String,
     /// A saved database's password, as against a host's: its name already says which database.
-    database: bool,
-    local: Option<serde_json::Value>,
-    remote: Option<serde_json::Value>,
-    local_deleted: bool,
-    remote_deleted: bool,
-    remote_revision: String,
-    can_resolve: bool,
-    can_remote: bool,
-    can_copy: bool,
+    pub database: bool,
+    pub local: Option<serde_json::Value>,
+    pub remote: Option<serde_json::Value>,
+    pub local_deleted: bool,
+    pub remote_deleted: bool,
+    pub remote_revision: String,
+    pub can_resolve: bool,
+    pub can_remote: bool,
+    pub can_copy: bool,
     /// The Catalog's items both devices changed; `None` for every other record.
-    catalog: Option<super::catalog_conflict::CatalogReview>,
+    pub catalog: Option<super::catalog_conflict::CatalogReview>,
 }
 #[derive(Deserialize, Clone, Copy)]
 #[serde(rename_all = "snake_case")]
@@ -361,27 +361,26 @@ pub(super) fn retire_conflict(
 }
 #[tauri::command]
 pub async fn central_conflicts(app: tauri::AppHandle) -> Result<Vec<View>, AppError> {
-    tauri::async_runtime::spawn_blocking(move || {
-        crate::sync::engine::with_env(&app, |env| {
-            let _life = env.runtime.lifecycle.lock().unwrap();
-            let _vault = env
-                .runtime
-                .vault
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let _publication = env.runtime.format_publication.lock().unwrap();
-            let (before, mut generation) = record_runtime::snapshot(env)?;
-            let context = Context::load(env, &before)?;
-            let captured = super::capture_public(&before, context.keys(), context.signer())?;
-            context.verify(env, &before)?;
-            if captured != before {
-                generation = record_runtime::commit_candidate(env, generation, captured.clone())?;
-            }
-            views(&captured, generation, context.keys())
-        })?
-    })
-    .await
-    .map_err(crate::sync::engine::join_error)?
+    tauri::async_runtime::spawn_blocking(move || crate::sync::engine::with_env(&app, review)?)
+        .await.map_err(crate::sync::engine::join_error)?
+}
+
+pub(crate) fn review(env: &SyncEnv) -> Result<Vec<View>, AppError> {
+    let _life = env.runtime.lifecycle.lock().unwrap();
+    let _vault = env
+        .runtime
+        .vault
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _publication = env.runtime.format_publication.lock().unwrap();
+    let (before, mut generation) = record_runtime::snapshot(env)?;
+    let context = Context::load(env, &before)?;
+    let captured = super::capture_public(&before, context.keys(), context.signer())?;
+    context.verify(env, &before)?;
+    if captured != before {
+        generation = record_runtime::commit_candidate(env, generation, captured.clone())?;
+    }
+    views(&captured, generation, context.keys())
 }
 #[tauri::command]
 pub async fn central_conflict_resolve(
@@ -411,7 +410,7 @@ fn archive_operation(state: &SyncStateV3, id: &str) -> Result<String, AppError> 
     ])?)[..32]
         .to_owned())
 }
-fn resolve(
+pub(crate) fn resolve(
     env: &SyncEnv,
     id: &str,
     expected: &str,

@@ -267,17 +267,19 @@ pub(crate) fn json(columns: &[ConsoleColumn], rows: &[Vec<Option<String>>]) -> S
 /// Writes `content` to a temporary file beside `path` and renames it over `path`, so the file is old or new, never half
 /// written. A failure removes the temporary file. The error never holds the content.
 pub(crate) fn write_replacing(path: &Path, content: &str) -> Result<(), String> {
-    let name = path.file_name().ok_or_else(|| "Lunport could not write the export: the path has no file name.".to_string())?;
-    let mut temporary_name = std::ffi::OsString::from(".");
-    temporary_name.push(name);
-    temporary_name.push(".lunport-tmp");
-    let temporary = path.with_file_name(temporary_name);
-    let result = std::fs::write(&temporary, content).and_then(|()| std::fs::rename(&temporary, path));
-    if let Err(error) = result {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(format!("Lunport could not write the export: {error}"));
+    use std::io::Write;
+
+    if path.file_name().is_none() {
+        return Err("Lunport could not write the export: the path has no file name.".into());
     }
-    Ok(())
+    let parent = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let write = || -> std::io::Result<()> {
+        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+        temporary.write_all(content.as_bytes())?;
+        temporary.persist(path).map_err(|error| error.error)?;
+        Ok(())
+    };
+    write().map_err(|error| format!("Lunport could not write the export: {error}"))
 }
 
 #[cfg(test)]

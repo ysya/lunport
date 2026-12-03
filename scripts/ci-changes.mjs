@@ -52,12 +52,12 @@ function withoutTauriCommandRegistration(text) {
 }
 
 export function selectChecks(files, readRevision, force = false) {
-  const checks = { frontend: force, native: force, profiles: force, packages: force, credentials: force, windows: force, group_compat: force };
+  const checks = { frontend: force, gpui: force, native: force, profiles: force, packages: force, credentials: force, windows: force, group_compat: force };
   for (const path of files) {
     // CI policy edits exercise all routes once. Other workflow edits belong to
     // their own checks, rather than recompiling the app for a release label.
     if (/^scripts\/ci-changes(?:\.test-node)?\.mjs$/.test(path) || /^\.github\/workflows\/test-(engine|windows)\.yml$/.test(path)) {
-      checks.frontend = checks.native = checks.profiles = checks.credentials = checks.group_compat = true;
+      checks.frontend = checks.gpui = checks.native = checks.profiles = checks.credentials = checks.group_compat = true;
     }
     if (/\.md$/.test(path)) continue;
     let versionOnly = false;
@@ -69,6 +69,12 @@ export function selectChecks(files, readRevision, force = false) {
       }
     }
     if (versionOnly) continue;
+    if (/^native-terminal\/(?:(?:src|compat)\/|Cargo\.(?:toml|lock)$)/.test(path)
+      || /^src-tauri\/(?:src\/(?:desktop_core(?:\.rs|\/)|native_workspace(?:\.rs|\/)|session\/|mcp(?:\.rs|\/)|mcp_setup\.rs$)|Cargo\.(?:toml|lock)$)/.test(path)
+      || path === "scripts/bundle-native-desktop.mjs" || path.startsWith("src-tauri/maintenance-assets/")
+      || path === "scripts/dev-native-desktop.mjs" || path === "scripts/validate-native-wayland.sh" || /^scripts\/validate-native-window\.(?:sh|ps1)$/.test(path)
+      || ["src/lib/color-presets.json", "src/lib/theme-notices.txt", "src/brand/product.json",
+          "tests/browser/fixtures/ubuntu-vim-startup.json"].includes(path)) checks.gpui = true;
     if (/^(src\/|public\/|tests\/browser\/|patches\/|index\.html$|package\.json$|pnpm-(lock|workspace)\.yaml$|vite\.config\.|tsconfig)/.test(path)) checks.frontend = true;
     // The release-profile test links the app library and checks profile selection,
     // identity, guarded writes and central sync. Other Rust changes use the full
@@ -128,6 +134,9 @@ function main() {
   // No rename detection: moving a file must check both its old and new area.
   const files = force ? [] : git(["diff", "--name-only", "--no-renames", "-z", refs.base, refs.head]).split("\0").filter(Boolean);
   const checks = selectChecks(files, (revision, path) => git(["show", `${refs[revision]}:${path}`]), force);
+  if (process.env.GITHUB_EVENT_NAME === "workflow_dispatch" && process.env.WINDOWS_WORKSPACE_ONLY === "true") {
+    for (const key of Object.keys(checks)) checks[key] = key === "gpui";
+  }
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, Object.entries(checks).map(([key, value]) => `${key}=${value}\n`).join(""));
   console.log(JSON.stringify({ version, checks }, null, 2));
 }

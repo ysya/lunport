@@ -665,6 +665,10 @@ fn snapshot_for_write(env: &SyncEnv) -> Result<(SyncStateV3, u64), AppError> {
 }
 /// Consuming this value is the explicit confirmation boundary.
 pub fn confirm(env: &SyncEnv, prepared: PreparedImport) -> Result<ImportReceipt, AppError> {
+    confirm_generation(env, prepared, None)
+}
+
+pub(crate) fn confirm_generation(env: &SyncEnv, prepared: PreparedImport, expected: Option<u64>) -> Result<ImportReceipt, AppError> {
     let _lifecycle = env.runtime.lifecycle.lock().unwrap();
     let _vault = env
         .runtime
@@ -672,7 +676,10 @@ pub fn confirm(env: &SyncEnv, prepared: PreparedImport) -> Result<ImportReceipt,
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _publication = env.runtime.format_publication.lock().unwrap();
-    let (state, _) = snapshot_for_write(env)?;
+    let (state, generation) = snapshot_for_write(env)?;
+    if expected.is_some_and(|expected| expected != generation) {
+        return Err(crate::sync::runtime::superseded());
+    }
     if central_local::invocation(&state).is_some() && !prepared.copies.is_empty() {
         return Err(failure("add private keys through Keys before importing this configuration"));
     }

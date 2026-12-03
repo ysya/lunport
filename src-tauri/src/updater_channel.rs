@@ -72,7 +72,7 @@ where
     (on_chunk, on_finish)
 }
 
-fn beta_endpoints() -> Result<Vec<Url>, AppError> {
+pub(crate) fn beta_endpoints() -> Result<Vec<Url>, AppError> {
     BETA_ENDPOINTS
         .iter()
         .map(|endpoint| Url::parse(endpoint).map_err(|e| AppError::Other(format!("invalid beta update endpoint {endpoint}: {e}"))))

@@ -447,6 +447,17 @@ pub(crate) fn edit_records(
     env: &SyncEnv,
     transform: impl Fn(&SyncStateV3, u64) -> Result<SyncStateV3, AppError>,
 ) -> Result<RecordOverview, AppError> {
+    apply_records(env, transform)?;
+    let view = overview(env)?;
+    env.events.status();
+    env.events.wake();
+    Ok(view)
+}
+/// Generation of this publication, for a subsequent credential update bound to the same host.
+pub(crate) fn apply_records(
+    env: &SyncEnv,
+    transform: impl Fn(&SyncStateV3, u64) -> Result<SyncStateV3, AppError>,
+) -> Result<u64, AppError> {
     let lifecycle = env.runtime.lifecycle.lock().unwrap();
     let now = env.now();
     env.runtime.note_activity(now);
@@ -464,12 +475,9 @@ pub(crate) fn edit_records(
             "Shared writes are blocked until the pending account operation completes.".into(),
         ));
     }
-    record_runtime::mutate_records(env, |s| transform(s, now))?;
+    let generation = record_runtime::mutate_records(env, |s| transform(s, now))?;
     drop(lifecycle);
-    let view = overview(env)?;
-    env.events.status();
-    env.events.wake();
-    Ok(view)
+    Ok(generation)
 }
 async fn edit(
     app: AppHandle,
@@ -480,6 +488,31 @@ async fn edit(
     })
     .await
     .map_err(crate::sync::engine::join_error)?
+}
+/// The Group order as both desktops save it: refused while the synced order cannot be read, and in the
+/// person's words when the order, the Group list or the library's room changed meanwhile.
+pub(crate) fn set_group_order(
+    state: &SyncStateV3,
+    account_keys: Option<&crate::sync::crypto::ChainKeys>,
+    expected_ids: &[String],
+    revision: Option<&RecordRevision>,
+    ids: Vec<String>,
+    now: u64,
+) -> Result<SyncStateV3, AppError> {
+    if crate::sync::group_order::blocked_by_opaque(state, account_keys) {
+        return Err(AppError::Other(
+            "The synced group order cannot be read yet. Review Sync before reordering.".into(),
+        ));
+    }
+    crate::sync::group_order::set(state, expected_ids, revision, ids, now).map_err(|e| match e {
+        repo::RepositoryError::NoRoom => AppError::Other(e.to_string()),
+        repo::RepositoryError::ReadOnlyAccount => AppError::Other(
+            "Group ordering is paused. Review Sync and app updates before trying again.".into(),
+        ),
+        _ => AppError::Other(
+            "The group list or its order changed. Refresh the library and try again.".into(),
+        ),
+    })
 }
 #[tauri::command]
 pub async fn records_group_order(
@@ -493,23 +526,14 @@ pub async fn records_group_order(
         env.runtime.core.lock().unwrap().account_keys.clone()
     })?;
     edit(app, move |state, now| {
-        if crate::sync::group_order::blocked_by_opaque(state, account_keys.as_ref()) {
-            return Err(AppError::Other(
-                "The synced group order cannot be read yet. Review Sync before reordering.".into(),
-            ));
-        }
-        crate::sync::group_order::set(state, &expected_ids, revision.as_ref(), ids.clone(), now)
-            .map_err(|e| match e {
-                repo::RepositoryError::NoRoom => AppError::Other(e.to_string()),
-                repo::RepositoryError::ReadOnlyAccount => AppError::Other(
-                    "Group ordering is paused. Review Sync and app updates before trying again."
-                        .into(),
-                ),
-                _ => AppError::Other(
-                    "The group list or its order changed. Refresh the library and try again."
-                        .into(),
-                ),
-            })
+        set_group_order(
+            state,
+            account_keys.as_ref(),
+            &expected_ids,
+            revision.as_ref(),
+            ids.clone(),
+            now,
+        )
     })
     .await
 }
@@ -731,27 +755,21 @@ pub async fn records_connect(
     new_tab: Option<bool>,
 ) -> Result<(), AppError> {
     tauri::async_runtime::spawn_blocking(move || {
-        crate::sync::engine::with_env(&app, |env| {
-            let (s, _) = record_runtime::snapshot(env)?;
-            repo::get_host(&s, &host_id).map_err(error)?;
-            let terminal = terminal_id
-                .or_else(|| {
-                    crate::connect::detect_terminals()
-                        .into_iter()
-                        .next()
-                        .map(|t| t.id)
-                })
-                .ok_or_else(|| AppError::Other("no terminal found".into()))?;
-            crate::connect::launch(&crate::connect::launch_for_id(
-                &terminal,
-                &host_id,
-                new_tab.unwrap_or(false),
-            )?)
-        })?
+        crate::sync::engine::with_env(&app, |env| launch_saved_host(env, &host_id, terminal_id.as_deref(), new_tab.unwrap_or(false)))?
     })
     .await
     .map_err(crate::sync::engine::join_error)?
 }
+
+pub(crate) fn launch_saved_host(env: &crate::sync::env::SyncEnv<'_>, host_id: &str, terminal_id: Option<&str>, new_tab: bool) -> Result<(), AppError> {
+    let (state, _) = record_runtime::snapshot(env)?;
+    repo::get_host(&state, host_id).map_err(error)?;
+    let terminal = terminal_id.map(str::to_owned)
+        .or_else(|| crate::connect::detect_terminals().into_iter().next().map(|t| t.id))
+        .ok_or_else(|| AppError::Other("No external terminal was found.".into()))?;
+    crate::connect::launch(&crate::connect::launch_for_id(&terminal, host_id, new_tab)?)
+}
+
 #[derive(Serialize)]
 pub struct HostKeyVerificationReply {
     identity: crate::session::verify::VerifiedHostKey,
@@ -920,7 +938,7 @@ struct CachedPreview {
 static PREVIEWS: std::sync::OnceLock<
     std::sync::Mutex<std::collections::BTreeMap<String, CachedPreview>>,
 > = std::sync::OnceLock::new();
-const PREVIEW_TTL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+pub(crate) const PREVIEW_TTL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 #[derive(Serialize)]
 pub struct PreviewReply {
     token: String,
@@ -931,6 +949,37 @@ pub struct ImportReply {
     receipt: crate::sync::record_import::ImportReceipt,
     overview: RecordOverview,
 }
+pub(crate) fn prepare_import(
+    env: &SyncEnv,
+    source: &std::path::Path,
+) -> Result<(crate::sync::record_import::PreparedImport, u64), AppError> {
+    let (s, generation) = record_runtime::snapshot(env)?;
+    // Explicit import uses the source user's home for tilde expansion; never ambient environment values.
+    let home = env
+        .home
+        .clone()
+        .or_else(dirs::home_dir)
+        .ok_or_else(|| AppError::Other("cannot determine the import home".into()))?;
+    let mut options = crate::sync::records_v3::importer::ImportOptions::new(home);
+    options.at_ms = env.now();
+    options.reserved_host_ids = repo::list_hosts(&s)
+        .map_err(error)?
+        .into_iter()
+        .map(|h| h.host.id)
+        .collect();
+    // frozen-identity: the folder of managed ssh config files and slot keys that users' ssh configs and synced IdentityFile values already name.
+    let managed = env.ssh_dir.join("sshelter");
+    if let Ok(entries) = std::fs::read_dir(managed) {
+        for entry in entries.take(128).flatten() {
+            if entry.path().extension().is_some_and(|e| e == "conf") {
+                options.excluded_sources.insert(entry.path());
+            }
+        }
+    }
+    let prepared = crate::sync::record_import::prepare(source, &options)?;
+    Ok((prepared, generation))
+}
+
 #[tauri::command]
 pub async fn records_import_preview(
     app: AppHandle,
@@ -938,28 +987,7 @@ pub async fn records_import_preview(
 ) -> Result<PreviewReply, AppError> {
     tauri::async_runtime::spawn_blocking(move || {
         crate::sync::engine::with_env(&app, |env| {
-            let (s, _) = record_runtime::snapshot(env)?;
-            // Explicit import uses the source user's home for tilde expansion; never ambient environment values.
-            let home = dirs::home_dir()
-                .ok_or_else(|| AppError::Other("cannot determine the import home".into()))?;
-            let mut options = crate::sync::records_v3::importer::ImportOptions::new(home);
-            options.at_ms = env.now();
-            options.reserved_host_ids = repo::list_hosts(&s)
-                .map_err(error)?
-                .into_iter()
-                .map(|h| h.host.id)
-                .collect();
-            // frozen-identity: the folder of managed ssh config files and slot keys that users' ssh configs and synced IdentityFile values already name.
-            let managed = env.ssh_dir.join("sshelter");
-            if let Ok(entries) = std::fs::read_dir(managed) {
-                for entry in entries.take(128).flatten() {
-                    if entry.path().extension().is_some_and(|e| e == "conf") {
-                        options.excluded_sources.insert(entry.path());
-                    }
-                }
-            }
-            let prepared =
-                crate::sync::record_import::prepare(std::path::Path::new(&source), &options)?;
+            let (prepared, _) = prepare_import(env, std::path::Path::new(&source))?;
             let preview = prepared.preview().clone();
             let token = crate::sync::slot_rules::new_slot_id()?;
             let mut cache = PREVIEWS.get_or_init(Default::default).lock().unwrap();

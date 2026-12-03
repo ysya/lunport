@@ -971,6 +971,10 @@ impl ConsoleConnection {
         self.inner.end(ENDED_CLEANLY);
     }
 
+    pub(crate) fn ended(&self) -> BoxFuture<'static, String> {
+        self.inner.ended.wait()
+    }
+
     /// The cancel token of the session while one of the person's statements is on the wire; None otherwise, and for Lunport's own
     /// catalog reads.
     fn running_person_statement(&self) -> Option<QueryCancelToken> {
@@ -1319,7 +1323,11 @@ impl Consoles {
     pub(crate) fn abandon(&self, id: &str, ticket: Ticket) {
         let mut entries = self.entries.lock().unwrap();
         if matches!(entries.get(id), Some(Slot::Opening { ticket: opening, .. }) if *opening == ticket) {
-            entries.remove(id);
+            // Dropping an open future must also wake any route authentication that is still
+            // waiting on its blocking preparation thread.
+            if let Some(slot) = entries.remove(id) {
+                slot.end();
+            }
         }
     }
 
@@ -1351,10 +1359,10 @@ impl Consoles {
 }
 
 /// Takes a tab's place back when its open ends without installing a session.
-struct OpeningGuard<'a> {
-    consoles: &'a Consoles,
-    id: &'a str,
-    ticket: Ticket,
+pub(crate) struct OpeningGuard<'a> {
+    pub(crate) consoles: &'a Consoles,
+    pub(crate) id: &'a str,
+    pub(crate) ticket: Ticket,
 }
 
 impl Drop for OpeningGuard<'_> {
@@ -1365,6 +1373,7 @@ impl Drop for OpeningGuard<'_> {
 
 /// A tab's open session, and the upstream it was dialled through, which is the tab's own.
 pub(crate) struct ConsoleSession {
+    runtime: tokio::runtime::Handle,
     pub connection: ConsoleConnection,
     upstream: Arc<dyn Upstream>,
     db_id: String,
@@ -1374,7 +1383,7 @@ pub(crate) struct ConsoleSession {
 
 impl ConsoleSession {
     pub(crate) fn new(connection: ConsoleConnection, upstream: Arc<dyn Upstream>, db_id: String) -> ConsoleSession {
-        ConsoleSession { connection, upstream, db_id, released: AtomicBool::new(false) }
+        ConsoleSession { runtime: tokio::runtime::Handle::current(), connection, upstream, db_id, released: AtomicBool::new(false) }
     }
 
     /// Ends the session as its tab closes: a statement of the person's still running is canceled, the connection closes and the route is
@@ -1406,7 +1415,7 @@ impl ConsoleSession {
             return true;
         }
         let (upstream, db_id) = (Arc::clone(&self.upstream), self.db_id.clone());
-        tauri::async_runtime::spawn(async move {
+        self.runtime.spawn(async move {
             let _ = tokio::time::timeout(CANCEL_WITHIN, async move {
                 let mut stream = stream.await?;
                 token.cancel_query_raw(&mut stream, NoTls).await.map_err(io::Error::other)
@@ -1507,7 +1516,7 @@ pub(crate) fn wrong_password_sentence(user: &str, db: &SavedDatabase, saved_refu
 
 /// The mode a console on `db` opens in when `asked` is asked for: a Cloud SQL console opens as asked, with Cloud SQL's lock or without
 /// it, and any other in `Transaction` mode, whatever was asked.
-fn console_mode(db: &SavedDatabase, asked: ReadOnlyMode) -> Result<ReadOnlyMode, String> {
+pub(crate) fn console_mode(db: &SavedDatabase, asked: ReadOnlyMode) -> Result<ReadOnlyMode, String> {
     match (db.is_cloud_sql(), asked) {
         (true, ReadOnlyMode::Transaction) => Err(CLOUD_SQL_MODES.to_string()),
         (true, asked) => Ok(asked),
@@ -1613,7 +1622,7 @@ pub async fn database_console_open(
     main_only(&window, "Database")?;
     let consoles = consoles(&app);
     let (ticket, cancel) = consoles.begin(&id)?;
-    let _opening = OpeningGuard { consoles: &consoles, id: &id, ticket };
+    let opening = OpeningGuard { consoles: &consoles, id: &id, ticket };
     let preparing = cancel.clone();
     let (upstream, db, prepared, mode) = tauri::async_runtime::spawn_blocking(move || {
         let db = saved_database(&app, &database_id)?;
@@ -1630,13 +1639,26 @@ pub async fn database_console_open(
     })
     .await
     .map_err(|error| error.to_string())??;
+    let (opened, ended) = install_console(&opening, &cancel, upstream, db, prepared, mode).await?;
+    if let Some(ended) = ended {
+        tauri::async_runtime::spawn(async move {
+            let _ = events.send(ConsoleEvent::Ended { message: ended.await });
+        });
+    }
+    Ok(opened)
+}
+
+pub(crate) async fn install_console(
+    opening: &OpeningGuard<'_>, cancel: &CancelToken,
+    upstream: Arc<dyn Upstream>, db: SavedDatabase, prepared: Prepared, mode: ReadOnlyMode,
+) -> Result<(ConsoleOpen, Option<BoxFuture<'static, String>>), String> {
     let user = prepared.user.clone();
-    let (connection, opened, ended) = match sign_in(&upstream, &db, prepared, mode, &cancel).await {
+    let (connection, opened, ended) = match sign_in(&upstream, &db, prepared, mode, cancel).await {
         Ok(signed_in) => signed_in,
         Err(error) => {
             upstream.release(&db.id);
             return match error {
-                OpenError::LockUnsupported(message) => Ok(ConsoleOpen::LockUnsupported { message }),
+                OpenError::LockUnsupported(message) => Ok((ConsoleOpen::LockUnsupported { message }, None)),
                 OpenError::Failed(message) => Err(message),
                 // `sign_in` answers a refused password with this sentence already.
                 OpenError::WrongPassword => Err(wrong_password_sentence(&user, &db, false)),
@@ -1644,14 +1666,10 @@ pub async fn database_console_open(
         }
     };
     let session = Arc::new(ConsoleSession::new(connection, upstream, db.id));
-    if !consoles.finish(&id, ticket, session) {
+    if !opening.consoles.finish(opening.id, opening.ticket, session) {
         return Err(CONSOLE_CLOSED.to_string());
     }
-    tauri::async_runtime::spawn(async move {
-        let message = ended.await;
-        let _ = events.send(ConsoleEvent::Ended { message });
-    });
-    Ok(ConsoleOpen::Opened(opened))
+    Ok((ConsoleOpen::Opened(opened), Some(ended)))
 }
 
 #[tauri::command]

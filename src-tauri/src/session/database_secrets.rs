@@ -119,11 +119,9 @@ pub(crate) fn logins_now(app: &tauri::AppHandle, db: &SavedDatabase) -> Box<dyn 
     }
 }
 
-/// `KeychainLogins` owning its keychain, for a test that hands a store out by value.
-#[cfg(test)]
+/// A device password store that owns its keychain handle.
 pub(crate) struct OwnedKeychainLogins(pub Arc<dyn Keychain>);
 
-#[cfg(test)]
 impl SavedLogins for OwnedKeychainLogins {
     fn get(&self, db: &SavedDatabase) -> Result<SavedLogin, LoginError> {
         KeychainLogins(self.0.as_ref()).get(db)

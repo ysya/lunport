@@ -166,6 +166,18 @@ const _: () = assert!(std::mem::size_of::<ShortBsdInfo>() == 64);
 const PROC_PIDT_SHORTBSDINFO: libc::c_int = 13;
 
 #[cfg(target_os = "macos")]
+pub(crate) fn image_of(pid: u32) -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let pid = i32::try_from(pid).ok()?;
+    let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: the buffer is writable for the length passed to proc_pidpath.
+    let length = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    if length <= 0 { return None }
+    buf.truncate(length as usize);
+    Some(std::ffi::OsString::from_vec(buf).into())
+}
+
+#[cfg(target_os = "macos")]
 fn proc_info(pid: u32) -> Option<ProcInfo> {
     let pid = i32::try_from(pid).ok()?;
     // SAFETY: `ShortBsdInfo` is plain old data; `proc_pidinfo` fills at most `size` bytes.
@@ -175,10 +187,7 @@ fn proc_info(pid: u32) -> Option<ProcInfo> {
         let n = libc::proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, &mut info as *mut _ as *mut libc::c_void, size);
         (n == size).then_some(info)?
     };
-    let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-    // SAFETY: the buffer is `PROC_PIDPATHINFO_MAXSIZE` bytes long.
-    let n = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr() as *mut libc::c_void, buf.len() as u32) };
-    let path = (n > 0).then(|| String::from_utf8_lossy(&buf[..n as usize]).into_owned());
+    let path = image_of(pid as u32).map(|p| p.to_string_lossy().into_owned());
     let argv = needed_args(path.as_deref(), macos_argv(pid).unwrap_or_default());
     Some(ProcInfo { pid: pid as u32, ppid: info.ppid, path, argv })
 }
@@ -237,6 +246,11 @@ fn without_deleted_suffix(path: String) -> String {
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) fn image_of(pid: u32) -> Option<std::path::PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+}
+
+#[cfg(target_os = "linux")]
 fn proc_info(pid: u32) -> Option<ProcInfo> {
     // `comm` 最長 15 個位元組,可能剛好斷在多位元組字的中間:讀位元組再寬鬆地轉成字串(`read_to_string` 會失敗,程序就被當成不存在)。
     let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
@@ -244,7 +258,7 @@ fn proc_info(pid: u32) -> Option<ProcInfo> {
     // `pid (comm) state ppid …`:comm 可能含空白與括號,從最後一個 `)` 之後讀。
     let after = &stat[stat.rfind(')')? + 1..];
     let ppid = after.split_whitespace().nth(1)?.parse().ok()?;
-    let path = std::fs::read_link(format!("/proc/{pid}/exe")).ok().map(|p| without_deleted_suffix(p.display().to_string()));
+    let path = image_of(pid).map(|p| without_deleted_suffix(p.display().to_string()));
     let args: Vec<String> = std::fs::read(format!("/proc/{pid}/cmdline"))
         .map(|bytes| bytes.split(|&b| b == 0).filter(|s| !s.is_empty()).map(|s| String::from_utf8_lossy(s).into_owned()).collect())
         .unwrap_or_default();
@@ -253,10 +267,29 @@ fn proc_info(pid: u32) -> Option<ProcInfo> {
 }
 
 #[cfg(windows)]
+pub(crate) fn image_of(pid: u32) -> Option<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
+    // SAFETY: the handle is checked and closed; the buffer length is passed in and updated by the call.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            None
+        } else {
+            let mut buf = vec![0u16; 32768];
+            let mut len = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len);
+            CloseHandle(handle);
+            (ok != 0).then(|| std::ffi::OsString::from_wide(&buf[..len as usize]).into())
+        }
+    }
+}
+
+#[cfg(windows)]
 fn proc_info(pid: u32) -> Option<ProcInfo> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
-    use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
     // SAFETY: standard Toolhelp iteration; `dwSize` is set before the first call; every handle is closed.
     let ppid = unsafe {
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -277,21 +310,12 @@ fn proc_info(pid: u32) -> Option<ProcInfo> {
         CloseHandle(snapshot);
         found?
     };
-    // SAFETY: the handle is checked and closed; the buffer length is passed in and updated by the call.
-    let path = unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if handle.is_null() {
-            None
-        } else {
-            let mut buf = vec![0u16; 32768];
-            let mut len = buf.len() as u32;
-            let ok = QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len);
-            CloseHandle(handle);
-            (ok != 0).then(|| String::from_utf16_lossy(&buf[..len as usize]))
-        }
-    };
+    let path = image_of(pid).map(|p| p.to_string_lossy().into_owned());
     Some(ProcInfo { pid, ppid, path, argv: Vec::new() })
 }
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+pub(crate) fn image_of(_pid: u32) -> Option<std::path::PathBuf> { None }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn proc_info(_pid: u32) -> Option<ProcInfo> {

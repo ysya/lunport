@@ -52,9 +52,9 @@ const CLEAR_TEXT_PASSWORD: u32 = 3;
 /// Makes the owner that asks the person on behalf of a connection that `cancel` cancels, in the name of the AI client whose request it is
 /// (`None`: the person's). A question that signs in to the database itself, rather than to a host on the way, names the database
 /// (`AuthDatabase`).
-type MakeOwner = Arc<dyn Fn(&CancelToken, Option<&AiAsker>, Option<AuthDatabase>) -> Box<dyn Owner + Send> + Send + Sync>;
+pub(crate) type MakeOwner = Arc<dyn Fn(&CancelToken, Option<&AiAsker>, Option<AuthDatabase>) -> Box<dyn Owner + Send> + Send + Sync>;
 /// The library as it is now, whose hosts a server may be reached through.
-type Library = Arc<dyn Fn() -> Result<SyncStateV3, String> + Send + Sync>;
+pub(crate) type Library = Arc<dyn Fn() -> Result<SyncStateV3, String> + Send + Sync>;
 
 /// Picks the upstream `db` is reached through by its kind: Cloud SQL's for a Cloud SQL instance, a PostgreSQL server's for one. A kind
 /// Lunport cannot open yet is refused with the sentence of why.
@@ -63,7 +63,7 @@ pub(crate) fn upstream_for(app: &tauri::AppHandle, broker: &Arc<Broker>, db: &Sa
 }
 
 /// `upstream_for` with the upstreams it picks from made by `cloud_sql` and `postgres`, only the one picked.
-fn by_kind(db: &SavedDatabase, cloud_sql: impl FnOnce() -> Arc<dyn Upstream>, postgres: impl FnOnce() -> Arc<dyn Upstream>) -> Result<Arc<dyn Upstream>, String> {
+pub(crate) fn by_kind(db: &SavedDatabase, cloud_sql: impl FnOnce() -> Arc<dyn Upstream>, postgres: impl FnOnce() -> Arc<dyn Upstream>) -> Result<Arc<dyn Upstream>, String> {
     match db.kind() {
         DatabaseKind::CloudSql => Ok(cloud_sql()),
         DatabaseKind::Postgres => Ok(postgres()),
@@ -118,12 +118,12 @@ impl PostgresUpstream {
         let hub = Arc::clone(&state.session.auth_questions);
         let requests = AtomicU64::new(0);
         let (for_owner, for_library, for_logins) = (app.clone(), app.clone(), app.clone());
-        PostgresUpstream {
-            link: Arc::new(BrokerLink { app: app.clone() }),
-            library: Arc::new(move || snapshot(&for_library)),
-            secrets: Arc::clone(&state.session.database_secrets),
-            logins: Arc::new(move |db: &SavedDatabase| logins_now(&for_logins, db)),
-            make_owner: Arc::new(move |cancel: &CancelToken, ai: Option<&AiAsker>, database: Option<AuthDatabase>| -> Box<dyn Owner + Send> {
+        Self::new(
+            Arc::new(BrokerLink { app: app.clone() }),
+            Arc::new(move || snapshot(&for_library)),
+            Arc::clone(&state.session.database_secrets),
+            Arc::new(move |db: &SavedDatabase| logins_now(&for_logins, db)),
+            Arc::new(move |cancel: &CancelToken, ai: Option<&AiAsker>, database: Option<AuthDatabase>| -> Box<dyn Owner + Send> {
                 let owner = NativeOwner {
                     ai: ai.cloned(),
                     hub: Arc::clone(&hub),
@@ -136,6 +136,12 @@ impl PostgresUpstream {
                     None => Box::new(owner),
                 }
             }),
+        )
+    }
+
+    pub(crate) fn new(link: Arc<dyn HostLink>, library: Library, secrets: Arc<DatabaseSecrets>, logins: LoginsFor, make_owner: MakeOwner) -> Self {
+        Self {
+            link, library, secrets, logins, make_owner,
             reaches: Mutex::default(),
             targets: Mutex::default(),
             tls: Arc::default(),

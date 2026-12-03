@@ -81,6 +81,8 @@ pub(crate) struct Entry {
     declines: crate::mcp::activity::Declines,
 }
 impl Entry {
+    pub(crate) fn cancel_token(&self) -> CancelToken { self.cancel.clone() }
+
     /// The first window its connection opened that the person declined or left unanswered, for an AI client's tunnel.
     pub(crate) fn declines(&self) -> &crate::mcp::activity::Declines {
         &self.declines
@@ -137,6 +139,8 @@ pub struct Tunnels {
     next: AtomicU64,
 }
 impl Tunnels {
+    pub(crate) fn editing(&self) -> std::sync::MutexGuard<'_, ()> { self.edits.lock().unwrap() }
+
     pub(crate) fn list(&self, state: &crate::sync::records_v3::SyncStateV3) -> Vec<TunnelView> {
         let saved = crate::sync::tunnel_rules::view(state);
         let mut entries = self.entries.lock().unwrap();
@@ -298,7 +302,7 @@ pub(crate) fn stop_reason(end: Option<&IapError>, needs_grant: bool, fallback: S
 }
 
 /// Whether `host_id`'s route has a Privileged Access Manager check.
-fn route_needs_grant(state: &SyncStateV3, host_id: &str) -> bool {
+pub(crate) fn route_needs_grant(state: &SyncStateV3, host_id: &str) -> bool {
     transports::get(state, host_id)
         .is_some_and(|route| matches!(route.kind, TransportKind::GcpIap { pam: Some(_), .. }))
 }
@@ -327,7 +331,7 @@ pub(crate) const AI_ACCESS_ENDED: &str =
     "AI access to this tunnel's host ended, so Lunport stopped the tunnel the AI client started.";
 
 /// Runs the tunnel until it is stopped or its connection ends, or until `watch` ends it.
-fn run(
+pub(crate) fn run(
     rule: &TunnelRule,
     entry: &Entry,
     connector: &Connector<'_>,
@@ -530,7 +534,7 @@ impl super::connect::HostKeyConfirmer for CountedWindow<'_> {
     }
 }
 
-fn finish(entry: &Entry, result: Result<(), String>) {
+pub(crate) fn finish(entry: &Entry, result: Result<(), String>) {
     // A reason of Lunport's own (an AI client's access ended) is the tunnel's error, however its run ended.
     let ended_for = entry.ended_for.lock().unwrap().take();
     let mut live = entry.live.lock().unwrap();

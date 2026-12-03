@@ -35,10 +35,13 @@ type ConfirmedPin = dyn Fn(
         &HostKey,
         &super::connect::CancelToken,
         &(dyn Fn() -> Result<(), DirectoryError> + Sync),
-    ) -> Result<(), DirectoryError>
+    ) -> Result<super::record_pin::PinReceipt, DirectoryError>
     + Send
     + Sync;
 type PasswordReader = dyn Fn(&HopRef, &dyn crate::sync::env::Keychain) -> Result<Option<crate::ssh::Secret>, DirectoryError> + Send + Sync;
+pub(crate) type PinObserver = Arc<dyn Fn(&HostId, super::record_pin::PinReceipt) + Send + Sync>;
+pub(crate) type SnapshotGuard = Arc<dyn Fn(&SyncStateV3) -> Result<(), DirectoryError> + Send + Sync>;
+
 pub struct RecordDirectory {
     sources: RecordSources,
     confirmed_pin: Option<Box<ConfirmedPin>>,
@@ -100,6 +103,30 @@ impl RecordDirectory {
             grant_memory: None,
         }
     }
+    /// Validates exactly the snapshot used for resolution and IAP preparation. Host pins,
+    /// credential approvals and grant state continue to come from the active library.
+    pub(crate) fn with_snapshot_guard(mut self, guard: SnapshotGuard, confirmed: PinObserver) -> Self {
+        let read = self.sources.snapshot;
+        let checked = Arc::new(move || {
+            let state = read()?;
+            guard(&state)?;
+            Ok(state)
+        });
+        if let Some(pin) = self.confirmed_pin.take() {
+            let check_pin = checked.clone();
+            self.confirmed_pin = Some(Box::new(move |hop, previous, key, cancel, caller| {
+                let receipt = pin(hop, previous, key, cancel, &|| {
+                    caller()?;
+                    check_pin().map(drop)
+                })?;
+                confirmed(&hop.id, receipt.clone());
+                Ok(receipt)
+            }));
+        }
+        self.sources.snapshot = Box::new(move || checked());
+        self
+    }
+
     pub(crate) fn with_grant_memory(mut self, remember: Box<GrantMemory>) -> Self {
         self.grant_memory = Some(remember);
         self
@@ -446,7 +473,7 @@ impl HostDirectory for RecordDirectory {
         guard: &(dyn Fn() -> Result<(), DirectoryError> + Sync),
     ) -> Result<(), DirectoryError> {
         if let Some(pin) = &self.confirmed_pin {
-            return pin(hop, previous, key, cancel, guard);
+            return pin(hop, previous, key, cancel, guard).map(drop);
         }
         guard()?;
         if cancel.is_cancelled() {

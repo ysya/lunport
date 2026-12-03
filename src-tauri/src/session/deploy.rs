@@ -25,12 +25,12 @@ fn script(public: &str) -> Result<String, String> {
     // A POSIX installer even when the account's login shell is not sh; no local shell is launched.
     Ok(format!("sh -c '{}'", body.replace('\'', "'\\''")))
 }
-#[cfg(test)]
-#[path = "deploy_tests.rs"]
-mod tests;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 #[path = "deploy_ssh_tests.rs"]
 mod ssh_tests;
+#[cfg(test)]
+#[path = "deploy_tests.rs"]
+mod tests;
 
 use super::{
     auth::Owner,
@@ -65,7 +65,7 @@ pub struct DeployPreview {
     pub public_key: String,
 }
 #[derive(Clone)]
-struct Reviewed {
+pub(crate) struct Reviewed {
     public: DeployPreview,
     target: ApprovedTarget,
     deadline: InteractionDeadline,
@@ -108,7 +108,7 @@ pub struct Deployments {
 }
 
 impl Deployments {
-    fn preview(
+    pub(crate) fn preview(
         &self,
         connector: &Connector<'_>,
         host_id: &str,
@@ -178,7 +178,27 @@ impl Deployments {
             .insert(id.into(), cancel.clone());
         Ok((review, cancel))
     }
-    fn cancel(&self, id: &str) {
+    pub(crate) fn confirm(
+        &self,
+        id: &str,
+        authorized: bool,
+        run: impl FnOnce(&Reviewed, &CancelToken) -> Result<DeployResult, AppError>,
+    ) -> Result<DeployResult, AppError> {
+        let (review, cancel) = match self.take(id, authorized) {
+            Ok(value) => value,
+            Err(outcome) => return Ok(outcome.into()),
+        };
+        struct Active<'a>(&'a Deployments, &'a str);
+        impl Drop for Active<'_> {
+            fn drop(&mut self) {
+                self.0.active.lock().unwrap().remove(self.1);
+            }
+        }
+        let _active = Active(self, id);
+        run(&review, &cancel)
+    }
+
+    pub(crate) fn cancel(&self, id: &str) {
         let pending = self.pending.lock().unwrap();
         if let Some(review) = pending.get(id) {
             review.cancel.cancel();
@@ -477,37 +497,31 @@ pub async fn records_deploy_confirm(
 ) -> Result<DeployResult, AppError> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let (review, cancel) = match state.session.deployments.take(&preview_id, authorized) {
-            Ok(value) => value,
-            Err(outcome) => return Ok(outcome.into()),
-        };
-        struct Active<'a>(&'a Deployments, String);
-        impl Drop for Active<'_> {
-            fn drop(&mut self) {
-                self.0.active.lock().unwrap().remove(&self.1);
-            }
-        }
-        let _active = Active(&state.session.deployments, preview_id.clone());
-        let broker = broker(&app).map_err(AppError::Other)?;
-        let _registered = match broker.register_deployment(cancel.clone()) {
-            Ok(registration) => registration,
-            Err(_) => return Ok(Outcome::Canceled.into()),
-        };
-        let owner = super::auth_window::NativeOwner {
-            ai: None,
-            hub: state.session.auth_questions.clone(),
-            surface: Arc::new(super::auth_window::TauriAuthSurface { app: app.clone() }),
-            request_id: preview_id.clone(),
-            cancel: cancel.clone(),
-        };
-        Ok(execute_recorded(
-            &review,
-            &broker.connector(),
-            &owner,
-            &cancel,
-            &|| records_current(&app),
-            &state.mcp,
-        ))
+        state
+            .session
+            .deployments
+            .confirm(&preview_id, authorized, |review, cancel| {
+                let broker = broker(&app).map_err(AppError::Other)?;
+                let _registered = match broker.register_deployment(cancel.clone()) {
+                    Ok(registration) => registration,
+                    Err(_) => return Ok(Outcome::Canceled.into()),
+                };
+                let owner = super::auth_window::NativeOwner {
+                    ai: None,
+                    hub: state.session.auth_questions.clone(),
+                    surface: Arc::new(super::auth_window::TauriAuthSurface { app: app.clone() }),
+                    request_id: preview_id.clone(),
+                    cancel: cancel.clone(),
+                };
+                Ok(execute_recorded(
+                    review,
+                    &broker.connector(),
+                    &owner,
+                    cancel,
+                    &|| records_current(&app),
+                    &state.mcp,
+                ))
+            })
     })
     .await
     .map_err(crate::sync::engine::join_error)?
@@ -556,7 +570,7 @@ fn audit(
     })
 }
 
-fn execute_recorded(
+pub(crate) fn execute_recorded(
     review: &Reviewed,
     connector: &Connector<'_>,
     owner: &dyn Owner,

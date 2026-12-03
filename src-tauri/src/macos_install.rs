@@ -500,7 +500,8 @@ fn names_earlier_executable(program: &Path, bundle: &Path, executable: &Path) ->
         && same_executable(&bundle_exe(program_bundle), executable)
 }
 
-pub(crate) fn repair_login() {
+/// Each desktop start repairs its login item after `prepare_desktop_launch`; a failure joins the installation status.
+pub fn repair_login() {
     if !crate::app_profile::CURRENT.allows_os_integrations() {
         return;
     }

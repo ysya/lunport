@@ -7,15 +7,15 @@ use std::path::{Path, PathBuf};
 
 #[derive(serde::Serialize)]
 pub struct SavedWorkspace {
-    id: String,
-    active: bool,
-    service: Option<String>,
-    hosts: usize,
-    groups: usize,
-    modified_ms: Option<u64>,
-    error: Option<String>,
+    pub id: String,
+    pub active: bool,
+    pub service: Option<String>,
+    pub hosts: usize,
+    pub groups: usize,
+    pub modified_ms: Option<u64>,
+    pub error: Option<String>,
 }
-pub(super) fn source(root: &Path, id: &str) -> Result<PathBuf, AppError> {
+pub(crate) fn source(root: &Path, id: &str) -> Result<PathBuf, AppError> {
     let folder = if id == "original" {
         root.to_owned()
     } else if hex(id, 32) {
@@ -40,7 +40,7 @@ pub(super) fn source(root: &Path, id: &str) -> Result<PathBuf, AppError> {
     }
     Ok(path)
 }
-fn list(root: &Path, active: &Path) -> Result<Vec<SavedWorkspace>, AppError> {
+pub(crate) fn list(root: &Path, active: &Path) -> Result<Vec<SavedWorkspace>, AppError> {
     let mut ids = vec![];
     if root.join("sync-state.json").try_exists()? {
         ids.push("original".to_owned());

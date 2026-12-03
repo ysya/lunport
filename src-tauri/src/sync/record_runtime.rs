@@ -49,7 +49,7 @@ fn blocked(kind: StartupErrorKind, reason: impl Into<String>) -> StartupProbe {
         reason: reason.into(),
     }
 }
-fn fresh_records(device_name: &str) -> Result<SyncStateV3, AppError> {
+pub(crate) fn fresh_records(device_name: &str) -> Result<SyncStateV3, AppError> {
     // Construction only: no legacy loader, saver or upgrade may run here.
     let identity = SyncStateV2::fresh(device_name)?;
     Ok(SyncStateV3 {

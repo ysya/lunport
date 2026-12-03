@@ -6,6 +6,8 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "bundle:native": "node scripts/bundle-native-desktop.mjs",
+    "dev:native": "node scripts/dev-native-desktop.mjs",
     "build": "tsc && vite build",
     "preview": "vite preview",
     "test": "vitest run",
