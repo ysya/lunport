@@ -253,6 +253,10 @@ impl Connections {
         let (muted, primary, foreground, hover, border) =
             (theme.muted_foreground, theme.primary, theme.foreground, theme.accent, theme.border);
         let mut column = div().flex().flex_col().gap(rems(0.15));
+        // A Group is dragged onto another of the same parent, as the web interface reorders them; not while the column is
+        // searched, where Groups of different parents are listed together.
+        let reorder = editable && !searching;
+        let siblings: Vec<String> = shown.iter().map(|group| group.id.clone()).collect();
         for group in shown {
             let scope = Scope::Group(group.id.clone());
             let chosen = self.scope == scope;
@@ -348,6 +352,24 @@ impl Connections {
                         .on_click(cx.listener(move |this, _, window, cx| this.launch(Open::EditGroup(id.clone()), window, cx)))
                         .child(ui::icon("ellipsis").size(rems(1.))),
                 );
+            }
+            if reorder {
+                let dragged = GroupDrag {
+                    id: group.id.clone(),
+                    name: group.name.clone(),
+                    siblings: siblings.clone(),
+                };
+                let (target, over) = (group.id.clone(), group.id.clone());
+                row = row
+                    .on_drag(dragged, |drag, _, _, cx| cx.new(|_| drag.clone()))
+                    .drag_over::<GroupDrag>(move |style, drag, _, cx| {
+                        if drag.id != over && drag.siblings.contains(&over) {
+                            style.bg(ui::selected(cx))
+                        } else {
+                            style
+                        }
+                    })
+                    .on_drop(cx.listener(move |this, drag: &GroupDrag, _, cx| this.place_group(drag, &target, cx)));
             }
             column = column.child(row);
             if expanded && !children.is_empty() {
@@ -1262,6 +1284,71 @@ fn host_menu(
 
 fn launch(view: &WeakEntity<Connections>, open: Open, window: &mut Window, cx: &mut App) {
     let _ = view.update(cx, |this, cx| this.launch(open, window, cx));
+}
+
+/// A Group being dragged in the browse column, with the Groups it may be placed among.
+#[derive(Clone)]
+struct GroupDrag {
+    id: String,
+    name: String,
+    siblings: Vec<String>,
+}
+
+impl Render for GroupDrag {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        div()
+            .px(rems(0.6))
+            .py(rems(0.35))
+            .flex()
+            .items_center()
+            .gap(rems(0.4))
+            .rounded(rems(0.4))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.popover)
+            .shadow_md()
+            .text_size(rems(0.8))
+            .font_weight(FontWeight::BOLD)
+            .child(ui::icon("folder").size(rems(1.)).text_color(theme.primary))
+            .child(self.name.clone())
+    }
+}
+
+impl Connections {
+    /// Places the dragged Group where it was dropped: before `target` when it came from below, after it when from above.
+    fn place_group(&mut self, drag: &GroupDrag, target: &str, cx: &mut Context<Self>) {
+        let position = |id: &str| drag.siblings.iter().position(|sibling| sibling == id);
+        let (Some(from), Some(to)) = (position(&drag.id), position(target)) else {
+            return;
+        };
+        if from == to {
+            return;
+        }
+        let (Source::Owned { core, .. }, Some(snapshot)) = (
+            cx.global::<Windows>().source.clone(),
+            self.entries.as_ref().and_then(|rows| rows.snapshot.clone()),
+        ) else {
+            return;
+        };
+        let Some(group) = snapshot.groups.entries.iter().find(|g| g.group.id == drag.id).cloned() else {
+            return;
+        };
+        let target = target.to_owned();
+        let work = cx
+            .background_executor()
+            .spawn(async move { core.place_group(&snapshot.groups, &group, &target, from < to) });
+        cx.spawn(async move |view, cx| {
+            let result = work.await;
+            let _ = view.update(cx, |this, cx| {
+                if let Err(error) = result {
+                    this.error = Some(error);
+                }
+                this.refresh(cx);
+            });
+        })
+        .detach();
+    }
 }
 
 /// Lists the Groups by name again, dropping the order they were given.

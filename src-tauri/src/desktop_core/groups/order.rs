@@ -145,14 +145,7 @@ impl Groups {
     }
 
     fn moved(&self, group: &GroupView, direction: GroupMove) -> Option<Vec<String>> {
-        if self.order.blocked || group.group_error.is_some() {
-            return None;
-        }
-        let siblings: Vec<String> = self
-            .children(&group.group.scope, group.group.payload.parent_id.as_deref())
-            .into_iter()
-            .map(|g| g.group.id.clone())
-            .collect();
+        let siblings = self.siblings(group)?;
         let at = siblings.iter().position(|id| id == &group.group.id)?;
         let target = match direction {
             GroupMove::Up => siblings.get(at.checked_sub(1)?)?,
@@ -164,6 +157,25 @@ impl Groups {
             &group.group.id,
             target,
             direction == GroupMove::Down,
+        )
+    }
+
+    /// The order with `group` just before or after `target`, a Group that shares its parent. None when nothing would change.
+    fn placed(&self, group: &GroupView, target: &str, after: bool) -> Option<Vec<String>> {
+        let siblings = self.siblings(group)?;
+        moved(&self.order.ids, &siblings, &group.group.id, target, after)
+    }
+
+    /// The ids of the Groups that share `group`'s parent, in their order, while the order can change.
+    fn siblings(&self, group: &GroupView) -> Option<Vec<String>> {
+        if self.order.blocked || group.group_error.is_some() {
+            return None;
+        }
+        Some(
+            self.children(&group.group.scope, group.group.payload.parent_id.as_deref())
+                .into_iter()
+                .map(|g| g.group.id.clone())
+                .collect(),
         )
     }
 
@@ -184,6 +196,20 @@ impl DesktopCore {
         let ids = reviewed
             .moved(group, direction)
             .ok_or("This Group cannot move further in that direction.")?;
+        self.save_group_order(reviewed, ids)
+    }
+
+    /// Place a Group just before or after another Group that shares its parent, as dragging it in the library does.
+    pub fn place_group(
+        &self,
+        reviewed: &Groups,
+        group: &GroupView,
+        target: &str,
+        after: bool,
+    ) -> Result<(), String> {
+        let ids = reviewed
+            .placed(group, target, after)
+            .ok_or("This Group cannot be placed there.")?;
         self.save_group_order(reviewed, ids)
     }
 
@@ -344,5 +370,59 @@ mod tests {
         let sorted = owner.snapshot().unwrap().groups;
         assert!(!sorted.custom_order());
         assert_eq!(listed(&sorted), listed(&by_name));
+    }
+
+    #[test]
+    fn a_dragged_group_lands_beside_a_sibling_and_never_under_another_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = crate::desktop_core::tests::open_fixture(
+            dir.path(),
+            std::sync::Arc::new(MemKeychain::default()),
+        )
+        .unwrap();
+        for name in ["Development", "Operations", "Staging"] {
+            let mut draft = new_group();
+            draft.name = name.into();
+            owner
+                .save_group(None, &HostScope::Local, &draft, true)
+                .unwrap();
+        }
+        let groups = owner.snapshot().unwrap().groups;
+        let named = |groups: &Groups, name: &str| {
+            groups
+                .entries
+                .iter()
+                .find(|g| g.group.payload.name == name)
+                .unwrap()
+                .clone()
+        };
+        let names = |groups: &Groups| -> Vec<String> {
+            groups
+                .ordered()
+                .into_iter()
+                .map(|(_, g)| g.group.payload.name.clone())
+                .collect()
+        };
+        let staging = named(&groups, "Staging");
+        let development = named(&groups, "Development");
+        owner
+            .place_group(&groups, &staging, &development.group.id, false)
+            .unwrap();
+        let groups = owner.snapshot().unwrap().groups;
+        assert_eq!(names(&groups), ["Staging", "Development", "Operations"]);
+        let staging = named(&groups, "Staging");
+        let operations = named(&groups, "Operations");
+        owner
+            .place_group(&groups, &staging, &operations.group.id, true)
+            .unwrap();
+        let groups = owner.snapshot().unwrap().groups;
+        assert_eq!(names(&groups), ["Development", "Operations", "Staging"]);
+        let staging = named(&groups, "Staging");
+        assert!(owner
+            .place_group(&groups, &staging, &staging.group.id, true)
+            .is_err());
+        assert!(owner
+            .place_group(&groups, &staging, "not-a-sibling", false)
+            .is_err());
     }
 }
