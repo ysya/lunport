@@ -31,6 +31,8 @@ const ICONS = {
   "window-minimize": "minus", "window-restore": "copy", "arrow-down-a-z": "arrow-down-a-z", "folder-input": "folder-input",
   "folder-plus": "folder-plus", "lock-open": "lock-open", library: "library", unplug: "unplug", "maximize-2": "maximize-2",
   "columns-2": "columns-2", "rows-2": "rows-2", "arrow-up-from-line": "arrow-up-from-line",
+  "cloud-check": "cloud-check",
+  "lock-keyhole": "lock-keyhole",
 };
 
 const escaped = value => String(value).replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
