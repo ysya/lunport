@@ -1,22 +1,37 @@
-//! A request belongs to one terminal and disappears when that terminal resolves or closes it.
-use gpui::{App, ClipboardItem, Context, Entity, Window, div, prelude::*, rgb};
-use gpui_component::{
-    Disableable,
-    button::Button,
-    input::{Input, InputState},
+//! A request belongs to one terminal and disappears when that terminal resolves or closes it. Each is laid out as the web
+//! interface's decision windows are: a header with the question's symbol and title, its context in a column that scrolls, the
+//! answer under it and the buttons at the bottom, which stay in view however small the window or panel is.
+use crate::ai_request::reveal;
+use crate::ui;
+use gpui::{
+    AnyElement, App, ClipboardItem, Context, Div, Entity, FontWeight, Hsla, SharedString,
+    Subscription, Window, div, prelude::*, relative, rems,
 };
-use lunport_service::desktop_core::terminal::Prompt;
+use gpui_component::{
+    ActiveTheme, Disableable, Sizable,
+    button::{Button, ButtonCustomVariant, ButtonVariants},
+    input::{Input, InputEvent, InputState},
+};
 use lunport_service::desktop_core::ai::{Asker as AiAsker, Unreviewed};
-use std::time::Duration;
+use lunport_service::desktop_core::terminal::{AuthRequest, HostKeyRequest, Prompt};
+use std::time::{Duration, Instant};
 
 pub fn secret_input(state: &Entity<InputState>) -> gpui::Div {
-    div()
+    copy_guard(div()).child(Input::new(state))
+}
+
+/// A secret's field: what is typed into it can be neither copied nor cut.
+fn copy_guard(field: Div) -> Div {
+    field
         .capture_action(|_: &gpui_component::input::Copy, _, cx| cx.stop_propagation())
         .capture_action(|_: &gpui_component::input::Cut, _, cx| cx.stop_propagation())
-        .child(Input::new(state))
 }
 
 type Answer = Box<dyn Fn(&Prompt, Option<String>) -> Result<(), String>>;
+
+/// The longest grant the form lets a person ask for, in minutes, and the longest justification.
+const MAX_GRANT_MINUTES: u32 = 480;
+const MAX_JUSTIFICATION_CHARS: usize = 512;
 
 pub struct ApprovalView {
     prompt: Prompt,
@@ -28,6 +43,15 @@ pub struct ApprovalView {
     armed: bool,
     sent: bool,
     error: Option<String>,
+    /// When an authentication question stops waiting for its answer.
+    deadline: Option<Instant>,
+    /// Whether a hidden answer is shown as it is typed.
+    shown: bool,
+    /// Whether the fingerprint was just copied.
+    copied: bool,
+    /// Whether the connection's identifiers are unfolded.
+    details: bool,
+    _watch: Vec<Subscription>,
 }
 
 impl ApprovalView {
@@ -35,6 +59,14 @@ impl ApprovalView {
         prompt: Prompt,
         answer: impl Fn(&Prompt, Option<String>) -> Result<(), String> + 'static,
     ) -> Self {
+        // A server's question waits two minutes; a grant request is Lunport's own and waits five.
+        let deadline = match &prompt {
+            Prompt::Authentication(r) => {
+                let cap = if r.grant.is_some() { 300_000 } else { 120_000 };
+                Some(Instant::now() + Duration::from_millis(r.remaining_ms.min(cap)))
+            }
+            Prompt::HostKey(_) => None,
+        };
         Self {
             prompt,
             target: None,
@@ -45,11 +77,25 @@ impl ApprovalView {
             armed: false,
             sent: false,
             error: None,
+            deadline,
+            shown: false,
+            copied: false,
+            details: false,
+            _watch: Vec::new(),
         }
     }
 
+    fn remaining(&self) -> Option<Duration> {
+        self.deadline
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+    }
+
+    fn expired(&self) -> bool {
+        self.remaining().is_some_and(|left| left.is_zero())
+    }
+
     fn submit(&mut self, accept: bool, cx: &mut Context<Self>) {
-        if self.sent || (accept && !self.armed) {
+        if self.sent || (accept && (!self.armed || self.expired())) {
             return;
         }
         let value = if !accept {
@@ -67,16 +113,13 @@ impl ApprovalView {
                             .minutes
                             .as_ref()
                             .and_then(|m| m.read(cx).value().trim().parse::<u32>().ok());
-                        let max = grant.max_minutes.unwrap_or(480).min(480);
+                        let max = grant_max_minutes(grant.max_minutes);
                         let Some(minutes) = minutes.filter(|n| (1..=max).contains(n)) else {
                             self.error = Some(format!("Enter a duration of 1–{max} minutes."));
                             cx.notify();
                             return;
                         };
-                        if value.trim().is_empty()
-                            || value.chars().count() > 512
-                            || value.chars().any(char::is_control)
-                        {
+                        if !justification_acceptable(&value) {
                             self.error = Some(
                                 "Enter a one-line justification of up to 512 characters.".into(),
                             );
@@ -101,6 +144,77 @@ impl ApprovalView {
         }
         cx.notify();
     }
+
+    /// Redraws the view as a field changes, and answers with Enter.
+    fn watch(&mut self, input: &Entity<InputState>, window: &mut Window, cx: &mut Context<Self>) {
+        self._watch.push(cx.subscribe_in(
+            input,
+            window,
+            |this, _, event: &InputEvent, _, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => this.submit(true, cx),
+                _ => {}
+            },
+        ));
+    }
+
+    /// Starts the moment after which the answer may be given, and for a question that expires, the clock its header shows.
+    fn start_clock(&mut self, cx: &mut Context<Self>) {
+        if self.arming {
+            return;
+        }
+        self.arming = true;
+        let ticks = self.deadline.is_some();
+        cx.spawn(async move |view, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(700))
+                .await;
+            let _ = view.update(cx, |this, cx| {
+                this.armed = true;
+                cx.notify();
+            });
+            while ticks {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let going = view.update(cx, |this, cx| {
+                    cx.notify();
+                    !this.expired()
+                });
+                if !matches!(going, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn copy(&mut self, fingerprint: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(fingerprint));
+        self.copied = true;
+        cx.notify();
+        cx.spawn(async move |view, cx| {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            let _ = view.update(cx, |this, cx| {
+                this.copied = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
+/// The longest grant the form offers: the entitlement's maximum when Privileged Access Manager said it, never above the form's own
+/// limit.
+fn grant_max_minutes(max: Option<u32>) -> u32 {
+    max.unwrap_or(MAX_GRANT_MINUTES).min(MAX_GRANT_MINUTES)
+}
+
+/// A justification the broker accepts: something in it, one line, no control characters, at most 512 characters.
+fn justification_acceptable(value: &str) -> bool {
+    !value.trim().is_empty()
+        && value.chars().count() <= MAX_JUSTIFICATION_CHARS
+        && !value.chars().any(char::is_control)
 }
 
 /// Which window the person agrees in.
@@ -115,7 +229,7 @@ enum AgreeingIn {
 fn asked_by(ai: &AiAsker) -> String {
     format!(
         "Asked by {}, an AI client using Lunport AI access.",
-        crate::ai_request::reveal(&ai.client)
+        reveal(&ai.client)
     )
 }
 
@@ -139,213 +253,759 @@ fn unreviewed_note(ai: &AiAsker, window: AgreeingIn) -> Option<String> {
     })
 }
 
-// Make server and account labels unambiguous even when a record contains invisible characters.
-fn identity(value: &str) -> String {
-    value.escape_debug().to_string()
+/// When a saved key was pinned, as the changed-key and saved-key texts say it: the date and the time to the minute.
+fn pinned_on(ms: u64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    let Some(time) = lunport_service::desktop_core::activity::recorded_time(ms, now) else {
+        return "an unknown date".into();
+    };
+    // `full` reads "Nov 15, 2023 6:13:00 AM GMT+1": the date, then the time without its seconds.
+    let words: Vec<&str> = time.full.split(' ').collect();
+    match words.as_slice() {
+        [month, day, year, clock, half, ..] => {
+            let clock = clock.rsplit_once(':').map_or(*clock, |(minutes, _)| minutes);
+            format!("{month} {day} {year}, {clock} {half}")
+        }
+        _ => time.full,
+    }
+}
+
+fn host_key_title(r: &HostKeyRequest) -> &'static str {
+    if r.changed.is_some() {
+        "Server identity changed"
+    } else {
+        "Verify server identity"
+    }
+}
+
+fn host_key_body(r: &HostKeyRequest) -> String {
+    if r.changed.is_some() {
+        return "This key differs from the saved identity. The connection may be intercepted. Refuse unless you have verified why the server's key changed.".into();
+    }
+    // The library already has this very key (another device saved it, or this one before its approval lapsed): each device still
+    // decides.
+    if let Some(saved) = &r.saved {
+        return format!(
+            "This key matches the one saved in your library on {}. Each device confirms a server key once before using it.",
+            pinned_on(saved.pinned_at_ms)
+        );
+    }
+    "This server is new to Lunport. Compare its fingerprint with a trusted source before connecting.".into()
+}
+
+fn host_key_endpoint(r: &HostKeyRequest) -> String {
+    let host = if r.hostname.contains(':') && !r.hostname.starts_with('[') {
+        format!("[{}]", r.hostname)
+    } else {
+        r.hostname.clone()
+    };
+    format!("{}:{}", reveal(&host), r.port)
+}
+
+fn auth_title(r: &AuthRequest) -> &'static str {
+    if r.grant.is_some() {
+        "Request a grant"
+    } else if r.kind == "sudo" {
+        "Sudo authorization"
+    } else if r.database.is_some() {
+        "Database sign-in"
+    } else {
+        "SSH authentication"
+    }
+}
+
+fn answer_label(kind: &str) -> &'static str {
+    match kind {
+        "sudo" => "Sudo password",
+        "password" => "Password",
+        "passphrase" => "Key passphrase",
+        _ => "Authentication answer",
+    }
+}
+
+/// The time a question has left, as its header shows it.
+fn time_left(left: Duration) -> String {
+    let seconds = left.as_millis().div_ceil(1000) as u64;
+    if seconds >= 60 {
+        format!("{}m {:02}s", seconds / 60, seconds % 60)
+    } else {
+        format!("{seconds}s")
+    }
+}
+
+/// The parts of a decision window, as the web interface's `DecisionLayout` draws them.
+struct Decision {
+    icon: &'static str,
+    title: &'static str,
+    description: Option<String>,
+    meta: Option<String>,
+    danger: bool,
+    body: Vec<AnyElement>,
+    response: Option<AnyElement>,
+    actions: Vec<AnyElement>,
+}
+
+/// The web interface's inset of a decision window's content from its sides.
+const DECISION_INSET: f32 = 1.333333;
+
+/// A small window that asks one question: its header, its context in a column that scrolls, the answer and the buttons, which stay
+/// in view.
+fn decision_layout(id: &'static str, parts: Decision, cx: &App) -> gpui::Stateful<Div> {
+    let theme = cx.theme();
+    let (ground, line, symbol) = if parts.danger {
+        (
+            ui::mix(theme.danger, theme.group_box, 0.08),
+            ui::mix(theme.danger, theme.border, 0.25),
+            theme.danger,
+        )
+    } else {
+        (theme.muted, theme.border, theme.muted_foreground)
+    };
+    let header = div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(rems(0.75))
+        .pt(rems(1.1))
+        .px(rems(DECISION_INSET))
+        .pb(rems(0.85))
+        .child(
+            div()
+                .size(rems(2.2))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .border_1()
+                .border_color(line)
+                .rounded(rems(0.55))
+                .bg(ground)
+                .child(ui::icon(parts.icon).size(rems(1.25)).text_color(symbol)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .text_size(rems(1.))
+                        .line_height(relative(1.4))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(parts.title),
+                )
+                .children(parts.description.map(|description| {
+                    div()
+                        .mt(rems(0.25))
+                        .text_size(rems(0.75))
+                        .line_height(relative(1.5))
+                        .text_color(theme.muted_foreground)
+                        .child(description)
+                })),
+        )
+        .children(parts.meta.map(|meta| {
+            div()
+                .flex_none()
+                .text_size(rems(0.75))
+                .text_color(theme.muted_foreground)
+                .child(meta)
+        }));
+    let body = div()
+        .id(SharedString::from(format!("{id}-body")))
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .gap(rems(0.85))
+        .pt(rems(0.25))
+        .px(rems(DECISION_INSET))
+        .pb(rems(1.))
+        .text_size(rems(0.85))
+        .line_height(relative(1.5))
+        .children(parts.body);
+    div()
+        .id(id)
+        .size_full()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .bg(theme.background)
+        .text_color(theme.foreground)
+        .child(header)
+        .child(body)
+        .children(parts.response.map(|response| {
+            div()
+                .flex_none()
+                .px(rems(DECISION_INSET))
+                .pb(rems(0.85))
+                .child(response)
+        }))
+        .child(
+            div()
+                .flex_none()
+                .flex()
+                .flex_wrap()
+                .justify_end()
+                .gap(rems(0.5))
+                .px(rems(DECISION_INSET))
+                .py(rems(0.85))
+                .border_t_1()
+                .border_color(theme.border)
+                .bg(theme.group_box)
+                .children(parts.actions),
+        )
+}
+
+/// A line of small text, as the windows' notes are set.
+fn small(text: impl Into<SharedString>, color: Hsla) -> Div {
+    div()
+        .text_size(rems(0.75))
+        .line_height(rems(1.))
+        .text_color(color)
+        .child(text.into())
+}
+
+/// Small text set loosely, as the explanations that are read whole are.
+fn relaxed(text: impl Into<SharedString>, color: Hsla) -> Div {
+    small(text, color).line_height(relative(1.625))
+}
+
+/// Exact text, such as an address or a fingerprint, in the small monospaced type.
+fn exact(text: impl Into<SharedString>, color: Hsla, cx: &App) -> Div {
+    div()
+        .text_size(rems(0.75))
+        .line_height(rems(1.))
+        .font_family(ui::mono(cx))
+        .text_color(color)
+        .child(text.into())
+}
+
+/// A form's label, as the web interface's `Label` sets it.
+fn label(text: &'static str) -> Div {
+    div()
+        .text_size(rems(0.875))
+        .line_height(relative(1.))
+        .font_weight(FontWeight::MEDIUM)
+        .child(text)
+}
+
+/// Who asked and what then goes ahead unreviewed, when an AI client's request opened the window.
+fn ai_section(ai: &AiAsker, window: AgreeingIn, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    div()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .gap(rems(0.25))
+        .child(relaxed(asked_by(ai), theme.muted_foreground))
+        .children(
+            unreviewed_note(ai, window)
+                .map(|note| relaxed(note, theme.foreground).font_weight(FontWeight::MEDIUM)),
+        )
+        .into_any_element()
+}
+
+/// The destructive button kind: the danger colour on a tint of it.
+fn destructive(cx: &App) -> ButtonCustomVariant {
+    let danger = cx.theme().danger;
+    ButtonCustomVariant::new(cx)
+        .color(danger.opacity(0.2))
+        .foreground(danger)
+        .border(gpui::transparent_black())
+        .hover(danger.opacity(0.3))
+        .active(danger.opacity(0.3))
+}
+
+impl ApprovalView {
+    fn host_key(&mut self, r: &HostKeyRequest, cx: &mut Context<Self>) -> Decision {
+        let theme = cx.theme();
+        let (muted, danger, foreground) = (theme.muted_foreground, theme.danger, theme.foreground);
+        let changed = r.changed.is_some();
+        let mut body = Vec::new();
+        if let Some(target) = &self.target {
+            body.push(small(target.clone(), muted).flex_none().into_any_element());
+        }
+        if changed {
+            body.push(relaxed(host_key_body(r), danger).flex_none().into_any_element());
+        }
+        if let Some(ai) = &r.ai {
+            body.push(ai_section(ai, AgreeingIn::HostKey, cx));
+        }
+        let server = format!(
+            "{}{}",
+            if r.user.is_empty() {
+                String::new()
+            } else {
+                format!("{}@", reveal(&r.user))
+            },
+            host_key_endpoint(r)
+        );
+        body.push(
+            div()
+                .flex_none()
+                .flex()
+                .items_start()
+                .justify_between()
+                .gap(rems(1.))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(rems(0.25))
+                        .child(small("Server", muted))
+                        .child(exact(server, foreground, cx)),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .flex_col()
+                        .items_end()
+                        .gap(rems(0.25))
+                        .child(small("Key type", muted))
+                        .child(exact(reveal(&r.algorithm), foreground, cx)),
+                )
+                .into_any_element(),
+        );
+        let fingerprint = r.fingerprint.clone();
+        let copy = Button::new("copy-fingerprint")
+            .ghost()
+            .small()
+            .size(rems(1.5))
+            .icon(ui::icon(if self.copied { "check" } else { "copy" }).size(rems(0.75)))
+            .tooltip("Copy server fingerprint")
+            .on_click(cx.listener(move |this, _, _, cx| this.copy(fingerprint.clone(), cx)));
+        let theme = cx.theme();
+        body.push(
+            div()
+                .flex_none()
+                .px(rems(0.75))
+                .py(rems(0.5))
+                .border_1()
+                .border_color(if changed {
+                    danger.opacity(0.3)
+                } else {
+                    theme.border
+                })
+                .rounded(rems(0.5))
+                .bg(theme.muted.opacity(0.4))
+                .child(
+                    div()
+                        .mb(rems(0.25))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(rems(0.5))
+                        .child(
+                            div()
+                                .text_size(rems(0.75))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(if changed {
+                                    "Presented fingerprint"
+                                } else {
+                                    "SHA-256 fingerprint"
+                                }),
+                        )
+                        .child(copy),
+                )
+                .child(exact(reveal(&r.fingerprint), foreground, cx).line_height(relative(1.625)))
+                .into_any_element(),
+        );
+        if let Some(old) = &r.changed {
+            body.push(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .gap(rems(0.25))
+                    .child(
+                        small(format!("Saved fingerprint · {}", pinned_on(old.pinned_at_ms)), muted)
+                            .font_weight(FontWeight::MEDIUM),
+                    )
+                    .child(exact(reveal(&old.fingerprint), muted, cx))
+                    .into_any_element(),
+            );
+        } else {
+            body.push(relaxed(host_key_body(r), muted).flex_none().into_any_element());
+        }
+        let (refuse, trust) = if changed {
+            ("Refuse", "Accept new key")
+        } else {
+            ("Cancel", "Trust this key")
+        };
+        let trust = ui::small_button("answer-prompt", None, trust)
+            .disabled(!self.armed || self.sent)
+            .on_click(cx.listener(|this, _, _, cx| this.submit(true, cx)));
+        Decision {
+            icon: if changed { "shield-alert" } else { "key-round" },
+            title: host_key_title(r),
+            description: Some(reveal(&r.alias)),
+            meta: None,
+            danger: changed,
+            body,
+            response: None,
+            actions: vec![
+                ui::small_button("cancel-prompt", None, refuse)
+                    .outline()
+                    .disabled(self.sent)
+                    .on_click(cx.listener(|this, _, _, cx| this.submit(false, cx)))
+                    .into_any_element(),
+                if changed {
+                    trust.custom(destructive(cx)).into_any_element()
+                } else {
+                    trust.primary().into_any_element()
+                },
+            ],
+        }
+    }
+
+    fn authentication(
+        &mut self,
+        r: &AuthRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Decision {
+        let expired = self.expired();
+        if expired {
+            // An expired question keeps nothing that was typed into it.
+            self.input = None;
+            self.minutes = None;
+        }
+        let inactive = expired || self.sent;
+        let grant = r.grant.as_ref();
+        if !inactive && self.input.is_none() {
+            let initial = grant
+                .and_then(|g| {
+                    g.suggested
+                        .as_ref()
+                        .and_then(|s| s.justification.clone())
+                        .or_else(|| g.justification.clone())
+                })
+                .unwrap_or_default();
+            let masked = !r.echo && grant.is_none();
+            let input = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .masked(masked && !self.shown)
+                    .default_value(initial)
+            });
+            self.watch(&input, window, cx);
+            self.input = Some(input);
+        }
+        if let Some(grant) = grant.filter(|_| !inactive && self.minutes.is_none()) {
+            let minutes = grant
+                .suggested
+                .as_ref()
+                .and_then(|s| s.minutes)
+                .unwrap_or(grant.minutes);
+            let input = cx.new(|cx| InputState::new(window, cx).default_value(minutes.to_string()));
+            self.watch(&input, window, cx);
+            self.minutes = Some(input);
+        }
+        let theme = cx.theme();
+        let (muted, danger) = (theme.muted_foreground, theme.danger);
+        let mut body = Vec::new();
+        if let Some(ai) = &r.ai {
+            let agreeing = if grant.is_some() {
+                AgreeingIn::Grant
+            } else {
+                AgreeingIn::Question
+            };
+            body.push(ai_section(ai, agreeing, cx));
+        }
+        let hop_line = |user: &str, hostname: &str, port: u16| {
+            format!("{}@{}:{port}", reveal(user), reveal(hostname))
+        };
+        let mut context = div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(rems(0.25))
+            .text_size(rems(0.875))
+            .line_height(rems(1.25))
+            .children(self.target.clone().map(|target| small(target, muted)));
+        if grant.is_some() {
+            context = context.child(reveal(&r.text)).children(r.hop.as_ref().map(|hop| {
+                exact(
+                    format!("{} · {}", reveal(&hop.alias), hop_line(&hop.user, &hop.hostname, hop.port)),
+                    muted,
+                    cx,
+                )
+            }));
+            body.push(context.into_any_element());
+        } else {
+            context = if let Some(database) = &r.database {
+                context
+                    .child(div().font_weight(FontWeight::MEDIUM).child(reveal(&database.name)))
+                    .child(exact(
+                        format!(
+                            "{}{}",
+                            reveal(&database.address),
+                            database
+                                .via
+                                .as_ref()
+                                .map(|via| format!(" via {}", reveal(via)))
+                                .unwrap_or_default()
+                        ),
+                        muted,
+                        cx,
+                    ))
+            } else if let Some(hop) = &r.hop {
+                context
+                    .child(div().font_weight(FontWeight::MEDIUM).child(reveal(&hop.alias)))
+                    .child(exact(hop_line(&hop.user, &hop.hostname, hop.port), muted, cx))
+            } else {
+                context.child("Server context: Unknown")
+            };
+            body.push(context.into_any_element());
+            // The server controls its prompt, while the verified destination above is supplied by the owner.
+            body.push(
+                div()
+                    .flex_none()
+                    .child(div().mb(rems(0.25)).text_color(muted).child(if r.kind == "sudo" {
+                        "Sudo request".to_owned()
+                    } else {
+                        format!("Server prompt · {}", reveal(&r.kind))
+                    }))
+                    .child(reveal(&r.text))
+                    .into_any_element(),
+            );
+        }
+        let details = self.details;
+        body.push(
+            div()
+                .flex_none()
+                .text_size(rems(0.75))
+                .text_color(muted)
+                .child(
+                    div()
+                        .id("connection-details")
+                        .flex()
+                        .items_center()
+                        .gap(rems(0.25))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.details = !this.details;
+                            cx.notify();
+                        }))
+                        .child(
+                            ui::icon(if details { "chevron-down" } else { "chevron-right" })
+                                .size(rems(0.75)),
+                        )
+                        .child("Connection details"),
+                )
+                .when(details, |section| {
+                    section.child(
+                        div()
+                            .mt(rems(0.5))
+                            .flex()
+                            .flex_col()
+                            .gap(rems(0.25))
+                            .child(exact(format!("Request: {}", reveal(&r.request_id)), muted, cx))
+                            .child(exact(format!("Question: {}", reveal(&r.id)), muted, cx))
+                            .children(r.hop.as_ref().map(|hop| {
+                                exact(format!("Host ID: {}", reveal(&hop.host_id)), muted, cx)
+                            })),
+                    )
+                })
+                .into_any_element(),
+        );
+
+        // What the person answers with, under the context, or what became of the question.
+        let over = if expired {
+            Some(small("This question expired. Previous input was cleared. Start a fresh connection request to retry.", danger))
+        } else if self.sent {
+            Some(small(
+                if grant.is_some() {
+                    "Request sent. Lunport is requesting the grant…"
+                } else {
+                    "Answer cleared. Waiting for the server…"
+                },
+                muted,
+            ))
+        } else {
+            None
+        };
+        let mut response = div().flex().flex_col().gap(rems(0.5));
+        let mut ready = !inactive;
+        if let Some(over) = over {
+            response = response.child(over);
+        } else if let (Some(grant), Some(input), Some(minutes)) = (grant, &self.input, &self.minutes) {
+            let justification = input.read(cx).value().to_string();
+            let length = minutes.read(cx).value().trim().to_owned();
+            let max = grant_max_minutes(grant.max_minutes);
+            ready = length.parse::<u32>().is_ok_and(|n| (1..=max).contains(&n))
+                && justification_acceptable(&justification);
+            let suggested = grant.suggested.as_ref();
+            let suggested_by = r.ai.as_ref().map(|ai| format!("Suggested by {}", reveal(&ai.client)));
+            let justification_suggested = suggested_by.is_some()
+                && suggested.and_then(|s| s.justification.as_deref()) == Some(justification.as_str());
+            let minutes_suggested = suggested_by.is_some()
+                && suggested.and_then(|s| s.minutes).map(|n| n.to_string()) == Some(length.clone());
+            let remembered = grant.justification.clone();
+            let offer_remembered = suggested.is_some_and(|s| s.justification.is_some())
+                && remembered.as_ref().is_some_and(|r| *r != justification);
+            let primary = cx.theme().primary;
+            response = response
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(rems(0.25))
+                        .child(label("Justification"))
+                        .child(Input::new(input).h(rems(2.)).text_size(rems(0.875)))
+                        .when(justification_suggested, |field| {
+                            field.child(small(suggested_by.clone().unwrap_or_default(), muted))
+                        })
+                        .when_some(remembered.filter(|_| offer_remembered), |field, remembered| {
+                            let input = input.clone();
+                            field.child(
+                                div()
+                                    .id("use-last-justification")
+                                    .text_size(rems(0.75))
+                                    .text_color(primary)
+                                    .cursor_pointer()
+                                    .hover(|link| link.underline())
+                                    .on_click(cx.listener(move |_, _, window, cx| {
+                                        input.update(cx, |input, cx| {
+                                            input.set_value(remembered.clone(), window, cx)
+                                        });
+                                        cx.notify();
+                                    }))
+                                    .child("Use my last justification"),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(rems(0.25))
+                        .child(label("Duration (minutes)"))
+                        .child(Input::new(minutes).w(rems(7.)).h(rems(2.)).text_size(rems(0.875)))
+                        .when(minutes_suggested, |field| {
+                            field.child(small(suggested_by.clone().unwrap_or_default(), muted))
+                        })
+                        .when(suggested.is_some_and(|s| s.capped_from.is_some()), |field| {
+                            field.child(small(
+                                format!("Capped at {max} minutes, the entitlement’s maximum."),
+                                muted,
+                            ))
+                        })
+                        .when(grant.max_minutes.is_none(), |field| {
+                            field.child(small(
+                                format!("The entitlement’s maximum is unknown; Lunport allows up to {max} minutes."),
+                                muted,
+                            ))
+                        }),
+                )
+                .child(small(
+                    "Requested as you through Privileged Access Manager, for at most what the entitlement allows. The justification is kept for next time.",
+                    muted,
+                ));
+        } else if let Some(input) = &self.input {
+            let label_text = answer_label(&r.kind);
+            let field = if !r.echo {
+                copy_guard(div().flex_1().min_w_0())
+                    .child(Input::new(input).h(rems(2.)).text_size(rems(0.875)))
+                    .into_any_element()
+            } else {
+                Input::new(input)
+                    .flex_1()
+                    .h(rems(2.))
+                    .text_size(rems(0.875))
+                    .into_any_element()
+            };
+            let shown = self.shown;
+            let reveal_button = (!r.echo).then(|| {
+                let input = input.clone();
+                Button::new("show-answer")
+                    .outline()
+                    .size(rems(2.))
+                    .flex_none()
+                    .icon(ui::icon(if shown { "eye-off" } else { "eye" }).size(rems(1.)))
+                    .tooltip(if shown { "Hide answer" } else { "Show answer" })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.shown = !this.shown;
+                        let masked = !this.shown;
+                        input.update(cx, |input, cx| input.set_masked(masked, window, cx));
+                        cx.notify();
+                    }))
+            });
+            let hint = if r.database.is_some() {
+                Some("Lunport keeps this password until it quits. To save it, edit the database.")
+            } else if r.kind == "password" {
+                Some("Used for this connection only. Save a password for this device in the host’s settings.")
+            } else {
+                None
+            };
+            response = response
+                .child(label(label_text))
+                .child(div().flex().gap(rems(0.5)).child(field).children(reveal_button))
+                .children(hint.map(|hint| small(hint, muted)))
+                .when(r.kind == "sudo", |response| {
+                    response.child(small(
+                        "Used for this sudo command only. Lunport does not save or share it with the AI client.",
+                        muted,
+                    ))
+                });
+        }
+        let response = response.when_some(self.error.clone(), |response, error| {
+            response.child(small(error, danger))
+        });
+        let submit = if self.sent {
+            if grant.is_some() { "Requesting…" } else { "Sending…" }
+        } else if grant.is_some() {
+            "Request"
+        } else {
+            "Submit"
+        };
+        Decision {
+            icon: if grant.is_some() { "shield-check" } else { "key-round" },
+            title: auth_title(r),
+            description: None,
+            meta: self.remaining().map(time_left),
+            danger: false,
+            body,
+            response: Some(response.into_any_element()),
+            actions: vec![
+                ui::button("cancel-prompt", None, "Cancel")
+                    .outline()
+                    .disabled(self.sent)
+                    .on_click(cx.listener(|this, _, _, cx| this.submit(false, cx)))
+                    .into_any_element(),
+                ui::button("answer-prompt", None, submit)
+                    .primary()
+                    .disabled(!self.armed || !ready)
+                    .on_click(cx.listener(|this, _, _, cx| this.submit(true, cx)))
+                    .into_any_element(),
+            ],
+        }
+    }
 }
 
 impl Render for ApprovalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.arming {
-            self.arming = true;
-            cx.spawn(async move |view, cx| {
-                cx.background_executor()
-                    .timer(Duration::from_millis(700))
-                    .await;
-                let _ = view.update(cx, |this, cx| {
-                    this.armed = true;
-                    cx.notify();
-                });
-            })
-            .detach();
-        }
-        let mut panel = div()
-            .id("ssh-verification")
-            .size_full()
-            .overflow_y_scroll()
-            .p_3()
-            .bg(rgb(crate::settings::palette(cx).surface))
-            .flex()
-            .flex_col()
-            .gap_2();
-        if let Some(target) = &self.target {
-            panel = panel.child(div().text_sm().child(target.clone()));
-        }
-        let label = match &self.prompt {
-            Prompt::HostKey(r) => {
-                panel = panel
-                    .child(div().text_lg().child(if r.changed.is_some() {
-                        "SSH host key changed"
-                    } else {
-                        "Verify SSH host key"
-                    }))
-                    .when_some(r.ai.as_ref(), |panel, ai| {
-                        panel
-                            .child(asked_by(ai))
-                            .when_some(unreviewed_note(ai, AgreeingIn::HostKey), |panel, note| {
-                                panel.child(div().font_weight(gpui::FontWeight::MEDIUM).child(note))
-                            })
-                    })
-                    .child(format!(
-                        "{} · {}@{}:{}",
-                        identity(&r.alias),
-                        identity(&r.user),
-                        identity(&r.hostname),
-                        r.port
-                    ))
-                    .child(format!(
-                        "{} · {}",
-                        identity(&r.algorithm),
-                        identity(&r.fingerprint)
-                    ));
-                let fingerprint = r.fingerprint.clone();
-                panel = panel.child(
-                    div().child(
-                        Button::new("copy-fingerprint")
-                            .label("Copy fingerprint")
-                            .on_click(move |_, _, cx: &mut App| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    fingerprint.clone(),
-                                ))
-                            }),
-                    ),
-                );
-                if let Some(old) = &r.changed {
-                    panel = panel
-                        .child(format!(
-                            "Saved fingerprint · {}",
-                            identity(&old.fingerprint)
-                        ))
-                        .child(
-                            "Confirm the replacement fingerprint with the server administrator.",
-                        );
-                    "Accept new key"
-                } else {
-                    panel = panel.child(if r.saved.is_some() {
-                        "This key matches the library. Confirm its fingerprint on this device."
-                    } else {
-                        "Verify the fingerprint through a trusted channel before connecting."
-                    });
-                    "Trust this key"
-                }
-            }
-            Prompt::Authentication(r) => {
-                let grant = r.grant.as_ref();
-                panel = panel.child(div().text_lg().child(if grant.is_some() {
-                    "Request temporary access"
-                } else {
-                    "SSH authentication"
-                }));
-                if let Some(ai) = &r.ai {
-                    let agreeing = if grant.is_some() {
-                        AgreeingIn::Grant
-                    } else {
-                        AgreeingIn::Question
-                    };
-                    panel = panel.child(asked_by(ai)).when_some(
-                        unreviewed_note(ai, agreeing),
-                        |panel, note| {
-                            panel.child(div().font_weight(gpui::FontWeight::MEDIUM).child(note))
-                        },
-                    );
-                }
-                if let Some(database) = &r.database {
-                    panel = panel.child(format!(
-                        "Database {} · {}{}",
-                        identity(&database.name),
-                        identity(&database.address),
-                        database
-                            .via
-                            .as_ref()
-                            .map(|host| format!(" · through {}", identity(host)))
-                            .unwrap_or_default()
-                    ));
-                }
-                if let Some(hop) = &r.hop {
-                    panel = panel.child(format!(
-                        "{} · {}@{}:{}",
-                        identity(&hop.alias),
-                        identity(&hop.user),
-                        identity(&hop.hostname),
-                        hop.port
-                    ));
-                }
-                if let Some(grant) = grant {
-                    panel = panel.child(format!(
-                        "{} · {}",
-                        identity(&grant.project),
-                        identity(&grant.entitlement)
-                    ));
-                }
-                if !self.sent {
-                    let input = self.input.get_or_insert_with(|| {
-                        cx.new(|cx| {
-                            InputState::new(window, cx)
-                                .masked(!r.echo && grant.is_none())
-                                .default_value(
-                                    grant
-                                        .and_then(|g| g.justification.clone())
-                                        .unwrap_or_default(),
-                                )
-                                .placeholder(if grant.is_some() {
-                                    "Justification"
-                                } else {
-                                    "Answer"
-                                })
-                        })
-                    });
-                    if let Some(grant) = grant {
-                        let minutes = self.minutes.get_or_insert_with(|| {
-                            cx.new(|cx| {
-                                InputState::new(window, cx).default_value(grant.minutes.to_string())
-                            })
-                        });
-                        panel = panel
-                            .child("Duration in minutes")
-                            .child(Input::new(minutes));
-                    }
-                    // The server controls its prompt, while the verified destination above is supplied by the owner.
-                    panel = panel.child(div().text_sm().child(r.text.clone())).child(
-                        if !r.echo && grant.is_none() {
-                            secret_input(input).into_any_element()
-                        } else {
-                            Input::new(input).into_any_element()
-                        },
-                    );
-                }
-                if grant.is_some() {
-                    "Request grant"
-                } else {
-                    "Submit"
-                }
-            }
+        self.start_clock(cx);
+        let parts = match self.prompt.clone() {
+            Prompt::HostKey(r) => self.host_key(&r, cx),
+            Prompt::Authentication(r) => self.authentication(&r, window, cx),
         };
-        panel
-            .when_some(self.error.clone(), |p, e| {
-                p.child(
-                    div()
-                        .text_color(rgb(crate::settings::palette(cx).error))
-                        .child(e),
-                )
-            })
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(
-                        Button::new("cancel-prompt")
-                            .label("Cancel")
-                            .disabled(self.sent)
-                            .on_click(cx.listener(|this, _, _, cx| this.submit(false, cx))),
-                    )
-                    .child(
-                        Button::new("answer-prompt")
-                            .label(label)
-                            .disabled(!self.armed || self.sent)
-                            .on_click(cx.listener(|this, _, _, cx| this.submit(true, cx))),
-                    ),
-            )
+        decision_layout("ssh-verification", parts, cx)
     }
+}
+
+/// The size of the window a question opens in, as the web interface opens it: the host key window, the window of a server's
+/// question, and the taller one of the Request-a-grant form.
+fn window_size(prompt: &Prompt) -> gpui::Size<gpui::Pixels> {
+    let (width, height) = match prompt {
+        Prompt::HostKey(_) => (480., 320.),
+        Prompt::Authentication(r) if r.grant.is_some() => (520., 500.),
+        Prompt::Authentication(_) => (480., 360.),
+    };
+    gpui::size(gpui::px(width), gpui::px(height))
 }
 
 pub(crate) fn open_window(
@@ -355,11 +1015,25 @@ pub(crate) fn open_window(
     answer: impl Fn(&Prompt, Option<String>) -> Result<(), String> + 'static,
     cx: &mut App,
 ) -> Result<gpui::AnyWindowHandle, String> {
+    let handle = open(title, target, prompt, answer, |_| {}, cx)?;
+    cx.activate(true);
+    Ok(handle)
+}
+
+/// Opens the window of one question. `prepare` sees the view before it is first drawn.
+fn open(
+    title: &'static str,
+    target: Option<String>,
+    prompt: Prompt,
+    answer: impl Fn(&Prompt, Option<String>) -> Result<(), String> + 'static,
+    prepare: impl FnOnce(&mut ApprovalView) + 'static,
+    cx: &mut App,
+) -> Result<gpui::AnyWindowHandle, String> {
     let answer = std::rc::Rc::new(answer);
     let dismiss = answer.clone();
     let current = prompt.clone();
     let reject = (answer.clone(), prompt.clone());
-    let bounds = gpui::Bounds::centered(None, gpui::size(gpui::px(560.), gpui::px(430.)), cx);
+    let bounds = gpui::Bounds::centered(None, window_size(&prompt), cx);
     let opened = cx.open_window(
         gpui::WindowOptions {
             window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
@@ -380,16 +1054,14 @@ pub(crate) fn open_window(
             let view = cx.new(|_| {
                 let mut view = ApprovalView::new(prompt, move |p, v| answer(p, v));
                 view.target = target;
+                prepare(&mut view);
                 view
             });
             cx.new(|cx| gpui_component::Root::new(view, window, cx))
         },
     );
     match opened {
-        Ok(handle) => {
-            cx.activate(true);
-            Ok(handle.into())
-        }
+        Ok(handle) => Ok(handle.into()),
         Err(e) => {
             let _ = reject.0(&reject.1, None);
             Err(e.to_string())
@@ -397,8 +1069,131 @@ pub(crate) fn open_window(
     }
 }
 
-/// One of the windows that ask the person a question, in the state the preview names after `ask-`.
+/// One of the windows that ask the person a question, in the state the preview names after `ask-`, with a made-up question whose
+/// answer goes nowhere.
 #[cfg(debug_assertions)]
-pub(crate) fn preview(state: &str, _: &mut App) {
-    eprintln!("No preview of {state} yet.");
+pub(crate) fn preview(state: &str, cx: &mut App) {
+    use serde_json::json;
+    const FINGERPRINT: &str = "SHA256:7Qm3e2Vb9yXo1KcN4tLwZpF8sRj6uHaDgE0iT5vBnCk";
+    const EARLIER: &str = "SHA256:Lr4dP0sWq8ZbX2nV6yKmT1cF9hJ3gA5eU7oI0uYtRsE";
+    // A key pinned on Nov 14, 2023.
+    const PINNED: u64 = 1_700_000_000_000;
+    let ai = json!({ "client": "claude → node", "unreviewed": "command" });
+    let hop = json!({ "host_id": "00000000000000a1", "alias": "web-1", "hostname": "web-1.example.com", "user": "frank_example_com", "port": 22 });
+    let host_key = |changed: bool, saved: bool, ai: Option<&serde_json::Value>| {
+        let request: HostKeyRequest = serde_json::from_value(json!({
+            "user": "frank_example_com", "id": "preview-host-key", "alias": "web-1", "hostname": "web-1.example.com", "port": 22,
+            "algorithm": "ssh-ed25519", "fingerprint": FINGERPRINT,
+            "changed": changed.then(|| json!({ "fingerprint": EARLIER, "pinned_at_ms": PINNED })),
+            "saved": saved.then(|| json!({ "fingerprint": FINGERPRINT, "pinned_at_ms": PINNED })),
+            "ai": ai,
+        }))
+        .expect("a host key question");
+        Prompt::HostKey(request)
+    };
+    let question = |kind: &str, text: &str, echo: bool, extra: serde_json::Value| {
+        let mut request = json!({
+            "id": "preview-question", "request_id": "preview-connection", "hop": hop, "kind": kind, "text": text, "echo": echo,
+            "remaining_ms": 90_000, "grant": null, "ai": null,
+        });
+        if let (Some(request), Some(extra)) = (request.as_object_mut(), extra.as_object()) {
+            request.extend(extra.clone());
+        }
+        let request: AuthRequest = serde_json::from_value(request).expect("an authentication question");
+        Prompt::Authentication(request)
+    };
+    let password = "Password for frank_example_com@web-1.example.com: ";
+    let grant = |suggested: serde_json::Value, ai: serde_json::Value| {
+        question(
+            "grant",
+            "No active Privileged Access Manager grant for prod-ssh-access on acme-prod-123456.",
+            true,
+            json!({
+                "grant": {
+                    "project": "acme-prod-123456", "entitlement": "prod-ssh-access", "minutes": 60,
+                    "justification": "Rotate the web-1 TLS certificate", "max_minutes": 120, "suggested": suggested,
+                },
+                "ai": ai, "remaining_ms": 300_000,
+            }),
+        )
+    };
+    let mut error = None;
+    let prompt = match state {
+        "hostkey" => host_key(false, false, None),
+        "hostkey-changed" => host_key(true, false, None),
+        "hostkey-saved" => host_key(false, true, None),
+        "hostkey-ai" => host_key(true, false, Some(&ai)),
+        "password" | "authentication-expired" => question(
+            "password",
+            password,
+            false,
+            json!({ "remaining_ms": if state == "password" { 90_000 } else { 0 } }),
+        ),
+        "password-retry" => {
+            error = Some(
+                "Could not submit this question. Input was cleared; start a fresh connection request.".to_owned(),
+            );
+            question("password", password, false, json!({}))
+        }
+        "authentication" => question(
+            "interactive",
+            "Verification code from your authenticator app: ",
+            true,
+            json!({}),
+        ),
+        "authentication-ai" => question("password", password, false, json!({ "ai": ai })),
+        "passphrase" => question(
+            "passphrase",
+            "Passphrase for key frank@laptop: ",
+            false,
+            json!({}),
+        ),
+        "sudo" => question(
+            "sudo",
+            "[sudo] password for frank_example_com: ",
+            false,
+            json!({ "ai": ai }),
+        ),
+        "database" => question(
+            "password",
+            "Password for orders on db.example.com:5432",
+            false,
+            json!({
+                "sign_in_to": "database",
+                "database": { "name": "orders", "address": "db.example.com:5432", "via": "web-1" },
+            }),
+        ),
+        "grant" => grant(serde_json::Value::Null, serde_json::Value::Null),
+        "grant-ai" => grant(
+            json!({ "justification": "Investigate the failed deploy on web-1", "minutes": 120, "capped_from": 240 }),
+            ai.clone(),
+        ),
+        _ => {
+            eprintln!("No preview of {state} yet.");
+            return;
+        }
+    };
+    let asked_by_ai = match &prompt {
+        Prompt::HostKey(r) => r.ai.is_some(),
+        Prompt::Authentication(r) => r.ai.is_some(),
+    };
+    let title = if asked_by_ai {
+        "AI request verification"
+    } else {
+        "Terminal verification"
+    };
+    match open(
+        title,
+        None,
+        prompt,
+        |_, _| Ok(()),
+        move |view| view.error = error,
+        cx,
+    ) {
+        // In front of the library window, so that it is drawn as it changes.
+        Ok(handle) => {
+            let _ = handle.update(cx, |_, window, _| window.activate_window());
+        }
+        Err(error) => eprintln!("Could not open the preview of {state}: {error}"),
+    }
 }
