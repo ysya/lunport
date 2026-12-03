@@ -33,6 +33,8 @@ fn gcloud(found: bool) -> CloudAccounts {
 /// The preview's library, with a route on each host when `routes`: the first synced, the second kept on this computer.
 fn library(core: &DesktopCore, routes: bool) -> Option<CloudLibrary> {
     let mut library = core.cloud_library().ok()?;
+    // A library that uses central sync, so that the route kept on this computer says so.
+    library.central = true;
     if routes {
         for (index, host) in library.hosts.iter_mut().take(2).enumerate() {
             let first = index == 0;

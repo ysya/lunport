@@ -628,9 +628,12 @@ impl CloudDocument {
                 .cmp(&b.host.draft.alias)
                 .then_with(|| a.host.id.cmp(&b.host.id))
         });
-        // A route the library had no room for stays on this computer, and is listed after the others.
+        // In a central library a route kept on this computer is listed after the others and says so, with the reason when the
+        // library had no room for it; elsewhere every route stays on its computer by design, and nothing is said.
+        let central = library.central;
+        let apart = |host: &CloudHost| central && host.route_storage.is_some_and(|storage| storage != "Synced with library");
         let full = |host: &CloudHost| host.route_storage == Some("On this computer · library is full");
-        listed.sort_by_key(|host| full(host));
+        listed.sort_by_key(|host| apart(host));
         let mut section = section;
         if self.form.is_none() {
             section = section.children(self.error.clone().map(|error| failure(error, 0.875, cx)));
@@ -672,18 +675,18 @@ impl CloudDocument {
                     .child(alias)
                     .child(small(format!("{project} / {instance} · {zone}"), cx))
                     .child(small(account.clone().unwrap_or_else(|| ACTIVE_ACCOUNT.into()), cx));
-                match host.route_storage {
-                    Some(storage) if full(host) => {
-                        let _ = storage;
-                        about = about.child(
-                            small("Saved on this computer only: the library has no room for this route", cx)
-                                .text_color(warning),
-                        );
-                    }
-                    Some("On this computer") => {
-                        about = about.child(small("Saved on this computer only", cx));
-                    }
-                    _ => {}
+                if apart(host) {
+                    about = about.child(
+                        small(
+                            if full(host) {
+                                "Saved on this computer only: the library has no room for this route"
+                            } else {
+                                "Saved on this computer only"
+                            },
+                            cx,
+                        )
+                        .text_color(warning),
+                    );
                 }
                 review_row().child(about).into_any_element()
             })
@@ -754,10 +757,15 @@ impl CloudDocument {
                 username = username.child(ui::hint(note.clone(), cx));
             }
         }
-        let synced = f
-            .original
-            .as_ref()
-            .is_some_and(|host| host.route_storage == Some("Synced with library"));
+        // Where the save would keep the route: an unchanged route stays where it is, and a new or changed one goes into a library
+        // that uses central sync.
+        let synced = if f.route_unchanged(cx) {
+            f.original
+                .as_ref()
+                .is_some_and(|host| host.route_storage == Some("Synced with library"))
+        } else {
+            self.library.as_ref().is_some_and(|library| library.central)
+        };
 
         // The Google Cloud options, folded under a summary of them.
         let account = f.account.value(cx);

@@ -158,7 +158,7 @@ impl RouteForm {
                 instance: String::new(),
                 interface: "nic0".into(),
                 account: None,
-                os_login: false,
+                os_login: true,
                 pam: None,
             });
         let TransportKind::GcpIap {
@@ -247,6 +247,15 @@ impl RouteForm {
     /// Whether the fields still hold what the form opened with.
     pub(super) fn unchanged(&self, cx: &App) -> bool {
         self.baseline.is_some() && self.read(cx).ok() == self.baseline
+    }
+    /// Whether the route fields still hold the saved route, whatever became of the host's own fields. A new host has none.
+    pub(super) fn route_unchanged(&self, cx: &App) -> bool {
+        let routed = self.original.as_ref().is_some_and(|host| host.route.is_some());
+        routed
+            && self
+                .baseline
+                .as_ref()
+                .is_some_and(|(_, kind)| self.read(cx).ok().is_some_and(|(_, now)| &now == kind))
     }
     pub(super) fn entitlement_list(&self, cx: &App) -> Vec<String> {
         text(&self.entitlements, cx)

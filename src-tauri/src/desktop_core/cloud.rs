@@ -35,6 +35,8 @@ pub struct CloudLibrary {
     pub hosts: Vec<CloudHost>,
     pub scopes: Vec<PamScope>,
     pub writable: bool,
+    /// Whether the library uses central sync, so that a new or changed route is saved into it.
+    pub central: bool,
 }
 
 pub struct CloudAccounts {
@@ -62,6 +64,7 @@ impl DesktopCore {
         let no_room = transports::local_routes(&state)
             .map(|v| v.no_room)
             .unwrap_or_default();
+        let central = transports::central_library(&state);
         let hosts = snapshot
             .hosts
             .into_iter()
@@ -87,8 +90,8 @@ impl DesktopCore {
             hosts,
             scopes: pam_records::scopes(&state),
             writable: !snapshot.account_locked
-                && !(transports::central_library(&state)
-                    && crate::sync::records_v3::account_writes_blocked(&state)),
+                && !(central && crate::sync::records_v3::account_writes_blocked(&state)),
+            central,
         })
     }
 
