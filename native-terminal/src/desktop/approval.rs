@@ -396,3 +396,9 @@ pub(crate) fn open_window(
         }
     }
 }
+
+/// One of the windows that ask the person a question, in the state the preview names after `ask-`.
+#[cfg(debug_assertions)]
+pub(crate) fn preview(state: &str, _: &mut App) {
+    eprintln!("No preview of {state} yet.");
+}

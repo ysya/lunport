@@ -235,6 +235,10 @@ pub struct Workspace {
 }
 
 impl Workspace {
+    /// The Workspace in the state the preview names after `workspace-`.
+    #[cfg(all(debug_assertions, feature = "owned-core"))]
+    pub(crate) fn preview(&mut self, _state: &str, _: &mut Window, _: &mut Context<Self>) {}
+
     pub fn new(source: Source, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window);

@@ -59,7 +59,16 @@ pub(crate) fn sync(core: Arc<DesktopCore>, window: &mut Window, cx: &mut App) ->
 /// Puts a page in the state the preview names, where the page has one of that name.
 #[cfg(debug_assertions)]
 pub(crate) fn preview(page: &LibraryPage, state: &str, window: &mut Window, cx: &mut App) {
-    if let Ok(view) = page.view.clone().downcast::<TunnelDocument>() {
+    let view = page.view.clone();
+    let view = match view.downcast::<TunnelDocument>() {
+        Ok(view) => return view.update(cx, |view, cx| view.preview(state, window, cx)),
+        Err(view) => view,
+    };
+    let view = match view.downcast::<CloudDocument>() {
+        Ok(view) => return view.update(cx, |view, cx| view.preview(state, window, cx)),
+        Err(view) => view,
+    };
+    if let Ok(view) = view.downcast::<SyncDocument>() {
         view.update(cx, |view, cx| view.preview(state, window, cx));
     }
 }

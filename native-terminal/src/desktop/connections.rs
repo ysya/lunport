@@ -356,11 +356,24 @@ pub(crate) fn preview(document: &str, cx: &mut App) {
         "keys" => return cx.defer(library(|view| view.page = Page::Keys)),
         "databases" => return cx.defer(library(|view| view.page = Page::Databases)),
         "activity" => return shown(Open::Activity, cx),
-        "tunnels" | "new-tunnel" => return shown(Open::Tunnels, cx),
-        "cloud" => return shown(Open::Cloud, cx),
-        "sync" => return shown(Open::Sync, cx),
         "collapsed" => return cx.defer(library(|view| view.navigation_collapsed = true)),
         _ => {}
+    }
+    // The other windows show their own states, and so do the pages that are views of their own, each by the start of the name.
+    if let Some(state) = document.strip_prefix("settings") {
+        return settings::preview(state.trim_start_matches('-'), cx);
+    }
+    if let Some(state) = document.strip_prefix("ask-") {
+        return crate::approval::preview(state, cx);
+    }
+    if document.contains("tunnel") {
+        return shown(Open::Tunnels, cx);
+    }
+    if document.starts_with("cloud") {
+        return shown(Open::Cloud, cx);
+    }
+    if document.starts_with("sync") {
+        return shown(Open::Sync, cx);
     }
     // An editor opens in the drawer once the library has been read.
     let editor = match document {
@@ -405,17 +418,26 @@ pub(crate) fn preview(document: &str, cx: &mut App) {
         return;
     }
     let action = match document {
-        "workspace" => Open::Workspace,
+        name if name.starts_with("workspace") => Open::Workspace,
         "new-database" => Open::NewDatabase,
         "ports" => Open::DatabasePorts,
         _ => {
-            eprintln!("Preview documents: details, keys, databases, activity, tunnels, new-tunnel, cloud, sync, collapsed, host, host-end, new-host, new-key, workspace, new-database, ports.");
+            eprintln!("Preview documents: details, keys, databases, activity, tunnels, new-tunnel, cloud…, sync…, settings…, ask-…, collapsed, host, host-end, new-host, new-key, workspace…, new-database, ports.");
             return;
         }
     };
+    let state = document.to_owned();
     cx.defer(move |cx| {
         if let Err(error) = show_workspace(action, None, cx) {
             eprintln!("{error}");
+        }
+        // The Workspace shows a state of its own by the name after `workspace-`.
+        if let (Some(state), Some((handle, view))) =
+            (state.strip_prefix("workspace-"), cx.global::<Windows>().workspace.clone())
+        {
+            let _ = handle.update(cx, |_, window, cx| {
+                view.update(cx, |workspace, cx| workspace.preview(state, window, cx))
+            });
         }
     });
 }

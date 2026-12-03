@@ -96,6 +96,9 @@ impl CloudDocument {
     pub(super) fn busy(&self) -> bool {
         self.pending.is_some() || self.confirming
     }
+    /// The page in the state the preview names after `cloud`.
+    #[cfg(debug_assertions)]
+    pub(super) fn preview(&mut self, _state: &str, _: &mut Window, _: &mut Context<Self>) {}
     fn run(
         &mut self,
         cancellable: bool,

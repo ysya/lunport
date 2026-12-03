@@ -46,6 +46,10 @@ pub(super) struct SyncDocument {
 }
 
 impl SyncDocument {
+    /// The page in the state the preview names after `sync`.
+    #[cfg(debug_assertions)]
+    pub(super) fn preview(&mut self, _state: &str, _: &mut Window, _: &mut Context<Self>) {}
+
     pub(super) fn new(core: Arc<DesktopCore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut events = core.library_changes();
         cx.spawn(async move |view, cx| {

@@ -287,6 +287,12 @@ pub(crate) fn activity_page(window: &mut Window, cx: &mut App) -> gpui::AnyView 
     tools::activity_page(window, cx)
 }
 
+/// The Settings window in the state the preview names after `settings`.
+#[cfg(all(debug_assertions, feature = "owned-core"))]
+pub(crate) fn preview(_state: &str, cx: &mut App) {
+    open(cx);
+}
+
 pub(crate) fn open(cx: &mut App) {
     #[cfg(feature = "owned-core")]
     crate::system::refresh_login(None, cx);
