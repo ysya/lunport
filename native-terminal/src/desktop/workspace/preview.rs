@@ -21,6 +21,12 @@ Active: \x1b[32mactive (running)\x1b[0m since Mon 2026-11-24 05:33:10 UTC\r\nfra
 impl Workspace {
     /// Shows the state named after `workspace-`. Returns whether the name is one of the terminals' states.
     pub(super) fn preview_terminals(&mut self, state: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        const STATES: [&str; 10] =
+            ["tabs", "connecting", "reconnecting", "disconnected", "failed", "missing-key", "hostkey", "split", "tmux", "files"];
+        if !STATES.contains(&state) {
+            return false;
+        }
+        // Shells opened from here on are fixtures that never connect.
         self.previewing = true;
         match state {
             "tabs" => {
@@ -123,7 +129,7 @@ impl Workspace {
                 self.preview_shell(WEB_1, "web-1", Some(SESSION), window, cx);
                 self.select(id, window, cx);
             }
-            _ => return false,
+            _ => unreachable!("every state is listed above"),
         }
         cx.notify();
         true
