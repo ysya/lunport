@@ -579,8 +579,6 @@ impl Workspace {
             #[cfg(feature = "owned-core")]
             Some(Content::DatabaseEditor(view)) => self.edit_document(id, view.clone(), cx),
             #[cfg(feature = "owned-core")]
-            Some(Content::Group(view)) => self.edit_document(id, view.clone(), cx),
-            #[cfg(feature = "owned-core")]
             Some(Content::Console(view)) => self.edit_document(id, view.clone(), cx),
             Some(Content::Database(key)) => {
                 let mut panel = div().flex().flex_col().size_full().child(

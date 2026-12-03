@@ -9,6 +9,8 @@ mod database_editor;
 #[cfg(feature = "owned-core")]
 mod database_ports;
 #[cfg(feature = "owned-core")]
+mod group_editor;
+#[cfg(feature = "owned-core")]
 mod groups;
 #[cfg(feature = "owned-core")]
 mod host_files;
@@ -32,6 +34,8 @@ mod sync;
 
 #[cfg(feature = "owned-core")]
 use gpui::Focusable;
+#[cfg(feature = "owned-core")]
+pub(crate) use group_editor::GroupEditor;
 #[cfg(feature = "owned-core")]
 pub(crate) use records_editor::{Closed, Connect, Edit, ManageIap, RecordsEditor, Saved};
 
@@ -155,8 +159,6 @@ enum Content {
     #[cfg(feature = "owned-core")]
     DatabasePorts(Entity<database_ports::PortsDocument>),
     #[cfg(feature = "owned-core")]
-    Group(Entity<groups::GroupEditor>),
-    #[cfg(feature = "owned-core")]
     Sync(Entity<sync::SyncDocument>),
     #[cfg(feature = "owned-core")]
     Tunnels(Entity<tunnels::TunnelDocument>),
@@ -178,7 +180,6 @@ impl Content {
             Self::Files(view) => view.read(cx).busy,
             Self::HostFiles(view) => view.read(cx).transferring(),
             Self::Editor(view) => view.read(cx).saving(),
-            Self::Group(view) => view.read(cx).busy,
             Self::DatabaseEditor(view) => view.read(cx).saving(),
             _ => false,
         }
@@ -372,8 +373,6 @@ impl Workspace {
             Some(Content::Editor(view)) => view.read(cx).focus_handle(cx).focus(window),
             #[cfg(feature = "owned-core")]
             Some(Content::DatabaseEditor(view)) => view.focus_handle(cx).focus(window),
-            #[cfg(feature = "owned-core")]
-            Some(Content::Group(view)) => view.focus_handle(cx).focus(window),
             #[cfg(feature = "owned-core")]
             Some(Content::Shell(shell)) if shell.approval.is_some() => self.focus.focus(window),
             Some(Content::Shell(shell)) => shell.view.read(cx).focus(window),

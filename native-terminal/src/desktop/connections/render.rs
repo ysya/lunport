@@ -872,10 +872,48 @@ impl Render for Connections {
                         .child(editor),
                 )
         });
+        // The Group editor is a dialog in the middle of the window, as wide as the web interface's.
+        let group = self.group.as_ref().map(|group| {
+            let editor = group.editor.clone();
+            div()
+                .id("group-layer")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .p(rems(1.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(gpui::hsla(0., 0., 0., 0.2))
+                .on_click(cx.listener({
+                    let editor = editor.clone();
+                    move |_, _, window, cx| editor.update(cx, |editor, cx| editor.request_close(window, cx))
+                }))
+                .child(
+                    div()
+                        .id("group-dialog")
+                        .w(rems(36.))
+                        .max_w_full()
+                        .h(rems(44.))
+                        .max_h_full()
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(ui::mix(foreground, gpui::transparent_black(), 0.1))
+                        .rounded(rems(0.7))
+                        .bg(cx.theme().popover)
+                        .shadow_lg()
+                        // A click inside the dialog is not a click on what it dims.
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(editor),
+                )
+        });
         div()
             .relative()
             .key_context("Connections")
             .on_action(cx.listener(|this, _: &DismissEditor, window, cx| {
+                if let Some(group) = &this.group {
+                    return group.editor.clone().update(cx, |editor, cx| editor.request_close(window, cx));
+                }
                 match &this.drawer {
                     Some(drawer) => drawer
                         .editor
@@ -907,6 +945,7 @@ impl Render for Connections {
                     .child(self.status_bar(entries, owned, cx)),
             )
             .children(drawer)
+            .children(group)
             .children(self.organize_dialog(window, cx))
     }
 }

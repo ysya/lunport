@@ -4,12 +4,12 @@ use crate::{
     backend::{self, Catalog, Host},
     databases, settings,
     workspace::{
-        Closed, Connect, Edit, ManageIap, RecordsEditor, Saved, Source, Workspace,
+        Closed, Connect, Edit, GroupEditor, ManageIap, RecordsEditor, Saved, Source, Workspace,
         pages::{self, LibraryPage},
     },
 };
 use gpui::{
-    AnyWindowHandle, App, Bounds, Context, DisplayId, Entity, Global, KeyBinding, SharedString,
+    AnyWindowHandle, App, Bounds, Context, DisplayId, Entity, Focusable, Global, KeyBinding, SharedString,
     TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions, actions, div, prelude::*, px,
     size,
 };
@@ -180,6 +180,40 @@ fn active_display(cx: &mut App) -> Option<DisplayId> {
 
 pub(crate) fn open(display: Option<DisplayId>, cx: &mut App) {
     present(display, None, cx);
+}
+
+/// Shows the library window and opens `action` in it once the library has been read.
+pub(crate) fn open_in_library(action: Open, cx: &mut App) {
+    open(None, cx);
+    when_read(move |view, window, cx| view.launch(action.clone(), window, cx), cx);
+}
+
+/// Runs `then` on the library window once it has read the library, waiting up to ten seconds.
+fn when_read(then: impl Fn(&mut Connections, &mut Window, &mut Context<Connections>) + 'static, cx: &mut App) {
+    cx.spawn(async move |cx| {
+        for _ in 0..400 {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(25))
+                .await;
+            let done = cx.update(|cx| {
+                let Some((handle, view)) = cx.global::<Windows>().connections.clone() else {
+                    return false;
+                };
+                let Some(view) = view.upgrade() else {
+                    return false;
+                };
+                if view.read(cx).entries.is_none() {
+                    return false;
+                }
+                let _ = handle.update(cx, |_, window, cx| view.update(cx, |view, cx| then(view, window, cx)));
+                true
+            });
+            if done.unwrap_or(true) {
+                break;
+            }
+        }
+    })
+    .detach();
 }
 
 #[cfg(target_os = "linux")]
@@ -399,41 +433,21 @@ pub(crate) fn preview(document: &str, cx: &mut App) {
         "host" | "host-end" => Some(Open::EditHost(HOST.into())),
         "new-host" => Some(Open::NewHost),
         "new-key" => Some(Open::NewKey),
+        "group" => Some(Open::EditGroup(GROUP.into())),
+        "new-group" => Some(Open::NewGroup(None)),
         _ => None,
     };
     if let Some(action) = editor {
         let end = document.ends_with("-end");
-        cx.spawn(async move |cx| {
-            for _ in 0..400 {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(25))
-                    .await;
-                let opened = cx.update(|cx| {
-                    let Some((handle, view)) = cx.global::<Windows>().connections.clone() else {
-                        return false;
-                    };
-                    let Some(view) = view.upgrade() else {
-                        return false;
-                    };
-                    if view.read(cx).entries.is_none() {
-                        return false;
-                    }
-                    let _ = handle.update(cx, |_, window, cx| {
-                        view.update(cx, |view, cx| {
-                            view.launch(action.clone(), window, cx);
-                            if let Some(drawer) = view.drawer.as_ref().filter(|_| end) {
-                                drawer.editor.read(cx).show_end();
-                            }
-                        })
-                    });
-                    true
-                });
-                if opened.unwrap_or(true) {
-                    break;
+        when_read(
+            move |view, window, cx| {
+                view.launch(action.clone(), window, cx);
+                if let Some(drawer) = view.drawer.as_ref().filter(|_| end) {
+                    drawer.editor.read(cx).show_end();
                 }
-            }
-        })
-        .detach();
+            },
+            cx,
+        );
         return;
     }
     let action = match document {
@@ -441,7 +455,7 @@ pub(crate) fn preview(document: &str, cx: &mut App) {
         "new-database" => Open::NewDatabase,
         "ports" => Open::DatabasePorts,
         _ => {
-            eprintln!("Preview documents: details, keys, databases, activity, tunnels, new-tunnel, cloud…, sync…, settings…, ask-…, collapsed, host, host-end, new-host, new-key, workspace…, new-database, ports.");
+            eprintln!("Preview documents: details, keys, databases, activity, tunnels, new-tunnel, cloud…, sync…, settings…, ask-…, hosts-group, hosts-selecting, hosts-attention, collapsed, host, host-end, new-host, new-key, group, new-group, workspace…, new-database, ports.");
             return;
         }
     };
@@ -557,6 +571,12 @@ struct Entries {
 struct Drawer {
     editor: Entity<RecordsEditor>,
     _events: [gpui::Subscription; 4],
+}
+
+/// The Group editor open over the middle of the window, and what follows its saving and closing.
+struct GroupDialog {
+    editor: Entity<GroupEditor>,
+    _events: [gpui::Subscription; 2],
 }
 
 /// One summary of sync for the status bar, in the web interface's words.
@@ -821,6 +841,7 @@ struct Connections {
     groups_open: bool,
     tags_open: bool,
     drawer: Option<Drawer>,
+    group: Option<GroupDialog>,
     /// The pages that are views of their own, each made when it is first shown and kept while the window is open.
     pages: std::collections::HashMap<Page, LibraryPage>,
 }
@@ -887,6 +908,7 @@ impl Connections {
             groups_open: true,
             tags_open: true,
             drawer: None,
+            group: None,
             pages: Default::default(),
         };
         view.refresh(cx);
@@ -965,6 +987,9 @@ impl Connections {
         else {
             return Some(action);
         };
+        if let Open::NewGroup(_) | Open::EditGroup(_) = &action {
+            return self.edit_group(action, core, window, cx);
+        }
         let edit = match &action {
             Open::NewHost => Edit::NewHost,
             Open::NewKey => Edit::NewKey,
@@ -1010,6 +1035,62 @@ impl Connections {
         None
     }
 
+    /// Opens the Group editor `action` asks for, and gives back the action when this window cannot edit it.
+    fn edit_group(
+        &mut self,
+        action: Open,
+        core: std::sync::Arc<lunport_service::desktop_core::DesktopCore>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Open> {
+        if self.group.as_ref().is_some_and(|group| group.editor.read(cx).saving()) {
+            return None;
+        }
+        let Some(snapshot) = self
+            .entries
+            .as_ref()
+            .filter(|rows| rows.editable)
+            .and_then(|rows| rows.snapshot.as_ref())
+        else {
+            return Some(action);
+        };
+        let (original, parent) = match &action {
+            Open::EditGroup(id) => match snapshot.groups.entries.iter().find(|g| &g.group.id == id) {
+                Some(group) => (Some(group.clone()), None),
+                None => return None,
+            },
+            Open::NewGroup(parent) => (None, parent.clone()),
+            _ => return Some(action),
+        };
+        let Some(scope) = original
+            .as_ref()
+            .map(|g| g.group.scope.clone())
+            .or_else(|| snapshot.groups.creation_scope.clone())
+        else {
+            self.error = Some("The current library is unavailable.".into());
+            cx.notify();
+            return None;
+        };
+        let editor = cx.new(|cx| GroupEditor::new(core, snapshot, original, scope, parent.as_deref(), window, cx));
+        let events = [
+            cx.subscribe_in(&editor, window, |this, _, _: &Saved, window, cx| {
+                this.close_group(window, cx);
+                this.refresh(cx);
+            }),
+            cx.subscribe_in(&editor, window, |this, _, _: &Closed, window, cx| this.close_group(window, cx)),
+        ];
+        editor.read(cx).focus_handle(cx).focus(window);
+        self.group = Some(GroupDialog { editor, _events: events });
+        cx.notify();
+        None
+    }
+
+    fn close_group(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.group = None;
+        self.search.update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
     fn close_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.drawer = None;
         self.search.update(cx, |input, cx| input.focus(window, cx));
@@ -1023,6 +1104,7 @@ impl Connections {
                 .drawer
                 .as_ref()
                 .is_some_and(|drawer| drawer.editor.read(cx).saving())
+            || self.group.as_ref().is_some_and(|group| group.editor.read(cx).saving())
     }
 
     /// Shows one of the window's pages, making the view of a page that has one the first time.
