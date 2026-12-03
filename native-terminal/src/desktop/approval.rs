@@ -435,9 +435,13 @@ fn decision_layout(id: &'static str, parts: Decision, cx: &App) -> gpui::Statefu
         .text_color(theme.foreground)
         .child(header)
         .child(body)
+        // The question above scrolls when it is longer than the window, so a line marks where it ends.
         .children(parts.response.map(|response| {
             div()
                 .flex_none()
+                .border_t_1()
+                .border_color(theme.border)
+                .pt(rems(0.85))
                 .px(rems(DECISION_INSET))
                 .pb(rems(0.85))
                 .child(response)
