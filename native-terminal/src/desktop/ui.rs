@@ -48,6 +48,11 @@ pub(crate) fn icon(name: &str) -> Icon {
     Icon::default().path(SharedString::from(format!("icons/{name}.svg")))
 }
 
+/// The family that addresses, fingerprints and other exact text are set in.
+pub(crate) fn mono(cx: &App) -> SharedString {
+    cx.theme().mono_font_family.clone()
+}
+
 /// `share` of `top` over `base`, as CSS `color-mix` blends two colours.
 pub(crate) fn mix(top: Hsla, base: Hsla, share: f32) -> Hsla {
     let (top, base) = (gpui::Rgba::from(top), gpui::Rgba::from(base));
@@ -241,6 +246,209 @@ pub(crate) fn empty_state(icon_name: &str, title: &'static str, hint: &'static s
                 .text_color(theme.muted_foreground)
                 .child(hint),
         )
+}
+
+/// The width of the drawer an editor opens in, over the window's right edge.
+pub(crate) const DRAWER_WIDTH: f32 = 32.;
+/// The space between an editor's edge and its content.
+pub(crate) const EDITOR_INSET: f32 = 1.5;
+
+/// A form's input or select at the height and text size the web interface gives them.
+pub(crate) fn field_size<E: gpui::Styled>(control: E) -> E {
+    control.h(rems(2.4)).text_size(rems(0.85))
+}
+
+/// An editor's header: its symbol, its title over one line of what it edits, and the button that closes it.
+pub(crate) fn editor_header(
+    icon_name: &str,
+    title: impl Into<SharedString>,
+    description: impl Into<SharedString>,
+    close: Option<gpui::AnyElement>,
+    cx: &App,
+) -> Div {
+    let theme = cx.theme();
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(rems(0.85))
+        .pt(rems(1.35))
+        .px(rems(EDITOR_INSET))
+        .pb(rems(1.15))
+        .child(
+            div()
+                .size(rems(2.65))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .border_1()
+                .border_color(theme.border)
+                .rounded(rems(0.65))
+                .bg(theme.muted)
+                .child(icon(icon_name).size(rems(1.25)).text_color(theme.muted_foreground)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(rems(1.15))
+                        .line_height(gpui::relative(1.4))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title.into()),
+                )
+                .child(
+                    div()
+                        .mt(rems(0.25))
+                        .truncate()
+                        .text_size(rems(0.8))
+                        .line_height(gpui::relative(1.5))
+                        .text_color(theme.muted_foreground)
+                        .child(description.into()),
+                ),
+        )
+        .children(close)
+}
+
+/// The column an editor's sections scroll in, between its header and its action bar.
+pub(crate) fn editor_body(id: impl Into<gpui::ElementId>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .gap(rems(1.25))
+        .pt(rems(0.2))
+        .px(rems(EDITOR_INSET))
+        .pb(rems(1.25))
+}
+
+/// A section of a form: a rule, its heading over what it is for, and the fields added to it.
+pub(crate) fn form_section(title: &'static str, description: &'static str, cx: &App) -> Div {
+    let theme = cx.theme();
+    div()
+        .flex_none()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(rems(1.))
+        .pt(rems(1.25))
+        .border_t_1()
+        .border_color(theme.border)
+        .child(
+            div()
+                .child(
+                    div()
+                        .text_size(rems(0.95))
+                        .line_height(gpui::relative(1.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .mt(rems(0.35))
+                        .text_size(rems(0.8))
+                        .line_height(gpui::relative(1.6))
+                        .text_color(theme.muted_foreground)
+                        .child(description),
+                ),
+        )
+}
+
+/// A group of a form's controls in a box of its own, under the box's name.
+pub(crate) fn form_box(title: &'static str, cx: &App) -> Div {
+    div()
+        .flex_none()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(rems(0.75))
+        .p(rems(1.))
+        .border_1()
+        .border_color(cx.theme().border)
+        .rounded(rems(0.5))
+        .child(
+            div()
+                .text_size(rems(0.875))
+                .font_weight(FontWeight::MEDIUM)
+                .child(title),
+        )
+}
+
+/// A control under its label.
+pub(crate) fn field(label: impl Into<SharedString>, control: impl IntoElement) -> Div {
+    div()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(rems(0.5))
+        .child(field_label(label))
+        .child(control)
+}
+
+pub(crate) fn field_label(label: impl Into<SharedString>) -> Div {
+    div()
+        .text_size(rems(0.875))
+        .line_height(gpui::relative(1.4))
+        .font_weight(FontWeight::MEDIUM)
+        .child(label.into())
+}
+
+/// Fields side by side, each as wide as the next.
+pub(crate) fn field_row() -> Div {
+    div().grid().grid_cols(2).gap(rems(1.))
+}
+
+/// A line that explains the control above it.
+pub(crate) fn hint(text: impl Into<SharedString>, cx: &App) -> Div {
+    div()
+        .text_size(rems(0.75))
+        .line_height(gpui::relative(1.5))
+        .text_color(cx.theme().muted_foreground)
+        .child(text.into())
+}
+
+/// What ends an editor: the state of what it edits, and its buttons at the right.
+pub(crate) fn action_bar(state: impl Into<SharedString>, buttons: Div, cx: &App) -> Div {
+    let theme = cx.theme();
+    div()
+        .flex_none()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(rems(0.8))
+        .px(rems(EDITOR_INSET))
+        .py(rems(1.))
+        .border_t_1()
+        .border_color(theme.border)
+        .bg(theme.group_box)
+        .child(hint(state, cx).min_w_0())
+        .child(buttons.flex().flex_wrap().justify_end().gap(rems(0.5)))
+}
+
+/// The label of one of an action bar's buttons, at the size the web interface sets its buttons in.
+pub(crate) fn button_label(label: impl Into<SharedString>) -> Div {
+    div()
+        .flex_none()
+        .text_size(rems(0.875))
+        .line_height(gpui::relative(1.))
+        .child(label.into())
+}
+
+/// The shadow a drawer casts on the window to its left.
+pub(crate) fn drawer_shadow() -> Vec<gpui::BoxShadow> {
+    vec![gpui::BoxShadow {
+        color: gpui::hsla(0., 0., 0., 0.18),
+        offset: gpui::point(px(-12.), px(0.)),
+        blur_radius: px(32.),
+        spread_radius: px(0.),
+    }]
 }
 
 #[cfg(test)]

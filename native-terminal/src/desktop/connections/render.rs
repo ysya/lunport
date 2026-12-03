@@ -940,6 +940,7 @@ impl Connections {
             theme.primary,
             theme.danger,
         );
+        let family = ui::mono(cx);
         let field = |name: &'static str, value: String, mono: bool| {
             div()
                 .flex()
@@ -952,7 +953,7 @@ impl Connections {
                     div()
                         .min_w_0()
                         .truncate()
-                        .when(mono, |value| value.font_family("monospace"))
+                        .when(mono, |value| value.font_family(family.clone()))
                         .child(value),
                 )
         };
@@ -1041,7 +1042,7 @@ impl Connections {
             .child(
                 div()
                     .mt(rems(0.35))
-                    .font_family("monospace")
+                    .font_family(ui::mono(cx))
                     .text_size(rems(0.8))
                     .text_color(muted)
                     .child(host.address.clone()),
@@ -1247,8 +1248,51 @@ impl Render for Connections {
         if let Some(rows) = entries.filter(|_| hosts) {
             content = content.child(self.collections(rows, cx));
         }
+        // The editor's drawer covers the window's right edge. The rest waits behind it, dimmed further than the web interface
+        // dims it, which blurs it as well.
+        let drawer = self.drawer.as_ref().map(|drawer| {
+            let editor = drawer.editor.clone();
+            div()
+                .id("editor-layer")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(gpui::hsla(0., 0., 0., 0.2))
+                .on_click(cx.listener({
+                    let editor = editor.clone();
+                    move |_, _, window, cx| {
+                        editor.update(cx, |editor, cx| editor.request_close(window, cx))
+                    }
+                }))
+                .child(
+                    div()
+                        .id("editor-drawer")
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .right_0()
+                        .w(rems(ui::DRAWER_WIDTH))
+                        .max_w_full()
+                        .border_l_1()
+                        .border_color(cx.theme().border)
+                        .shadow(ui::drawer_shadow())
+                        // A click inside the drawer is not a click on what it dims.
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(editor),
+                )
+        });
         div()
+            .relative()
             .key_context("Connections")
+            .on_action(cx.listener(|this, _: &DismissEditor, window, cx| {
+                match &this.drawer {
+                    Some(drawer) => drawer
+                        .editor
+                        .clone()
+                        .update(cx, |editor, cx| editor.request_close(window, cx)),
+                    None => cx.propagate(),
+                }
+            }))
             .on_action(cx.listener(|_, _: &CloseConnections, w, cx| {
                 if !crate::system::background(w, cx) {
                     w.remove_window();
@@ -1271,6 +1315,7 @@ impl Render for Connections {
                     .child(content.child(page))
                     .child(self.status_bar(entries, owned, cx)),
             )
+            .children(drawer)
     }
 }
 

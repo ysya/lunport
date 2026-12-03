@@ -154,7 +154,7 @@ Quit the other Development desktop and run the GPUI workspace from the repositor
 pnpm dev:native
 ```
 
-The GPUI process opens the Development library and owns its Records write lock. Start in **Connections**, which lists the library as the web interface does: hosts, keys and databases in the navigation column, and Groups and tags beside the hosts to narrow them. Search the page, or choose a host to see its connection details and connect. Opening a session or an editor creates or reuses **Workspace** on the same display. Workspace keeps the sessions and the editors for hosts, Groups, databases, SSH keys, local SSH port forwards and saved host identities. Its header's sidebar button lists the library there too, with Group order and **Unlock editing**, which resumes a saved sync account.
+The GPUI process opens the Development library and owns its Records write lock. Start in **Connections**, which lists the library as the web interface does: hosts, keys and databases in the navigation column, and Groups and tags beside the hosts to narrow them. Search the page, or choose a host to see its connection details and connect. A host or an SSH key is edited in a drawer over the window's right edge, which asks before it drops unsaved changes. Opening a session or another editor creates or reuses **Workspace** on the same display. Workspace keeps the sessions and the editors for Groups, databases, local SSH port forwards and saved host identities. Its header's sidebar button lists the library there too, with Group order and **Unlock editing**, which resumes a saved sync account.
 
 The host editor saves tags, notes and jump hosts in order. For a host in a Group, select **Use group default** to take the user, port, authentication or jump hosts from the Group, or clear it to give the host its own value. **Check port** tests whether the saved TCP port answers from this computer without logging in. A host with an IAP route offers **Check through IAP** instead. In the Workspace list, use the arrows beside a Group to move it among the Groups that share its parent. **Sort groups by name** removes the custom order.
 
@@ -185,7 +185,7 @@ pnpm dev:native --build-only
 pnpm dev:native --smoke
 ```
 
-To look at the interface without a profile, build the Development executable and start it with `--preview`. It opens Connections on a synthetic library that exists in memory only. Add `workspace`, `host`, `new-host`, `new-database`, `new-key`, `tunnels`, `ports`, `cloud` or `sync` to open that Workspace document as well:
+To look at the interface without a profile, build the Development executable and start it with `--preview`. It opens Connections on a synthetic library that exists in memory only. Add `host`, `host-end`, `new-host` or `new-key` to open that editor in the Connections drawer (`host-end` shows the last of its sections), `details`, `keys`, `databases` or `collapsed` for that view of Connections, and `workspace`, `new-database`, `tunnels`, `ports`, `cloud` or `sync` to open that Workspace document as well:
 
 ```bash
 pnpm dev:native --build-only

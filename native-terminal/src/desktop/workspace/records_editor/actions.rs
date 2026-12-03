@@ -1,3 +1,4 @@
+use super::layout::{action, actions};
 use super::*;
 use gpui::{ClipboardItem, PathPromptOptions, PromptLevel};
 
@@ -9,81 +10,134 @@ enum HostAction {
 }
 
 impl RecordsEditor {
-    pub(super) fn record_actions(&self, mut form: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
-        match &self.edit {
-            Edit::Host(host) => {
-                if let Some(group) = &self.group {
-                    form = form
-                        .child("Group")
-                        .child(Select::new(group).disabled(self.saving));
-                    let selected = group.read(cx).selected_value().cloned();
-                    let changed = selected
-                        .as_ref()
-                        .is_some_and(|g| g.as_ref().map(|v| &v.group.id) != host.group_id.as_ref());
-                    form = form.child(
-                        Button::new("move-host-group")
-                            .label("Move host…")
-                            .disabled(self.saving || !changed)
+    /// The Group a saved host is in. Choosing another offers the move, which is its own change and not part of saving.
+    pub(super) fn group_control(&self, form: Div, cx: &mut Context<Self>) -> Div {
+        let (Edit::Host(host), Some(group)) = (&self.edit, &self.group) else {
+            return form;
+        };
+        let selected = group.read(cx).selected_value().cloned();
+        let changed = selected
+            .as_ref()
+            .is_some_and(|g| g.as_ref().map(|v| &v.group.id) != host.group_id.as_ref());
+        form.child(ui::field(
+            "Group",
+            div()
+                .flex()
+                .items_center()
+                .gap(rems(0.5))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(ui::field_size(Select::new(group)).disabled(self.saving)),
+                )
+                .when(changed, |row| {
+                    row.child(
+                        action("move-host-group", "Move host…")
+                            .disabled(self.saving)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if let Some(target) = selected.clone() {
                                     this.confirm_host(HostAction::Move(target), window, cx);
                                 }
                             })),
-                    );
-                }
-                if let Some((algorithm, fingerprint)) = host.fingerprint() {
-                    let fingerprint = fingerprint.to_owned();
-                    form = form
-                        .child("Trusted server identity")
-                        .child(format!(
+                    )
+                }),
+        ))
+    }
+
+    /// The server key a saved host is trusted by, and the ways to verify, copy and forget it.
+    pub(super) fn identity_box(&self, cx: &mut Context<Self>) -> Div {
+        let mut form = ui::form_box("Server identity", cx);
+        let Edit::Host(host) = &self.edit else {
+            return form;
+        };
+        let mut buttons = actions().child(self.verify_button(cx));
+        match host.fingerprint() {
+            Some((algorithm, fingerprint)) => {
+                let fingerprint = fingerprint.to_owned();
+                form = form
+                    .child(
+                        div()
+                            .font_family(ui::mono(cx))
+                            .text_size(rems(0.75))
+                            .child(fingerprint.clone()),
+                    )
+                    .child(ui::hint(
+                        format!(
                             "{}:{} · {algorithm}",
                             host.effective_address, host.effective_port
-                        ))
-                        .child(fingerprint.clone())
-                        .child(
-                            Button::new("copy-host-fingerprint")
-                                .label("Copy fingerprint")
-                                .on_click(move |_, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        fingerprint.clone(),
-                                    ))
-                                }),
-                        )
-                        .child(
-                            Button::new("forget-host-identity")
-                                .label("Forget server identity…")
-                                .disabled(self.saving)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.confirm_host(HostAction::ForgetIdentity, window, cx)
-                                })),
-                        );
-                }
-                form.child(
-                    Button::new("delete-host")
-                        .label("Delete saved host…")
-                        .disabled(self.saving)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.confirm_host(HostAction::Delete, window, cx)
-                        })),
-                )
+                        ),
+                        cx,
+                    ));
+                buttons = buttons
+                    .child(
+                        action("copy-host-fingerprint", "Copy fingerprint").on_click(
+                            move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    fingerprint.clone(),
+                                ))
+                            },
+                        ),
+                    )
+                    .child(
+                        action("forget-host-identity", "Forget server identity…")
+                            .disabled(self.saving)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.confirm_host(HostAction::ForgetIdentity, window, cx)
+                            })),
+                    );
             }
+            None => form = form.child(ui::hint("No server key has been verified yet.", cx)),
+        }
+        form = form
+            .child(ui::hint(
+                "Compare the server fingerprint in Lunport before login. No remote command is run.",
+                cx,
+            ))
+            .child(buttons);
+        self.ssh_status(form, cx)
+    }
+
+    /// What removes the saved record.
+    pub(super) fn manage_box(&self, cx: &mut Context<Self>) -> Div {
+        match &self.edit {
+            Edit::Host(host) => ui::form_box("Manage host", cx)
+                .child(
+                    actions().child(
+                        action("delete-host", "Delete host…")
+                            .disabled(self.saving)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.confirm_host(HostAction::Delete, window, cx)
+                            })),
+                    ),
+                )
+                .child(
+                    ui::hint(format!("Host ID: {}", host.id), cx).font_family(ui::mono(cx)),
+                ),
+            _ => ui::form_box("Manage key", cx)
+                .child(actions().child(self.delete_key_button(cx))),
+        }
+    }
+
+    /// What a key's section offers under its fields: the saved key's public half, or a file to import the new key from.
+    pub(super) fn key_actions(&self, form: Div, cx: &mut Context<Self>) -> Div {
+        match &self.edit {
             Edit::Key(key) => {
                 let public = key.public_key().to_owned();
-                form.child(
-                    Button::new("copy-public-key")
-                        .label("Copy public key")
-                        .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(public.clone()))
-                        }),
-                )
+                form.child(actions().child(
+                    action("copy-public-key", "Copy public key").on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(public.clone()))
+                    }),
+                ))
             }
             Edit::NewKey => form.child(
-                Button::new("choose-key-file")
-                    .label("Import from file…")
-                    .disabled(self.saving)
-                    .on_click(cx.listener(|this, _, _, cx| this.import_file(cx))),
+                actions().child(
+                    action("choose-key-file", "Import from file…")
+                        .disabled(self.saving)
+                        .on_click(cx.listener(|this, _, _, cx| this.import_file(cx))),
+                ),
             ),
-            Edit::NewHost => form,
+            _ => form,
         }
     }
 

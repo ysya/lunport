@@ -196,93 +196,112 @@ impl DetailFields {
 }
 
 impl RecordsEditor {
-    /// A setting the host can leave to its Group: the choice, then the Group's value or the host's own control.
+    /// A setting the host can leave to its Group: the host's own control, or the Group's value in its place, over the choice
+    /// between them.
     pub(super) fn inheritable(
         &self,
         field: InheritedField,
         title: &'static str,
         control: impl IntoElement,
         cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        let muted = rgb(crate::settings::palette(cx).muted);
-        let column = div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(div().text_sm().child(title));
+    ) -> Div {
         let Some(details) = self.details.as_ref().filter(|d| d.inheritable) else {
-            return column.child(control);
+            return ui::field(title, control);
         };
         let inherits = details.inherits(field);
-        let column = column.child(
-            Checkbox::new(SharedString::from(format!("inherit-{}", field.as_str())))
-                .label(if details.grouped {
-                    "Use group default"
-                } else {
-                    "Use app default"
-                })
-                .checked(inherits)
-                .disabled(self.saving)
-                .on_click(cx.listener(move |view, checked: &bool, _, cx| {
-                    if let Some(details) = &mut view.details {
-                        details.inherit.retain(|listed| *listed != field);
-                        if *checked {
-                            details.inherit.push(field);
-                        }
+        let choice = Checkbox::new(SharedString::from(format!("inherit-{}", field.as_str())))
+            .xsmall()
+            .label(if details.grouped {
+                "Use group default"
+            } else {
+                "Use app default"
+            })
+            .checked(inherits)
+            .disabled(self.saving)
+            .on_click(cx.listener(move |view, checked: &bool, _, cx| {
+                if let Some(details) = &mut view.details {
+                    details.inherit.retain(|listed| *listed != field);
+                    if *checked {
+                        details.inherit.push(field);
                     }
-                    cx.notify();
-                })),
-        );
+                }
+                cx.notify();
+            }));
         if !inherits {
-            return column.child(control);
+            return ui::field(title, control).child(choice);
         }
+        let column = div()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(rems(0.5))
+            .child(ui::field_label(title));
         let Some(settings) = &details.inherited else {
-            return column.child(
-                div()
-                    .text_sm()
-                    .text_color(muted)
-                    .child("Effective value unavailable"),
-            );
+            return column
+                .child(choice)
+                .child(ui::hint("Effective value unavailable", cx));
         };
-        let column = match field {
+        let theme = cx.theme();
+        // The Group's value stands where the host's own control would, as a field that cannot be edited.
+        let value = div()
+            .min_h(rems(2.4))
+            .px(rems(0.8))
+            .py(rems(0.5))
+            .flex()
+            .flex_col()
+            .justify_center()
+            .border_1()
+            .border_color(theme.input)
+            .rounded(theme.radius)
+            .bg(ui::mix(theme.muted, gpui::transparent_black(), 0.35))
+            .text_size(rems(0.85))
+            .text_color(theme.muted_foreground);
+        let value = match field {
+            InheritedField::Jump if settings.jump.is_empty() => value.child("None"),
             InheritedField::Jump => {
                 settings
                     .jump
                     .iter()
                     .enumerate()
-                    .fold(column, |column, (index, id)| {
-                        column.child(format!("{}. {}", index + 1, details.alias(id)))
+                    .fold(value, |value, (index, id)| {
+                        value.child(format!("{}. {}", index + 1, details.alias(id)))
                     })
             }
-            _ => column.child(details.group_value(field).unwrap_or_default()),
+            _ => value.child(details.group_value(field).unwrap_or_default()),
         };
-        column.child(div().text_sm().text_color(muted).child(format!(
-            "Source: {}",
-            settings.source(field).unwrap_or("App default")
-        )))
+        column.child(value).child(choice).child(ui::hint(
+            format!(
+                "Source: {}",
+                settings.source(field).unwrap_or("App default")
+            ),
+            cx,
+        ))
     }
 
     /// The jump hosts in order, each removable, and the saved hosts that can still be added.
-    pub(super) fn jump_controls(&self, form: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
+    pub(super) fn jump_controls(&self, form: Div, cx: &mut Context<Self>) -> Div {
         let Some(details) = &self.details else {
             return form;
         };
-        let mut own = div().flex().flex_col().gap_1();
+        let mut own = div().flex().flex_col().gap(rems(0.5));
         for (index, id) in details.jump.iter().enumerate() {
             own = own.child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap(rems(0.5))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .truncate()
+                            .text_size(rems(0.875))
                             .child(format!("{}. {}", index + 1, details.alias(id))),
                     )
                     .child(
                         Button::new(("remove-jump-host", index))
+                            .outline()
+                            .small()
                             .label("Remove")
                             .disabled(self.saving)
                             .on_click(cx.listener(move |view, _, window, cx| {
@@ -298,7 +317,7 @@ impl RecordsEditor {
             );
         }
         own = own.child(
-            Select::new(&details.next_jump)
+            ui::field_size(Select::new(&details.next_jump))
                 .placeholder("Add jump host…")
                 .disabled(self.saving || details.jump.len() >= MAX_JUMPS),
         );
@@ -306,31 +325,25 @@ impl RecordsEditor {
     }
 
     /// Searchable tags and free-form notes.
-    pub(super) fn organization_controls(&self, form: gpui::Div, cx: &App) -> gpui::Div {
-        let Some(details) = &self.details else {
-            return form;
-        };
-        let labelled = |title: &'static str, state: &Entity<InputState>| {
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(div().text_sm().child(title))
-                .child(Input::new(state).disabled(self.saving))
-        };
-        form.child(
-            div()
-                .flex()
-                .flex_col()
-                .child("Organization")
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(rgb(crate::settings::palette(cx).muted))
-                        .child("Add searchable tags and notes for this host."),
-                ),
+    pub(super) fn organization(&self, cx: &App) -> Option<Div> {
+        let details = self.details.as_ref()?;
+        Some(
+            ui::form_section(
+                "Organization",
+                "Add searchable tags and notes for this host.",
+                cx,
+            )
+            .child(ui::field(
+                "Tags",
+                ui::field_size(Input::new(&details.tags)).disabled(self.saving),
+            ))
+            .child(ui::field(
+                "Notes",
+                Input::new(&details.notes)
+                    .h(rems(4.))
+                    .text_size(rems(0.85))
+                    .disabled(self.saving),
+            )),
         )
-        .child(labelled("Tags", &details.tags))
-        .child(labelled("Notes", &details.notes))
     }
 }

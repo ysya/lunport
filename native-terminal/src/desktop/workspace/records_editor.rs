@@ -1,10 +1,13 @@
+//! The editor of a saved host or SSH key, laid out as the web interface lays its editors out: a header, sections that scroll, and
+//! the action bar. It fills what holds it, a drawer of the library window or a tab of the Workspace.
 use super::choices::{Choices, choices};
+use crate::ui;
 use gpui::{
-    App, Context, Entity, EventEmitter, FocusHandle, Focusable, SharedString, Window, div,
-    prelude::*, px, rgb,
+    App, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, SharedString, Stateful,
+    Window, div, prelude::*, rems,
 };
 use gpui_component::{
-    Disableable, IndexPath,
+    ActiveTheme, Disableable, IndexPath, Sizable,
     button::{Button, ButtonVariants},
     input::{Input, InputState},
     select::{SearchableVec, Select, SelectItem, SelectState},
@@ -20,6 +23,7 @@ mod actions;
 mod connection_check;
 mod credentials;
 mod details;
+mod layout;
 mod smoke;
 mod ssh_actions;
 use connection_check::ConnectionChecks;
@@ -29,22 +33,11 @@ pub(super) use smoke::smoke;
 use ssh_actions::SshActions;
 
 #[derive(Clone)]
-pub(super) enum Edit {
+pub(crate) enum Edit {
     NewHost,
     Host(Box<EditableHost>),
     NewKey,
     Key(Box<KeySummary>),
-}
-
-impl Edit {
-    fn title(&self) -> &'static str {
-        match self {
-            Self::NewHost => "New SSH host",
-            Self::Host(_) => "Edit SSH host",
-            Self::NewKey => "Add SSH key",
-            Self::Key(_) => "Rename SSH key",
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -75,13 +68,32 @@ enum Fields {
 }
 
 fn field(value: &str, window: &mut Window, cx: &mut Context<RecordsEditor>) -> Entity<InputState> {
-    cx.new(|cx| InputState::new(window, cx).default_value(value.to_owned()))
+    hinted(value, "", window, cx)
 }
 
-pub(super) struct Saved;
-pub(super) struct ManageIap(pub String);
+/// A field that shows `placeholder` while it is empty.
+fn hinted(
+    value: &str,
+    placeholder: &'static str,
+    window: &mut Window,
+    cx: &mut Context<RecordsEditor>,
+) -> Entity<InputState> {
+    cx.new(|cx| {
+        InputState::new(window, cx)
+            .placeholder(placeholder)
+            .default_value(value.to_owned())
+    })
+}
 
-pub(super) struct RecordsEditor {
+/// The record was saved, moved or deleted, and the editor has nothing more to show.
+pub(crate) struct Saved;
+pub(crate) struct ManageIap(pub String);
+/// The person closed the editor without saving.
+pub(crate) struct Closed;
+/// The person asked for a terminal on the saved host with this id.
+pub(crate) struct Connect(pub String);
+
+pub(crate) struct RecordsEditor {
     core: Arc<DesktopCore>,
     runtime: tokio::runtime::Handle,
     edit: Edit,
@@ -96,13 +108,17 @@ pub(super) struct RecordsEditor {
     _auth: Option<gpui::Subscription>,
     saving: bool,
     error: Option<String>,
+    /// Where the sections are scrolled to.
+    scroll: gpui::ScrollHandle,
 }
 
 impl EventEmitter<Saved> for RecordsEditor {}
 impl EventEmitter<ManageIap> for RecordsEditor {}
+impl EventEmitter<Closed> for RecordsEditor {}
+impl EventEmitter<Connect> for RecordsEditor {}
 
 impl RecordsEditor {
-    pub(super) fn new(
+    pub(crate) fn new(
         core: Arc<DesktopCore>,
         runtime: tokio::runtime::Handle,
         edit: Edit,
@@ -181,9 +197,19 @@ impl RecordsEditor {
                 });
                 Fields::Host {
                     key,
-                    alias: field(original.map_or("", |h| h.alias.as_str()), window, cx),
+                    alias: hinted(
+                        original.map_or("", |h| h.alias.as_str()),
+                        "e.g. production-web",
+                        window,
+                        cx,
+                    ),
                     hostname: field(original.map_or("", |h| h.hostname.as_str()), window, cx),
-                    user: field(original.map_or("", |h| h.user.as_str()), window, cx),
+                    user: hinted(
+                        original.map_or("", |h| h.user.as_str()),
+                        "OS username",
+                        window,
+                        cx,
+                    ),
                     port: field(&original.map_or(22, |h| h.port).to_string(), window, cx),
                 }
             }
@@ -218,11 +244,92 @@ impl RecordsEditor {
             group,
             saving: false,
             error: None,
+            scroll: gpui::ScrollHandle::new(),
         }
     }
 
-    pub(super) fn saving(&self) -> bool {
+    /// Shows the last of the sections, for the preview.
+    #[cfg(debug_assertions)]
+    pub(crate) fn show_end(&self) {
+        self.scroll.scroll_to_bottom();
+    }
+
+    pub(crate) fn saving(&self) -> bool {
         self.saving
+    }
+
+    /// Closes the editor, once the person agrees to lose what they entered.
+    pub(crate) fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
+        if !self.edited(cx) {
+            cx.emit(Closed);
+            return;
+        }
+        let answer = window.prompt(
+            gpui::PromptLevel::Warning,
+            "Discard your unsaved changes?",
+            Some("What you changed in this editor has not been saved."),
+            &["Keep editing", "Discard changes"],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if answer.await.ok() == Some(1) {
+                let _ = this.update(cx, |_, cx| cx.emit(Closed));
+            }
+        })
+        .detach();
+    }
+
+    /// Whether closing the editor would lose something the person entered.
+    fn edited(&self, cx: &App) -> bool {
+        match (&self.edit, &self.fields) {
+            (Edit::Host(_) | Edit::Key(_), _) => !self.unchanged(cx) || self.password.pending(),
+            (
+                _,
+                Fields::Host {
+                    alias,
+                    hostname,
+                    user,
+                    ..
+                },
+            ) => {
+                [alias, hostname, user]
+                    .iter()
+                    .any(|input| !input.read(cx).value().is_empty())
+                    || self.details.as_ref().is_some_and(|d| !d.unchanged(cx))
+            }
+            (_, Fields::Key(name)) => !name.read(cx).value().is_empty(),
+        }
+    }
+
+    /// Whether a saved record's fields are as they were saved. A record that is not saved yet never is.
+    fn unchanged(&self, cx: &App) -> bool {
+        match (&self.edit, &self.fields) {
+            (
+                Edit::Host(host),
+                Fields::Host {
+                    alias,
+                    hostname,
+                    user,
+                    port,
+                    key,
+                },
+            ) => {
+                alias.read(cx).value().as_ref() == host.draft.alias
+                    && hostname.read(cx).value().as_ref() == host.draft.hostname
+                    && user.read(cx).value().as_ref() == host.draft.user
+                    && port.read(cx).value().as_ref() == host.draft.port.to_string()
+                    && matches!(
+                        key.read(cx).selected_value(),
+                        Some(HostAuthentication::Keep)
+                    )
+                    && self.details.as_ref().is_none_or(|d| d.unchanged(cx))
+            }
+            (Edit::Key(key), Fields::Key(name)) => name.read(cx).value().as_ref() == key.name,
+            _ => false,
+        }
     }
 
     pub(super) fn focus_handle(&self, cx: &App) -> FocusHandle {
@@ -396,110 +503,3 @@ impl Save {
     }
 }
 
-impl Render for RecordsEditor {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let input = |label, state: &Entity<InputState>, index| {
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(div().text_sm().child(label))
-                .child(Input::new(state).tab_index(index).disabled(self.saving))
-        };
-        let mut form = div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_4()
-            .w_full()
-            .max_w(px(480.))
-            .child(div().text_lg().child(self.edit.title()));
-        if self.password.retry.is_some() {
-            return div()
-                .id("record-form")
-                .size_full()
-                .overflow_y_scroll()
-                .child(self.password_recovery(form, cx));
-        }
-        form = match &self.fields {
-            Fields::Host {
-                alias,
-                hostname,
-                user,
-                port,
-                key,
-            } => {
-                let user = Input::new(user).tab_index(2).disabled(self.saving);
-                let port = Input::new(port).tab_index(3).disabled(self.saving);
-                let auth = Select::new(key).disabled(self.saving);
-                let form = form
-                    .child(input("Alias", alias, 0))
-                    .child(input("Hostname", hostname, 1))
-                    .child(self.inheritable(InheritedField::User, "User", user, cx))
-                    .child(self.inheritable(InheritedField::Port, "Port", port, cx))
-                    .child(self.inheritable(
-                        InheritedField::Authentication,
-                        "Authentication",
-                        auth,
-                        cx,
-                    ));
-                let form = self.jump_controls(form, cx);
-                self.organization_controls(form, cx)
-            }
-            Fields::Key(name) => form.child(input("Key name", name, 0)),
-        };
-        if let Edit::Key(key) = &self.edit {
-            form = form.child(
-                div()
-                    .text_sm()
-                    .child(format!("{}  {}", key.kind, key.fingerprint)),
-            );
-        }
-        let label = if self.saving {
-            "Saving…"
-        } else if matches!(self.edit, Edit::NewKey) {
-            "Generate key"
-        } else {
-            "Save"
-        };
-        if let Edit::Host(host) = &self.edit {
-            let id = host.id.clone();
-            form = form.child(
-                Button::new("manage-host-iap")
-                    .label("Manage IAP route")
-                    .disabled(self.saving)
-                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(ManageIap(id.clone())))),
-            );
-        }
-        if self.password_visible(cx) {
-            form = self.password_controls(form, cx);
-        }
-        if let Some(options) = &self.key_options {
-            form = form.child(options.render(self.saving));
-        }
-        form = self.connection_check_controls(form, cx);
-        form = self.ssh_controls(form, cx);
-        let form = self.record_actions(form, cx);
-        div()
-            .id("record-form")
-            .size_full()
-            .overflow_y_scroll()
-            .child(
-                form.when_some(self.error.as_ref(), |d, error| {
-                    d.child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(crate::settings::palette(cx).error))
-                            .child(error.clone()),
-                    )
-                })
-                .child(
-                    Button::new("save-record")
-                        .primary()
-                        .label(label)
-                        .disabled(self.saving)
-                        .on_click(cx.listener(|this, _, _, cx| this.submit(cx))),
-                ),
-            )
-    }
-}

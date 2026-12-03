@@ -1,8 +1,9 @@
-//! Search the saved library and send a selection to the shared Workspace window.
+//! The library window: browse and search what is saved, edit a host or a key in the drawer over its right edge, and send
+//! everything else to the shared Workspace window.
 use crate::{
     backend::{self, Catalog, Host},
     databases, settings,
-    workspace::{Source, Workspace},
+    workspace::{Closed, Connect, Edit, ManageIap, RecordsEditor, Saved, Source, Workspace},
 };
 use gpui::{
     AnyWindowHandle, App, Bounds, Context, DisplayId, Entity, Global, KeyBinding, SharedString,
@@ -33,6 +34,8 @@ pub(crate) enum Open {
     Tunnels,
     DatabasePorts,
     Cloud,
+    /// The Google Cloud page, at the route of the host with this id.
+    CloudRoute(String),
 }
 
 struct Windows {
@@ -44,7 +47,7 @@ impl Global for Windows {}
 
 actions!(
     native_connections,
-    [ShowConnections, CloseConnections, ReloadLibrary]
+    [ShowConnections, CloseConnections, ReloadLibrary, DismissEditor]
 );
 
 pub(crate) fn init(source: Source, cx: &mut App) {
@@ -94,6 +97,7 @@ pub(crate) fn init(source: Source, cx: &mut App) {
             Some("Connections"),
         ),
         KeyBinding::new(close, CloseConnections, Some("Connections")),
+        KeyBinding::new("escape", DismissEditor, Some("Connections")),
     ]);
     cx.on_action(|_: &ShowConnections, cx| open(None, cx));
     cx.on_window_closed(|cx| sync_focus(cx)).detach();
@@ -321,18 +325,57 @@ pub(crate) fn preview(document: &str, cx: &mut App) {
         "collapsed" => return cx.defer(library(|view| view.navigation_collapsed = true)),
         _ => {}
     }
+    // An editor opens in the drawer once the library has been read.
+    let editor = match document {
+        "host" | "host-end" => Some(Open::EditHost(HOST.into())),
+        "new-host" => Some(Open::NewHost),
+        "new-key" => Some(Open::NewKey),
+        _ => None,
+    };
+    if let Some(action) = editor {
+        let end = document.ends_with("-end");
+        cx.spawn(async move |cx| {
+            for _ in 0..400 {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(25))
+                    .await;
+                let opened = cx.update(|cx| {
+                    let Some((handle, view)) = cx.global::<Windows>().connections.clone() else {
+                        return false;
+                    };
+                    let Some(view) = view.upgrade() else {
+                        return false;
+                    };
+                    if view.read(cx).entries.is_none() {
+                        return false;
+                    }
+                    let _ = handle.update(cx, |_, window, cx| {
+                        view.update(cx, |view, cx| {
+                            view.launch(action.clone(), window, cx);
+                            if let Some(drawer) = view.drawer.as_ref().filter(|_| end) {
+                                drawer.editor.read(cx).show_end();
+                            }
+                        })
+                    });
+                    true
+                });
+                if opened.unwrap_or(true) {
+                    break;
+                }
+            }
+        })
+        .detach();
+        return;
+    }
     let action = match document {
         "workspace" => Open::Workspace,
-        "host" => Open::EditHost(HOST.into()),
-        "new-host" => Open::NewHost,
         "new-database" => Open::NewDatabase,
-        "new-key" => Open::NewKey,
         "tunnels" => Open::Tunnels,
         "ports" => Open::DatabasePorts,
         "cloud" => Open::Cloud,
         "sync" => Open::Sync,
         _ => {
-            eprintln!("Preview documents: details, keys, databases, collapsed, workspace, host, new-host, new-database, new-key, tunnels, ports, cloud, sync.");
+            eprintln!("Preview documents: details, keys, databases, collapsed, host, host-end, new-host, new-key, workspace, new-database, tunnels, ports, cloud, sync.");
             return;
         }
     };
@@ -424,6 +467,14 @@ struct Entries {
     editable: bool,
     /// What the status bar says of sync, and what its button offers.
     sync: Option<(String, &'static str)>,
+    /// The library the cards were read from, which an editor opens on. A library read through another program has none.
+    snapshot: Option<lunport_service::desktop_core::LibrarySnapshot>,
+}
+
+/// The editor open over the window's right edge, and what follows its saving and closing.
+struct Drawer {
+    editor: Entity<RecordsEditor>,
+    _events: [gpui::Subscription; 4],
 }
 
 /// One summary of sync for the status bar, in the web interface's words.
@@ -544,14 +595,15 @@ impl Entries {
                     sync: core.sync_status().ok().as_ref().map(sync_summary),
                     keys: snapshot
                         .keys
-                        .into_iter()
+                        .iter()
                         .map(|key| KeyCard {
                             detail: format!("{} · {}", key.kind, key.fingerprint),
                             available: key.available,
-                            id: key.id,
-                            name: key.name,
+                            id: key.id.clone(),
+                            name: key.name.clone(),
                         })
                         .collect(),
+                    snapshot: Some(snapshot),
                 })
             }
             Source::Backend(path) => Ok(Self::of_catalog(backend::catalog(path)?)),
@@ -591,6 +643,7 @@ impl Entries {
             keys: Vec::new(),
             editable: false,
             sync: None,
+            snapshot: None,
         }
     }
 
@@ -672,6 +725,7 @@ struct Connections {
     navigation_collapsed: bool,
     groups_open: bool,
     tags_open: bool,
+    drawer: Option<Drawer>,
 }
 
 impl Connections {
@@ -729,6 +783,7 @@ impl Connections {
             navigation_collapsed: false,
             groups_open: true,
             tags_open: true,
+            drawer: None,
         };
         view.refresh(cx);
         view
@@ -785,7 +840,75 @@ impl Connections {
         cx.notify();
     }
 
-    fn launch(&self, action: Open, window: &Window, cx: &mut Context<Self>) {
+    /// Opens the editor `action` asks for in the drawer, and gives back an action that is not for the drawer.
+    fn edit(&mut self, action: Open, window: &mut Window, cx: &mut Context<Self>) -> Option<Open> {
+        let Source::Owned { core, runtime } = cx.global::<Windows>().source.clone() else {
+            return Some(action);
+        };
+        let Some(snapshot) = self
+            .entries
+            .as_ref()
+            .filter(|rows| rows.editable)
+            .and_then(|rows| rows.snapshot.as_ref())
+        else {
+            return Some(action);
+        };
+        let edit = match &action {
+            Open::NewHost => Edit::NewHost,
+            Open::NewKey => Edit::NewKey,
+            Open::EditHost(id) => match snapshot.hosts.iter().find(|host| &host.id == id) {
+                Some(host) => Edit::Host(Box::new(host.clone())),
+                None => return Some(action),
+            },
+            Open::Key(id) => match snapshot.keys.iter().find(|key| &key.id == id) {
+                Some(key) => Edit::Key(Box::new(key.clone())),
+                None => return Some(action),
+            },
+            _ => return Some(action),
+        };
+        // An editor that is saving keeps the drawer until it has finished.
+        if self
+            .drawer
+            .as_ref()
+            .is_some_and(|drawer| drawer.editor.read(cx).saving())
+        {
+            return None;
+        }
+        let editor = cx.new(|cx| RecordsEditor::new(core, runtime, edit, snapshot, window, cx));
+        let events = [
+            cx.subscribe_in(&editor, window, |this, _, _: &Saved, window, cx| {
+                this.close_drawer(window, cx);
+                this.refresh(cx);
+            }),
+            cx.subscribe_in(&editor, window, |this, _, _: &Closed, window, cx| {
+                this.close_drawer(window, cx)
+            }),
+            cx.subscribe_in(&editor, window, |this, _, route: &ManageIap, window, cx| {
+                this.launch(Open::CloudRoute(route.0.clone()), window, cx)
+            }),
+            cx.subscribe_in(&editor, window, |this, _, host: &Connect, window, cx| {
+                this.launch(Open::Host(host.0.clone(), false), window, cx)
+            }),
+        ];
+        self.drawer = Some(Drawer {
+            editor,
+            _events: events,
+        });
+        cx.notify();
+        None
+    }
+
+    fn close_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.drawer = None;
+        self.search.update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Opens `action`: a host or a key to edit in this window's drawer, anything else in the Workspace.
+    fn launch(&mut self, action: Open, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(action) = self.edit(action, window, cx) else {
+            return;
+        };
         let display = window.display(cx).map(|d| d.id());
         let view = cx.weak_entity();
         cx.defer(move |cx| {
@@ -878,6 +1001,7 @@ mod tests {
             keys: Vec::new(),
             editable: true,
             sync: None,
+            snapshot: None,
         };
         assert_eq!(entries.tags(), [("prod", 2), ("web", 1)]);
     }

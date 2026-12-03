@@ -30,6 +30,8 @@ mod sync;
 
 #[cfg(feature = "owned-core")]
 use gpui::Focusable;
+#[cfg(feature = "owned-core")]
+pub(crate) use records_editor::{Closed, Connect, Edit, ManageIap, RecordsEditor, Saved};
 
 use super::{
     backend::{self, Event, Host, Session},

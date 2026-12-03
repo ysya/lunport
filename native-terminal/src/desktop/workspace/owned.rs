@@ -1,5 +1,7 @@
 //! Documents and library navigation backed by this window's Records owner.
-use super::records_editor::{Edit, ManageIap, RecordsEditor, Saved};
+use super::records_editor::{
+    Closed as EditorClosed, Connect, Edit, ManageIap, RecordsEditor, Saved,
+};
 use super::render::button;
 use super::sql_console::{Closed, SqlConsole};
 use super::*;
@@ -245,6 +247,14 @@ impl Workspace {
             this.refresh(cx);
         })
         .detach();
+        cx.subscribe_in(&editor, window, |this, _, host: &Connect, window, cx| {
+            this.open_shell(&host.0, window, cx);
+        })
+        .detach();
+        cx.subscribe_in(&editor, window, move |this, _, _: &EditorClosed, window, cx| {
+            this.request_close(id, window, cx);
+        })
+        .detach();
         self.tabs.push(Tab {
             id,
             name,
@@ -307,6 +317,29 @@ impl Workspace {
             content: Content::Console(view),
         });
         self.select(id, window, cx);
+    }
+
+    /// A host or key editor as a tab shows it: as wide as the drawer it opens in from the library window, with its own way to
+    /// close.
+    pub(super) fn record_document(
+        &self,
+        view: Entity<RecordsEditor>,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        use gpui_component::ActiveTheme;
+        div()
+            .size_full()
+            .flex()
+            .child(
+                div()
+                    .h_full()
+                    .w(gpui::rems(crate::ui::DRAWER_WIDTH))
+                    .max_w_full()
+                    .border_r_1()
+                    .border_color(cx.theme().border)
+                    .child(view),
+            )
+            .into_any_element()
     }
 
     pub(super) fn edit_document<V: Render>(

@@ -575,7 +575,7 @@ impl Workspace {
             #[cfg(feature = "owned-core")]
             Some(Content::HostFiles(view)) => self.edit_document(id, view.clone(), cx),
             #[cfg(feature = "owned-core")]
-            Some(Content::Editor(view)) => self.edit_document(id, view.clone(), cx),
+            Some(Content::Editor(view)) => self.record_document(view.clone(), cx),
             #[cfg(feature = "owned-core")]
             Some(Content::DatabaseEditor(view)) => self.edit_document(id, view.clone(), cx),
             #[cfg(feature = "owned-core")]
