@@ -33,10 +33,9 @@ pub(super) fn preview_ai(state: &str, cx: &mut gpui::App) {
     ai_access::preview(state, cx);
 }
 
-/// The AI access category's views, made when it is first shown.
+/// The AI access category's view, made when it is first shown.
 struct Ai {
     access: Option<Entity<ai_access::AiAccess>>,
-    activity: Entity<activity::Activity>,
 }
 
 pub(super) struct Tools {
@@ -465,7 +464,6 @@ impl Tools {
         if self.ai.is_none() {
             self.ai = Some(Ai {
                 access: ai_access::AiAccess::new_entity(window, cx),
-                activity: cx.new(|cx| activity::Activity::new(window, cx)),
             });
         }
         let ai = self.ai.as_ref().expect("made above");
@@ -476,10 +474,7 @@ impl Tools {
                 .child("The connection library is unavailable.")
                 .into_any_element();
         };
-        frame::pane()
-            .child(access)
-            .child(ai.activity.clone())
-            .into_any_element()
+        frame::pane().child(access).into_any_element()
     }
 
     fn diagnostics_pane(&mut self, cx: &mut Context<Self>) -> Div {
