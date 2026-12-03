@@ -33,6 +33,8 @@ const ICONS = {
   "columns-2": "columns-2", "rows-2": "rows-2", "arrow-up-from-line": "arrow-up-from-line",
   "cloud-check": "cloud-check",
   "lock-keyhole": "lock-keyhole",
+  "list-collapse": "list-collapse",
+  "table-2": "table-2",
 };
 
 const escaped = value => String(value).replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
