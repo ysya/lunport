@@ -586,10 +586,15 @@ impl CloudDocument {
                 }),
             ),
         };
+        // Grants are read when the tab opens; Refresh reads them again, as a grant ends or an approver answers.
+        let refresh = ui::small_button("cloud-access-refresh", Some("refresh-cw"), "Refresh")
+            .outline()
+            .disabled(busy)
+            .on_click(cx.listener(|v, _, w, cx| v.load(false, w, cx)));
         let grants = ui::section(
             "Access grants",
             Some("Request temporary Google Cloud access for an account. Approved roles also apply to other tools using that account until the grant expires. Lunport cannot end a grant early.".into()),
-            None,
+            Some(refresh.into_any_element()),
             cx,
         )
         .child(grants);
