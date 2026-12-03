@@ -1,27 +1,36 @@
-//! A direct PostgreSQL console backed by the workspace's owned session.
-use gpui::{ClipboardItem, Context, ElementId, Entity, Window, div, prelude::*, px};
+//! A direct PostgreSQL console backed by the workspace's owned session, laid out as the web interface's database console: the
+//! database's explorer beside a toolbar, the SQL editor and the results of the last run.
+use gpui::{Context, Entity, Window, div, prelude::*, relative, rems};
 use gpui_component::{
-    Selectable,
-    button::Button,
-    input::{Input, InputState},
+    ActiveTheme,
+    input::{InputEvent, InputState},
 };
 use lunport_service::desktop_core::{
     DesktopCore,
+    database_editor::SavedDatabase,
     sql::{
-        ConsoleColumn, ConsoleRun, ExportFormat, ReadOnlyMode, SchemaTree, SqlOpen, SqlRequest,
-        TlsState,
+        ConsoleColumn, ConsoleOpened, ConsoleRun, ExportFormat, SchemaTree, SqlOpen, SqlRequest,
+        ports::DatabaseEnvironment,
     },
 };
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 use tokio::{runtime::Handle, sync::watch};
 
 mod batch;
 mod completion;
 mod editor;
 mod execution;
+mod format;
+mod grid;
+#[cfg(debug_assertions)]
+mod preview;
 mod smoke;
 mod statements;
+mod toolbar;
+mod tree;
 use execution::ResultTab;
+#[cfg(debug_assertions)]
+pub(super) use preview::preview;
 pub(super) use smoke::smoke;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -44,6 +53,19 @@ struct Grid {
     page_size: u32,
     first_column: usize,
     selected_row: Option<usize>,
+    /// Whether the selected row's details are shown beside the grid.
+    details: bool,
+    /// The column of the selected row whose whole value the details show.
+    expanded: Option<usize>,
+}
+
+/// The saved database the console's connection details describe, as the library lists it when the console opens.
+#[derive(Clone)]
+struct Record {
+    environment: DatabaseEnvironment,
+    database: SavedDatabase,
+    /// The name of the host the database is reached through, while the library still has that host.
+    via: Option<String>,
 }
 
 pub(super) struct Closed;
@@ -56,19 +78,31 @@ pub(super) struct SqlConsole {
     tab_id: String,
     id: String,
     editor: Entity<InputState>,
-    /// The schema the editor completes from, once the Schema panel has read it.
+    /// The schema the editor completes from, once the console has read it.
     names: editor::SchemaNames,
     password: Entity<InputState>,
     phase: Phase,
     fixture: Option<Arc<smoke::Fixture>>,
     approval: Option<Entity<crate::approval::ApprovalView>>,
     prompt_task: Option<gpui::Task<()>>,
+    /// Where an approval asked for while connecting leads.
     connection_info: Option<String>,
+    /// The session as it opened: its read-only mode, its user and its encryption.
+    opened: Option<ConsoleOpened>,
+    record: Option<Record>,
     status: String,
     results: Vec<ResultTab>,
     selected: usize,
     cancel_request: Option<watch::Sender<u64>>,
-    catalog: Vec<CatalogRow>,
+    schema: Option<SchemaTree>,
+    schema_error: Option<String>,
+    /// The schema tree's open branches; none until one is opened or closed, which shows the first schema's tables.
+    tree_open: Option<HashSet<String>>,
+    /// The branches folded while a filter is typed; cleared when the filter changes.
+    filter_folded: HashSet<String>,
+    filter: Entity<InputState>,
+    /// Whether the database's branch of the explorer is open.
+    source_open: bool,
     open_task: Option<tokio::task::AbortHandle>,
     generation: u64,
 }
@@ -106,6 +140,14 @@ impl SqlConsole {
         let names = editor::SchemaNames::default();
         let editor = cx.new(|cx| editor::state(&names, window, cx));
         let password = Self::password_field(window, cx);
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter…"));
+        cx.subscribe(&filter, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.filter_folded.clear();
+                cx.notify();
+            }
+        })
+        .detach();
         Self {
             core,
             runtime,
@@ -120,11 +162,18 @@ impl SqlConsole {
             approval: None,
             prompt_task: None,
             connection_info: None,
+            opened: None,
+            record: None,
             status: String::new(),
             results: Vec::new(),
             selected: 0,
             cancel_request: None,
-            catalog: Vec::new(),
+            schema: None,
+            schema_error: None,
+            tree_open: None,
+            filter_folded: HashSet::new(),
+            filter,
+            source_open: true,
             open_task: None,
             generation: 0,
         }
@@ -138,6 +187,42 @@ impl SqlConsole {
         })
     }
 
+    /// Reads the saved database the connection details describe, as each open of the session asks for it.
+    fn read_record(&mut self, cx: &mut Context<Self>) {
+        let (core, id) = (self.core.clone(), self.database.clone());
+        let read = cx.background_executor().spawn(async move {
+            let view = core
+                .sql()
+                .database_views()
+                .ok()?
+                .into_iter()
+                .find(|view| view.database.id == id)?;
+            let via = view.database.via_host.as_ref().and_then(|host| {
+                core.snapshot()
+                    .ok()?
+                    .hosts
+                    .into_iter()
+                    .find(|saved| &saved.id == host)
+                    .map(|saved| saved.draft.alias)
+            });
+            Some(Record {
+                environment: view.environment,
+                database: view.database,
+                via,
+            })
+        });
+        cx.spawn(async move |view, cx| {
+            let record = read.await;
+            let _ = view.update(cx, |this, cx| {
+                if record.is_some() {
+                    this.record = record;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     fn connect(&mut self, request: SqlRequest, cx: &mut Context<Self>) {
         self.generation += 1;
         let generation = self.generation;
@@ -148,13 +233,16 @@ impl SqlConsole {
             // A queued query or cancellation still names its original connection after reconnect.
             self.id = format!("{}-{generation}", self.tab_id);
         }
+        self.read_record(cx);
         self.phase = Phase::Connecting;
         self.status = "Connecting…".into();
         self.connection_info = None;
+        self.opened = None;
         self.approval = None;
         self.results.clear();
         self.cancel_request = None;
-        self.catalog.clear();
+        self.schema = None;
+        self.schema_error = None;
         self.names.set(None);
         let (core, id, db) = (self.core.clone(), self.id.clone(), self.database.clone());
         let (events, mut receive) = tokio::sync::watch::channel(None);
@@ -217,24 +305,15 @@ impl SqlConsole {
                     }
                     Ok((SqlOpen::LockUnsupported { message }, _)) => {
                         this.phase = Phase::LockConfirmation;
-                        this.status = format!("{message} Lunport can set default_transaction_read_only, which a statement in this session could turn off.");
+                        this.status = message;
                     }
                     Ok((SqlOpen::Opened(opened), ended)) => {
                         this.phase = Phase::Ready;
-                        let transport = match opened.tls {
-                            Some(TlsState::Verified) => " · Verified TLS",
-                            Some(TlsState::Unverified) => " · TLS (certificate unverified)",
-                            Some(TlsState::Plain) => " · Unencrypted",
-                            None => "",
-                        };
-                        let mode = match opened.read_only {
-                            ReadOnlyMode::Locked => "Read-only (locked)",
-                            ReadOnlyMode::NotLocked => "Read-only (not locked)",
-                            ReadOnlyMode::Transaction => "Read-only transaction",
-                        };
-                        this.connection_info = Some(format!("PostgreSQL {} · {} · {mode}{transport}", opened.server_version, opened.user.escape_debug()));
+                        this.opened = Some(opened);
                         this.status.clear();
                         watch = ended;
+                        // The explorer lists the database's schema as soon as the session is open.
+                        this.read_schema(cx);
                     }
                     Err(e) => {
                         this.phase = Phase::Closed;
@@ -250,6 +329,7 @@ impl SqlConsole {
                         this.phase = Phase::Closed;
                         this.cancel_request = None;
                         this.connection_info = None;
+                        this.opened = None;
                         this.status = reason;
                         cx.notify();
                     }
@@ -272,6 +352,7 @@ impl SqlConsole {
         self.prompt_task = None;
         self.approval = None;
         self.connection_info = None;
+        self.opened = None;
         self.password = Self::password_field(window, cx);
         self.status = "Disconnected.".into();
         cx.notify();
@@ -356,7 +437,7 @@ impl SqlConsole {
             return;
         }
         self.phase = Phase::Schema;
-        self.status = "Reading schema…".into();
+        self.schema_error = None;
         let (core, id, generation) = (self.core.clone(), self.id.clone(), self.generation);
         let job = self
             .runtime
@@ -368,20 +449,13 @@ impl SqlConsole {
                     return;
                 }
                 this.phase = Phase::Ready;
-                this.status = match result {
+                match result {
                     Ok(schema) => {
-                        let count = schema.schemas.len();
-                        let limit = if schema.truncated {
-                            " · Catalog truncated"
-                        } else {
-                            ""
-                        };
                         this.names.set(Some(schema.clone()));
-                        this.catalog = schema_lines(schema);
-                        format!("{count} schemas{limit}")
+                        this.schema = Some(schema);
                     }
-                    Err(e) => e,
-                };
+                    Err(e) => this.schema_error = Some(e),
+                }
                 cx.notify();
             });
         })
@@ -407,10 +481,18 @@ impl SqlConsole {
                 grid.offset = offset;
                 grid.rows = rows;
                 grid.selected_row = None;
+                grid.details = false;
+                grid.expanded = None;
             }
             Err(e) => self.status = e,
         }
         cx.notify();
+    }
+
+    /// Runs the first page of `relation`, as a press on a table of the explorer asks.
+    fn browse(&mut self, schema: &str, relation: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let sql = lunport_service::desktop_core::sql::table_preview_sql(schema, relation);
+        self.start_batch(vec![(None, sql.into())], window, cx);
     }
 }
 
@@ -425,363 +507,38 @@ impl Drop for SqlConsole {
 
 impl Render for SqlConsole {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let button = |id, label| Button::new(id).compact().label(label);
-        let mut bar = div().flex().items_center().flex_wrap().gap_2();
-        match self.phase {
-            Phase::Ready => {
-                bar = bar
-                    .child(
-                        button("run-sql", "Run selection or current")
-                            .tooltip(execution::RUN_HINT)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.run(false, window, cx)),
-                            ),
-                    )
-                    .child(
-                        button("run-all-sql", "Run all")
-                            .tooltip(execution::ALL_HINT)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.run(true, window, cx)),
-                            ),
-                    )
-                    .child(
-                        button("sql-schema", "Schema")
-                            .on_click(cx.listener(|this, _, _, cx| this.read_schema(cx))),
-                    );
-            }
-            Phase::Password => {
-                bar = bar
-                    .child(
-                        div()
-                            .w(px(250.))
-                            .child(crate::approval::secret_input(&self.password)),
-                    )
-                    .child(
-                        button("submit-password", "Connect")
-                            .on_click(cx.listener(|this, _, w, cx| this.submit_password(w, cx))),
-                    );
-            }
-            Phase::LockConfirmation => {
-                bar = bar
-                    .child(
-                        button("confirm-unlocked-sql", "Open read-only (not locked)").on_click(
-                            cx.listener(|this, _, _, cx| {
-                                if this.phase == Phase::LockConfirmation {
-                                    this.connect(SqlRequest::WithoutLock, cx);
-                                }
-                            }),
-                        ),
-                    )
-                    .child(
-                        button("decline-unlocked-sql", "Close").on_click(cx.listener(
-                            |this, _, window, cx| {
-                                this.disconnect(window, cx);
-                                cx.emit(Closed);
-                            },
-                        )),
-                    );
-            }
-            Phase::Running => {
-                bar = bar.child(
-                    button("cancel-sql", "Cancel query")
-                        .tooltip("Escape")
-                        .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
-                )
-            }
-            Phase::Closed => {
-                bar =
-                    bar.child(button("reopen-sql", "Reconnect").on_click(
-                        cx.listener(|this, _, _, cx| this.connect(SqlRequest::Connect, cx)),
-                    ))
-            }
-            _ => {}
-        }
-        if !matches!(self.phase, Phase::Closed | Phase::LockConfirmation) {
-            bar = bar.child(
-                button("close-sql", "Disconnect")
-                    .on_click(cx.listener(|this, _, window, cx| this.disconnect(window, cx))),
-            );
-        }
-        let mut body = self
-            .console_element(cx)
+        let theme = cx.theme();
+        let (background, border) = (theme.background, theme.border);
+        let mut main = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
             .flex()
             .flex_col()
-            .size_full()
-            .gap_2()
-            .p_3()
-            .when_some(self.connection_info.clone(), |view, text| view.child(text))
-            .when_some(self.approval.clone(), |view, approval| view.child(approval))
-            .child(self.editor_element(cx))
-            .child(bar)
-            .child(div().text_sm().child(self.status.clone()));
-        if !self.results.is_empty() {
-            body = body.child(self.result_tabs(cx));
-        }
-        if let Some(grid) = self.grid() {
-            let mut controls = div().flex().flex_wrap().items_center().gap_2();
-            if self.phase == Phase::Ready {
-                controls =
-                    controls
-                        .child(button("export-csv", "Export CSV").on_click(
-                            cx.listener(|this, _, _, cx| this.export(ExportFormat::Csv, cx)),
-                        ))
-                        .child(button("export-json", "Export JSON").on_click(
-                            cx.listener(|this, _, _, cx| this.export(ExportFormat::Json, cx)),
-                        ));
-            }
-            if grid.offset > 0 {
-                controls = controls.child(
-                    button("prev-rows", "Previous")
-                        .on_click(cx.listener(|this, _, _, cx| this.page(false, cx))),
-                );
-            }
-            if grid.offset + (grid.rows.len() as u32) < grid.count {
-                controls = controls.child(
-                    button("next-rows", "Next")
-                        .on_click(cx.listener(|this, _, _, cx| this.page(true, cx))),
-                );
-            }
-            if grid.count > 0 {
-                controls = controls.child(format!(
-                    "Rows {}–{} of {}",
-                    grid.offset + 1,
-                    grid.offset + grid.rows.len() as u32,
-                    grid.count
-                ));
-            }
-            let cell = |value: String| {
-                div()
-                    .w(px(150.))
-                    .flex_shrink_0()
-                    .truncate()
-                    .px_2()
-                    .child(value)
-            };
-            let headings = div()
-                .flex()
-                .child(div().w(px(56.)).flex_shrink_0().child("Row"))
-                .children(
-                    grid.columns
-                        .iter()
-                        .skip(grid.first_column)
-                        .take(32)
-                        .map(|c| cell(c.name.escape_debug().to_string())),
-                );
-            let mut result = div()
-                .id("sql-results")
-                .flex_1()
-                .min_h_0()
-                .overflow_scroll()
-                .child(headings);
-            let displayed_page = (grid.result_id, grid.offset);
-            for (index, row) in grid.rows.iter().enumerate() {
-                result = result.child(
-                    div()
-                        .flex()
-                        .child(
-                            Button::new(ElementId::NamedInteger(
-                                "inspect-row".into(),
-                                index as u64,
-                            ))
-                            .compact()
-                            .w(px(56.))
-                            .label((grid.offset as usize + index + 1).to_string())
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    if let Some(grid) = this
-                                        .grid_mut()
-                                        .filter(|g| (g.result_id, g.offset) == displayed_page)
-                                    {
-                                        grid.selected_row = if grid.selected_row == Some(index) {
-                                            None
-                                        } else {
-                                            Some(index)
-                                        };
-                                    }
-                                    cx.notify();
-                                },
-                            )),
-                        )
-                        .children(row.iter().skip(grid.first_column).take(32).map(|v| {
-                            cell(
-                                v.as_deref()
-                                    .unwrap_or("NULL")
-                                    .chars()
-                                    .take(512)
-                                    .flat_map(char::escape_debug)
-                                    .collect(),
-                            )
-                        })),
-                );
-            }
-            if let Some((index, row)) = grid
-                .selected_row
-                .and_then(|i| grid.rows.get(i).map(|r| (i, r)))
-            {
-                let mut detail = div()
-                    .id("record-details")
-                    .max_h(px(220.))
-                    .overflow_y_scroll()
-                    .child(format!("Record {}", grid.offset as usize + index + 1));
-                for (column, (name, value)) in grid.columns.iter().zip(row).enumerate() {
-                    let mut field = div().flex().items_start().gap_2().child(format!(
-                        "{} · {}",
-                        name.name.escape_debug(),
-                        name.type_name.escape_debug()
-                    ));
-                    if value.is_some() {
-                        field = field.child(
-                            Button::new(ElementId::NamedInteger(
-                                "copy-field".into(),
-                                column as u64,
-                            ))
-                            .compact()
-                            .label("Copy")
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    if let Some(Some(value)) = this
-                                        .grid()
-                                        .filter(|g| (g.result_id, g.offset) == displayed_page)
-                                        .and_then(|g| g.rows.get(index))
-                                        .and_then(|r| r.get(column))
-                                    {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            value.clone(),
-                                        ));
-                                    }
-                                },
-                            )),
-                        );
-                    }
-                    detail = detail.child(field).child(
-                        value
-                            .as_deref()
-                            .unwrap_or("NULL")
-                            .escape_debug()
-                            .to_string(),
-                    );
-                }
-                body = body.child(detail);
-            }
-            if grid.columns.len() > 32 {
-                controls = controls.child(format!(
-                    "Columns {}–{} of {}",
-                    grid.first_column + 1,
-                    (grid.first_column + 32).min(grid.columns.len()),
-                    grid.columns.len()
-                ));
-                if grid.first_column > 0 {
-                    controls =
-                        controls.child(button("earlier-columns", "Earlier columns").on_click(
-                            cx.listener(|this, _, _, cx| {
-                                if let Some(grid) = this.grid_mut() {
-                                    grid.first_column = grid.first_column.saturating_sub(32);
-                                }
-                                cx.notify();
-                            }),
-                        ));
-                }
-                if grid.first_column + 32 < grid.columns.len() {
-                    controls = controls.child(button("later-columns", "Later columns").on_click(
-                        cx.listener(|this, _, _, cx| {
-                            if let Some(grid) = this.grid_mut() {
-                                grid.first_column += 32;
-                            }
-                            cx.notify();
-                        }),
-                    ));
-                }
-            }
-            body = body.child(controls).child(result);
-        }
-        if !self.catalog.is_empty() {
-            body = body.child(
-                gpui::uniform_list(
-                    "sql-schema-list",
-                    self.catalog.len(),
-                    cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
-                        range
-                            .filter_map(|index| {
-                                let row = this.catalog.get(index)?;
-                                let mut line = div().h(px(28.)).flex().items_center().gap_2();
-                                if row.preview.is_some() && this.phase == Phase::Ready {
-                                    line =
-                                        line.child(
-                                            Button::new(ElementId::NamedInteger(
-                                                "preview-relation".into(),
-                                                index as u64,
-                                            ))
-                                            .compact()
-                                            .label("Preview")
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                if let Some(sql) = this
-                                                    .catalog
-                                                    .get(index)
-                                                    .and_then(|row| row.preview.clone())
-                                                {
-                                                    this.start_batch(
-                                                        vec![(None, sql.into())],
-                                                        window,
-                                                        cx,
-                                                    );
-                                                }
-                                            })),
-                                        );
-                                }
-                                Some(line.child(div().truncate().child(row.label.clone())))
-                            })
-                            .collect::<Vec<_>>()
-                    }),
+            .child(self.toolbar(cx))
+            .children(self.notice(cx))
+            .children(self.banner(cx));
+        if let Some(approval) = self.approval.clone() {
+            // A question the connection asks stands where the editor and its results are, until it is answered.
+            main = main.child(div().flex_1().min_h_0().child(approval));
+        } else {
+            main = main
+                .child(
+                    self.editor_element(cx)
+                        .flex_none()
+                        .h(relative(0.38))
+                        .min_h(rems(8.))
+                        .border_b_1()
+                        .border_color(border),
                 )
-                .flex_1()
-                .min_h_0(),
-            );
+                .child(self.results(cx));
         }
-        body
+        self.console_element(cx)
+            .size_full()
+            .flex()
+            .bg(background)
+            .text_size(rems(0.866667))
+            .child(self.explorer(cx))
+            .child(main)
     }
-}
-
-struct CatalogRow {
-    label: String,
-    preview: Option<String>,
-}
-
-fn schema_lines(schema: SchemaTree) -> Vec<CatalogRow> {
-    let text = |label| CatalogRow {
-        label,
-        preview: None,
-    };
-    let mut lines = Vec::new();
-    for node in schema.schemas {
-        lines.push(text(node.name.escape_debug().to_string()));
-        for table in node.relations {
-            lines.push(CatalogRow {
-                label: format!("   {}", table.name.escape_debug()),
-                preview: Some(lunport_service::desktop_core::sql::table_preview_sql(
-                    &node.name,
-                    &table.name,
-                )),
-            });
-            for column in table.columns {
-                let key = if column.primary_key {
-                    " · primary key"
-                } else {
-                    ""
-                };
-                lines.push(text(format!(
-                    "       {}  {}{key}",
-                    column.name.escape_debug(),
-                    column.type_name.escape_debug()
-                )));
-            }
-        }
-        for function in node.functions {
-            lines.push(text(format!(
-                "   {}({})",
-                function.name.escape_debug(),
-                function.arguments.escape_debug()
-            )));
-        }
-    }
-    lines
 }

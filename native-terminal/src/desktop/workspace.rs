@@ -251,8 +251,12 @@ impl Workspace {
     /// The Workspace in the state the preview names after `workspace-`.
     #[cfg(all(debug_assertions, feature = "owned-core"))]
     pub(crate) fn preview(&mut self, state: &str, window: &mut Window, cx: &mut Context<Self>) {
-        // Terminal states answer true; another kind of state can follow when they do not.
-        let _ = self.preview_terminals(state, window, cx);
+        if state.starts_with("console") {
+            sql_console::preview(self, state, window, cx);
+        } else {
+            // Terminal states answer whether they were one of theirs.
+            let _ = self.preview_terminals(state, window, cx);
+        }
     }
 
     pub fn new(source: Source, window: &mut Window, cx: &mut Context<Self>) -> Self {

@@ -1,6 +1,9 @@
 use super::*;
-use gpui::{App, EntityInputHandler, Focusable, Global, KeyBinding, actions};
-use gpui_component::{RopeExt, input};
+use gpui::{App, EntityInputHandler, Focusable, Global, KeyBinding, actions, px};
+use gpui_component::{
+    ActiveTheme, RopeExt,
+    input::{self, Input},
+};
 use lunport_service::desktop_core::sql::Truncation;
 
 actions!(native_sql, [RunCurrent, RunAll, CancelQuery]);
@@ -11,16 +14,6 @@ impl Global for SqlKeys {}
 const KEYS: (&str, &str) = ("cmd-enter", "cmd-shift-enter");
 #[cfg(not(target_os = "macos"))]
 const KEYS: (&str, &str) = ("ctrl-enter", "ctrl-shift-enter");
-pub(super) const RUN_HINT: &str = if cfg!(target_os = "macos") {
-    "⌘ Enter"
-} else {
-    "Ctrl Enter"
-};
-pub(super) const ALL_HINT: &str = if cfg!(target_os = "macos") {
-    "⇧ ⌘ Enter"
-} else {
-    "Ctrl Shift Enter"
-};
 
 pub(super) fn bind_keys(cx: &mut App) {
     if cx.has_global::<SqlKeys>() {
@@ -47,16 +40,71 @@ pub(super) struct ResultTab {
     pub(super) sql: Arc<str>,
     start: Option<usize>,
     pub(super) message: Option<String>,
+    /// What the statement came to, as its tab and its body say it; none until it is answered.
+    pub(super) outcome: Option<Outcome>,
     error_at: Option<u32>,
     pub(super) grid: Option<Grid>,
 }
 
+/// What one statement of a run came to.
+pub(super) enum Outcome {
+    Rows {
+        truncated: Option<Truncation>,
+        elapsed_ms: u32,
+    },
+    Done {
+        command_tag: String,
+        elapsed_ms: u32,
+    },
+    /// The server's refusal with its SQLSTATE before it, or why the statement could not be sent.
+    Failed(String),
+    Canceled,
+}
+
 impl ResultTab {
-    fn answer(&mut self, answer: Result<ConsoleRun, String>) -> bool {
+    /// The tab of a statement not yet answered; `start` is where it begins in the editor, if it came from there.
+    pub(super) fn pending(sql: Arc<str>, start: Option<usize>) -> Self {
+        Self {
+            sql,
+            start,
+            message: None,
+            outcome: None,
+            error_at: None,
+            grid: None,
+        }
+    }
+
+    /// Takes the statement's answer; whether it stops the run.
+    pub(super) fn answer(&mut self, answer: Result<ConsoleRun, String>) -> bool {
         let stopped = !matches!(
             &answer,
             Ok(ConsoleRun::Rows { .. } | ConsoleRun::Done { .. })
         );
+        self.outcome = Some(match &answer {
+            Ok(ConsoleRun::Rows {
+                truncated,
+                elapsed_ms,
+                ..
+            }) => Outcome::Rows {
+                truncated: *truncated,
+                elapsed_ms: *elapsed_ms,
+            },
+            Ok(ConsoleRun::Done {
+                command_tag,
+                elapsed_ms,
+            }) => Outcome::Done {
+                command_tag: command_tag.clone(),
+                elapsed_ms: *elapsed_ms,
+            },
+            Ok(ConsoleRun::Failed {
+                message, sqlstate, ..
+            }) => Outcome::Failed(match sqlstate {
+                Some(code) => format!("{code} {message}"),
+                None => message.clone(),
+            }),
+            Ok(ConsoleRun::Canceled { .. }) => Outcome::Canceled,
+            Err(message) => Outcome::Failed(message.clone()),
+        });
         self.message = Some(match answer {
             Ok(ConsoleRun::Rows {
                 columns,
@@ -71,6 +119,8 @@ impl ResultTab {
                     page_size: first_page.len() as u32,
                     first_column: 0,
                     selected_row: None,
+                    details: false,
+                    expanded: None,
                     rows: first_page,
                     result_id,
                     count: row_count,
@@ -136,7 +186,10 @@ impl SqlConsole {
             }))
     }
 
-    pub(super) fn editor_element(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The editor in the key context its run keys are bound in. The caller gives it its place in the console.
+    pub(super) fn editor_element(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let theme = cx.theme();
+        let (ground, mono) = (theme.group_box, crate::ui::mono(cx));
         div()
             .key_context("SqlEditor")
             .capture_action(cx.listener(|this, action: &input::Enter, window, cx| {
@@ -149,7 +202,16 @@ impl SqlConsole {
             }))
             .on_action(cx.listener(|this, _: &RunCurrent, window, cx| this.run(false, window, cx)))
             .on_action(cx.listener(|this, _: &RunAll, window, cx| this.run(true, window, cx)))
-            .child(Input::new(&self.editor))
+            .child(
+                Input::new(&self.editor)
+                    .h_full()
+                    .bordered(false)
+                    .rounded(px(0.))
+                    .bg(ground)
+                    .font_family(mono)
+                    .text_size(rems(0.833333))
+                    .line_height(rems(1.333333)),
+            )
     }
 
     /// Give `action` to the editor's completion list; whether one was open and took it. The key then ends there, so
@@ -215,13 +277,7 @@ impl SqlConsole {
         self.status = format!("Running 1 of {}…", statements.len());
         self.results = statements
             .iter()
-            .map(|(start, sql)| ResultTab {
-                sql: sql.clone(),
-                start: *start,
-                message: None,
-                error_at: None,
-                grid: None,
-            })
+            .map(|(start, sql)| ResultTab::pending(sql.clone(), *start))
             .collect();
         let (request, requests) = watch::channel(0);
         self.cancel_request = Some(request);
@@ -334,47 +390,6 @@ impl SqlConsole {
             self.status = "Canceling…".into();
             cx.notify();
         }
-    }
-
-    pub(super) fn result_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut view = div().flex().flex_col().gap_1();
-        if self.results.len() > 1 {
-            let mut tabs = div()
-                .id("sql-result-tabs")
-                .flex()
-                .flex_wrap()
-                .gap_1()
-                .max_h(px(90.))
-                .overflow_y_scroll();
-            for index in 0..self.results.len() {
-                tabs = tabs.child(
-                    Button::new(ElementId::NamedInteger("sql-result".into(), index as u64))
-                        .compact()
-                        .label(format!("Result {}", index + 1))
-                        .selected(index == self.selected)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.selected = index;
-                            cx.notify();
-                        })),
-                );
-            }
-            view = view.child(tabs);
-        }
-        if let Some(tab) = self.results.get(self.selected) {
-            let excerpt: String = tab.sql.chars().take(100).collect();
-            let message = tab
-                .message
-                .as_deref()
-                .unwrap_or(if self.phase == Phase::Running {
-                    "Pending"
-                } else {
-                    "Not run"
-                });
-            view = view
-                .child(div().text_sm().truncate().child(excerpt))
-                .child(div().text_sm().child(message.to_owned()));
-        }
-        view
     }
 }
 
