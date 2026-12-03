@@ -408,7 +408,8 @@ pub(crate) fn preview(document: &str, cx: &mut App) {
         }
         "hosts-attention" => return cx.defer(library(|view| view.scope = Scope::NeedsAttention)),
         "databases" => return cx.defer(library(|view| view.page = Page::Databases)),
-        "activity" => return shown(Open::Activity, cx),
+        // The page reads its own state from the rest of the name.
+        activity if activity.starts_with("activity") => return shown(Open::Activity, cx),
         "collapsed" => return cx.defer(library(|view| view.navigation_collapsed = true)),
         _ => {}
     }

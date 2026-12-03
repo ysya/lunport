@@ -13,9 +13,9 @@ const target = join(root, "native-terminal/assets/icons");
 // glyphs by other names.
 const ICONS = {
   "arrow-down": "arrow-down", "arrow-down-to-line": "arrow-down-to-line", "arrow-left": "arrow-left", "arrow-left-right": "arrow-left-right", "arrow-right": "arrow-right",
-  "arrow-up": "arrow-up", "arrow-up-right": "arrow-up-right", asterisk: "asterisk", bell: "bell", bot: "bot", calendar: "calendar", check: "check",
+  "arrow-up": "arrow-up", "arrow-up-right": "arrow-up-right", asterisk: "asterisk", ban: "ban", bell: "bell", bot: "bot", calendar: "calendar", check: "check",
   "chevron-down": "chevron-down", "chevron-left": "chevron-left", "chevron-right": "chevron-right", "chevron-up": "chevron-up",
-  "chevrons-up-down": "chevrons-up-down", "circle-alert": "circle-alert", "circle-check": "circle-check", "circle-x": "circle-x",
+  "chevrons-up-down": "chevrons-up-down", "circle-alert": "circle-alert", "circle-check": "circle-check", "circle-help": "circle-help", "circle-x": "circle-x",
   clock: "clock", close: "x", cloud: "cloud", command: "command", copy: "copy", dash: "minus", database: "database",
   delete: "delete", download: "download", ellipsis: "ellipsis", "ellipsis-vertical": "ellipsis-vertical",
   "external-link": "external-link", eye: "eye", "eye-off": "eye-off", file: "file", "file-text": "file-text", folder: "folder", "folder-cog": "folder-cog",
