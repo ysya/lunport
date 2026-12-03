@@ -185,7 +185,15 @@ pnpm dev:native --build-only
 pnpm dev:native --smoke
 ```
 
-To look at the interface without a profile, build the Development executable and start it with `--preview`. It opens Connections on a synthetic library that exists in memory only. Add `host`, `host-end`, `new-host` or `new-key` to open that editor in the Connections drawer (`host-end` shows the last of its sections), `details`, `keys`, `databases` or `collapsed` for that view of Connections, and `workspace`, `new-database`, `tunnels`, `ports`, `cloud` or `sync` to open that Workspace document as well:
+To look at the interface without a profile, build the Development executable and start it with `--preview`. It opens Connections on a synthetic library that exists in memory only. Add a document name to open one view of it:
+
+- `host`, `host-end`, `host-duplicate`, `new-host`, `new-key`, `group` or `new-group` opens that editor in the Connections drawer (`host-end` shows the last of its sections).
+- `details`, `collapsed`, `hosts-group`, `hosts-selecting` and `hosts-attention` show those states of the Hosts page; `keys…`, `databases…`, `database…`, `new-database…`, `ports`, `activity…`, `tunnels`, `cloud…`, `sync…` and `import…` open those pages, and the rest of the name picks a state of the page, for example `databases-empty`, `new-database-cloud`, `cloud-route` or `sync-settings`.
+- `settings-<category>` opens Settings on a category, for example `settings-ai` or `settings-known-hosts`.
+- `ask-<question>` opens a decision window with synthetic data, for example `ask-hostkey-changed`, `ask-grant-ai`, `ask-password` or `ask-ai-approval`.
+- `workspace-<state>` opens the Workspace in that state: `tabs`, `split`, `tmux`, `files`, `connecting`, `reconnecting`, `disconnected`, `failed`, `missing-key` and `hostkey` for terminals, and `console-results`, `console-running`, `console-error` and `console-record` for the SQL console.
+
+Started with a name it does not know, the preview prints the names it accepts. For example:
 
 ```bash
 pnpm dev:native --build-only
