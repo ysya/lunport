@@ -86,8 +86,10 @@ struct Migration {
     error: Option<String>,
     receipt: Option<MigrationReceipt>,
     busy: bool,
-    /// Whether the review is a preview on a disposable copy, which never opens the library it migrated.
+    /// Whether the review is a preview on a disposable copy, which only reads it.
     preview: bool,
+    /// What a preview's copy needs while the window is open, such as its folder, removed when the window closes.
+    _keep: Vec<Box<dyn std::any::Any>>,
 }
 
 enum Job {
@@ -147,6 +149,7 @@ impl Migration {
             code: None,
             busy: false,
             preview: false,
+            _keep: Vec::new(),
         };
         view.start(Job::Status, window, cx);
         view
@@ -160,7 +163,12 @@ impl Migration {
     }
 
     fn start(&mut self, job: Job, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || (self.preview && matches!(job, Job::Enter)) {
+        // A preview only reads its copy: it never migrates it, opens it or sends a recovery code anywhere.
+        let writes = matches!(
+            job,
+            Job::Confirm(..) | Job::Resume(..) | Job::Enter | Job::Preview(Some(_))
+        );
+        if self.busy || (self.preview && writes) {
             return;
         }
         self.busy = true;
@@ -529,9 +537,6 @@ pub(crate) fn preview(cx: &mut App) {
                 .build()
                 .map_err(|error| error.to_string())?;
             let handle = runtime.handle().clone();
-            // The copy and its runtime last as long as the preview.
-            std::mem::forget(directory);
-            std::mem::forget(runtime);
             let bounds = Bounds::centered(None, size(px(680.), px(580.)), cx);
             cx.open_window(
                 WindowOptions {
@@ -547,6 +552,8 @@ pub(crate) fn preview(cx: &mut App) {
                     let view = cx.new(|cx| {
                         let mut view = Migration::new(gate, handle, false, window, cx);
                         view.preview = true;
+                        // The copy and its runtime last as long as the window.
+                        view._keep = vec![Box::new(directory), Box::new(runtime)];
                         view
                     });
                     cx.new(|cx| gpui_component::Root::new(view, window, cx))
