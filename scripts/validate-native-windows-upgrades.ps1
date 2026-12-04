@@ -34,7 +34,10 @@ function Get-BaselineAsset([string] $Baseline, [string] $Name, [string] $Work) {
 }
 
 function Confirm-Desktop([string] $Directory) {
-    if (-not (Test-Path (Join-Path $Directory 'lunport.exe'))) { throw 'The desktop executable is missing.' }
+    $binary = Get-Item (Join-Path $Directory 'lunport.exe')
+    if ($binary.VersionInfo.ProductName -ne 'Lunport' -or $binary.VersionInfo.ProductVersion -ne $Version) {
+        throw 'The installed executable does not have the expected product name and version.'
+    }
     $helper = Join-Path $Directory 'lunport-cli.exe'
     $said = (& $helper connect 2>&1 | ForEach-Object { "$_" }) -join "`n"
     if ($LASTEXITCODE -ne 2 -or -not $said.Contains('usage: lunport connect <alias>')) { throw 'The installed console/desktop pair could not start.' }

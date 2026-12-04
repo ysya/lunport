@@ -4,7 +4,7 @@ import { basename, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { buildMacPackages } from "./native-macos-bundle.mjs";
 import { buildLinuxPackage } from "./native-linux-bundle.mjs";
-import { buildWindowsPackage, staticWindowsRuntime, windowsRuntimeImports } from "./native-windows-bundle.mjs";
+import { buildWindowsPackage, compileWindowsResource, staticWindowsRuntime, windowsRuntimeImports } from "./native-windows-bundle.mjs";
 import { CONFIGURATIONS, REPOSITORY, readProfiles } from "./identity.mjs";
 import { releaseAssets } from "./native-release-assets.mjs";
 import { builtExecutable, hostTriple, main as buildWindowsHelper } from "./windows-console-helper.mjs";
@@ -41,20 +41,22 @@ mkdirSync(output, { recursive: true });
 const executableDir = join(output, "bin");
 mkdirSync(executableDir, { recursive: true });
 const extension = process.platform === "win32" ? ".exe" : "";
+const context = { assets, config, identity, output, profile, root, version };
+const windowsResource = process.platform === "win32" ? compileWindowsResource(context, stage) : undefined;
 
 function build(family, target) {
   const features = ["owned-core"];
   if (profile === "development") features.push("development-profile");
   let env = { ...process.env, CARGO_TARGET_DIR: stage, LUNPORT_PACKAGE_KIND: family };
   if (target.endsWith("-windows-msvc")) env = staticWindowsRuntime(env);
-  const result = execFileSync("cargo", ["build", "--locked", "--manifest-path", "native-terminal/Cargo.toml",
+  const result = execFileSync("cargo", [windowsResource ? "rustc" : "build", "--locked", "--manifest-path", "native-terminal/Cargo.toml",
     "--bin", "lunport-desktop", "--features", features.join(","), "--target", target,
-    ...(values.debug ? [] : ["--release"]), "--message-format=json-render-diagnostics"],
+    ...(values.debug ? [] : ["--release"]), "--message-format=json-render-diagnostics",
+    ...(windowsResource ? ["--", `-Clink-arg=${windowsResource}`] : [])],
   { cwd: root, env, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "inherit"] });
   return builtExecutable(result, "lunport-desktop");
 }
 
-const context = { assets, config, identity, output, profile, root, version };
 if (process.platform === "darwin") {
   const executable = join(executableDir, identity.mainBinary);
   if (universal) {

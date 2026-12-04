@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFileSync, mkdirSync } from "node:fs";
+import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { versionParts } from "./native-release-assets.mjs";
 
@@ -28,6 +28,56 @@ export function windowsComponentGuid(identifier) {
   bytes[6] = 0x50 | (bytes[6] & 0x0f);
   bytes[8] = 0x80 | (bytes[8] & 0x3f);
   return bytes.toString("hex").replace(/^(........)(....)(....)(....)(............)$/, "$1-$2-$3-$4-$5");
+}
+
+export function windowsVersionResource({ mainBinary, productName, publisher }, version) {
+  const [major, minor, patch, beta] = versionParts(version);
+  const numbers = [major, minor, patch, beta ?? 0].join(",");
+  const resourceString = value => JSON.stringify(value).replace(/"$/, '\\0"');
+  return `LANGUAGE 0x09, 0x01
+1 ICON "lunport.ico"
+
+1 VERSIONINFO
+ FILEVERSION ${numbers}
+ PRODUCTVERSION ${numbers}
+ FILEFLAGSMASK 0x3f
+ FILEFLAGS 0
+ FILEOS 0x40004
+ FILETYPE 1
+ FILESUBTYPE 0
+BEGIN
+ BLOCK "StringFileInfo"
+ BEGIN
+  BLOCK "040904B0"
+  BEGIN
+   VALUE "CompanyName", ${resourceString(publisher)}
+   VALUE "FileDescription", ${resourceString(productName)}
+   VALUE "FileVersion", ${resourceString(version)}
+   VALUE "InternalName", ${resourceString(mainBinary)}
+   VALUE "OriginalFilename", ${resourceString(mainBinary + ".exe")}
+   VALUE "ProductName", ${resourceString(productName)}
+   VALUE "ProductVersion", ${resourceString(version)}
+  END
+ END
+ BLOCK "VarFileInfo"
+ BEGIN
+  VALUE "Translation", 0x0409, 1200
+ END
+END
+`;
+}
+
+export function compileWindowsResource({ identity, version, root }, stage) {
+  const source = windowsVersionResource(identity, version);
+  const icon = readFileSync(join(root, "src-tauri", "icons", "icon.ico"));
+  // Cargo sees the new link argument whenever the metadata or icon changes.
+  const hash = createHash("sha256").update(source).update(icon).digest("hex").slice(0, 16);
+  const work = join(stage, "resources", hash);
+  mkdirSync(work, { recursive: true });
+  writeFileSync(join(work, "lunport.rc"), source);
+  writeFileSync(join(work, "lunport.ico"), icon);
+  execFileSync("llvm-rc.exe", ["/FO", "lunport.res", "lunport.rc"], { cwd: work, stdio: "inherit" });
+  return join(work, "lunport.res");
 }
 
 export function buildWindowsPackage({ assets, config, identity, output, root, version }, { executable, helper, family }) {
