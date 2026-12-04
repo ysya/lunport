@@ -101,6 +101,21 @@ impl RouteHost {
     }
 }
 
+fn suggested_hosts<'a>(hosts: &'a [RouteHost], project: Option<&str>) -> Vec<&'a RouteHost> {
+    hosts
+        .iter()
+        .filter(|host| project.is_none_or(|project| host.project.as_deref() == Some(project)))
+        .take(SUGGESTED_LIMIT)
+        .collect()
+}
+
+fn matching_hosts<'a>(hosts: &'a [RouteHost], words: &[&str]) -> Vec<&'a RouteHost> {
+    hosts
+        .iter()
+        .filter(|host| words.iter().all(|word| host.search.contains(word)))
+        .collect()
+}
+
 impl Form {
     #[cfg(debug_assertions)]
     pub(in super::super) fn preview_private_route(&mut self, window: &mut Window, cx: &mut App) {
@@ -146,16 +161,8 @@ impl Form {
             Target::Cloud { project, .. } => Some(project.input.read(cx).value()),
             _ => None,
         };
-        let suggested: Vec<_> = self
-            .hosts
-            .iter()
-            .filter(|host| {
-                project
-                    .as_ref()
-                    .is_none_or(|project| host.project.as_deref() == Some(project.trim()))
-            })
-            .take(SUGGESTED_LIMIT)
-            .collect();
+        let suggested =
+            suggested_hosts(&self.hosts, project.as_ref().map(|project| project.trim()));
         let selected_other =
             selected.filter(|host| !suggested.iter().any(|suggestion| suggestion.id == host.id));
         let create_host = chosen.is_none() && suggested.is_empty();
@@ -163,13 +170,7 @@ impl Form {
         let words: Vec<_> = query.split_whitespace().collect();
         let searching = !words.is_empty();
         let groups = if searching {
-            vec![(
-                "Matching hosts",
-                self.hosts
-                    .iter()
-                    .filter(|host| words.iter().all(|word| host.search.contains(word)))
-                    .collect::<Vec<_>>(),
-            )]
+            vec![("Matching hosts", matching_hosts(&self.hosts, &words))]
         } else {
             vec![
                 ("Selected host", selected_other.into_iter().collect()),
@@ -302,5 +303,51 @@ impl Form {
                         ),
                 )
             }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initial_suggestions_only_show_the_first_six_hosts_for_the_project() {
+        let matching = (0..8).map(|i| {
+            RouteHost::smoke(
+                &format!("{i:016x}"),
+                &format!("web-{i}"),
+                Some("acme-prod-123456"),
+            )
+        });
+        let hosts: Vec<_> = [RouteHost::smoke(
+            "00000000000000fd",
+            "web-9",
+            Some("acme-dev-654321"),
+        )]
+        .into_iter()
+        .chain(matching)
+        .collect();
+        let suggested = suggested_hosts(&hosts, Some("acme-prod-123456"));
+        let aliases: Vec<_> = suggested.iter().map(|host| host.alias.as_str()).collect();
+        assert_eq!(
+            aliases,
+            ["web-0", "web-1", "web-2", "web-3", "web-4", "web-5"]
+        );
+    }
+
+    #[test]
+    fn search_combines_words_across_the_library() {
+        let mut dev = RouteHost::smoke("00000000000000fd", "web-1", Some("acme-dev-654321"));
+        dev.search.push_str(" db.example.com operations");
+        let mut prod = RouteHost::smoke("00000000000000fe", "web-2", Some("acme-prod-123456"));
+        prod.search.push_str(" db.example.com");
+        let hosts = [dev, prod];
+        assert_eq!(
+            suggested_hosts(&hosts, Some("acme-prod-123456"))[0].alias,
+            "web-2"
+        );
+        let found = matching_hosts(&hosts, &["db.example.com", "operations"]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].alias, "web-1");
     }
 }

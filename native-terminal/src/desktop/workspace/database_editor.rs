@@ -589,6 +589,7 @@ impl DatabaseEditor {
                 if let Some(form) = &mut self.form {
                     form.preview_private_route(window, cx);
                 }
+                self.scroll.set_offset(gpui::point(px(0.), px(-225.)));
             }
             "tested" => self.preview_test(cx),
             "grant" => {
