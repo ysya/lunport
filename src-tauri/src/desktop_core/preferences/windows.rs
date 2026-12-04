@@ -27,7 +27,7 @@ use windows_sys::Win32::{
 };
 
 pub(super) fn read(page: Page<'_>, fixture: Option<Fixture<'_>>) -> Result<Option<String>, String> {
-    let wait_for_exit = fixture.is_some();
+    let wait_for_exit = fixture.as_ref().is_some_and(|fixture| fixture.write);
     let directory = match fixture {
         Some(fixture) => fixture.directory.to_path_buf(),
         None => {
@@ -148,9 +148,8 @@ fn run_webview(
     drop(window);
     drop(apartment);
     if let Some(browser) = browser? {
-        // The fixture has an isolated profile. Wait for its browser to exit so the
-        // next process must load the settings from disk. A production reader only
-        // owns its controller and may share the browser with an older version.
+        // Wait for the fixture writer to shut down so the next process reloads
+        // its settings from disk. Readers can return once they close their controller.
         // SAFETY: our process handle stays open throughout the wait.
         if unsafe { WaitForSingleObject(browser.as_raw_handle(), 5_000) } != WAIT_OBJECT_0 {
             return Err(webview2_com::Error::CallbackError(
