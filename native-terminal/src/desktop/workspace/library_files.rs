@@ -991,7 +991,7 @@ pub(crate) fn export_library(core: Arc<DesktopCore>, window: &mut Window, cx: &m
         .detach();
 }
 
-fn saved_workspace_exported(hosts: usize, groups: usize) -> Notification {
+pub(super) fn saved_workspace_exported(hosts: usize, groups: usize) -> Notification {
     Notification::success("Import this file into your local library. Assign SSH keys afterward.")
         .title(format!("Exported {hosts} hosts and {groups} Groups"))
 }
@@ -1073,15 +1073,18 @@ impl LibraryFiles {
                     key_count: 0,
                 }];
             }
-            "transfer" | "transfer-exported" => {
+            "transfer" | "transfer-exported" | "transfer-exported-with-reminder" => {
                 self.transfer = true;
                 self.loaded = true;
                 self.workspaces = vec![
                     workspace("original", false, None, 21, 4),
                     workspace(&"1".repeat(32), true, Some("https://sync.example.com"), 2, 2),
                 ];
-                if state == "transfer-exported" {
+                if matches!(state, "transfer-exported" | "transfer-exported-with-reminder") {
                     window.push_notification(saved_workspace_exported(21, 4).autohide(false), cx);
+                }
+                if state == "transfer-exported-with-reminder" {
+                    crate::identity::mcp_notice::preview(cx);
                 }
             }
             _ => {}

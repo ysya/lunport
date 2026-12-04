@@ -6,17 +6,18 @@ use std::{
 };
 
 use gpui::{
-    div, prelude::FluentBuilder, px, Animation, AnimationExt, AnyElement, App, AppContext,
-    ClickEvent, Context, DismissEvent, ElementId, Entity, EventEmitter, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement,
-    StyleRefinement, Styled, Subscription, Window,
+    Animation, AnimationExt, AnyElement, App, AppContext, ClickEvent, Context, DismissEvent,
+    ElementId, Entity, EventEmitter, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement, StyleRefinement, Styled,
+    Subscription, Window, div, prelude::FluentBuilder, px,
 };
 use smol::Timer;
 
 use crate::{
+    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt,
     animation::cubic_bezier,
     button::{Button, ButtonVariants as _},
-    h_flex, v_flex, ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt,
+    h_flex, v_flex,
 };
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -269,52 +270,62 @@ impl Styled for Notification {
 }
 impl Render for Notification {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let content = self.content_builder.clone().map(|builder| builder(self, window, cx));
-        let action = self.action_builder.clone().map(|builder| builder(self, window, cx).small().mr_3p5());
+        let content = self
+            .content_builder
+            .clone()
+            .map(|builder| builder(self, window, cx));
+        let action = self
+            .action_builder
+            .clone()
+            .map(|builder| builder(self, window, cx).small().mr_3p5());
 
         let closing = self.closing;
         let icon = match self.type_ {
             None => self.icon.clone(),
             Some(type_) => Some(type_.icon(cx)),
         };
-        let has_icon = icon.is_some();
-
         h_flex()
             .id("notification")
             .group("")
             .occlude()
             .relative()
-            .w_112()
+            .w_full()
             .border_1()
             .border_color(cx.theme().border)
             .bg(cx.theme().popover)
-            .rounded(cx.theme().radius_lg)
+            .text_color(cx.theme().popover_foreground)
+            .rounded(cx.theme().radius)
             .shadow_md()
-            .py_3p5()
-            .px_4()
-            .gap_3()
+            .p(px(16.))
+            .gap(px(6.))
             .refine_style(&self.style)
             .when_some(icon, |this, icon| {
-                this.child(div().absolute().py_3p5().left_4().child(icon))
+                this.child(
+                    icon.size(px(16.))
+                        .flex_none()
+                        .text_color(cx.theme().popover_foreground),
+                )
             })
             .child(
                 v_flex()
                     .flex_1()
-                    .overflow_hidden()
-                    .when(has_icon, |this| this.pl_6())
+                    .min_w_0()
+                    .gap(px(2.))
+                    .text_size(px(13.))
                     .when_some(self.title.clone(), |this, title| {
-                        this.child(div().text_sm().font_semibold().child(title))
+                        this.child(
+                            div()
+                                .font_weight(FontWeight::MEDIUM)
+                                .line_height(px(19.5))
+                                .child(title),
+                        )
                     })
                     .when_some(self.message.clone(), |this, message| {
-                        this.child(div().text_sm().child(message))
+                        this.child(div().line_height(px(18.2)).child(message))
                     })
-                    .when_some(content, |this, content| {
-                        this.child(content)
-                    }),
+                    .when_some(content, |this, content| this.child(content)),
             )
-            .when_some(action, |this, action| {
-                this.child(action)
-            })
+            .when_some(action, |this, action| this.child(action))
             .when_some(self.on_click.clone(), |this, on_click| {
                 this.on_click(cx.listener(move |view, event, window, cx| {
                     view.dismiss(window, cx);
@@ -349,7 +360,7 @@ impl Render for Notification {
                             .opacity(opacity)
                             .when(opacity < 0.85, |this| this.shadow_none())
                     } else {
-                        let y_offset = px(-45.) + delta * px(45.);
+                        let y_offset = (1. - delta) * px(45.);
                         let opacity = delta;
                         this.top(px(0.) + y_offset)
                             .opacity(opacity)
@@ -397,6 +408,7 @@ impl NotificationList {
             cx.subscribe(&notification, move |view, _, _: &DismissEvent, cx| {
                 view.notifications.retain(|note| id != note.read(cx).id);
                 view._subscriptions.remove(&id);
+                cx.notify();
             }),
         );
 
@@ -441,24 +453,19 @@ impl NotificationList {
 }
 
 impl Render for NotificationList {
-    fn render(
-        &mut self,
-        window: &mut gpui::Window,
-        cx: &mut gpui::Context<Self>,
-    ) -> impl IntoElement {
-        let size = window.viewport_size();
-        let items = self.notifications.iter().rev().take(10).rev().cloned();
+    fn render(&mut self, _: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+        let items = self.notifications.iter().rev().take(3).rev().cloned();
 
-        div().absolute().top_4().right_4().child(
-            v_flex()
-                .id("notification-list")
-                .h(size.height - px(8.))
-                .on_hover(cx.listener(|view, hovered, _, cx| {
-                    view.expanded = *hovered;
-                    cx.notify()
-                }))
-                .gap_3()
-                .children(items),
-        )
+        v_flex()
+            .id("notification-list")
+            .w_full()
+            // Reserve space after any persistent reminders only while a standard notification is visible.
+            .when(!self.notifications.is_empty(), |list| list.pt(px(14.)))
+            .on_hover(cx.listener(|view, hovered, _, cx| {
+                view.expanded = *hovered;
+                cx.notify()
+            }))
+            .gap(px(14.))
+            .children(items)
     }
 }

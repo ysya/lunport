@@ -7,3 +7,5 @@ The completion popup anchors to the caret's window coordinates, moves above the 
 A popup submenu can show a right-aligned hint before its chevron. Lunport uses the hint for the current terminal text size.
 
 A dropdown can start open so the terminal options can be exercised directly in a preview.
+
+Notifications use a compact stack that the application places in its lower-right corner. The existing notification entities still handle dismissal and expiry.

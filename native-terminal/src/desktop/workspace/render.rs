@@ -587,18 +587,10 @@ impl Render for Workspace {
             })
             .children({
                 #[cfg(feature = "owned-core")]
-                let notice = crate::identity::mcp_notice::render(cx);
+                let notice = crate::identity::mcp_notice::render(window, cx);
                 #[cfg(not(feature = "owned-core"))]
                 let notice: Option<gpui::AnyElement> = None;
                 notice
-            })
-            .children({
-                #[cfg(feature = "owned-core")]
-                let notifications = gpui_component::Root::render_notification_layer(window, cx)
-                    .map(|layer| gpui::deferred(layer).with_priority(2));
-                #[cfg(not(feature = "owned-core"))]
-                let notifications: Option<gpui::AnyElement> = None;
-                notifications
             })
     }
 }

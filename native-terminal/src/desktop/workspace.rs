@@ -264,7 +264,13 @@ impl Workspace {
     /// The Workspace in the state the preview names after `workspace-`.
     #[cfg(all(debug_assertions, feature = "owned-core"))]
     pub(crate) fn preview(&mut self, state: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if state.starts_with("console") {
+        if state == "toast-stack" {
+            use gpui_component::WindowExt;
+            crate::identity::mcp_notice::preview(cx);
+            for (hosts, groups) in [(21, 4), (2, 2)] {
+                window.push_notification(library_files::saved_workspace_exported(hosts, groups).autohide(false), cx);
+            }
+        } else if state.starts_with("console") {
             sql_console::preview(self, state, window, cx);
         } else {
             // Terminal states answer whether they were one of theirs.

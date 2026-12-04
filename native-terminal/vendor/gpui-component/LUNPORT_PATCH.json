@@ -12,7 +12,9 @@
   "changed_files": [
     "src/input/popovers/completion_menu.rs",
     "src/menu/dropdown_menu.rs",
-    "src/menu/popup_menu.rs"
+    "src/menu/popup_menu.rs",
+    "src/notification.rs",
+    "src/root.rs"
   ],
   "omitted_packaging_files": [
     "Cargo.lock"

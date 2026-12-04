@@ -1,5 +1,5 @@
 //! A persistent notice about AI tool settings after a profile migration.
-use gpui::{AnyElement, App, Global, div, prelude::*, rems};
+use gpui::{AnyElement, App, Global, Window, div, prelude::*, px};
 use lunport_service::identity_migration::{self as migration, mcp_configs::McpNotice};
 
 struct Notice {
@@ -38,30 +38,37 @@ fn dismiss(cx: &mut App) {
     cx.refresh_windows();
 }
 
-/// Identity reminders share a stack so dismissal and actions stay available on both cards.
-pub(crate) fn render(cx: &App) -> Option<AnyElement> {
+/// Persistent identity reminders stay above the standard notifications, which arrive at the bottom of the stack.
+pub(crate) fn render(window: &Window, cx: &App) -> Option<AnyElement> {
     let mcp = cx.try_global::<Notice>().and_then(|notice| notice.item.as_ref())
         .map(|item| crate::settings::migration_card(item, |_, _, cx| dismiss(cx), true, cx));
     #[cfg(target_os = "macos")]
     let credentials = super::permission::notice(cx);
     #[cfg(not(target_os = "macos"))]
     let credentials: Option<AnyElement> = None;
-    if mcp.is_none() && credentials.is_none() {
-        return None;
-    }
-    let toast = div()
-        .id("identity-migration-mcp-settings")
+    let root = window.root::<gpui_component::Root>()??;
+    let notifications = root.read(cx).notification.clone();
+    let stack = div()
+        .id("window-notifications")
         .absolute()
-        .right(rems(1.5))
-        .bottom(rems(1.5))
-        .w(rems(22.25))
+        .right(px(24.))
+        .bottom(px(24.))
+        .w(px(356.))
+        .max_w((window.viewport_size().width - px(48.)).max(px(0.)))
         .flex()
         .flex_col()
-        .gap(rems(0.5))
-        .occlude()
-        .children(credentials)
-        .children(mcp);
-    Some(gpui::deferred(toast).with_priority(2).into_any_element())
+        .child(
+            div()
+                .id("identity-reminders")
+                .flex()
+                .flex_col()
+                .gap(px(14.))
+                .occlude()
+                .children(credentials)
+                .children(mcp),
+        )
+        .child(notifications);
+    Some(gpui::deferred(stack).with_priority(2).into_any_element())
 }
 
 #[cfg(debug_assertions)]
