@@ -568,6 +568,8 @@ fn on_choice<T: Clone + PartialEq + 'static>(
 
 struct SettingsView {
     focus: FocusHandle,
+    #[cfg(all(debug_assertions, feature = "owned-core"))]
+    content_scroll: gpui::ScrollHandle,
     search: Entity<InputState>,
     /// Empties the search at the next frame, after a result or a category was chosen.
     clear_search: bool,
@@ -659,6 +661,8 @@ impl SettingsView {
         crate::updates::watch(cx);
         Self {
             focus,
+            #[cfg(all(debug_assertions, feature = "owned-core"))]
+            content_scroll: gpui::ScrollHandle::new(),
             search,
             clear_search: false,
             show_theme_credits: false,
@@ -944,12 +948,16 @@ impl Render for SettingsView {
             .id("settings-content")
             .flex_1()
             .min_h_0()
+            .flex()
+            .flex_col()
             .overflow_y_scroll()
             .pt(rems(1.3))
             .px(rems(1.5))
             .pb(rems(1.5))
             .child(
+                // GPUI measures the scroll range from this child's bounds.
                 div()
+                    .flex_none()
                     .w_full()
                     .max_w(rems(68.))
                     .mx_auto()
@@ -959,6 +967,8 @@ impl Render for SettingsView {
                     .children(notice.map(|notice| ui::alert(notice, None, cx)))
                     .child(content),
             );
+        #[cfg(all(debug_assertions, feature = "owned-core"))]
+        let body = body.track_scroll(&self.content_scroll);
         div()
             .size_full()
             .flex()
@@ -1082,6 +1092,20 @@ pub(crate) fn smoke(window: &mut Window, cx: &mut App) {
         let settings = cx.global::<Settings>().window.expect("Settings opened from the workspace");
         settings.update(cx, |_, window, _| {
             window.on_next_frame(move |window, cx| {
+                #[cfg(debug_assertions)]
+                {
+                    let view = cx
+                        .global::<Settings>()
+                        .view
+                        .as_ref()
+                        .and_then(WeakEntity::upgrade)
+                        .expect("Settings view");
+                    assert!(
+                        view.read(cx).content_scroll.max_offset().height > px(0.),
+                        "The Appearance content below the viewport must be scrollable"
+                    );
+                    println!("Appearance content below the viewport is scrollable.");
+                }
                 // The sidebar's search comes first, as its field keeps its own place in the order; then System and Light.
                 for _ in 0..3 {
                     assert!(window.dispatch_keystroke(gpui::Keystroke::parse("tab").unwrap(), cx));
