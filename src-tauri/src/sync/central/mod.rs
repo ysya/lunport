@@ -13,7 +13,6 @@ pub mod conflicts;
 pub(crate) mod server_change;
 pub mod devices;
 pub mod joining;
-pub mod commands;
 pub mod crypto;
 pub mod membership;
 pub mod migration;

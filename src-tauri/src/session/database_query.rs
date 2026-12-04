@@ -10,7 +10,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
-use tauri::AppHandle;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_postgres::error::{Severity, SqlState};
 use tokio_postgres::{Client, Config, NoTls, SimpleQueryMessage};
@@ -19,7 +18,6 @@ use zeroize::Zeroizing;
 use super::connect::CancelToken;
 use super::database_console::{is_transaction_command, wrong_password_sentence};
 use super::database_ports::{BoxStream, Upstream};
-use super::postgres_upstream::upstream_for;
 use super::protocol::AiAsker;
 use crate::sync::databases::{DatabaseKind, SavedDatabase};
 
@@ -129,25 +127,6 @@ impl AsyncWrite for InboundCap {
     }
 }
 
-/// Runs one AI statement on `database` through the upstream its kind is reached through: a private Cloud SQL TLS stream with the existing
-/// IAM, PAM and Host route machinery, or the connection to a PostgreSQL server, directly or through a host.
-pub(crate) async fn run_direct(
-    app: AppHandle,
-    database: SavedDatabase,
-    sql: String,
-    mode: SqlMode,
-    ai: AiAsker,
-    cancel: CancelToken,
-    recheck: impl Fn() -> Result<(), String>,
-) -> Result<SqlResult, SqlError> {
-    refuse_early(&database, &sql)?;
-    if cancel.is_cancelled() {
-        return Err(SqlError::Rejected("Request canceled.".into()));
-    }
-    let broker = super::databases::started_broker(&app).map_err(SqlError::Failed)?;
-    let upstream = upstream_for(&app, &broker, &database).map_err(SqlError::Failed)?;
-    run_with_upstream(upstream, database, sql, mode, ai, cancel, recheck).await
-}
 
 /// What a statement is refused with before anything is got ready for it: one that is not a single valid statement, and on a database
 /// whose statements each run in a transaction of their own, a transaction command, which would end or change that transaction.

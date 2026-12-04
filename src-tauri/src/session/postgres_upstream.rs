@@ -10,23 +10,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{ready, Context, Poll};
 
-use tauri::Manager;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use zeroize::Zeroizing;
 
 use super::auth::{label, Owner, Reply};
-use super::auth_window::{AuthDatabase, NativeOwner, SignInOwner, TauriAuthSurface};
+use super::auth_window::{AuthDatabase, NativeOwner, SignInOwner};
 use super::broker::Broker;
 use super::connect::CancelToken;
-use super::database_path::{host_alias, BrokerLink, HostLink};
+use super::database_path::{host_alias, HostLink};
 use super::database_ports::{locked, BoxStream, Dialling, NotReady, Prepared, Upstream};
 use super::database_reach::{Endpoint, Reach};
-use super::database_secrets::{checked_password, logins_now, DatabaseSecrets, Login, LoginError, LoginsFor, SavedLogins};
+use super::database_secrets::{checked_password, DatabaseSecrets, Login, LoginError, LoginsFor, SavedLogins};
 use super::database_upstream::CloudSqlUpstream;
 use super::postgres_tls::{self, TlsState};
 use super::protocol::{AiAsker, QuestionKind};
-use super::tunnels::snapshot;
-use crate::state::AppState;
 use crate::sync::databases::{DatabaseKind, SavedDatabase, TlsMode};
 use crate::sync::records_v3::SyncStateV3;
 
@@ -56,11 +53,6 @@ pub(crate) type MakeOwner = Arc<dyn Fn(&CancelToken, Option<&AiAsker>, Option<Au
 /// The library as it is now, whose hosts a server may be reached through.
 pub(crate) type Library = Arc<dyn Fn() -> Result<SyncStateV3, String> + Send + Sync>;
 
-/// Picks the upstream `db` is reached through by its kind: Cloud SQL's for a Cloud SQL instance, a PostgreSQL server's for one. A kind
-/// Lunport cannot open yet is refused with the sentence of why.
-pub(crate) fn upstream_for(app: &tauri::AppHandle, broker: &Arc<Broker>, db: &SavedDatabase) -> Result<Arc<dyn Upstream>, String> {
-    by_kind(db, || Arc::new(CloudSqlUpstream::for_app(app, broker)), || Arc::new(PostgresUpstream::for_app(app)))
-}
 
 /// `upstream_for` with the upstreams it picks from made by `cloud_sql` and `postgres`, only the one picked.
 pub(crate) fn by_kind(db: &SavedDatabase, cloud_sql: impl FnOnce() -> Arc<dyn Upstream>, postgres: impl FnOnce() -> Arc<dyn Upstream>) -> Result<Arc<dyn Upstream>, String> {
@@ -110,34 +102,6 @@ pub(crate) struct PostgresUpstream {
 }
 
 impl PostgresUpstream {
-    /// The upstream of the app: the broker's connector for the hosts servers are reached through, this device's passwords in the session's
-    /// memory and in their stores (the library, or the system keychain), and the person's questions in Lunport's windows, naming the AI
-    /// client whose request asks.
-    pub(crate) fn for_app(app: &tauri::AppHandle) -> PostgresUpstream {
-        let state = app.state::<AppState>();
-        let hub = Arc::clone(&state.session.auth_questions);
-        let requests = AtomicU64::new(0);
-        let (for_owner, for_library, for_logins) = (app.clone(), app.clone(), app.clone());
-        Self::new(
-            Arc::new(BrokerLink { app: app.clone() }),
-            Arc::new(move || snapshot(&for_library)),
-            Arc::clone(&state.session.database_secrets),
-            Arc::new(move |db: &SavedDatabase| logins_now(&for_logins, db)),
-            Arc::new(move |cancel: &CancelToken, ai: Option<&AiAsker>, database: Option<AuthDatabase>| -> Box<dyn Owner + Send> {
-                let owner = NativeOwner {
-                    ai: ai.cloned(),
-                    hub: Arc::clone(&hub),
-                    surface: Arc::new(TauriAuthSurface { app: for_owner.clone() }),
-                    request_id: format!("database-server-{}", requests.fetch_add(1, Ordering::Relaxed)),
-                    cancel: cancel.clone(),
-                };
-                match database {
-                    Some(database) => Box::new(SignInOwner { owner, database }),
-                    None => Box::new(owner),
-                }
-            }),
-        )
-    }
 
     pub(crate) fn new(link: Arc<dyn HostLink>, library: Library, secrets: Arc<DatabaseSecrets>, logins: LoginsFor, make_owner: MakeOwner) -> Self {
         Self {

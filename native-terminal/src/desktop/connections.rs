@@ -1048,6 +1048,7 @@ impl Connections {
         cx.observe_window_activation(window, |view, w, cx| {
             sync_focus(cx);
             if w.is_window_active() {
+                crate::updates::activated(cx);
                 view.refresh(cx);
             }
         })

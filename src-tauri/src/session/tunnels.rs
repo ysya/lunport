@@ -7,7 +7,6 @@ use super::{
 use crate::{
     gcp::iap::IapError,
     ssh::forward::ForwardStatus,
-    state::AppState,
     sync::{
         records_v3::SyncStateV3,
         transports::{self, TransportKind},
@@ -22,7 +21,6 @@ use std::{
     },
     time::Duration,
 };
-use tauri::Manager;
 
 pub use crate::sync::tunnel_rules::TunnelRule;
 #[derive(Clone, Debug, Default, Serialize)]
@@ -279,9 +277,6 @@ impl Tunnels {
 /// What a tunnel whose SSH connection ended says when nothing more specific is known.
 const CONNECTION_ENDED: &str = "The SSH connection ended. Start the tunnel again to reconnect.";
 
-/// What a tunnel says when IAP stopped it because the grant its first hop needs ended.
-pub(crate) const GRANT_ENDED: &str =
-    "The Privileged Access Manager grant this tunnel needs has ended. Start the tunnel again to request a new one.";
 
 /// Why a tunnel that was not stopped in Lunport ended. IAP refusing the first hop's account on a
 /// route with a PAM check means its grant ended; every other ending keeps `fallback`. An IAP
@@ -553,39 +548,12 @@ pub(crate) fn finish(entry: &Entry, result: Result<(), String>) {
         }
     }
 }
-/// Refuses a command that does not come from the main window, in a sentence about what it manages (`subject`, such as "Tunnel").
-pub(crate) fn main_only(window: &tauri::WebviewWindow, subject: &str) -> Result<(), String> {
-    main_window_only(window.label(), subject)
-}
 fn main_window_only(label: &str, subject: &str) -> Result<(), String> {
     if label == "main" {
         Ok(())
     } else {
         Err(format!("{subject} management is available in the main window only."))
     }
-}
-/// The sync state as this device holds it now.
-pub(super) fn snapshot(app: &tauri::AppHandle) -> Result<crate::sync::records_v3::SyncStateV3, String> {
-    crate::sync::engine::with_env(app, crate::sync::record_runtime::snapshot)
-        .map_err(|e| e.to_string())?
-        .map(|(state, _)| state)
-        .map_err(|e| e.to_string())
-}
-#[tauri::command]
-pub async fn tunnels_list(
-    app: tauri::AppHandle,
-    window: tauri::WebviewWindow,
-) -> Result<Vec<TunnelView>, String> {
-    crate::desktop_windows::management_window(window.label(), "Tunnel management")?;
-    tauri::async_runtime::spawn_blocking(move || {
-        Ok(app
-            .state::<AppState>()
-            .session
-            .tunnels
-            .list(&snapshot(&app)?))
-    })
-    .await
-    .map_err(|e| e.to_string())?
 }
 /// The library's state after saving (`Some`) or deleting (`None`) the rule `id`, provided `expected` is the rule as the panel shows it. A
 /// refusal is an error whose message is the sentence the panel shows.
@@ -600,56 +568,6 @@ fn change(
     crate::sync::tunnel_rules::set(state, keys, id, expected, rule, now)
         .map_err(|e| crate::error::AppError::Other(transports::refusal(e)))
 }
-fn edit(
-    app: &tauri::AppHandle,
-    id: &str,
-    expected: Option<TunnelRule>,
-    rule: Option<TunnelRule>,
-) -> Result<(), String> {
-    let state = app.state::<AppState>();
-    state.session.tunnels.edit(id, || {
-        crate::sync::engine::with_env(app, |env| {
-            let keys = env.runtime.core.lock().unwrap().account_keys.clone();
-            crate::sync::record_commands::edit_records(env, |state, now| {
-                change(state, keys.as_ref(), id, expected.as_ref(), rule.clone(), now)
-            })
-        })
-        .map_err(|e| e.to_string())?
-        .map(|_| ())
-        .map_err(|e| e.to_string())
-    })
-}
-#[tauri::command]
-pub async fn tunnels_save(
-    app: tauri::AppHandle,
-    window: tauri::WebviewWindow,
-    mut rule: TunnelRule,
-    expected: Option<TunnelRule>,
-) -> Result<(), String> {
-    crate::desktop_windows::management_window(window.label(), "Tunnel management")?;
-    if rule.id.is_empty() {
-        let mut bytes = [0u8; 8];
-        getrandom::fill(&mut bytes)
-            .map_err(|_| "Could not create a tunnel identity.".to_string())?;
-        rule.id = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-    }
-    tauri::async_runtime::spawn_blocking(move || edit(&app, &rule.id.clone(), expected, Some(rule)))
-        .await
-        .map_err(|e| e.to_string())?
-}
-#[tauri::command]
-pub async fn tunnels_delete(
-    app: tauri::AppHandle,
-    window: tauri::WebviewWindow,
-    expected: TunnelRule,
-) -> Result<(), String> {
-    crate::desktop_windows::management_window(window.label(), "Tunnel management")?;
-    tauri::async_runtime::spawn_blocking(move || {
-        edit(&app, &expected.id.clone(), Some(expected), None)
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
 /// What runs a started tunnel on its worker thread: the rule and its entry, the broker's connector, the person's native windows as the
 /// owner, and what `Watch` reads of the app (the sync account, a host's PAM check).
 pub(crate) type Work = Box<
@@ -657,84 +575,6 @@ pub(crate) type Work = Box<
         + Send,
 >;
 
-/// Starts the saved tunnel `expected` on a worker thread of its own, registered with the broker so that quitting stops it, and answers
-/// its entry: the panel's Start, and an AI client's, which names the client in `ai` (who started it, and who asks in
-/// the windows its connection opens) and guards the connection in `work`.
-pub(crate) fn launch(app: &tauri::AppHandle, expected: &TunnelRule, ai: Option<crate::session::protocol::AiAsker>, work: Work) -> Result<Arc<Entry>, String> {
-    // The credential window names the request: an AI client's tunnel says so.
-    let request = if ai.is_some() { "mcp-tunnel" } else { "tunnel" };
-    let started_by = ai.as_ref().map(|asker| asker.client.clone());
-    super::app::start(app);
-    let (broker, rule, entry, generation) = {
-        let state = app.state::<AppState>();
-        if !matches!(*state.session.status.lock().unwrap(), super::app::BrokerStatus::Running) {
-            return Err("Could not start the SSH service. Quit other Lunport instances and try again.".into());
-        }
-        let broker = state.session.broker.lock().unwrap().clone().ok_or("The SSH service is unavailable.")?;
-        let _edit = state.session.tunnels.edits.lock().unwrap();
-        let (rule, entry, generation) =
-            state.session.tunnels.prepare(&snapshot(app)?, expected, state.sync.core.lock().unwrap().account_keys.as_ref(), started_by)?;
-        (broker, rule, entry, generation)
-    };
-    let activity = match broker.register_tunnel(entry.cancel.clone()) {
-        Ok(activity) => activity,
-        Err(error) => {
-            finish(&entry, Err(error.clone()));
-            return Err(error);
-        }
-    };
-    let worker_entry = Arc::clone(&entry);
-    let app = app.clone();
-    let spawned = std::thread::Builder::new().name(crate::identity::thread_name("tunnel")).spawn(move || {
-        let owner = super::auth_window::NativeOwner {
-            ai,
-            hub: app.state::<AppState>().session.auth_questions.clone(),
-            surface: Arc::new(super::auth_window::TauriAuthSurface { app: app.clone() }),
-            request_id: format!("{request}-{}-{generation}", rule.id),
-            cancel: worker_entry.cancel.clone(),
-        };
-        let account = || {
-            app.state::<AppState>().sync.core.lock().unwrap().records.as_ref().and_then(|s| s.account.as_ref().map(|a| a.chain_id.clone()))
-        };
-        let needs_grant = |host_id: &str| {
-            app.state::<AppState>().sync.core.lock().unwrap().records.as_ref().is_some_and(|s| route_needs_grant(s, host_id))
-        };
-        let result = work(&rule, &worker_entry, &broker.connector(), &owner, &account, &needs_grant);
-        finish(&worker_entry, result);
-        drop(activity);
-    });
-    if let Err(error) = spawned {
-        finish(&entry, Err(error.to_string()));
-        return Err("Could not start the tunnel worker.".into());
-    }
-    Ok(entry)
-}
-#[tauri::command]
-pub async fn tunnels_start(
-    app: tauri::AppHandle,
-    window: tauri::WebviewWindow,
-    expected: TunnelRule,
-) -> Result<(), String> {
-    crate::desktop_windows::management_window(window.label(), "Tunnel management")?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let work: Work = Box::new(|rule, entry, connector, owner, account, needs_grant| {
-            run(rule, entry, connector, owner, &Watch::of_a_person(account, needs_grant))
-        });
-        launch(&app, &expected, None, work).map(|_| ())
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-#[tauri::command]
-pub fn tunnels_stop(
-    app: tauri::AppHandle,
-    window: tauri::WebviewWindow,
-    id: String,
-) -> Result<(), String> {
-    crate::desktop_windows::management_window(window.label(), "Tunnel management")?;
-    app.state::<AppState>().session.tunnels.stop(&id);
-    Ok(())
-}
 
 #[cfg(test)]
 mod tests {
@@ -1558,3 +1398,7 @@ mod tests {
         assert_eq!(noted(&directory, &FakeEngine::new(), &refusing(), &FakeOwner::default(), false), None);
     }
 }
+
+/// What a tunnel says when IAP stopped it because the grant its first hop needs ended.
+pub(crate) const GRANT_ENDED: &str =
+    "The Privileged Access Manager grant this tunnel needs has ended. Start the tunnel again to request a new one.";

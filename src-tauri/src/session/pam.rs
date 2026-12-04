@@ -12,13 +12,11 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::Serialize;
-use tauri::Manager;
 
 use super::grants::{ACTIVE_WITHIN, POLL_EVERY};
 use super::transports::{self as commands, PamStatusView, Standing};
 use crate::gcp::pam::{self, EntitlementInfo, EntitlementName};
 use crate::gcp::rest::GcpClient;
-use crate::state::AppState;
 use crate::sync::pam_records::{self, GrantRequestMemory, PamScope};
 use crate::sync::record_commands::RecordOverview;
 use crate::sync::transports::{self, HostTransport, TransportKind};
@@ -264,13 +262,6 @@ pub fn suggestions(gcp: &dyn GcpClient, account: Option<&str>, project: &str, lo
     ids
 }
 
-/// What the overview reads from the saved records: the routes of the hosts the library has, the scopes the person added, the memories.
-fn saved(app: &tauri::AppHandle) -> Result<(Vec<HostTransport>, Vec<PamScope>, Vec<GrantRequestMemory>), String> {
-    let state = app.state::<AppState>();
-    let core = state.sync.core.lock().unwrap();
-    let records = core.records.as_ref().ok_or("The saved records are unavailable.")?;
-    Ok((commands::live_routes(records)?, pam_records::scopes(records), pam_records::memories(records)))
-}
 
 /// Refuses an account that is not an email address: it names a directory under gcloud's config, so it is checked before any call is made.
 pub(crate) fn checked_account(account: Option<&str>) -> Result<(), String> {
@@ -284,93 +275,11 @@ fn active_account() -> Option<String> {
     crate::gcp::auth::active_account(&commands::gcloud_config_dir())
 }
 
-/// The Access tab's overview, read now.
-#[tauri::command]
-pub async fn gcp_pam_overview(app: tauri::AppHandle, window: tauri::WebviewWindow) -> Result<PamOverview, String> {
-    commands::management_only(&window)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let (routes, added, memories) = saved(&app)?;
-        let gcp = app.state::<AppState>().gcp.clone();
-        Ok(overview(&*gcp, active_account().as_deref(), &routes, &added, &memories, Instant::now() + OVERVIEW_BOUND))
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
 
-/// Requests a grant on the entitlement `name` as `account` (none: gcloud's active account), one the Access tab lists, and waits for it:
-/// until it is active, or, for an entitlement an approver approves, until it waits for the approver. The request is remembered in the
-/// library for that entitlement.
-#[tauri::command]
-pub async fn gcp_pam_request(app: tauri::AppHandle, window: tauri::WebviewWindow, account: Option<String>, name: String, justification: String, duration_secs: u32) -> Result<PamStatusView, String> {
-    commands::management_only(&window)?;
-    checked_account(account.as_deref())?;
-    let justification = commands::checked_request(&justification, duration_secs)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let (routes, added, _) = saved(&app)?;
-        if !listed(&name, account.as_deref(), active_account().as_deref(), &routes, &added) {
-            return Err("Lunport does not list that entitlement for this account.".to_string());
-        }
-        let id = EntitlementName::parse(&name).map(|parts| parts.id).unwrap_or_default();
-        let gcp = app.state::<AppState>().gcp.clone();
-        let remember = |name: &str, justification: &str, duration_secs: u32| -> Result<(), String> {
-            crate::sync::engine::with_env(&app, |env| {
-                crate::sync::record_commands::edit_records(env, |state, now| Ok(pam_records::remember(state, name, justification, duration_secs, None, now).unwrap_or_else(|| state.clone())))
-            })
-            .map_err(|error| error.to_string())?
-            .map(|_| ())
-            .map_err(|error| error.to_string())
-        };
-        commands::request_on(&*gcp, account.as_deref(), &name, &id, &justification, duration_secs, &remember, &|| false, POLL_EVERY, ACTIVE_WITHIN)
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
 
-/// Adds a search scope: a parent, a location and an account (none: gcloud's active account).
-#[tauri::command]
-pub async fn gcp_pam_scope_save(app: tauri::AppHandle, window: tauri::WebviewWindow, parent: String, location: String, account: Option<String>) -> Result<RecordOverview, String> {
-    commands::management_only(&window)?;
-    let id = crate::sync::record_commands::new_host_id().map_err(|error| error.to_string())?;
-    let scope = PamScope { id, parent: parent.trim().to_string(), location: location.trim().to_string(), account: account.map(|account| account.trim().to_string()).filter(|account| !account.is_empty()) };
-    scope.validate()?;
-    edit_scopes(app, move |state, now| pam_records::save_scope(state, scope.clone(), now)).await
-}
 
-/// Removes the search scope `id`.
-#[tauri::command]
-pub async fn gcp_pam_scope_remove(app: tauri::AppHandle, window: tauri::WebviewWindow, id: String) -> Result<RecordOverview, String> {
-    commands::management_only(&window)?;
-    edit_scopes(app, move |state, now| pam_records::remove_scope(state, &id, now)).await
-}
 
-async fn edit_scopes(
-    app: tauri::AppHandle,
-    transform: impl Fn(&crate::sync::records_v3::SyncStateV3, u64) -> Result<crate::sync::records_v3::SyncStateV3, String> + Send + 'static,
-) -> Result<RecordOverview, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        crate::sync::engine::with_env(&app, |env| crate::sync::record_commands::edit_records(env, |state, now| transform(state, now).map_err(crate::error::AppError::Other)))
-            .map_err(|error| error.to_string())?
-            .map_err(|error| error.to_string())
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
 
-/// The entitlement ids `account` may request in `project`'s `location` (the host editor's suggestions); none when Google cannot say.
-#[tauri::command]
-pub async fn gcp_pam_suggestions(app: tauri::AppHandle, window: tauri::WebviewWindow, account: Option<String>, project: String, location: String) -> Result<Vec<String>, String> {
-    commands::management_only(&window)?;
-    checked_account(account.as_deref())?;
-    if !pam::is_project_id(&project) || !pam::is_resource_id(&location) {
-        return Ok(vec![]);
-    }
-    tauri::async_runtime::spawn_blocking(move || {
-        let gcp = app.state::<AppState>().gcp.clone();
-        suggestions(&*gcp, account.as_deref(), &project, &location)
-    })
-    .await
-    .map_err(|error| error.to_string())
-}
 
 #[cfg(test)]
 #[path = "pam_tests.rs"]

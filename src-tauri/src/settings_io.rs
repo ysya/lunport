@@ -4,7 +4,6 @@
 //! raw file contents back for validation (import).
 
 use crate::error::AppError;
-use tauri_plugin_dialog::DialogExt;
 
 /// Hard cap for imported settings files — anything bigger is certainly not an
 /// Lunport settings envelope (the real one is a few KB).
@@ -42,48 +41,7 @@ fn write_settings(path: &std::path::Path, json: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-/// Open a native save dialog and write `json` (the frontend's pretty-printed
-/// settings envelope) to the chosen path. Returns the path, or `None` when the
-/// user cancels. Async so the blocking dialog never runs on the main thread.
-#[tauri::command]
-pub async fn settings_export(
-    app: tauri::AppHandle,
-    json: String,
-) -> Result<Option<String>, AppError> {
-    let picked = app
-        .dialog()
-        .file()
-        .set_file_name("lunport-settings.json")
-        .add_filter("JSON", &["json"])
-        .blocking_save_file();
-    let Some(file_path) = picked else {
-        return Ok(None);
-    };
-    let path = file_path
-        .into_path()
-        .map_err(|e| AppError::Other(e.to_string()))?;
-    write_settings(&path, &json)?;
-    Ok(Some(path.to_string_lossy().into_owned()))
-}
 
-/// Open a native open dialog filtered to `.json` and return the file's
-/// contents (capped at 1 MB), or `None` when the user cancels. Validation of
-/// the envelope happens in the frontend, which owns the settings schema.
-#[tauri::command]
-pub async fn settings_import(app: tauri::AppHandle) -> Result<Option<String>, AppError> {
-    let picked = app
-        .dialog()
-        .file()
-        .add_filter("JSON", &["json"])
-        .blocking_pick_file();
-    let Some(file_path) = picked else {
-        return Ok(None);
-    };
-    let path = file_path
-        .into_path()
-        .map_err(|e| AppError::Other(e.to_string()))?;
-    Ok(Some(read_settings_export(&path)?))
-}
 
 #[cfg(test)]
 mod tests {

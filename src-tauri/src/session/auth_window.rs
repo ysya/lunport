@@ -301,29 +301,6 @@ impl Owner for SignInOwner {
     fn host_key_notice(&self, _: &str) {}
     fn banner(&self, _: &str) {}
 }
-pub struct TauriAuthSurface {
-    pub app: tauri::AppHandle,
-}
-impl AuthSurface for TauriAuthSurface {
-    fn changed(&self, requests: &[AuthRequest]) {
-        #[cfg(target_os = "macos")]
-        {
-            use tauri::Manager;
-            if requests.is_empty() {
-                if let Some(window) = self.app.get_webview_window(AUTH_WINDOW) {
-                    let _ = window.destroy();
-                }
-            } else {
-                crate::macos_health::request(&self.app, crate::macos_health::Surface::Authentication);
-            }
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = requests;
-            present(&self.app);
-        }
-    }
-}
 
 /// Read the current hub after the health check; never replay an expired snapshot.
 /// The window's logical size for what is pending: a server's one-line question fits the small window; the Request-a-grant form (two
@@ -336,64 +313,7 @@ pub(crate) fn window_size(requests: &[AuthRequest]) -> (f64, f64) {
     }
 }
 
-pub(crate) fn present(app: &tauri::AppHandle) {
-    use tauri::Manager;
-    let requests = app.state::<crate::state::AppState>().session.auth_questions.pending();
 
-    use tauri::{Emitter, WebviewUrl, WebviewWindowBuilder};
-    if requests.is_empty() {
-        if let Some(w) = app.get_webview_window(AUTH_WINDOW) {
-            let _ = w.destroy();
-        }
-        return;
-    }
-    let (width, height) = window_size(&requests);
-    if let Some(window) = app.get_webview_window(AUTH_WINDOW) {
-        // A window already open for a smaller question grows for a grant form; it is never shrunk under the person.
-        if let (Ok(size), Ok(scale)) = (window.inner_size(), window.scale_factor()) {
-            let current = size.to_logical::<f64>(scale);
-            if current.height < height {
-                let _ = window.set_size(tauri::LogicalSize::new(current.width.max(width), height));
-            }
-        }
-    } else {
-        match WebviewWindowBuilder::new(
-            app,
-            AUTH_WINDOW,
-            WebviewUrl::App("index.html".into()),
-        )
-        .title("Lunport — Authentication")
-        .inner_size(width, height)
-        .resizable(true)
-        .always_on_top(true)
-        .visible(false)
-        .build()
-        {
-            Ok(window) => crate::window_placement::show_prompt(&window),
-            Err(error) => eprintln!("[session] cannot open the authentication window: {error}"),
-        }
-    }
-    let _ = app.emit_to(AUTH_WINDOW, AUTH_EVENT, &requests);
-}
-
-#[tauri::command]
-pub fn auth_pending(window: tauri::WebviewWindow, state: tauri::State<crate::state::AppState>) -> Result<Vec<AuthRequest>, AppError> {
-    crate::desktop_windows::require_window(window.label(), AUTH_WINDOW)?;
-    Ok(state.session.auth_questions.pending())
-}
-#[tauri::command]
-pub fn auth_resolve(
-    window: tauri::WebviewWindow,
-    state: tauri::State<crate::state::AppState>,
-    request_id: String,
-    value: Option<String>,
-) -> Result<(), AppError> {
-    crate::desktop_windows::require_window(window.label(), AUTH_WINDOW)?;
-    state
-        .session
-        .auth_questions
-        .resolve(&request_id, value.map(Zeroizing::new))
-}
 
 #[cfg(test)]
 mod tests {

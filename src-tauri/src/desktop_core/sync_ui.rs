@@ -108,7 +108,7 @@ pub enum SyncResult {
 }
 
 fn open_browser(url: String) -> Result<(), AppError> {
-    tauri_plugin_opener::open_url(url, None::<&str>)
+    open::that_detached(url)
         .map_err(|_| AppError::Other("Could not open the system browser for sign-in.".into()))
 }
 

@@ -2,9 +2,28 @@ use rand_core::{OsRng, RngCore};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, ToSocketAddrs};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tauri::{webview::PageLoadEvent, Manager, Url, WebviewUrl, WebviewWindowBuilder};
+use url::Url;
+
+#[cfg(target_os = "linux")]
+#[path = "linux.rs"]
+mod linux;
+#[cfg(target_os = "macos")]
+#[path = "macos.rs"]
+mod macos;
+#[cfg(windows)]
+#[path = "windows.rs"]
+mod windows;
+
+#[cfg(target_os = "linux")]
+use self::linux as platform;
+#[cfg(target_os = "macos")]
+use self::macos as platform;
+#[cfg(windows)]
+use self::windows as platform;
+
+const MAX_RESULT: usize = 4 * 1024;
+const TIMEOUT: Duration = Duration::from_secs(15);
 
 fn page(marker: &str) -> String {
     format!(
@@ -109,7 +128,9 @@ pub fn smoke_legacy_window_preferences() -> Result<(), String> {
         }
         Ok(())
     };
-    let result = run_part("write").and_then(|()| run_part("read"));
+    let result = run_part("empty")
+        .and_then(|()| run_part("write"))
+        .and_then(|()| run_part("read"));
     #[cfg(target_os = "macos")]
     let cleanup = run_part("clean");
     result?;
@@ -122,8 +143,6 @@ pub fn smoke_legacy_window_preferences() -> Result<(), String> {
 struct Fixture<'a> {
     directory: &'a Path,
     write: bool,
-    #[cfg(target_os = "macos")]
-    id: [u8; 16],
 }
 
 pub fn smoke_preferences_part(part: &str, directory: &Path) -> Result<(), String> {
@@ -142,76 +161,15 @@ pub fn smoke_preferences_part(part: &str, directory: &Path) -> Result<(), String
     {
         return Err("Expected an isolated preferences fixture directory.".into());
     }
-    #[cfg(target_os = "macos")]
-    let id = {
-        // Older WebKit versions silently fall back to the default store. Never seed that store.
-        let os = std::process::Command::new("/usr/bin/sw_vers")
-            .arg("-productVersion")
-            .output()
-            .map_err(|e| e.to_string())?;
-        if !os.status.success()
-            || !String::from_utf8_lossy(&os.stdout)
-                .split('.')
-                .next()
-                .and_then(|n| n.parse::<u32>().ok())
-                .is_some_and(|v| v >= 14)
-        {
-            return Err(
-                "The isolated persistent WebView fixture requires macOS 14 or newer.".into(),
-            );
-        }
-        use sha2::{Digest, Sha256};
-        let hash = Sha256::digest(directory.as_os_str().as_encoded_bytes());
-        <[u8; 16]>::try_from(&hash[..16]).unwrap()
-    };
     if part == "clean" {
         #[cfg(target_os = "macos")]
         {
-            let mut context = crate::embedded_context();
-            context.config_mut().app.windows.clear();
-            std::thread::spawn(|| {
-                std::thread::sleep(Duration::from_secs(15));
-                std::process::exit(1);
-            });
-            let app = tauri::Builder::default()
-                .register_uri_scheme_protocol("tauri", |_, _| {
-                    tauri::http::Response::builder()
-                        .header("Content-Type", "text/html")
-                        .body(b"<!doctype html>".to_vec())
-                        .unwrap()
-                })
-                .setup(move |app| {
-                    app.set_activation_policy(tauri::ActivationPolicy::Prohibited);
-                    // Initialize WebKit's main run loop before removing an inactive store.
-                    // This window has a separate, nonpersistent store.
-                    WebviewWindowBuilder::new(
-                        app,
-                        "fixture-cleanup",
-                        WebviewUrl::CustomProtocol("tauri://localhost/".parse()?),
-                    )
-                    .visible(false)
-                    .focused(false)
-                    .incognito(true)
-                    .build()?;
-                    let handle = app.handle().clone();
-                    tauri::async_runtime::spawn(async move {
-                        let removed = handle.remove_data_store(id).await;
-                        if let Err(error) = &removed {
-                            eprintln!("Could not clean up the isolated store: {error}");
-                        }
-                        handle.exit(if removed.is_ok() { 0 } else { 1 });
-                    });
-                    Ok(())
-                })
-                .build(context)
-                .map_err(|e| e.to_string())?;
-            if app.run_return(|_, _| {}) != 0 {
-                return Err("Could not remove the fixture store.".into());
-            }
+            start_watchdog();
+            platform::clean_fixture(&directory)?;
         }
         return Ok(());
     }
-    if !matches!(part, "write" | "read") {
+    if !matches!(part, "empty" | "write" | "read") {
         return Err("Unknown preferences fixture step.".into());
     }
     let value = run(
@@ -219,81 +177,66 @@ pub fn smoke_preferences_part(part: &str, directory: &Path) -> Result<(), String
         Some(Fixture {
             directory: &directory,
             write: part == "write",
-            #[cfg(target_os = "macos")]
-            id,
         }),
     )?;
-    if value
-        != serde_json::json!({"theme":"light","terminalFontSize":19,"autoCheckUpdates":false,"updateChannel":"beta","fontSize":16,"confirmTerminalClose":false,"terminalId":null})
-    {
+    let expected = if part == "empty" {
+        serde_json::Value::Null
+    } else {
+        serde_json::json!({
+            "theme": "light",
+            "terminalFontSize": 19,
+            "autoCheckUpdates": false,
+            "updateChannel": "beta",
+            "fontSize": 16,
+            "confirmTerminalClose": false,
+            "terminalId": null
+        })
+    };
+    if value != expected {
         return Err("The saved WebView settings did not match the fixture.".into());
     }
     println!("Verified isolated {part}.");
     Ok(())
 }
 
+// A crashed WebView or an unavailable display must not hang the importing owner.
+// Only the disposable reader process calls this watchdog.
+fn start_watchdog() {
+    std::thread::spawn(|| {
+        std::thread::sleep(TIMEOUT);
+        std::process::exit(1);
+    });
+}
+
+struct Page<'a> {
+    url: &'a Url,
+    document: Option<&'a str>,
+    script: &'a str,
+}
+
 fn run(origin: &str, fixture: Option<Fixture<'_>>) -> Result<serde_json::Value, String> {
-    let mut context = crate::embedded_context();
-    if fixture.is_none() {
-        crate::app_profile::CURRENT.verify_tauri_config(context.config())?;
-        #[cfg(target_os = "macos")]
-        {
-            // WKWebsiteDataStore.default() is scoped by the OS bundle identity.
-            use core_foundation::{
-                base::TCFType,
-                bundle::{CFBundle, CFBundleGetIdentifier},
-                string::CFString,
-            };
-            let bundle = CFBundle::main_bundle();
-            let id = unsafe { CFBundleGetIdentifier(bundle.as_concrete_TypeRef()) };
-            if id.is_null()
-                || unsafe { CFString::wrap_under_get_rule(id) }.to_string()
-                    != crate::identity::current().app_id
-            {
-                return Err(
-                    "The WebView reader is running under a different bundle identity.".into(),
-                );
-            }
-        }
-    }
-    context.config_mut().app.windows.clear();
-    let marker = format!("{:016x}{:016x}", OsRng.next_u64(), OsRng.next_u64());
-    let document = page(&marker);
-    let mut url = match origin {
-        "installed" => Url::parse(if cfg!(windows) {
-            "http://tauri.localhost"
-        } else {
-            "tauri://localhost"
-        })
-        .unwrap(),
+    let installed = match origin {
+        "installed" => true,
         "development"
             if crate::app_profile::CURRENT == crate::app_profile::AppProfile::Development =>
         {
-            context
-                .config()
-                .build
-                .dev_url
-                .clone()
-                .ok_or("Missing development origin.")?
+            false
         }
         _ => return Err("Unknown WebView preferences origin.".into()),
     };
+    let mut url = Url::parse(if !installed {
+        // Older development builds shared this origin with their local Vite server.
+        "http://localhost:1420"
+    } else if cfg!(windows) {
+        "http://tauri.localhost"
+    } else {
+        "tauri://localhost"
+    })
+    .expect("valid legacy origin");
+    let marker = format!("{:016x}{:016x}", OsRng.next_u64(), OsRng.next_u64());
+    let document = page(&marker);
     url.set_path(&format!("/native-preferences-{marker}"));
-    if origin == "development" {
-        serve_development_page(&url, &document)?;
-    }
-    // A crashed WebView or a machine without a display must not hang the importing owner.
-    std::thread::spawn(|| {
-        std::thread::sleep(Duration::from_secs(15));
-        std::process::exit(1);
-    });
-    let result = Arc::new(Mutex::new(None));
-    let report = result.clone();
-    let directory = fixture
-        .as_ref()
-        .map(|fixture| fixture.directory.to_path_buf());
-    #[cfg(target_os = "macos")]
-    let store_id = fixture.as_ref().map(|fixture| fixture.id);
+
     let legacy = crate::legacy_identity::current().main_binary;
     let args = [
         marker.as_str(),
@@ -303,66 +246,82 @@ fn run(origin: &str, fixture: Option<Fixture<'_>>) -> Result<serde_json::Value, 
     .map(|s| serde_json::to_string(s).unwrap())
     .join(",");
     let reader = include_str!("read.js");
-    let script = if fixture.as_ref().is_some_and(|f| f.write) {
+    let reads_settings = if fixture.as_ref().is_some_and(|f| f.write) {
         format!("({})(({reader}),{args})", include_str!("fixture.js"))
     } else {
         format!("({reader})({args})")
     };
-    let app = tauri::Builder::default()
-        .register_uri_scheme_protocol("tauri", move |_, _| {
-            tauri::http::Response::builder()
-                .header("Content-Type", "text/html; charset=utf-8")
-                .header("Cache-Control", "no-store")
-                .body(document.clone().into_bytes())
-                .unwrap()
-        })
-        .setup(move |app| {
-            #[cfg(target_os = "macos")]
-            app.set_activation_policy(tauri::ActivationPolicy::Prohibited);
-            let expected = url.clone();
-            let url_for_page = url.clone();
-            let mut builder = WebviewWindowBuilder::new(
-                app,
-                "preferences-reader",
-                WebviewUrl::CustomProtocol(url),
-            )
-            .visible(false)
-            .focused(false)
-            .focusable(false)
-            .skip_taskbar(true)
-            .on_navigation(move |dest| *dest == expected)
-            .on_page_load(move |view, payload| {
-                if !matches!(payload.event(), PageLoadEvent::Finished)
-                    || payload.url() != &url_for_page
-                {
-                    return;
-                }
-                let app = view.app_handle().clone();
-                let report = report.clone();
-                let collected = view.eval_with_callback(script.clone(), move |raw| {
-                    let envelope: Option<serde_json::Value> = serde_json::from_str(&raw).ok();
-                    if let Some(value) = envelope.as_ref().and_then(|e| e.get("settings")) {
-                        *report.lock().unwrap() = Some(value.clone());
-                    }
-                    app.exit(0);
-                });
-                if collected.is_err() {
-                    view.app_handle().exit(1);
-                }
-            });
-            if let Some(directory) = directory {
-                builder = builder.data_directory(directory);
-                #[cfg(target_os = "macos")]
-                {
-                    builder = builder.data_store_identifier(store_id.unwrap());
-                }
-            }
-            builder.build()?;
-            Ok(())
-        })
-        .build(context)
-        .map_err(|_| "Could not open the preferences WebView.")?;
-    app.run_return(|_, _| {});
-    let value = result.lock().unwrap().take();
-    value.ok_or_else(|| "Could not read the earlier WebView settings.".into())
+    let script = format!("JSON.stringify({reads_settings})");
+    start_watchdog();
+    if !installed {
+        serve_development_page(&url, &document)?;
+    }
+    let Some(raw) = platform::read(
+        Page {
+            url: &url,
+            document: installed.then_some(document.as_str()),
+            script: &script,
+        },
+        fixture,
+    )?
+    else {
+        return Ok(serde_json::Value::Null);
+    };
+
+    parse_result(&raw)
+}
+
+fn parse_result(raw: &str) -> Result<serde_json::Value, String> {
+    let error = "Could not read the earlier WebView settings.";
+    if raw.len() > MAX_RESULT {
+        return Err(error.into());
+    }
+    let mut envelope: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(raw).map_err(|_| error)?;
+    envelope
+        .remove("settings")
+        .filter(|settings| settings.is_object() || settings.is_null())
+        .ok_or_else(|| error.into())
+}
+
+/// A persistent engine with no old storage is equivalent to an empty profile. Preserve
+/// access errors so the owner leaves the import pending when the profile cannot be inspected.
+#[cfg(any(target_os = "linux", windows))]
+fn has_store(root: &Path, paths: &[&str]) -> Result<bool, String> {
+    for path in paths {
+        if root
+            .join(path)
+            .try_exists()
+            .map_err(|_| "Could not inspect the earlier WebView profile.")?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unreadable_webview_does_not_report_an_empty_profile() {
+        assert!(parse_result(r#"{"error":true}"#).is_err());
+        assert!(parse_result(r#"{"settings":false}"#).is_err());
+        assert_eq!(
+            parse_result(r#"{"settings":null}"#).unwrap(),
+            serde_json::Value::Null
+        );
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn an_existing_native_profile_may_have_no_legacy_webview_store() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("window-preferences.json"), "{}").unwrap();
+        assert!(!has_store(root.path(), &["first", "second"]).unwrap());
+
+        std::fs::create_dir(root.path().join("second")).unwrap();
+        assert!(has_store(root.path(), &["first", "second"]).unwrap());
+    }
 }

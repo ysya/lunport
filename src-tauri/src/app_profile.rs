@@ -23,13 +23,7 @@ pub const CURRENT: AppProfile = AppProfile::for_build(
 );
 
 impl AppProfile {
-    /// Checks that the Tauri configuration this build embeds belongs to the profile it was compiled
-    /// for. The error names every value that disagrees.
-    ///
-    /// Only values that `tauri::generate_context!` keeps in the embedded configuration can be checked
-    /// here. It leaves out `bundle.publisher` (and most of the rest of `bundle`), so a build cannot read
-    /// the publisher when it starts; the tests compare it in both configuration files with `identity`
-    /// instead (`tauri_configs_match_identity`).
+    /// Check that the package configuration matches this build profile.
     pub fn verify_configuration(
         self,
         identifier: &str,
@@ -50,21 +44,10 @@ impl AppProfile {
             Ok(())
         } else {
             Err(format!(
-                "build profile and Tauri configuration disagree on {}; use tauri:dev or tauri:build:dev for Development",
+                "build profile and package configuration disagree on {}",
                 disagreeing.join(", ")
             ))
         }
-    }
-
-    /// `verify_configuration` on Tauri's parsed configuration: the one place that picks the checked fields out of it, for the startup
-    /// check (on what the binary embeds) and for the tests alike. A value the check starts to read is read here, so that
-    /// `the_embedded_configuration_passes_the_startup_check` runs it on the embedded configuration.
-    pub(crate) fn verify_tauri_config(self, config: &tauri::utils::config::Config) -> Result<(), String> {
-        self.verify_configuration(
-            &config.identifier,
-            config.product_name.as_deref(),
-            config.main_binary_name.as_deref(),
-        )
     }
 
     pub const fn allows_os_integrations(self) -> bool {
@@ -229,10 +212,10 @@ mod configuration_tests {
     use super::*;
     use crate::identity;
 
-    /// A Tauri configuration cannot read Rust, so each shipped file repeats the identity values;
+    /// The package configuration repeats names defined in Rust, so each shipped file repeats the identity values;
     /// this is the check that the copies still agree with the source.
     #[test]
-    fn tauri_configs_match_identity() {
+    fn package_configs_match_identity() {
         for (profile, identity, source) in [
             (
                 AppProfile::Production,
@@ -254,32 +237,11 @@ mod configuration_tests {
             assert_eq!(config["bundle"]["publisher"], "ysya");
             assert_eq!(config["bundle"]["publisher"], identity.publisher);
             assert_eq!(config["app"]["windows"][0]["title"], identity.product_name);
-            // The startup check accepts the file as Tauri parses it. What the binary embeds is another matter
-            // (`the_embedded_configuration_passes_the_startup_check`).
-            let parsed: tauri::utils::config::Config = serde_json::from_str(source).unwrap();
-            profile.verify_tauri_config(&parsed).unwrap();
-        }
-    }
-
-    /// `tauri::generate_context!` embeds only part of the configuration file: `bundle.publisher` and most of the rest of `bundle` are
-    /// left out. A startup check that read the publisher refused every build, Production included, although the files agree with
-    /// `identity` (`tauri_configs_match_identity` reads the files). This runs the check on the configuration the binary really embeds.
-    ///
-    /// A plain test build has the Development profile (debug assertions) but embeds `tauri.conf.json` unmerged, which is Production's;
-    /// the profile to check is therefore the one whose identifier the embedded configuration carries, not `CURRENT`.
-    #[test]
-    fn the_embedded_configuration_passes_the_startup_check() {
-        let context = crate::embedded_context();
-        let config = context.config();
-        assert!(!config.identifier.is_empty(), "Tauri embeds no identifier");
-        assert!(config.product_name.is_some(), "Tauri embeds no productName");
-        assert!(config.main_binary_name.is_some(), "Tauri embeds no mainBinaryName");
-        let profile = [AppProfile::Production, AppProfile::Development]
-            .into_iter()
-            .find(|profile| profile.identifier() == config.identifier)
-            .unwrap_or_else(|| panic!("the embedded identifier {:?} belongs to no profile", config.identifier));
-        if let Err(error) = profile.verify_tauri_config(config) {
-            panic!("the startup check refuses the embedded configuration of {profile:?}: {error}");
+            profile.verify_configuration(
+                config["identifier"].as_str().unwrap(),
+                config["productName"].as_str(),
+                config["mainBinaryName"].as_str(),
+            ).unwrap();
         }
     }
 

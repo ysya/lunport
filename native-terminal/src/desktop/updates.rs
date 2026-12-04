@@ -8,6 +8,8 @@ use gpui_component::{
     button::ButtonVariants,
     select::{Select, SelectEvent, SelectState},
 };
+use std::time::{Duration, Instant};
+
 use lunport_service::{
     app_profile::CURRENT,
     desktop_core::updates::{self, Channel, Offer, Staged},
@@ -32,6 +34,9 @@ enum State {
 
 struct Controller {
     state: State,
+    preferences_loaded: bool,
+    automatic: Option<gpui::Task<()>>,
+    last_checked: Option<Instant>,
     changing_workspace: bool,
     /// Whether a preview shows the states updates have where the Development profile has none.
     preview: bool,
@@ -45,6 +50,9 @@ fn manager(cx: &mut App) -> Entity<Controller> {
     }
     let controller = cx.new(|_| Controller {
         state: State::Idle,
+        preferences_loaded: false,
+        automatic: None,
+        last_checked: None,
         changing_workspace: false,
         preview: false,
     });
@@ -151,6 +159,7 @@ impl Controller {
             return;
         }
         let channel = selected(cx);
+        self.last_checked = Some(Instant::now());
         self.state = State::Checking(channel);
         let check = cx
             .background_executor()
@@ -210,19 +219,73 @@ impl Controller {
     }
 }
 
+const INITIAL_CHECK_DELAY: Duration = Duration::from_secs(5);
+const PERIODIC_CHECK_INTERVAL: Duration = Duration::from_secs(4 * 3600);
+const FOCUS_CHECK_INTERVAL: Duration = Duration::from_secs(3600);
+
+pub(crate) fn automatic_preference_changed(cx: &mut App) {
+    let enabled = CURRENT.allows_os_integrations() && crate::settings::update_preferences(cx).0;
+    manager(cx).update(cx, |controller, cx| {
+        if !controller.preferences_loaded || !enabled {
+            controller.automatic = None;
+            return;
+        }
+        if controller.automatic.is_some() {
+            return;
+        }
+        controller.automatic = Some(cx.spawn(async move |controller, cx| {
+            let scheduled = Instant::now();
+            let mut delay = INITIAL_CHECK_DELAY;
+            loop {
+                cx.background_executor().timer(delay).await;
+                if controller
+                    .update(cx, |this, cx| {
+                        let initial = delay == INITIAL_CHECK_DELAY;
+                        let checked_since_scheduling = this.last_checked.is_some_and(|last| last >= scheduled);
+                        let install_failed = matches!(this.state, State::Failed(Stage::Install, _));
+                        if !initial || (!checked_since_scheduling && !install_failed) {
+                            this.check(cx);
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                delay = PERIODIC_CHECK_INTERVAL;
+            }
+        }));
+    });
+}
+
+pub(crate) fn activated(cx: &mut App) {
+    if !CURRENT.allows_os_integrations() {
+        return;
+    }
+    if let Some(updates) = cx.try_global::<Updates>() {
+        updates.0.clone().update(cx, |this, cx| {
+            if this.automatic.is_some()
+                && this.last_checked.is_none_or(|last| last.elapsed() >= FOCUS_CHECK_INTERVAL)
+            {
+                this.check(cx);
+            }
+        });
+    }
+}
+
 pub(crate) fn preferences_ready(cx: &mut App) {
     let controller = manager(cx);
-    if std::env::var_os("LUNPORT_NATIVE_UPDATE_FAILED").is_some() {
-        controller.update(cx, |this, cx| {
+    controller.update(cx, |this, cx| {
+        this.preferences_loaded = true;
+        if std::env::var_os("LUNPORT_NATIVE_UPDATE_FAILED").is_some() {
             this.state = State::Failed(
                 Stage::Install,
                 "Installation did not complete. Check for updates to try again.".into(),
             );
+            this.last_checked = Some(Instant::now());
             cx.notify();
-        });
-    } else if CURRENT.allows_os_integrations() && crate::settings::update_preferences(cx).0 {
-        controller.update(cx, |this, cx| this.check(cx));
-    }
+        }
+    });
+    automatic_preference_changed(cx);
 }
 
 /// The Updates category of the Settings window: the installed version, the state of updates and their preferences.

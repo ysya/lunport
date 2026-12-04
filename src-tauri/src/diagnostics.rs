@@ -156,28 +156,6 @@ pub(crate) fn app_error(name: &'static str, error: &crate::error::AppError) {
     event(name, Some(&code));
 }
 
-pub(crate) fn tauri_error(name: &'static str, error: &tauri::Error) {
-    let code = match error {
-        tauri::Error::Runtime(error) => match error.to_string().as_str() {
-            "failed to create window" => "window_create",
-            "Could not find the webview runtime, make sure it is installed" => "webview_runtime_missing",
-            text if text.starts_with("failed to create webview:") => "webview_create",
-            "the event loop has been closed" => "event_loop_closed",
-            _ => "runtime",
-        },
-        tauri::Error::Setup(_) => "setup",
-        tauri::Error::PluginInitialization(_, _) => "plugin_initialization",
-        tauri::Error::Io(_) => "io",
-        tauri::Error::InvalidIcon(_) => "invalid_icon",
-        tauri::Error::Menu(_) => "menu",
-        tauri::Error::Tray(_) => "tray",
-        _ => "tauri",
-    };
-    let backtrace = std::backtrace::Backtrace::force_capture().to_string();
-    if let Some(logger) = LOGGER.get() {
-        let _ = logger.write(name, Some(code), Some(&backtrace), false);
-    }
-}
 
 fn prepare_directory(directory: &Path) -> io::Result<()> {
     crate::fsutil::check_write_io(directory)?;
@@ -325,17 +303,6 @@ mod tests;
 #[path = "diagnostics_windows.rs"]
 mod windows;
 
-#[tauri::command]
-pub(crate) fn app_open_diagnostics(app: tauri::AppHandle) -> Result<(), crate::error::AppError> {
-    use tauri_plugin_opener::OpenerExt;
-    let directory = directory()?;
-    prepare_directory(&directory)?;
-    app.opener()
-        .open_path(directory.to_string_lossy(), None::<String>)
-        .map_err(|_| {
-            crate::error::AppError::Other("Could not open the diagnostic logs folder.".into())
-        })
-}
 
 #[cfg(windows)]
 pub(crate) fn show_startup_failure() {

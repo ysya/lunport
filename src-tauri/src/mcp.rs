@@ -14,11 +14,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tauri::{AppHandle, Manager};
 
 use crate::error::AppError;
 use crate::fsutil;
-use crate::state::AppState;
 
 pub(crate) mod activity;
 pub(crate) mod records;
@@ -511,15 +509,6 @@ pub(crate) fn saved_access(root: &std::path::Path, records: &crate::sync::record
     })
 }
 
-/// Load policy and start the authenticated local bridge for a desktop app instance.
-pub fn initialize(app: &AppHandle, keep_alive: bool) -> Result<(), AppError> {
-    let state = app.state::<AppState>();
-    // A corrupt policy must fail closed without preventing Lunport from opening.
-    *state.mcp.policy.lock().unwrap() = load_policy().unwrap_or_default();
-    state.mcp.load_audit(fsutil::app_data_root()?.join("session-log.jsonl"));
-    state.mcp.keep_alive.store(keep_alive, Ordering::Relaxed);
-    Ok(())
-}
 
 /// MCP sees endpoint and routing metadata, never notes or arbitrary imported directive values.
 #[cfg(test)]
@@ -789,24 +778,7 @@ impl McpRuntime {
     }
 }
 
-#[tauri::command]
-pub fn mcp_status(window: tauri::WebviewWindow, state: tauri::State<AppState>) -> McpStatus {
-    let mut status = status_for(&state);
-    if window.label() != crate::desktop_windows::WORKSPACE {
-        status.pending.clear();
-    }
-    status
-}
 
-/// The AI activity page's read: the AI entries, newest first, unless the log is still at `since`.
-#[tauri::command]
-pub fn mcp_activity(state: tauri::State<AppState>, since: Option<u64>) -> McpActivityLog {
-    state.mcp.activity(since)
-}
-fn status_for(state:&AppState)->McpStatus{
-    let serving = matches!(*state.session.status.lock().unwrap(),crate::session::app::BrokerStatus::Running);
-    state.mcp.status_in(&state.sync, serving)
-}
 
 fn change_approval_mode(policy:&Mutex<McpPolicy>,mode:ApprovalMode,acknowledged:bool,persist:impl FnOnce(&McpPolicy)->Result<(),AppError>)->Result<(),AppError>{
     let mut current=policy.lock().unwrap();
@@ -826,78 +798,11 @@ fn change_transfer_limit(policy: &Mutex<McpPolicy>, max_transfer_mib: u32, persi
     Ok(())
 }
 
-#[tauri::command]
-pub fn mcp_set_transfer_limit(window: tauri::WebviewWindow, state: tauri::State<AppState>, max_transfer_mib: u32) -> Result<McpStatus, AppError> {
-    crate::desktop_windows::require_settings_access(window.label())?;
-    state.mcp.set_transfer_limit(max_transfer_mib)?;
-    Ok(status_for(&state))
-}
-#[tauri::command]
-pub fn mcp_set_approval_mode(window: tauri::WebviewWindow, state:tauri::State<AppState>,approval_mode:ApprovalMode,risk_acknowledged:bool)->Result<McpStatus,AppError>{
-    crate::desktop_windows::require_settings_access(window.label())?;
-    state.mcp.set_approval_mode(approval_mode, risk_acknowledged)?;
-    Ok(status_for(&state))
-}
 
-#[tauri::command]
-pub fn mcp_set_enabled(
-    window: tauri::WebviewWindow,
-    state: tauri::State<AppState>,
-    enabled: bool,
-) -> Result<McpStatus, AppError> {
-    crate::desktop_windows::require_settings_access(window.label())?;
-    state.mcp.set_enabled(enabled)?;
-    Ok(status_for(&state))
-}
 
-#[tauri::command]
-pub fn mcp_set_host_allowed(
-    window: tauri::WebviewWindow,
-    state: tauri::State<AppState>,
-    alias: String,
-    allowed: bool,
-) -> Result<McpStatus, AppError> {
-    crate::desktop_windows::require_settings_access(window.label())?;
-    state.mcp.set_host_allowed(&state.sync, &alias, allowed)?;
-    Ok(status_for(&state))
-}
 
-#[tauri::command]
-pub fn mcp_set_database_allowed(
-    window: tauri::WebviewWindow,
-    state: tauri::State<AppState>,
-    id: String,
-    allowed: bool,
-) -> Result<McpStatus, AppError> {
-    crate::desktop_windows::require_settings_access(window.label())?;
-    state.mcp.set_database_allowed(&state.sync, &id, allowed)?;
-    Ok(status_for(&state))
-}
 
-#[tauri::command]
-pub fn mcp_set_group_allowed(
-    window: tauri::WebviewWindow,
-    state: tauri::State<AppState>,
-    group_id: String,
-    scope: crate::sync::records_v3::HostScope,
-    generation: String,
-    allowed: bool,
-) -> Result<McpStatus, AppError> {
-    crate::desktop_windows::require_settings_access(window.label())?;
-    state.mcp.set_group_allowed(&state.sync, &group_id, &scope, &generation, allowed)?;
-    Ok(status_for(&state))
-}
 
-#[tauri::command]
-pub fn mcp_resolve_request(
-    window: tauri::WebviewWindow,
-    state: tauri::State<AppState>,
-    request_id: String,
-    allow: bool,
-) -> Result<(), AppError> {
-    crate::desktop_windows::require_window(window.label(), crate::desktop_windows::WORKSPACE)?;
-    state.mcp.resolve(&request_id, allow)
-}
 
 fn receive_approval(
     rx: &mpsc::Receiver<ApprovalDecision>,
@@ -978,6 +883,7 @@ fn rpc_id_key(id: &Value) -> String {
     serde_json::to_string(id).unwrap_or_else(|_| "null".to_string())
 }
 
+
 fn handle_mcp_message(message: Value) -> Option<Value> {
     let id = message.get("id").cloned();
     let method = message.get("method").and_then(Value::as_str)?;
@@ -1013,6 +919,7 @@ fn handle_mcp_message(message: Value) -> Option<Value> {
 fn jsonrpc_error(id: Value, code: i32, message: String) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
+
 
 /// The Records MCP server's tools, in the order clients list them.
 fn tool_definitions() -> Value {

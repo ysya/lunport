@@ -1,11 +1,13 @@
-//! The native workspace and its private, windowless Tauri updater process.
+//! The native desktop and its private update process.
 use crate::app_profile::CURRENT;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::time::Duration;
-use tauri::Manager;
-use tauri_plugin_updater::UpdaterExt;
+use std::sync::Mutex;
+
+mod feed;
+mod package;
+use package::{Installation, Package};
 
 const MODE: &str = "LUNPORT_NATIVE_UPDATE_SERVICE";
 const MESSAGE_LIMIT: u64 = 128 * 1024;
@@ -61,13 +63,24 @@ fn send(value: &impl Serialize, mut out: impl Write) -> Result<(), String> {
 struct Worker {
     child: Option<Child>,
     output: BufReader<ChildStdout>,
+    #[cfg(windows)]
+    staging_worker: Option<tempfile::TempDir>,
 }
 
 impl Worker {
     fn start(request: Request) -> Result<(Self, Reply), String> {
         allowed()?;
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        #[cfg(not(windows))]
         let mut command = Command::new(exe);
+        #[cfg(windows)]
+        let (mut command, staging_worker) = if matches!(request, Request::Stage(..)) {
+            let (command, copy) = package::windows::stage_command(&exe)
+                .map_err(|_| "Could not prepare the update service.")?;
+            (command, Some(copy))
+        } else {
+            (Command::new(exe), None)
+        };
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -81,15 +94,21 @@ impl Worker {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|_| "Could not start the update service.".to_string())?;
-        send(
-            &request,
-            child.stdin.as_mut().expect("requested piped stdin"),
-        )?;
         let output = BufReader::new(child.stdout.take().expect("requested piped stdout"));
         let mut worker = Self {
             child: Some(child),
             output,
+            #[cfg(windows)]
+            staging_worker,
         };
+        send(
+            &request,
+            worker
+                .child
+                .as_mut()
+                .and_then(|child| child.stdin.as_mut())
+                .expect("requested piped stdin"),
+        )?;
         let reply = read(&mut worker.output)?;
         match reply {
             Reply::Failed(reason) => Err(reason),
@@ -130,7 +149,13 @@ impl Staged {
     pub fn install_on_exit(mut self) -> Result<(), String> {
         // EOF on this pipe tells the installer the old process has actually exited.
         // Statics outlive GPUI shutdown, including the workspace lock and loaded executable.
-        static EXIT_PIPE: std::sync::OnceLock<ChildStdin> = std::sync::OnceLock::new();
+        static EXIT_PIPE: Mutex<Option<ChildStdin>> = Mutex::new(None);
+        let mut exit_pipe = EXIT_PIPE
+            .lock()
+            .map_err(|_| "The installer exit pipe could not be reserved.")?;
+        if exit_pipe.is_some() {
+            return Err("Another installer is already waiting.".into());
+        }
         let mut input = self
             .0
             .child
@@ -138,11 +163,13 @@ impl Staged {
             .and_then(|child| child.stdin.take())
             .ok_or("The update service is no longer available.")?;
         send(&Request::Install, &mut input)?;
-        EXIT_PIPE
-            .set(input)
-            .map_err(|_| "Another installer is already waiting.")?;
+        *exit_pipe = Some(input);
         // The installer owns the remainder of the lifecycle, including relaunch.
         self.0.child.take();
+        #[cfg(windows)]
+        if let Some(dir) = self.0.staging_worker.take() {
+            let _ = dir.keep();
+        }
         Ok(())
     }
 }
@@ -165,20 +192,7 @@ fn wait_for_install(input: &mut impl BufRead) -> Result<(), String> {
     }
 }
 
-async fn verified_download(
-    update: &tauri_plugin_updater::Update,
-    expected: &str,
-) -> Result<Vec<u8>, String> {
-    if update.version != expected {
-        return Err("The update changed. Check for updates again.".into());
-    }
-    update
-        .download(|_, _| {}, || {})
-        .await
-        .map_err(|_| "The update could not be downloaded and verified.".to_string())
-}
-
-async fn serve(app: &tauri::AppHandle) -> Result<(), String> {
+fn serve() -> Result<(), String> {
     let mut input = std::io::stdin().lock();
     let request: Request = read(&mut input)?;
     let (channel, expected) = match request {
@@ -186,89 +200,54 @@ async fn serve(app: &tauri::AppHandle) -> Result<(), String> {
         Request::Stage(channel, expected) => (channel, Some(expected)),
         Request::Install => return Err("An update must be selected and verified first.".into()),
     };
-    let mut builder = app.updater_builder().timeout(Duration::from_secs(90));
-    if channel == Channel::Beta {
-        builder = builder
-            .endpoints(crate::updater_channel::beta_endpoints().map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
-    }
-    let update = builder
-        .build()
-        .map_err(|e| e.to_string())?
-        .check()
-        .await
-        .map_err(|_| "Could not check the selected update channel.".to_string())?;
+    let package = Package::installed()?;
+    let client = feed::client()?;
+    let current = semver::Version::parse(env!("CARGO_PKG_VERSION"))
+        .map_err(|_| "The installed application has an invalid version.")?;
+    let update = feed::lookup(
+        &client,
+        &feed::endpoints(channel),
+        &current,
+        package,
+        std::env::consts::ARCH,
+    )?;
     let Some(update) = update else {
         return send(&Reply::Current, std::io::stdout());
     };
     let Some(expected) = expected else {
-        let notes = update
-            .body
-            .as_deref()
-            .unwrap_or_default()
-            .chars()
-            .take(8192)
-            .collect();
-        return send(
-            &Reply::Available(Offer {
-                version: update.version,
-                notes,
-            }),
-            std::io::stdout(),
-        );
+        return send(&Reply::Available(update.offer), std::io::stdout());
     };
-    let bytes = verified_download(&update, &expected).await?;
+    let installation =
+        Installation::locate(package).map_err(|_| "Could not locate the installed application.")?;
+    let bytes = feed::verified_download(&client, &update, &expected, package)?;
     send(&Reply::Staged, std::io::stdout())?;
     wait_for_install(&mut input)?;
-    if update.install(&bytes).is_err() {
+    if installation
+        .install_and_restart(&bytes, &update.offer.version)
+        .is_err()
+    {
         // The old workspace was already closed when it handed the installer this request.
-        let exe = tauri::process::current_binary(&app.env()).map_err(|e| e.to_string())?;
-        Command::new(exe)
-            .env("LUNPORT_NATIVE_UPDATE_FAILED", "1")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| e.to_string())?;
-        return Ok(());
+        installation.restart(true).map_err(|e| e.to_string())?;
     }
-    tauri::process::restart(&app.env())
+    Ok(())
 }
 
-/// Dispatch before constructing either UI event loop. The installer relaunches with normal arguments.
+/// Dispatch before constructing the UI event loop in the updater process.
 pub fn dispatch() -> Option<Result<(), String>> {
     if std::env::var_os(MODE).as_deref() != Some(std::ffi::OsStr::new("1")) {
+        #[cfg(windows)]
+        if CURRENT.allows_os_integrations() {
+            package::windows::clean_previous_worker();
+        }
         return None;
     }
     std::env::remove_var(MODE);
-    Some(run())
-}
-
-fn run() -> Result<(), String> {
-    allowed()?;
-    let mut context = crate::embedded_context();
-    CURRENT.verify_tauri_config(context.config())?;
-    context.config_mut().app.windows.clear();
-    let app = tauri::Builder::default()
-        .plugin(tauri_plugin_updater::Builder::new().build())
-        .setup(|app| {
-            #[cfg(target_os = "macos")]
-            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
-            let handle = app.handle().clone();
-            std::thread::Builder::new()
-                .name("native-updater".into())
-                .spawn(move || {
-                    if let Err(reason) = tauri::async_runtime::block_on(serve(&handle)) {
-                        let _ = send(&Reply::Failed(reason), std::io::stdout());
-                    }
-                    handle.exit(0);
-                })?;
-            Ok(())
-        })
-        .build(context)
-        .map_err(|_| "Could not initialize the update service.".to_string())?;
-    app.run(|_, _| {});
-    Ok(())
+    Some(allowed().and_then(|()| {
+        if let Err(reason) = serve() {
+            let _ = send(&Reply::Failed(reason), std::io::stdout());
+        }
+        Ok(())
+    }))
 }
 
 #[cfg(test)]
@@ -285,6 +264,28 @@ mod tests {
         assert!(wait_for_install(&mut unexpected.as_slice()).is_err());
         command.extend(unexpected);
         assert!(wait_for_install(&mut command.as_slice()).is_err());
+    }
+
+    #[test]
+    fn consent_cannot_install_while_the_owner_still_holds_the_pipe() {
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+        use std::time::Duration;
+
+        let (input, mut owner) = std::io::pipe().unwrap();
+        let (finished, result) = channel();
+        let worker = std::thread::spawn(move || {
+            finished
+                .send(wait_for_install(&mut BufReader::new(input)))
+                .unwrap();
+        });
+        send(&Request::Install, &mut owner).unwrap();
+        assert!(matches!(
+            result.recv_timeout(Duration::from_millis(100)),
+            Err(RecvTimeoutError::Timeout)
+        ));
+        drop(owner);
+        assert!(result.recv_timeout(Duration::from_secs(2)).unwrap().is_ok());
+        worker.join().unwrap();
     }
 
     #[test]

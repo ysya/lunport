@@ -1,7 +1,6 @@
 use serde::{Serialize, Serializer};
 
-/// 所有 #[tauri::command] 回傳的統一錯誤型別。
-/// 序列化成「訊息字串」，讓前端 invoke() 的 promise 以可讀字串 reject。
+/// Errors shared by the desktop core and serialized as readable messages.
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
     #[error("io error: {0}")]

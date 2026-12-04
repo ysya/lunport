@@ -448,7 +448,7 @@ fn platform_config_locations_and_custom_codex_root_are_explicit() {
 fn install_links_keep_unicode_and_shell_syntax_in_a_command_value() {
     use base64::Engine;
     let path = Path::new("/Applications/測試 A & $x/Lunport.app/Contents/MacOS/lunport");
-    let url = tauri::Url::parse(&install_link(SetupClient::Cursor, path).unwrap()).unwrap();
+    let url = url::Url::parse(&install_link(SetupClient::Cursor, path).unwrap()).unwrap();
     let query: std::collections::HashMap<_, _> = url.query_pairs().collect();
     assert_eq!(query["name"], "lunport");
     let doc: Value = serde_json::from_slice(

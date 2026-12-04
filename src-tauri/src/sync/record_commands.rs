@@ -9,7 +9,6 @@ use crate::sync::record_runtime::{self, RuntimeFormat};
 use crate::sync::records_v3::{GroupPayload, HostPayload, HostScope, KeySlotPayload, SyncStateV3};
 use crate::sync::transports::RouteChange;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -129,40 +128,6 @@ pub struct GrantMemoryView {
     pub host_id: String,
     pub justification: String,
     pub duration_secs: u32,
-}
-#[derive(Clone, Debug, Serialize)]
-pub struct RecordOverview {
-    central_mode: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    key_scope: Option<crate::sync::record_import::central_local::Invocation>,
-    syncing: bool,
-    generation: String,
-    group_deletion_token: String,
-    relay_url: String,
-    hosts: Vec<HostView>,
-    groups: Vec<GroupView>,
-    group_order: GroupOrderView,
-    format_upgrade_required: bool,
-    shared_format_upgrade_required: bool,
-    keys: Vec<KeyView>,
-    spaces: Vec<SpaceView>,
-    account: Option<AccountView>,
-    shared_writes_blocked: bool,
-    pending_account: Option<PendingAccountView>,
-    last_sync_ms: Option<u64>,
-    last_error: Option<String>,
-    library_enabled: bool,
-    library_scope: Option<HostScope>,
-    pending_changes: usize,
-    /// Host routes (Google Cloud IAP), one per host at most: the library's when it holds one, else the one saved on this device.
-    transports: Vec<crate::sync::transports::HostTransport>,
-    /// For each route in `transports`, whether it syncs with its host.
-    transport_sync: Vec<TransportSyncView>,
-    /// What grant requests taught this device, per host, as an earlier release remembered it.
-    grant_memory: Vec<GrantMemoryView>,
-    /// The Privileged Access Manager search scopes the person added, and the grant memory per entitlement.
-    pam_scopes: Vec<crate::sync::pam_records::PamScope>,
-    pam_requests: Vec<crate::sync::pam_records::GrantRequestMemory>,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct GroupOrderView {
@@ -419,30 +384,6 @@ pub fn overview(env: &SyncEnv) -> Result<RecordOverview, AppError> {
         .load(std::sync::atomic::Ordering::SeqCst);
     Ok(overview)
 }
-pub fn status(app: &AppHandle) -> Result<RecordStatus, AppError> {
-    let state = app.state::<crate::state::AppState>();
-    let core = state.sync.core.lock().unwrap();
-    let overview = core
-        .records
-        .as_ref()
-        .map(|s| {
-            let mut overview = overview_from(s, core.generation, core.account_keys.as_ref())?;
-            overview.syncing = state.sync.syncing.load(std::sync::atomic::Ordering::SeqCst);
-            Ok::<_, AppError>(overview)
-        })
-        .transpose()?;
-    Ok(RecordStatus {
-        format: core.format,
-        blocked_reason: core.save_blocked.clone(),
-        overview,
-    })
-}
-#[tauri::command]
-pub async fn records_status(app: AppHandle) -> Result<RecordStatus, AppError> {
-    tauri::async_runtime::spawn_blocking(move || status(&app))
-        .await
-        .map_err(crate::sync::engine::join_error)?
-}
 pub(crate) fn edit_records(
     env: &SyncEnv,
     transform: impl Fn(&SyncStateV3, u64) -> Result<SyncStateV3, AppError>,
@@ -479,16 +420,6 @@ pub(crate) fn apply_records(
     drop(lifecycle);
     Ok(generation)
 }
-async fn edit(
-    app: AppHandle,
-    transform: impl Fn(&SyncStateV3, u64) -> Result<SyncStateV3, AppError> + Send + 'static,
-) -> Result<RecordOverview, AppError> {
-    tauri::async_runtime::spawn_blocking(move || {
-        crate::sync::engine::with_env(&app, |env| edit_records(env, transform))?
-    })
-    .await
-    .map_err(crate::sync::engine::join_error)?
-}
 /// The Group order as both desktops save it: refused while the synced order cannot be read, and in the
 /// person's words when the order, the Group list or the library's room changed meanwhile.
 pub(crate) fn set_group_order(
@@ -514,102 +445,7 @@ pub(crate) fn set_group_order(
         ),
     })
 }
-#[tauri::command]
-pub async fn records_group_order(
-    app: AppHandle,
-    expected_ids: Vec<String>,
-    revision: Option<RevisionToken>,
-    ids: Vec<String>,
-) -> Result<RecordOverview, AppError> {
-    let revision = revision.map(|r| r.revision()).transpose()?;
-    let account_keys = crate::sync::engine::with_env(&app, |env| {
-        env.runtime.core.lock().unwrap().account_keys.clone()
-    })?;
-    edit(app, move |state, now| {
-        set_group_order(
-            state,
-            account_keys.as_ref(),
-            &expected_ids,
-            revision.as_ref(),
-            ids.clone(),
-            now,
-        )
-    })
-    .await
-}
-#[tauri::command]
-pub async fn records_host_forget_key(
-    app: AppHandle,
-    id: String,
-    revision: RevisionToken,
-    hostname: String,
-    port: u16,
-    expected_pin: crate::sync::records_v3::StoredHostKey,
-) -> Result<RecordOverview, AppError> {
-    let revision = revision.revision()?;
-    edit(app, move |state, now| {
-        repo::forget_host_key(state, &id, &revision, &repo::HostEndpoint { hostname:hostname.clone(), port }, &expected_pin, now).map_err(|e| match e {
-            repo::RepositoryError::RevisionConflict {..} | repo::RepositoryError::EndpointChanged(_) | repo::RepositoryError::PinConflict(_) => AppError::Other("This host or its fingerprint changed. Reload the library and review the current identity before removing it.".into()),
-            repo::RepositoryError::ReadOnlyAccount => AppError::Other("Shared changes are paused. Review Sync before removing this identity.".into()),
-            other => error(other),
-        })
-    }).await
-}
 
-#[tauri::command]
-pub async fn records_group_create(
-    app: AppHandle,
-    scope: HostScope,
-    payload: GroupPayload,
-    upgrade_confirmed: bool,
-) -> Result<RecordOverview, AppError> {
-    let id = new_host_id()?;
-    edit(app, move |s, now| {
-        let scope = if scope == HostScope::Local {
-            crate::sync::record_library::creation_scope(s).map_err(error)?
-        } else {
-            scope.clone()
-        };
-        crate::sync::record_groups::create_group(
-            s,
-            &id,
-            scope.clone(),
-            payload.clone(),
-            upgrade_confirmed,
-            now,
-        )
-        .map_err(error)
-    })
-    .await
-}
-#[tauri::command]
-pub async fn records_group_update(
-    app: AppHandle,
-    id: String,
-    revision: RevisionToken,
-    payload: GroupPayload,
-) -> Result<RecordOverview, AppError> {
-    let revision = revision.revision()?;
-    edit(app, move |s, now| {
-        crate::sync::record_groups::update_group(s, &id, &revision, payload.clone(), now)
-            .map_err(error)
-    })
-    .await
-}
-#[tauri::command]
-pub async fn records_group_delete(
-    app: AppHandle,
-    id: String,
-    revision: RevisionToken,
-    snapshot_token: Option<String>,
-) -> Result<RecordOverview, AppError> {
-    let revision = revision.revision()?;
-    edit(app, move |s, now| {
-        crate::sync::record_groups::delete_group(s, &id, &revision, snapshot_token.as_deref(), now)
-            .map_err(error)
-    })
-    .await
-}
 /// A new host and its route, saved as one edit: the route takes the new host's id, and a route that is
 /// refused refuses the host with it.
 pub(crate) fn create_host_with_route(
@@ -677,88 +513,8 @@ fn with_route(state: SyncStateV3, host_id: &str, route: Option<&RouteChange>, no
 fn route_error(e: repo::RepositoryError) -> AppError {
     AppError::Other(crate::sync::transports::refusal(e))
 }
-#[tauri::command]
-pub async fn records_host_create(
-    app: AppHandle,
-    scope: HostScope,
-    payload: HostPayload,
-    upgrade_confirmed: Option<bool>,
-    route: Option<RouteChange>,
-) -> Result<RecordOverview, AppError> {
-    let payload = new_host_payload(payload);
-    let id = new_host_id()?;
-    edit(app, move |s, now| {
-        create_host_with_route(s, &id, &scope, &payload, upgrade_confirmed.unwrap_or(false), route.as_ref(), now)
-    })
-    .await
-}
-#[tauri::command]
-pub async fn records_host_update(
-    app: AppHandle,
-    id: String,
-    revision: RevisionToken,
-    payload: HostPayload,
-    upgrade_confirmed: Option<bool>,
-    route: Option<RouteChange>,
-) -> Result<RecordOverview, AppError> {
-    let revision = revision.revision()?;
-    edit(app, move |s, now| {
-        update_host_with_route(s, &id, &revision, &payload, upgrade_confirmed.unwrap_or(false), route.as_ref(), now)
-    })
-    .await
-}
-#[tauri::command]
-pub async fn records_host_delete(
-    app: AppHandle,
-    id: String,
-    revision: RevisionToken,
-) -> Result<RecordOverview, AppError> {
-    let revision = revision.revision()?;
-    edit(app, move |s, now| delete_host_with_route(s, &id, &revision, now)).await
-}
-#[tauri::command]
-pub async fn records_host_move(
-    app: AppHandle,
-    id: String,
-    revision: RevisionToken,
-    destination: HostScope,
-) -> Result<RecordOverview, AppError> {
-    let revision = revision.revision()?;
-    edit(app, move |s, now| {
-        repo::move_host(s, &id, &revision, destination.clone(), now).map_err(error)
-    })
-    .await
-}
-#[tauri::command]
-pub async fn records_host_group(
-    app: AppHandle,
-    id: String,
-    revision: RevisionToken,
-    group_id: Option<String>,
-) -> Result<RecordOverview, AppError> {
-    let revision = revision.revision()?;
-    edit(app, move |s, now| {
-        crate::sync::record_library::set_host_group(s, &id, &revision, group_id.as_deref(), now)
-            .map_err(error)
-    })
-    .await
-}
-#[tauri::command]
 pub fn records_sync_now() {
     crate::sync::engine::wake();
-}
-#[tauri::command]
-pub async fn records_connect(
-    app: AppHandle,
-    host_id: String,
-    terminal_id: Option<String>,
-    new_tab: Option<bool>,
-) -> Result<(), AppError> {
-    tauri::async_runtime::spawn_blocking(move || {
-        crate::sync::engine::with_env(&app, |env| launch_saved_host(env, &host_id, terminal_id.as_deref(), new_tab.unwrap_or(false)))?
-    })
-    .await
-    .map_err(crate::sync::engine::join_error)?
 }
 
 pub(crate) fn launch_saved_host(env: &crate::sync::env::SyncEnv<'_>, host_id: &str, terminal_id: Option<&str>, new_tab: bool) -> Result<(), AppError> {
@@ -774,161 +530,6 @@ pub(crate) fn launch_saved_host(env: &crate::sync::env::SyncEnv<'_>, host_id: &s
 pub struct HostKeyVerificationReply {
     identity: crate::session::verify::VerifiedHostKey,
     overview: RecordOverview,
-}
-#[tauri::command]
-pub async fn records_host_verify_key(
-    app: AppHandle,
-    id: String,
-) -> Result<HostKeyVerificationReply, AppError> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let state = app.state::<crate::state::AppState>();
-        let broker = state
-            .session
-            .broker
-            .lock()
-            .unwrap()
-            .clone()
-            .ok_or_else(|| {
-                AppError::Other("The SSH broker is unavailable. Restart Lunport and retry.".into())
-            })?;
-        let cancel = crate::session::connect::CancelToken::default();
-        let _active = broker.register_deployment(cancel.clone()).map_err(error)?;
-        let owner = crate::session::auth_window::NativeOwner {
-            ai: None,
-            hub: state.session.auth_questions.clone(),
-            surface: std::sync::Arc::new(crate::session::auth_window::TauriAuthSurface {
-                app: app.clone(),
-            }),
-            request_id: format!("verify-{}", new_host_id()?),
-            cancel: cancel.clone(),
-        };
-        let identity = crate::session::verify::verify(
-            &broker.connector(),
-            &crate::session::protocol::HostQuery::Id(id),
-            &owner,
-            &cancel,
-        )
-        .map_err(error)?;
-        let overview = crate::sync::engine::with_env(&app, overview)??;
-        Ok(HostKeyVerificationReply { identity, overview })
-    })
-    .await
-    .map_err(crate::sync::engine::join_error)?
-}
-#[tauri::command]
-pub async fn records_key_import(
-    app: AppHandle,
-    name: String,
-    private_text: String,
-    invocation: Option<crate::sync::record_import::central_local::Invocation>,
-) -> Result<RecordOverview, AppError> {
-    let private = zeroize::Zeroizing::new(private_text);
-    tauri::async_runtime::spawn_blocking(move || {
-        crate::sync::engine::with_env(&app, |env| {
-            crate::sync::record_keys::import_local_scoped(
-                env,
-                &name,
-                private,
-                crate::vault::store::EntryOrigin::Imported,
-                invocation.as_ref(),
-            )?;
-            let result = overview(env)?;
-            env.events.status();
-            Ok(result)
-        })?
-    })
-    .await
-    .map_err(crate::sync::engine::join_error)?
-}
-#[tauri::command]
-pub async fn records_key_import_file(
-    app: AppHandle,
-    name: String,
-    path: String,
-    invocation: Option<crate::sync::record_import::central_local::Invocation>,
-) -> Result<RecordOverview, AppError> {
-    tauri::async_runtime::spawn_blocking(move || {
-        crate::sync::engine::with_env(&app, |env| {
-            crate::sync::record_keys::import_local_file_scoped(env, &name, std::path::Path::new(&path), invocation.as_ref())?;
-            let result = overview(env)?;
-            env.events.status();
-            Ok(result)
-        })?
-    })
-    .await
-    .map_err(crate::sync::engine::join_error)?
-}
-#[tauri::command]
-pub async fn records_key_generate(
-    app: AppHandle,
-    name: String,
-    invocation: Option<crate::sync::record_import::central_local::Invocation>,
-) -> Result<RecordOverview, AppError> {
-    tauri::async_runtime::spawn_blocking(move || {
-        crate::sync::engine::with_env(&app, |env| {
-            crate::sync::record_keys::generate_local_scoped(
-                env,
-                &name,
-                crate::vault::generate::KeyAlgorithm::Ed25519,
-                &name,
-                None,
-                invocation.as_ref(),
-            )?;
-            let result = overview(env)?;
-            env.events.status();
-            Ok(result)
-        })?
-    })
-    .await
-    .map_err(crate::sync::engine::join_error)?
-}
-#[tauri::command]
-pub async fn records_key_rename(
-    app: AppHandle,
-    key_id: String,
-    expected: KeySlotPayload,
-    name: String,
-    invocation: Option<crate::sync::record_import::central_local::Invocation>,
-) -> Result<RecordOverview, AppError> {
-    tauri::async_runtime::spawn_blocking(move || {
-        crate::sync::engine::with_env(&app, |env| {
-            if let Some(invocation) = invocation.as_ref() {
-                crate::sync::record_import::central_local::rename(env, invocation, &key_id, &expected, &name)
-            } else {
-                edit_records(env, |state, now| {
-                    crate::sync::record_import::central_local::check_invocation(state, None)?;
-                    repo::rename_key(state, &key_id, &expected, &name, now).map_err(error)
-                })
-            }
-        })?
-    }).await.map_err(crate::sync::engine::join_error)?
-}
-#[tauri::command]
-pub async fn records_key_delete(
-    app: AppHandle,
-    key_id: String,
-    expected: KeySlotPayload,
-    snapshot_token: String,
-    force: bool,
-    generation: String,
-    invocation: Option<crate::sync::record_import::central_local::Invocation>,
-) -> Result<RecordOverview, AppError> {
-    let generation = token_number(&generation)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        crate::sync::engine::with_env(&app, |env| {
-            crate::sync::record_keys::delete_scoped(
-                env,
-                &key_id,
-                &expected,
-                &snapshot_token,
-                force,
-                generation,
-                invocation.as_ref(),
-            )
-        })?
-    })
-    .await
-    .map_err(crate::sync::engine::join_error)?
 }
 
 struct CachedPreview {
@@ -980,97 +581,10 @@ pub(crate) fn prepare_import(
     Ok((prepared, generation))
 }
 
-#[tauri::command]
-pub async fn records_import_preview(
-    app: AppHandle,
-    source: String,
-) -> Result<PreviewReply, AppError> {
-    tauri::async_runtime::spawn_blocking(move || {
-        crate::sync::engine::with_env(&app, |env| {
-            let (prepared, _) = prepare_import(env, std::path::Path::new(&source))?;
-            let preview = prepared.preview().clone();
-            let token = crate::sync::slot_rules::new_slot_id()?;
-            let mut cache = PREVIEWS.get_or_init(Default::default).lock().unwrap();
-            cache.retain(|_, entry| entry.created.elapsed() < PREVIEW_TTL);
-            if cache.len() >= 8 {
-                return Err(AppError::Other(
-                    "too many import previews; cancel an earlier preview or retry later".into(),
-                ));
-            }
-            cache.insert(
-                token.clone(),
-                CachedPreview {
-                    created: std::time::Instant::now(),
-                    prepared,
-                },
-            );
-            Ok(PreviewReply { token, preview })
-        })?
-    })
-    .await
-    .map_err(crate::sync::engine::join_error)?
-}
-#[tauri::command]
 pub fn records_import_cancel(token: String) {
     if let Some(cache) = PREVIEWS.get() {
         cache.lock().unwrap().remove(&token);
     }
-}
-#[tauri::command]
-pub async fn records_import_confirm(
-    app: AppHandle,
-    token: String,
-    copy_key_ids: Vec<String>,
-) -> Result<ImportReply, AppError> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut prepared = PREVIEWS
-            .get_or_init(Default::default)
-            .lock()
-            .unwrap()
-            .remove(&token)
-            .filter(|p| p.created.elapsed() < PREVIEW_TTL)
-            .ok_or_else(|| {
-                AppError::Other("import preview expired; preview the source again".into())
-            })?
-            .prepared;
-        for id in copy_key_ids {
-            crate::sync::record_import::select_key_copy(&mut prepared, &id)?;
-        }
-        crate::sync::engine::with_env(&app, |env| {
-            let receipt = crate::sync::record_import::confirm(env, prepared)?;
-            let overview = overview(env)?;
-            env.events.status();
-            Ok(ImportReply { receipt, overview })
-        })?
-    })
-    .await
-    .map_err(crate::sync::engine::join_error)?
-}
-#[tauri::command]
-pub async fn records_import_resume(
-    app: AppHandle,
-    import_id: String,
-) -> Result<ImportReply, AppError> {
-    tauri::async_runtime::spawn_blocking(move || {
-        crate::sync::engine::with_env(&app, |env| {
-            let receipt = crate::sync::record_import::resume(env, &import_id)?;
-            let overview = overview(env)?;
-            env.events.status();
-            Ok(ImportReply { receipt, overview })
-        })?
-    })
-    .await
-    .map_err(crate::sync::engine::join_error)?
-}
-#[tauri::command]
-pub async fn records_import_pending(
-    app: AppHandle,
-) -> Result<Vec<crate::sync::record_import::PendingImport>, AppError> {
-    tauri::async_runtime::spawn_blocking(move || {
-        crate::sync::engine::with_env(&app, crate::sync::record_import::pending_imports)?
-    })
-    .await
-    .map_err(crate::sync::engine::join_error)?
 }
 struct CachedMigrationPreview {
     created: std::time::Instant,
@@ -1089,116 +603,10 @@ pub struct MigrationReply {
     receipt: crate::sync::record_migration::MigrationReceipt,
     status: RecordStatus,
 }
-#[tauri::command]
-pub async fn records_migration_preview(
-    app: AppHandle,
-    words: Option<String>,
-) -> Result<MigrationPreviewReply, AppError> {
-    let words = words.map(zeroize::Zeroizing::new);
-    tauri::async_runtime::spawn_blocking(move || {
-        crate::sync::engine::with_env(&app, |env| {
-            let prepared = crate::sync::record_migration::prepare(env, words)?;
-            let preview = prepared.preview().clone();
-            let token = crate::sync::slot_rules::new_slot_id()?;
-            let mut cache = MIGRATION_PREVIEWS
-                .get_or_init(Default::default)
-                .lock()
-                .unwrap();
-            cache.retain(|_, entry| entry.created.elapsed() < PREVIEW_TTL);
-            if cache.len() >= 8 {
-                return Err(AppError::Other(
-                    "too many migration previews; cancel an earlier preview or retry later".into(),
-                ));
-            }
-            cache.insert(
-                token.clone(),
-                CachedMigrationPreview {
-                    created: std::time::Instant::now(),
-                    prepared,
-                },
-            );
-            Ok(MigrationPreviewReply { token, preview })
-        })?
-    })
-    .await
-    .map_err(crate::sync::engine::join_error)?
-}
-#[tauri::command]
 pub fn records_migration_cancel(token: String) {
     if let Some(cache) = MIGRATION_PREVIEWS.get() {
         cache.lock().unwrap().remove(&token);
     }
-}
-fn migration_reply(
-    app: &AppHandle,
-    receipt: crate::sync::record_migration::MigrationReceipt,
-) -> Result<MigrationReply, AppError> {
-    let status = status(app)?;
-    crate::sync::engine::with_env(app, |env| {
-        env.events.status();
-        env.events.wake();
-    })?;
-    Ok(MigrationReply { receipt, status })
-}
-#[tauri::command]
-pub async fn records_migration_confirm(
-    app: AppHandle,
-    token: String,
-    old_clients_stopped_or_compatible: bool,
-) -> Result<MigrationReply, AppError> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let prepared = MIGRATION_PREVIEWS
-            .get_or_init(Default::default)
-            .lock()
-            .unwrap()
-            .remove(&token)
-            .filter(|entry| entry.created.elapsed() < PREVIEW_TTL)
-            .ok_or_else(|| {
-                AppError::Other("migration preview expired; preview the source again".into())
-            })?
-            .prepared;
-        let receipt = crate::sync::engine::with_env(&app, |env| {
-            crate::sync::record_migration::confirm(
-                env,
-                prepared,
-                crate::sync::record_migration::MigrationConsent {
-                    old_clients_stopped_or_compatible,
-                },
-            )
-        })??;
-        migration_reply(&app, receipt)
-    })
-    .await
-    .map_err(crate::sync::engine::join_error)?
-}
-#[tauri::command]
-pub async fn records_migration_resume(
-    app: AppHandle,
-    migration_id: String,
-    words: Option<String>,
-) -> Result<MigrationReply, AppError> {
-    let words = words.map(zeroize::Zeroizing::new);
-    tauri::async_runtime::spawn_blocking(move || {
-        let receipt = crate::sync::engine::with_env(&app, |env| match words {
-            Some(words) => {
-                crate::sync::record_migration::resume_with_code(env, &migration_id, words)
-            }
-            None => crate::sync::record_migration::resume(env, &migration_id),
-        })??;
-        migration_reply(&app, receipt)
-    })
-    .await
-    .map_err(crate::sync::engine::join_error)?
-}
-#[tauri::command]
-pub async fn records_migration_pending(
-    app: AppHandle,
-) -> Result<Vec<crate::sync::record_migration::PendingMigration>, AppError> {
-    tauri::async_runtime::spawn_blocking(move || {
-        crate::sync::engine::with_env(&app, crate::sync::record_migration::pending_migrations)?
-    })
-    .await
-    .map_err(crate::sync::engine::join_error)?
 }
 #[cfg(test)]
 mod tests {
@@ -1527,4 +935,39 @@ mod tests {
         let none = overview_from(&bare_state(), 1, None).unwrap();
         assert!(none.transport_sync.is_empty() && none.grant_memory.is_empty());
     }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RecordOverview {
+    central_mode: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key_scope: Option<crate::sync::record_import::central_local::Invocation>,
+    syncing: bool,
+    generation: String,
+    group_deletion_token: String,
+    relay_url: String,
+    hosts: Vec<HostView>,
+    groups: Vec<GroupView>,
+    group_order: GroupOrderView,
+    format_upgrade_required: bool,
+    shared_format_upgrade_required: bool,
+    keys: Vec<KeyView>,
+    spaces: Vec<SpaceView>,
+    account: Option<AccountView>,
+    shared_writes_blocked: bool,
+    pending_account: Option<PendingAccountView>,
+    last_sync_ms: Option<u64>,
+    last_error: Option<String>,
+    library_enabled: bool,
+    library_scope: Option<HostScope>,
+    pending_changes: usize,
+    /// Host routes (Google Cloud IAP), one per host at most: the library's when it holds one, else the one saved on this device.
+    transports: Vec<crate::sync::transports::HostTransport>,
+    /// For each route in `transports`, whether it syncs with its host.
+    transport_sync: Vec<TransportSyncView>,
+    /// What grant requests taught this device, per host, as an earlier release remembered it.
+    grant_memory: Vec<GrantMemoryView>,
+    /// The Privileged Access Manager search scopes the person added, and the grant memory per entitlement.
+    pam_scopes: Vec<crate::sync::pam_records::PamScope>,
+    pam_requests: Vec<crate::sync::pam_records::GrantRequestMemory>,
 }

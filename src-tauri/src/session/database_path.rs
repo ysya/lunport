@@ -35,17 +35,7 @@ pub(crate) trait HostLink: Send + Sync {
     fn open(&self, host_id: &str, owner: &dyn Owner, cancel: &CancelToken, ai: Option<&AiAsker>) -> Result<Box<dyn Session>, String>;
 }
 
-/// The app's way to its hosts: the broker's connector, which a connection to a host opens its session with.
-pub(crate) struct BrokerLink {
-    pub app: tauri::AppHandle,
-}
 
-impl HostLink for BrokerLink {
-    fn open(&self, host_id: &str, owner: &dyn Owner, cancel: &CancelToken, ai: Option<&AiAsker>) -> Result<Box<dyn Session>, String> {
-        let broker = super::databases::started_broker(&self.app)?;
-        open_on(&broker.connector(), host_id, owner, cancel, ai)
-    }
-}
 
 /// `HostLink::open` over `base`, the connector a connection to the host opens its session with. For an AI client's start the server key
 /// questions go to `base`'s window through `ClientConfirmer`, which names the client there as a tunnel the client starts does; otherwise

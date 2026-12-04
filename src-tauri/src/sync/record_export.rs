@@ -1,7 +1,6 @@
 //! Offline host and Group settings export. Reads public cached records without contacting a relay or Vault.
 pub mod workspaces;
 use crate::error::AppError;
-use tauri_plugin_dialog::DialogExt;
 
 #[derive(serde::Serialize)]
 pub struct ExportReceipt {
@@ -28,50 +27,6 @@ pub(crate) fn write_export(
     crate::fsutil::atomic_write(path, json.as_bytes(), 0o600)
 }
 
-#[tauri::command]
-pub async fn records_hosts_export(
-    app: tauri::AppHandle,
-    previous_workspace: bool,
-    workspace: Option<String>,
-) -> Result<Option<ExportReceipt>, AppError> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let root = crate::fsutil::app_data_root()?;
-        let (json, count, groups) = if previous_workspace || workspace.is_some() {
-            let state = crate::sync::record_runtime::read_saved_records(
-                &workspaces::source(&root, workspace.as_deref().unwrap_or("original"))?,
-            )?;
-            crate::sync::records_v3::importer::saved_hosts::export_state(&state)
-                .map_err(|e| AppError::Other(e.to_string()))?
-        } else {
-            crate::sync::engine::with_env(&app, |env| {
-                let (state, _) = crate::sync::record_runtime::snapshot(env)?;
-                crate::sync::records_v3::importer::saved_hosts::export_state(&state)
-                    .map_err(|e| AppError::Other(e.to_string()))
-            })??
-        };
-        let Some(file) = app
-            .dialog()
-            .file()
-            .set_title(format!("Export {count} hosts and {groups} Groups — settings only"))
-            .set_file_name("lunport-hosts.json")
-            .add_filter("Lunport host and Group settings", &["json"])
-            .blocking_save_file()
-        else {
-            return Ok(None);
-        };
-        let path = file
-            .into_path()
-            .map_err(|e| AppError::Other(e.to_string()))?;
-        write_export(&path, &root, &json)?;
-        Ok(Some(ExportReceipt {
-            path: path.to_string_lossy().into_owned(),
-            hosts: count,
-            groups,
-        }))
-    })
-    .await
-    .map_err(crate::sync::engine::join_error)?
-}
 
 #[cfg(test)]
 mod tests {

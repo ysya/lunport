@@ -10,7 +10,6 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 
 use super::auth::Owner;
 use super::broker::Broker;
@@ -18,7 +17,6 @@ use super::connect::CancelToken;
 use super::protocol::HostQuery;
 use crate::error::AppError;
 use crate::ssh::RemoteListing;
-use crate::state::AppState;
 
 const LIST_TIMEOUT: Duration = Duration::from_secs(30);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(3600);
@@ -123,20 +121,7 @@ fn persist_download(staged: tempfile::NamedTempFile, target: &Path) -> Result<()
     Ok(())
 }
 
-fn owner(app: &AppHandle, cancel: &CancelToken, id: &str) -> super::auth_window::NativeOwner {
-    let state = app.state::<AppState>();
-    super::auth_window::NativeOwner {
-        ai: None,
-        hub: state.session.auth_questions.clone(),
-        surface: Arc::new(super::auth_window::TauriAuthSurface { app: app.clone() }),
-        request_id: format!("files-{id}"),
-        cancel: cancel.clone(),
-    }
-}
 
-fn management_only(window: &WebviewWindow) -> Result<(), AppError> {
-    crate::desktop_windows::management_window(window.label(), "Files").map_err(AppError::Other)
-}
 
 /// The saved host a file operation reaches, who answers its questions and what cancels it.
 pub(crate) struct Route<'a> {
@@ -180,30 +165,6 @@ pub(crate) fn list_folder(route: &Route, path: &str) -> Result<RemoteListing, St
     result
 }
 
-#[tauri::command]
-pub async fn records_files_list(
-    window: WebviewWindow,
-    app: AppHandle,
-    host_id: String,
-    path: String,
-) -> Result<RemoteListing, AppError> {
-    management_only(&window)?;
-    check_folder(&path).map_err(AppError::Other)?;
-    tauri::async_runtime::spawn_blocking(move || -> Result<RemoteListing, AppError> {
-        super::deploy::records_current(&app).map_err(AppError::Other)?;
-        let broker = super::deploy::broker(&app).map_err(AppError::Other)?;
-        let cancel = CancelToken::default();
-        let route = Route {
-            broker: &broker,
-            host_id: &host_id,
-            owner: &owner(&app, &cancel, "list"),
-            cancel: &cancel,
-        };
-        list_folder(&route, &path).map_err(AppError::Other)
-    })
-    .await
-    .map_err(crate::sync::engine::join_error)?
-}
 
 #[derive(Clone, Serialize)]
 struct ProgressEvent {
@@ -459,71 +420,7 @@ impl Transfer {
     }
 }
 
-#[tauri::command]
-#[allow(clippy::too_many_arguments)]
-pub async fn records_files_transfer(
-    window: WebviewWindow,
-    app: AppHandle,
-    id: String,
-    host_id: String,
-    direction: String,
-    local_path: String,
-    remote_path: String,
-    overwrite: bool,
-) -> Result<u64, AppError> {
-    management_only(&window)?;
-    let transfer = Transfer::between(&local_path, &remote_path).map_err(AppError::Other)?;
-    let direction = Direction::parse(&direction).map_err(AppError::Other)?;
-    let (cancel, _active) = app
-        .state::<AppState>()
-        .session
-        .files
-        .begin(id.clone())
-        .map_err(AppError::Other)?;
-    tauri::async_runtime::spawn_blocking(move || -> Result<u64, AppError> {
-        super::deploy::records_current(&app).map_err(AppError::Other)?;
-        let state = app.state::<AppState>();
-        let broker = super::deploy::broker(&app).map_err(AppError::Other)?;
-        let route = Route {
-            broker: &broker,
-            host_id: &host_id,
-            owner: &owner(&app, &cancel, &id),
-            cancel: &cancel,
-        };
-        let report = |bytes, total| {
-            let _ = window.emit(
-                "files://progress",
-                ProgressEvent {
-                    id: id.clone(),
-                    bytes,
-                    total,
-                },
-            );
-        };
-        transfer
-            .run(
-                direction,
-                overwrite,
-                &route,
-                state.mcp.file_transfer_limit_mib(),
-                &report,
-            )
-            .map_err(AppError::Other)
-    })
-    .await
-    .map_err(crate::sync::engine::join_error)?
-}
 
-#[tauri::command]
-pub fn records_files_cancel(
-    window: WebviewWindow,
-    app: AppHandle,
-    id: String,
-) -> Result<(), AppError> {
-    management_only(&window)?;
-    app.state::<AppState>().session.files.cancel(&id);
-    Ok(())
-}
 
 #[cfg(test)]
 mod tests {

@@ -9,10 +9,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tauri::{Emitter, Manager};
 
 use crate::gcp::{auth, cli};
-use crate::state::AppState;
 use crate::sync::transports;
 
 /// The event that carries the sign-in page's address to the main window while gcloud waits for the browser.
@@ -143,57 +141,10 @@ pub fn perform(action: &AccountAction, path: PathBuf, dir: &Path, tokens: &dyn a
 /// The cancel flag of the action running now, for `gcp_account_cancel`.
 static RUNNING: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
 
-fn management_only(window: &tauri::WebviewWindow) -> Result<(), String> {
-    crate::desktop_windows::management_window(window.label(), "Google Cloud settings")
-}
 
-/// Where gcloud is on this computer (`cli::locate`, found once for the app's run).
-#[tauri::command]
-pub async fn gcp_cli_status(window: tauri::WebviewWindow) -> Result<GcloudCliView, String> {
-    management_only(&window)?;
-    let path = tauri::async_runtime::spawn_blocking(cli::locate).await.map_err(|error| error.to_string())?;
-    Ok(GcloudCliView { path: path.map(|path| path.display().to_string()) })
-}
 
-/// Looks for gcloud again (the Accounts tab's **Check again**).
-#[tauri::command]
-pub async fn gcp_cli_locate_again(window: tauri::WebviewWindow) -> Result<GcloudCliView, String> {
-    management_only(&window)?;
-    cli::relocate();
-    gcp_cli_status(window).await
-}
 
-/// Runs one account action and answers how it ended. The page confirmed it with the person first.
-/// While gcloud waits for the browser, each sign-in page address it prints goes to the window that requested the action as `SIGN_IN_URL_EVENT`.
-#[tauri::command]
-pub async fn gcp_account_action(app: tauri::AppHandle, window: tauri::WebviewWindow, action: AccountAction) -> Result<AccountActionView, String> {
-    management_only(&window)?;
-    action.args()?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let path = cli::locate().ok_or(NOT_FOUND)?;
-        let tokens = app.state::<AppState>().gcp.tokens();
-        let cancel = Arc::new(AtomicBool::new(false));
-        *RUNNING.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&cancel));
-        let dir = auth::config_dir(&|name| std::env::var(name).ok(), dirs::home_dir().as_deref(), cfg!(windows));
-        let outcome = perform(&action, path, &dir, &*tokens, &cancel, &mut |url| {
-            let _ = app.emit_to(window.label(), SIGN_IN_URL_EVENT, url);
-        });
-        RUNNING.lock().unwrap_or_else(PoisonError::into_inner).take();
-        outcome
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
 
-/// Stops the account action running now, if one is (the sign-in dialog's **Cancel**).
-#[tauri::command]
-pub fn gcp_account_cancel(window: tauri::WebviewWindow) -> Result<(), String> {
-    management_only(&window)?;
-    if let Some(cancel) = RUNNING.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
-        cancel.store(true, Ordering::Release);
-    }
-    Ok(())
-}
 
 #[cfg(test)]
 mod tests {

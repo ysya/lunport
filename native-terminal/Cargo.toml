@@ -11,7 +11,6 @@ default = ["desktop"]
 desktop = ["dep:gpui", "dep:async-channel", "dep:gpui-component"]
 owned-core = ["desktop", "dep:lunport-service", "dep:tokio", "dep:tray-icon", "dep:global-hotkey", "dep:gtk", "dep:x11rb", "dep:ashpd", "dep:async-io", "dep:wayland-client", "dep:wayland-protocols", "dep:futures-util", "dep:raw-window-handle", "dep:objc2", "dep:windows-sys", "dep:lsp-types", "dep:tree-sitter-sequel"]
 development-profile = ["lunport-service?/development-profile"]
-bundled-maintenance = ["lunport-service/bundled-maintenance"]
 
 [[bin]]
 name = "lunport-terminal-replay"
@@ -58,8 +57,6 @@ windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"], o
 [patch.crates-io]
 # Keep editor completion within the window using the same published component version.
 gpui-component = { path = "vendor/gpui-component" }
-# Use the same WebView runtime fixes as the shared desktop service.
-tauri-runtime-wry = { path = "../src-tauri/vendor/tauri-runtime-wry" }
 # GPUI depends on zed-async-tar and its xattr 0.2 API.
 xattr = { path = "compat/xattr" }
 

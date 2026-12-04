@@ -1021,7 +1021,9 @@ pub(crate) fn update_preferences(cx: &App) -> (bool, &'static str) {
 
 #[cfg(feature = "owned-core")]
 pub(crate) fn set_auto_check(automatic: bool, cx: &mut App) -> Result<(), String> {
-    preferences::change(cx, |values| values.auto_check_updates = Some(automatic))
+    preferences::change(cx, |values| values.auto_check_updates = Some(automatic))?;
+    crate::updates::automatic_preference_changed(cx);
+    Ok(())
 }
 
 #[cfg(feature = "owned-core")]

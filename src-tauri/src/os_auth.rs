@@ -77,12 +77,6 @@ mod system {
     }
 }
 
-/// How this computer confirms an unlock, for the page: whether it asks the system, or shows its own dialog first.
-#[tauri::command]
-pub async fn os_unlock_method(window: tauri::WebviewWindow) -> Result<UnlockMethod, String> {
-    crate::desktop_windows::management_window(window.label(), "Database management")?;
-    tauri::async_runtime::spawn_blocking(unlock_method).await.map_err(|e| e.to_string())
-}
 
 #[cfg(test)]
 mod tests {

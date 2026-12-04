@@ -215,7 +215,11 @@ impl Host for AiHost {
             return Err(SqlError::Rejected("Request canceled.".into()));
         }
         let reached = upstream(&self.core, &self.interaction, &database).map_err(SqlError::Failed)?;
-        tauri::async_runtime::block_on(database_query::run_with_upstream(
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| SqlError::Failed(error.to_string()))?;
+        runtime.block_on(database_query::run_with_upstream(
             reached, database, sql, mode, ai, cancel, recheck,
         ))
     }

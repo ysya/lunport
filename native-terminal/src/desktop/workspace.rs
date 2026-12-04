@@ -323,6 +323,7 @@ impl Workspace {
             cx.observe_window_activation(window, move |workspace, window, cx| {
                 crate::connections::sync_focus(cx);
                 if window.is_window_active() {
+                    crate::updates::activated(cx);
                     workspace.refresh(cx);
                 }
             })

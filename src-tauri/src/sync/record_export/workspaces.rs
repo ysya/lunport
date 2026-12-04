@@ -109,18 +109,6 @@ pub(crate) fn list(root: &Path, active: &Path) -> Result<Vec<SavedWorkspace>, Ap
     });
     Ok(rows)
 }
-#[tauri::command]
-pub async fn records_saved_workspaces(
-    app: tauri::AppHandle,
-) -> Result<Vec<SavedWorkspace>, AppError> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let root = crate::fsutil::app_data_root()?;
-        let active = crate::sync::engine::with_env(&app, |env| env.state_path.clone())?;
-        list(&root, &active)
-    })
-    .await
-    .map_err(crate::sync::engine::join_error)?
-}
 #[cfg(test)]
 mod tests {
     use super::*;

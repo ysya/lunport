@@ -513,17 +513,10 @@ pub fn repair_login() {
     }
 }
 
-#[tauri::command]
 pub fn app_installation_status() -> InstallStatus {
     STATUS.lock().unwrap().clone().unwrap_or_default()
 }
 
-#[tauri::command]
-pub fn app_finish_rename(app: tauri::AppHandle) -> Result<(), crate::error::AppError> {
-    // The existing restart lifecycle handles active-session confirmation in the frontend.
-    // A normal restart reaches prepare_desktop_launch before any broker/GUI initialization.
-    app.restart();
-}
 
 #[cfg(test)]
 #[path = "macos_install_tests.rs"]

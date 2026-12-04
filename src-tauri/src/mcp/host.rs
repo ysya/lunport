@@ -2,18 +2,16 @@
 //! it, so both serve the same tools under the same policy, approvals and audit log.
 use std::sync::Arc;
 
-use tauri::{Emitter, Manager};
 
 use super::{McpPendingRequest, McpRuntime};
 use crate::error::AppError;
-use crate::session::auth_window::{NativeOwner, TauriAuthSurface};
+use crate::session::auth_window::{NativeOwner};
 use crate::session::connect::CancelToken;
 use crate::session::database_ports::DatabasePorts;
 use crate::session::database_query::{self, SqlError, SqlMode, SqlResult};
 use crate::session::database_secrets::DatabaseSecrets;
 use crate::session::protocol::AiAsker;
 use crate::session::tunnels::{Entry, Tunnels, Work};
-use crate::state::AppState;
 use crate::sync::databases::SavedDatabase;
 use crate::sync::env::{Keychain, OsKeychain, SyncEnv};
 use crate::sync::runtime::SyncRuntime;
@@ -48,58 +46,4 @@ pub(crate) trait Host: Clone + Send + Sync + 'static {
         cancel: CancelToken,
         recheck: &dyn Fn() -> Result<(), String>,
     ) -> Result<SqlResult, SqlError>;
-}
-
-impl Host for tauri::AppHandle {
-    fn runtime(&self) -> &McpRuntime {
-        &self.state::<AppState>().inner().mcp
-    }
-    fn sync(&self) -> &SyncRuntime {
-        &self.state::<AppState>().inner().sync
-    }
-    fn with_env<T>(&self, run: impl FnOnce(&SyncEnv) -> T) -> Result<T, AppError> {
-        crate::sync::engine::with_env(self, run)
-    }
-    fn announce(&self, request: &McpPendingRequest) {
-        crate::show_main_window(self);
-        let _ = self.emit("mcp://approval-requested", request);
-    }
-    fn owner(&self, ai: AiAsker, request_id: String, cancel: CancelToken) -> NativeOwner {
-        NativeOwner {
-            ai: Some(ai),
-            hub: self.state::<AppState>().session.auth_questions.clone(),
-            surface: Arc::new(TauriAuthSurface { app: self.clone() }),
-            request_id,
-            cancel,
-        }
-    }
-    fn tunnels(&self) -> &Tunnels {
-        &self.state::<AppState>().inner().session.tunnels
-    }
-    fn launch_tunnel(&self, rule: &TunnelRule, ai: AiAsker, work: Work) -> Result<Arc<Entry>, String> {
-        crate::session::tunnels::launch(self, rule, Some(ai), work)
-    }
-    fn databases(&self) -> &DatabasePorts {
-        &self.state::<AppState>().inner().session.databases
-    }
-    fn database_secrets(&self) -> &DatabaseSecrets {
-        &self.state::<AppState>().inner().session.database_secrets
-    }
-    fn credentials(&self) -> &dyn Keychain {
-        &OsKeychain
-    }
-    fn start_database(&self, database: &SavedDatabase, ai: AiAsker) -> Result<(), String> {
-        crate::session::databases::start(self, &database.id, Some(database), Some(ai))
-    }
-    fn run_sql(
-        &self,
-        database: SavedDatabase,
-        sql: String,
-        mode: SqlMode,
-        ai: AiAsker,
-        cancel: CancelToken,
-        recheck: &dyn Fn() -> Result<(), String>,
-    ) -> Result<SqlResult, SqlError> {
-        tauri::async_runtime::block_on(database_query::run_direct(self.clone(), database, sql, mode, ai, cancel, recheck))
-    }
 }

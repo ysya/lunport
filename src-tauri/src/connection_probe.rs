@@ -9,7 +9,6 @@ use std::{
     net::SocketAddr,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tauri::AppHandle;
 use tokio::{net::TcpStream, sync::Semaphore, task::JoinSet, time::timeout};
 
 /// The places for connection checks at once, shared by the port check and the check through Google Cloud IAP.
@@ -72,9 +71,6 @@ pub(crate) fn target_in_state(
     })
 }
 
-fn target(app: &AppHandle, id: &str) -> Result<Target, AppError> {
-    engine::with_env(app, |env| saved_target(env, id))?
-}
 
 async fn connect_addresses(addresses: Vec<SocketAddr>) -> (ProbeStatus, Option<u64>) {
     let start = Instant::now();
@@ -158,10 +154,6 @@ pub(crate) async fn check_saved(
     })
 }
 
-#[tauri::command]
-pub async fn records_host_probe(app: AppHandle, host_id: String) -> Result<ProbeResult, AppError> {
-    check_saved(host_id, |id| target(&app, id)).await
-}
 
 #[cfg(test)]
 mod tests {

@@ -6,14 +6,12 @@
 
 use std::sync::Arc;
 
-use tauri::Manager;
 use zeroize::Zeroizing;
 
 use super::auth::{KeyStore, VaultKey};
 use super::broker::{Broker, QUIT_WAIT};
-use super::hostkey_window::{TauriHostKeySurface, WindowConfirmer, HOSTKEY_TIMEOUT};
+use super::hostkey_window::{WindowConfirmer, HOSTKEY_TIMEOUT};
 use crate::error::AppError;
-use crate::state::AppState;
 use crate::sync::env::{Keychain, OsKeychain};
 
 /// Whether the broker listens.
@@ -43,12 +41,6 @@ pub(crate) trait RecordContext: Clone + Send + Sync + 'static {
     fn read_env<T>(&self, read: impl FnOnce(&crate::sync::env::SyncEnv) -> T) -> Result<T, AppError>;
 }
 
-impl RecordContext for tauri::AppHandle {
-    fn interactive_credentials(&self) -> &dyn Keychain { &OsKeychain }
-    fn read_env<T>(&self, read: impl FnOnce(&crate::sync::env::SyncEnv) -> T) -> Result<T, AppError> {
-        crate::sync::engine::with_env(self, read)
-    }
-}
 
 pub(crate) struct AppKeyStore<C> {
     pub(crate) app: C,
@@ -149,23 +141,6 @@ pub(crate) fn record_directory<C: RecordContext>(app:&C, gcp:Arc<dyn crate::gcp:
     }).map_err(|e| super::directory::DirectoryError::Failed(e.to_string()))?.map_err(|e| super::directory::DirectoryError::Failed(e.to_string()))))
 }
 
-/// Builds the broker and starts its listener, unless it listens already: at the app's start (`setup`), and when a client found nobody
-/// listening and started Lunport, which handed over to this instance (`on_second_launch`, which can come before `setup`'s start). What
-/// happened is recorded in `AppState::session`; nothing stops the app. The status stays locked from the look to the record, so two
-/// starts at once listen once, and the second does not record `OtherInstance` (a second listener would find the lock held by this very
-/// process). Locks: the status, then the broker (`listen`), never the other way.
-pub fn start(app: &tauri::AppHandle) {
-    let state = app.state::<AppState>();
-    let mut status = state.session.status.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !needs_start(&status) {
-        return;
-    }
-    let now = listen(app);
-    if let BrokerStatus::Failed(reason) = &now {
-        eprintln!("[session] the broker is not listening: {reason}");
-    }
-    *status = now;
-}
 
 /// Whether `start` has a listener to start: not when the broker listens already; after a failure, or while another Lunport held the
 /// lock, it tries again.
@@ -173,49 +148,6 @@ fn needs_start(status: &BrokerStatus) -> bool {
     !matches!(status, BrokerStatus::Running)
 }
 
-fn listen(app: &tauri::AppHandle) -> BrokerStatus {
-    let broker = {
-        let state = app.state::<AppState>();
-        let mut slot = state.session.broker.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if slot.is_none() {
-            let confirmer = WindowConfirmer { hub: Arc::clone(&state.session.host_keys), surface: Arc::new(TauriHostKeySurface { app: app.clone() }), timeout: HOSTKEY_TIMEOUT };
-            *slot = Some(Broker::new(
-                Arc::new(crate::ssh::russh_engine::RusshEngine::new()),
-                Arc::new(super::format_directory::FormatDirectory {
-                    lifecycle: Arc::clone(&state.sync.lifecycle),
-                    mode: { let app = app.clone(); Box::new(move || app.state::<AppState>().sync.core.lock().unwrap().format) },
-                    records: Arc::new(record_directory(app, state.gcp.clone())),
-                }),
-                Arc::new(AppKeyStore { app: app.clone() }),
-                Arc::new(OsKeychain),
-                Arc::new(confirmer),
-            ));
-        }
-        slot.clone().expect("the broker was just built")
-    };
-    broker.set_audit({let app=app.clone();Arc::new(move |entry|app.state::<AppState>().mcp.record(entry))});
-    broker.set_authentication_owner({
-        let app = app.clone();
-        let hub = Arc::clone(&app.state::<AppState>().session.auth_questions);
-        Arc::new(move |id, cancel| Arc::new(super::auth_window::NativeOwner {
-            ai: None,
-            hub: Arc::clone(&hub),
-            surface: Arc::new(super::auth_window::TauriAuthSurface { app: app.clone() }),
-            request_id: format!("terminal-{id}"),
-            cancel,
-        }))
-    });
-    broker.set_mcp_handler({let app=app.clone();Arc::new(move |connector,method,params,context,cancel|crate::mcp::records::dispatch(&app,connector,method,params,context,cancel))});
-    let dir = match crate::fsutil::app_data_root() {
-        Ok(root) => super::ipc_dir(&root),
-        Err(error) => return BrokerStatus::Failed(error.to_string()),
-    };
-    match listen_on(&dir, broker.handler()) {
-        Ok(crate::ipc::server::Started::Running) => BrokerStatus::Running,
-        Ok(crate::ipc::server::Started::OtherInstance) => BrokerStatus::OtherInstance,
-        Err(error) => BrokerStatus::Failed(error.to_string()),
-    }
-}
 
 /// The broker's endpoint: the socket `<dir>/sock` on macOS and Linux.
 #[cfg(unix)]
@@ -229,24 +161,7 @@ pub(crate) fn listen_on(dir: &std::path::Path, handler: crate::ipc::server::Hand
     crate::ipc::pipe_windows::listen(dir, &super::pipe_name()?, &crate::identity::thread_name("session"), handler)
 }
 
-/// Whether any session is open.
-pub fn has_sessions(app: &tauri::AppHandle) -> bool {
-    let state = app.state::<AppState>();
-    if state.session.consoles.has_sessions() {
-        return true;
-    }
-    let broker = state.session.broker.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-    broker.is_some_and(|broker| broker.has_sessions())
-}
 
-/// The app is quitting: every session ends, each client told why. It waits the broker's `QUIT_WAIT`, not less: a shell that has
-/// not printed yet is closed, and its client told, only after `SETTLE`, and the app exits when this returns.
-pub fn quit(app: &tauri::AppHandle) {
-    let broker = app.state::<AppState>().session.broker.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-    if let Some(broker) = broker {
-        broker.end_all(QUIT_WAIT);
-    }
-}
 
 #[cfg(test)]
 mod tests {

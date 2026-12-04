@@ -4,7 +4,7 @@
 use super::protocol::{
     self, ClientKind, ClientMessage, Frame, HostQuery, PtyRequest, ServerMessage, TmuxTarget,
 };
-use crate::{ipc::server::Stream, state::AppState};
+use crate::ipc::server::Stream;
 use std::{
     collections::HashMap,
     sync::{
@@ -12,10 +12,6 @@ use std::{
         mpsc, Arc, Condvar, Mutex,
     },
     time::{Duration, Instant},
-};
-use tauri::{
-    ipc::{Channel, Response},
-    Manager,
 };
 use zeroize::Zeroizing;
 
@@ -268,155 +264,10 @@ fn relay_output(
     }
     Ok(())
 }
-fn main_only(window: &tauri::WebviewWindow) -> Result<(), String> {
-    if window.label() != "main" {
-        return Err("Terminal sessions belong to the main workspace".into());
-    }
-    Ok(())
-}
 fn dimensions(cols: u16, rows: u16) -> Result<(), String> {
     if cols == 0 || rows == 0 || cols > 1000 || rows > 500 {
         return Err("Invalid terminal dimensions".into());
     }
-    Ok(())
-}
-#[tauri::command]
-pub async fn terminal_open(
-    app: tauri::AppHandle,
-    window: tauri::WebviewWindow,
-    id: String,
-    host: HostQuery,
-    cols: u16,
-    rows: u16,
-    output: Channel<Response>,
-    tmux: Option<bool>,
-) -> Result<(), String> {
-    main_only(&window)?;
-    dimensions(cols, rows)?;
-    let generation = app
-        .state::<AppState>()
-        .session
-        .embedded
-        .generation
-        .load(Ordering::Acquire);
-    tauri::async_runtime::spawn_blocking(move || {
-        super::app::start(&app);
-        let state = app.state::<AppState>();
-        if !matches!(
-            *state.session.status.lock().unwrap(),
-            super::app::BrokerStatus::Running
-        ) {
-            return Err(
-                "Could not start the SSH service. Quit other Lunport instances and try again."
-                    .into(),
-            );
-        }
-        #[cfg(unix)]
-        let stream = Stream::connect(super::socket_path(
-            &crate::fsutil::app_data_root().map_err(|e| e.to_string())?,
-        ))
-        .map_err(|e| e.to_string())?;
-        #[cfg(windows)]
-        let stream = crate::ipc::pipe_windows::connect(
-            &super::pipe_name().map_err(|e| e.to_string())?,
-            Duration::from_secs(5),
-        )
-        .map_err(|e| e.to_string())?;
-        state.session.embedded.open(
-            id,
-            host,
-            cols,
-            rows,
-            tmux.unwrap_or(false),
-            stream,
-            Arc::new(move |bytes| output.send(Response::new(bytes)).map_err(|e| e.to_string())),
-            generation,
-        )
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-#[tauri::command]
-pub fn terminal_tmux_select(
-    app: tauri::AppHandle,
-    window: tauri::WebviewWindow,
-    id: String,
-    target: TmuxTarget,
-) -> Result<(), String> {
-    main_only(&window)?;
-    let terminal = app.state::<AppState>().session.embedded.get(&id)?;
-    if terminal.closed.load(Ordering::Acquire)
-        || !terminal.selecting_tmux.swap(false, Ordering::AcqRel)
-    {
-        return Err("This terminal is not waiting for a tmux session selection".into());
-    }
-    if terminal.input.try_send(Input::Select(target)).is_err() {
-        terminal.selecting_tmux.store(true, Ordering::Release);
-        return Err("Terminal input is busy".into());
-    }
-    Ok(())
-}
-#[tauri::command]
-pub fn terminal_write(
-    app: tauri::AppHandle,
-    window: tauri::WebviewWindow,
-    id: String,
-    data: Vec<u8>,
-) -> Result<(), String> {
-    main_only(&window)?;
-    let data = Zeroizing::new(data);
-    if data.len() > INPUT_CHUNK {
-        return Err("Terminal input chunk is too large".into());
-    }
-    let terminal = app.state::<AppState>().session.embedded.get(&id)?;
-    if terminal.closed.load(Ordering::Acquire) {
-        return Err("Terminal session has ended".into());
-    }
-    terminal
-        .input
-        .try_send(Input::Data(data))
-        .map_err(|_| "Terminal input is busy; reconnect before continuing".into())
-}
-#[tauri::command]
-pub fn terminal_resize(
-    app: tauri::AppHandle,
-    window: tauri::WebviewWindow,
-    id: String,
-    cols: u16,
-    rows: u16,
-) -> Result<(), String> {
-    main_only(&window)?;
-    dimensions(cols, rows)?;
-    app.state::<AppState>()
-        .session
-        .embedded
-        .get(&id)?
-        .input
-        .try_send(Input::Resize(cols, rows))
-        .map_err(|_| "Terminal input is busy".into())
-}
-#[tauri::command]
-pub fn terminal_ack(
-    app: tauri::AppHandle,
-    window: tauri::WebviewWindow,
-    id: String,
-    total: u64,
-) -> Result<(), String> {
-    main_only(&window)?;
-    app.state::<AppState>()
-        .session
-        .embedded
-        .get(&id)?
-        .acknowledge(total)
-}
-#[tauri::command]
-pub fn terminal_close(
-    app: tauri::AppHandle,
-    window: tauri::WebviewWindow,
-    id: String,
-) -> Result<(), String> {
-    main_only(&window)?;
-    app.state::<AppState>().session.embedded.close(&id);
     Ok(())
 }
 

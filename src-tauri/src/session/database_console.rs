@@ -20,7 +20,6 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::sync::{oneshot, watch};
 use tokio::time::Instant;
 use tokio_postgres::error::{ErrorPosition, SqlState};
-use tauri::Manager;
 use tokio_postgres::{CancelToken as QueryCancelToken, Client, Config, NoTls, SimpleQueryMessage};
 
 use zeroize::Zeroizing;
@@ -30,11 +29,7 @@ use super::connect::CancelToken;
 use super::database_console_schema::{csv, json, read_schema, write_replacing, ExportFormat, SchemaTree};
 use super::database_ports::{cut, unreachable, BoxStream, Dialling, NotReady, Prepared, Upstream};
 use super::database_query::valid_sql_within;
-use super::databases::started_broker;
 use super::postgres_tls::TlsState;
-use super::postgres_upstream::upstream_for;
-use super::tunnels::{main_only, snapshot};
-use crate::state::AppState;
 use crate::sync::databases::SavedDatabase;
 
 /// Whether the session holds Cloud SQL's read-only lock, or only defaults its transactions to read-only, or, on a database that is
@@ -1594,59 +1589,8 @@ async fn sign_in(
     }
 }
 
-/// The saved database `id` as the library holds it now. It blocks on the library.
-fn saved_database(app: &tauri::AppHandle, id: &str) -> Result<SavedDatabase, String> {
-    crate::sync::databases::view(&snapshot(app)?)
-        .into_iter()
-        .map(|row| row.database)
-        .find(|database| database.id == id)
-        .ok_or_else(|| DATABASE_GONE.to_string())
-}
 
-fn consoles(app: &tauri::AppHandle) -> Arc<Consoles> {
-    Arc::clone(&app.state::<AppState>().session.consoles)
-}
 
-/// Opens the tab `id`'s session to the saved database `database_id` through an upstream of the tab's own, the one its kind asks for. A
-/// Cloud SQL session is read-only as `read_only` says; any other runs each statement in a read-only transaction, whatever was asked.
-/// `events` is told when the session ends.
-#[tauri::command]
-pub async fn database_console_open(
-    app: tauri::AppHandle,
-    window: tauri::WebviewWindow,
-    id: String,
-    database_id: String,
-    read_only: ReadOnlyMode,
-    events: tauri::ipc::Channel<ConsoleEvent>,
-) -> Result<ConsoleOpen, String> {
-    main_only(&window, "Database")?;
-    let consoles = consoles(&app);
-    let (ticket, cancel) = consoles.begin(&id)?;
-    let opening = OpeningGuard { consoles: &consoles, id: &id, ticket };
-    let preparing = cancel.clone();
-    let (upstream, db, prepared, mode) = tauri::async_runtime::spawn_blocking(move || {
-        let db = saved_database(&app, &database_id)?;
-        let mode = console_mode(&db, read_only)?;
-        let broker = started_broker(&app)?;
-        let upstream = upstream_for(&app, &broker, &db)?;
-        match upstream.prepare(&db, &preparing) {
-            Ok(prepared) => Ok((upstream, db, prepared, mode)),
-            Err(not_ready) => {
-                upstream.release(&db.id);
-                Err(not_ready.sentence().to_string())
-            }
-        }
-    })
-    .await
-    .map_err(|error| error.to_string())??;
-    let (opened, ended) = install_console(&opening, &cancel, upstream, db, prepared, mode).await?;
-    if let Some(ended) = ended {
-        tauri::async_runtime::spawn(async move {
-            let _ = events.send(ConsoleEvent::Ended { message: ended.await });
-        });
-    }
-    Ok(opened)
-}
 
 pub(crate) async fn install_console(
     opening: &OpeningGuard<'_>, cancel: &CancelToken,
@@ -1672,75 +1616,12 @@ pub(crate) async fn install_console(
     Ok((ConsoleOpen::Opened(opened), Some(ended)))
 }
 
-#[tauri::command]
-pub fn database_console_close(app: tauri::AppHandle, window: tauri::WebviewWindow, id: String) -> Result<(), String> {
-    main_only(&window, "Database")?;
-    consoles(&app).close(&id);
-    Ok(())
-}
 
-#[tauri::command]
-pub async fn database_console_run(
-    app: tauri::AppHandle,
-    window: tauri::WebviewWindow,
-    id: String,
-    sql: String,
-    fresh: bool,
-    document: Option<String>,
-) -> Result<ConsoleRun, String> {
-    main_only(&window, "Database")?;
-    let session = consoles(&app).get(&id)?;
-    session.connection.run_for_document(&sql, fresh, document.as_deref()).await
-}
 
-#[tauri::command]
-pub fn database_console_discard_document(
-    app: tauri::AppHandle,
-    window: tauri::WebviewWindow,
-    id: String,
-    document: Option<String>,
-) -> Result<(), String> {
-    main_only(&window, "Database")?;
-    consoles(&app).get(&id)?.connection.discard_document(document.as_deref());
-    Ok(())
-}
 
-#[tauri::command]
-pub fn database_console_page(app: tauri::AppHandle, window: tauri::WebviewWindow, id: String, result_id: u32, offset: u32) -> Result<Vec<Vec<Option<String>>>, String> {
-    main_only(&window, "Database")?;
-    consoles(&app).get(&id)?.connection.page(result_id, offset)
-}
 
-#[tauri::command]
-pub async fn database_console_cancel(app: tauri::AppHandle, window: tauri::WebviewWindow, id: String) -> Result<(), String> {
-    main_only(&window, "Database")?;
-    let session = consoles(&app).get(&id)?;
-    session.connection.cancel().await
-}
 
-#[tauri::command]
-pub async fn database_console_schema(app: tauri::AppHandle, window: tauri::WebviewWindow, id: String) -> Result<SchemaTree, String> {
-    main_only(&window, "Database")?;
-    let session = consoles(&app).get(&id)?;
-    read_schema(&session.connection).await
-}
 
-/// Writes the kept rows of `result_id` to `path`, the file the save dialog chose.
-#[tauri::command]
-pub async fn database_console_export(
-    app: tauri::AppHandle,
-    window: tauri::WebviewWindow,
-    id: String,
-    result_id: u32,
-    format: ExportFormat,
-    path: String,
-) -> Result<(), String> {
-    main_only(&window, "Database")?;
-    let session = consoles(&app).get(&id)?;
-    tauri::async_runtime::spawn_blocking(move || session.connection.export(result_id, format, std::path::Path::new(&path)))
-        .await
-        .map_err(|error| error.to_string())?
-}
 
 #[path = "database_console_transaction.rs"]
 mod transaction;

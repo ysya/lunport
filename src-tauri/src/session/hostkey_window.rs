@@ -214,83 +214,10 @@ fn note_head(shown: &mut Option<String>, pending: &[HostKeyRequest]) -> bool {
     new_head
 }
 
-/// The app's surface: a small window that stays on top, shown even while Lunport sits in the tray; destroyed when nothing is pending
-/// (`destroy` does not go through `CloseRequested`, so it is not taken for the person closing it).
-pub struct TauriHostKeySurface {
-    pub app: tauri::AppHandle,
-}
 
-impl HostKeySurface for TauriHostKeySurface {
-    fn changed(&self, pending: &[HostKeyRequest]) {
-        #[cfg(target_os = "macos")]
-        {
-            use tauri::Manager;
-            if pending.is_empty() {
-                *SHOWN_HEAD.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-                if let Some(window) = self.app.get_webview_window(HOSTKEY_WINDOW) {
-                    let _ = window.destroy();
-                }
-            } else {
-                crate::macos_health::request(&self.app, crate::macos_health::Surface::HostKey);
-            }
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = pending;
-            present(&self.app);
-        }
-    }
-}
 
-/// Read the current hub after the health check; never replay an expired snapshot.
-pub(crate) fn present(app: &tauri::AppHandle) {
-    use tauri::Manager;
-    let pending = app.state::<crate::state::AppState>().session.host_keys.pending();
 
-    use tauri::{Emitter, WebviewUrl, WebviewWindowBuilder};
-    let new_head = note_head(&mut SHOWN_HEAD.lock().unwrap_or_else(PoisonError::into_inner), &pending);
-    if pending.is_empty() {
-        if let Some(window) = app.get_webview_window(HOSTKEY_WINDOW) {
-            let _ = window.destroy();
-        }
-        return;
-    }
-    let (window, built) = match app.get_webview_window(HOSTKEY_WINDOW) {
-        Some(window) => (Some(window), false),
-        None => match WebviewWindowBuilder::new(app, HOSTKEY_WINDOW, WebviewUrl::App("index.html".into()))
-            .title("Lunport")
-            .inner_size(480.0, 320.0)
-            .resizable(false)
-            .always_on_top(true)
-            .visible(false)
-            .build()
-        {
-            Ok(window) => (Some(window), true),
-            Err(error) => {
-                eprintln!("[session] cannot open the host key window: {error}");
-                (None, false)
-            }
-        },
-    };
-    if let Some(window) = window {
-        if built || new_head {
-            crate::window_placement::show_prompt(&window);
-        }
-    }
-    let _ = app.emit_to(HOSTKEY_WINDOW, HOSTKEY_EVENT, &pending);
-}
 
-#[tauri::command]
-pub fn hostkey_pending(window: tauri::WebviewWindow, state: tauri::State<crate::state::AppState>) -> Result<Vec<HostKeyRequest>, AppError> {
-    crate::desktop_windows::require_window(window.label(), HOSTKEY_WINDOW)?;
-    Ok(state.session.host_keys.pending())
-}
-
-#[tauri::command]
-pub fn hostkey_resolve(window: tauri::WebviewWindow, state: tauri::State<crate::state::AppState>, request_id: String, answer: HostKeyAnswer) -> Result<(), AppError> {
-    crate::desktop_windows::require_window(window.label(), HOSTKEY_WINDOW)?;
-    state.session.host_keys.resolve(&request_id, answer)
-}
 
 #[cfg(test)]
 mod tests {
