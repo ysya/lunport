@@ -73,7 +73,7 @@ impl Recovery {
 
 fn waiting(attempt: usize) -> String {
     format!(
-        "Waiting to reconnect ({attempt}/{}) · Enter to retry now",
+        "Waiting to reconnect ({attempt}/{})",
         RETRY_DELAYS.len()
     )
 }

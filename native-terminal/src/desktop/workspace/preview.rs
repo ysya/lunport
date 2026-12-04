@@ -21,8 +21,8 @@ Active: \x1b[32mactive (running)\x1b[0m since Mon 2026-11-24 05:33:10 UTC\r\nfra
 impl Workspace {
     /// Shows the state named after `workspace-`. Returns whether the name is one of the terminals' states.
     pub(super) fn preview_terminals(&mut self, state: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        const STATES: [&str; 15] = [
-            "tabs", "connecting", "reconnecting", "disconnected", "failed", "missing-key", "hostkey", "split", "tmux", "files",
+        const STATES: [&str; 16] = [
+            "tabs", "connecting", "reconnecting", "reconnect-attempt", "disconnected", "failed", "missing-key", "hostkey", "split", "tmux", "files",
             "palette", "palette-search", "palette-fuzzy", "palette-database", "palette-empty",
         ];
         if !STATES.contains(&state) {
@@ -40,11 +40,14 @@ impl Workspace {
                 self.preview_shell(WEB_2, "web-2", Some("frank@web-2:~$ "), window, cx);
                 self.preview_shell(WEB_1, "web-1", None, window, cx);
             }
-            "reconnecting" => {
+            "reconnecting" | "reconnect-attempt" => {
                 let id = self.preview_shell(WEB_1, "web-1", Some(SESSION), window, cx);
                 self.receive(id, 0, Event::Output(b"\r\n".to_vec()), cx);
                 if let Some(shell) = self.shell_mut_for_preview(id) {
                     shell.preview_waiting(cx);
+                }
+                if state == "reconnect-attempt" {
+                    self.restart_shell(id, true, window, cx);
                 }
             }
             "disconnected" => {
