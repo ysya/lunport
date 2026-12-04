@@ -63,11 +63,6 @@ jobs:
           workspaces: "./src-tauri -> target"
           shared-key: rust-tests
       # With the exact key restored there is nothing to add, and the restore itself keeps the cache from expiring.
-      - name: Placeholder frontend
-        if: steps.cache.outputs.cache-hit != 'true'
-        run: |
-          mkdir -p ../dist
-          echo '<!doctype html>' > ../dist/index.html
       # The command the test jobs compile with. The action saves the dependencies when the job ends, without the application crate.
       - name: Compile the test build
         if: steps.cache.outputs.cache-hit != 'true'

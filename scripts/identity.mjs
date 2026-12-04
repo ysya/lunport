@@ -7,9 +7,8 @@
 //   --root <dir>                                                       reads another checkout than this script's
 //
 // A profile's values are its application id, product name, publisher, main binary, console helper, credential service, login item and
-// installer identity. The first four come from its Tauri configuration (Development's merged over Production's, as `pnpm tauri:dev`
-// merges it). The console helper's name comes from its crate, which cargo names the executable after: Windows builds bundle the helper
-// through `tauri build --config`, so no configuration holds it. The last three, which no configuration holds either, come from
+// installer identity. The first four come from its package configuration, with Development overriding Production.
+// Cargo names the console helper after its crate, and the Windows installer includes it next to the desktop. The last three, which no configuration holds either, come from
 // src-tauri/src/identity.rs (IDENTITY_SOURCE), where the app reads all of these values; its tests compare the ones the configurations
 // and the crate repeat. The frozen macOS executables' values come from the manifests written when each was frozen (MANIFESTS);
 // helper v2's must name the identifier identity.rs gives it. The pipe and thread prefixes, which only the app uses, are not
@@ -25,7 +24,7 @@ import { parseArgs } from "node:util";
 /** The checkout this script belongs to. */
 export const REPOSITORY = join(dirname(fileURLToPath(import.meta.url)), "..");
 
-/** The Tauri configuration of each build profile; Development's is merged over Production's. */
+/** The package configuration of each build profile; Development's is merged over Production's. */
 export const CONFIGURATIONS = {
   production: "src-tauri/tauri.conf.json",
   development: "src-tauri/tauri.dev.conf.json",
@@ -35,7 +34,7 @@ export const CONFIGURATIONS = {
 export const CONSOLE_HELPER_CRATE = "src-tauri/cli-helper/Cargo.toml";
 
 /**
- * The Rust module that holds the identity values no Tauri configuration holds. Node cannot run it, so its text is read: each profile's
+ * The Rust module that holds the identity values the package configuration does not hold. Node cannot run it, so its text is read: each profile's
  * `pub const PRODUCTION: Identity = Identity { … };` (or DEVELOPMENT) block with one `field: "value",` line per value, and the
  * `pub const HELPER_V2_IDENTIFIER: &str = "…";` line.
  */

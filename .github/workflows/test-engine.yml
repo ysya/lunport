@@ -84,18 +84,26 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libasound2-dev libfontconfig1-dev libfreetype-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev mesa-vulkan-drivers xvfb xauth openbox wmctrl xdotool trayer dbus-x11 weston
-      - name: Embed the Development maintenance profile
-        shell: bash
-        run: |
-          node --input-type=module -e 'import fs from "node:fs"; const config = JSON.parse(fs.readFileSync("src-tauri/tauri.dev.conf.json")); config.build = { frontendDist: "maintenance-assets" }; fs.appendFileSync(process.env.GITHUB_ENV, "TAURI_CONFIG=" + JSON.stringify(config) + "\n");'
-      - run: cargo test --locked --manifest-path native-terminal/Cargo.toml --all-targets --features owned-core,development-profile,bundled-maintenance
-      - run: cargo build --locked --manifest-path native-terminal/Cargo.toml --bin lunport-desktop --features owned-core,development-profile,bundled-maintenance
+      - run: cargo test --locked --manifest-path native-terminal/Cargo.toml --all-targets --features owned-core,development-profile
+      - run: cargo build --locked --manifest-path native-terminal/Cargo.toml --bin lunport-desktop --features owned-core,development-profile
       - name: Exercise the native tray and global shortcut on Windows
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $metadata = cargo metadata --locked --no-deps --format-version 1 --manifest-path native-terminal/Cargo.toml | ConvertFrom-Json
           ./scripts/validate-native-window.ps1 (Join-Path $metadata.target_directory "debug/lunport-desktop.exe")
+      - name: Migrate earlier settings on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $metadata = cargo metadata --locked --no-deps --format-version 1 --manifest-path native-terminal/Cargo.toml | ConvertFrom-Json
+          & (Join-Path $metadata.target_directory "debug/lunport-desktop.exe") --smoke-settings-import
+          if ($LASTEXITCODE -ne 0) { throw 'The system WebView preferences reader failed.' }
+      - name: Migrate earlier settings on Linux
+        if: runner.os == 'Linux'
+        run: |
+          target=$(cargo metadata --locked --no-deps --format-version 1 --manifest-path native-terminal/Cargo.toml | jq -r .target_directory)
+          timeout 90 xvfb-run -a dbus-run-session -- "$target/debug/lunport-desktop" --smoke-settings-import
       - name: Exercise the native window under X11
         if: runner.os == 'Linux'
         run: |
@@ -158,12 +166,6 @@ jobs:
           workspaces: "./src-tauri -> target"
           shared-key: rust-tests
           cache-on-failure: true
-      # tauri::generate_context! reads frontendDist (../dist) at compile time and fails when it is missing.
-      # This job only runs Rust tests, so a placeholder page is enough.
-      - name: Placeholder frontend
-        run: |
-          mkdir -p ../dist
-          echo '<!doctype html>' > ../dist/index.html
       # Which OpenSSH the scratch servers will be. Never fails the job.
       - name: OpenSSH on the runner
         continue-on-error: true
@@ -223,10 +225,6 @@ jobs:
         with:
           workspaces: "./src-tauri -> target"
           shared-key: rust-tests
-      - name: Placeholder frontend
-        run: |
-          mkdir -p ../dist
-          echo '<!doctype html>' > ../dist/index.html
       - name: OpenSSH on the runner
         continue-on-error: true
         run: |
@@ -307,10 +305,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: "./src-tauri -> target"
-      - name: Placeholder frontend
-        run: |
-          mkdir -p ../dist
-          echo '<!doctype html>' > ../dist/index.html
       - name: Production library and write boundary
         run: cargo test --locked --release --test app_profile_build
       - name: Development release library and write boundary

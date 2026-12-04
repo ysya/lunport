@@ -1,13 +1,8 @@
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { copyFileSync, mkdirSync } from "node:fs";
-import { join, resolve } from "node:path";
-
-export function stageWindowsWixInclude(root, profileDirectory) {
-  // Tauri generates wix/<arch>/main.wxs under the binary's profile directory.
-  // The shared WiX template looks four levels up from there for the include.
-  const directory = resolve(profileDirectory, "..", "..", "installers");
-  mkdirSync(directory, { recursive: true });
-  copyFileSync(join(root, "src-tauri", "installers", "legacy.wxi"), join(directory, "legacy.wxi"));
-}
+import { join } from "node:path";
+import { versionParts } from "./native-release-assets.mjs";
 
 export function staticWindowsRuntime(env) {
   if (env.CARGO_ENCODED_RUSTFLAGS !== undefined) {
@@ -24,4 +19,53 @@ export function windowsRuntimeImports(dump) {
   if (imports.length === 0) throw new Error("The executable has no readable PE import table.");
   // The supported Windows releases provide UCRT. These DLLs require a separate Visual C++ redistributable.
   return imports.filter(name => /^(?:vcruntime|msvcp|concrt)\d[^.]*\.dll$/i.test(name));
+}
+
+// Keep the main MSI component's ID in the same UUIDv5 namespace as deployed packages.
+export function windowsComponentGuid(identifier) {
+  const namespace = Buffer.from("fd8595a817a3474ea61676148dfa0c7b", "hex");
+  const bytes = createHash("sha1").update(namespace).update(identifier).digest().subarray(0, 16);
+  bytes[6] = 0x50 | (bytes[6] & 0x0f);
+  bytes[8] = 0x80 | (bytes[8] & 0x3f);
+  return bytes.toString("hex").replace(/^(........)(....)(....)(....)(............)$/, "$1-$2-$3-$4-$5");
+}
+
+export function buildWindowsPackage({ assets, config, identity, output, root, version }, { executable, helper, family }) {
+  const work = join(output, "windows", family);
+  mkdirSync(work, { recursive: true });
+  const files = family === "nsis"
+    ? ["nsis.nsi", "hooks.nsh", "legacy.nsh", "nsis-utils.nsh", "nsis-english.nsh"]
+    : ["main.wxs", "legacy.wxi"];
+  for (const file of files) copyFileSync(join(root, "src-tauri", "installers", file), join(work, file));
+  const main = identity.mainBinary + ".exe";
+  const console = identity.consoleHelper + ".exe";
+  copyFileSync(executable, join(work, main));
+  copyFileSync(helper, join(work, console));
+  const icon = "icon.ico";
+  copyFileSync(join(root, "src-tauri/icons/icon.ico"), join(work, icon));
+
+  const run = (program, args) => execFileSync(program, args, { cwd: work, stdio: "inherit" });
+  const target = assets.find(asset => asset.family === family).name;
+  const [major, minor, patch, beta] = versionParts(version);
+  if (family === "nsis") {
+    const defines = {
+      BUNDLEID: identity.appId, PRODUCTNAME: identity.productName, MANUFACTURER: identity.publisher,
+      VERSION: version, VERSIONWITHBUILD: [major, minor, patch, beta ?? 0].join("."),
+      MAINBINARYNAME: identity.mainBinary, MAINBINARYSRCPATH: main,
+      CONSOLEHELPERNAME: identity.consoleHelper, CONSOLEHELPERPATH: console,
+      INSTALLERICON: icon, OUTFILE: target, COPYRIGHT: identity.publisher, ESTIMATEDSIZE: "0",
+    };
+    run("makensis.exe", ["/V3", ...Object.entries(defines).map(([key, value]) => `/D${key}=${value}`), "nsis.nsi"]);
+  } else {
+    const defines = {
+      LunportBundleId: identity.appId, LunportName: identity.productName, LunportPublisher: identity.publisher,
+      LunportUpgradeCode: config.bundle.windows.wix.upgradeCode,
+      LunportVersion: [major, minor, patch, ...(beta === null ? [] : [beta])].join("."),
+      MainExecutable: main, ConsoleHelperPath: console, LunportIcon: icon,
+      LunportComponentGuid: windowsComponentGuid(identity.appId),
+    };
+    run("candle.exe", ["-nologo", "-arch", "x64", ...Object.entries(defines).map(([key, value]) => `-d${key}=${value}`), "main.wxs"]);
+    run("light.exe", ["-nologo", "-ext", "WixUIExtension", "-cultures:en-us", "-out", target, "main.wixobj"]);
+  }
+  copyFileSync(join(work, target), join(output, target));
 }

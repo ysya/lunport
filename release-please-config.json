@@ -16,8 +16,20 @@
           "type": "toml",
           "path": "src-tauri/Cargo.toml",
           "jsonpath": "$.package.version"
+        },
+        {
+          "type": "toml",
+          "path": "src-tauri/Cargo.lock",
+          "jsonpath": "$.package[?(@.name.value === \"lunport\")].version"
+        },
+        {
+          "type": "toml",
+          "path": "native-terminal/Cargo.lock",
+          "jsonpath": "$.package[?(@.name.value === \"lunport\")].version"
         }
       ]
     }
-  }
+  },
+  "draft": true,
+  "force-tag-creation": true
 }

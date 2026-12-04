@@ -1,5 +1,4 @@
-; Installer hooks (bundle.windows.nsis.installerHooks). makensis resolves an include from the generated script's directory, so
-; put this one on the include path: nsis.nsi includes the identity of installs from before 2.0 from legacy.nsh, next to it.
+; Installer hooks and their adjacent compatibility definitions.
 !addincludedir "${__FILEDIR__}"
 
 ; Points a shortcut that starts this installation's previous executable at the current one, keeping its name, with the current

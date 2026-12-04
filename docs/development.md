@@ -1,16 +1,16 @@
 # Developing Lunport
 
-Lunport uses Tauri 2, Rust, React, TypeScript and Vite, with Tailwind, shadcn/ui, TanStack Query and Zustand. Privileged file access and SSH operations run in Rust; the WebView has no filesystem or shell-execution permission. The Records workspace uses the built-in SSH engine; Legacy retains OpenSSH configuration tooling.
+Lunport uses Rust and GPUI for the desktop. The desktop owns its library and sessions in-process. The React interface is retained as a development reference and uses a synthetic backend in Vite.
 
 ## Local setup
 
-Install Rust through mise or rustup, Node and pnpm. macOS needs Xcode Command Line Tools. Linux needs the Tauri platform dependencies, including `libwebkit2gtk-4.1-dev`, `build-essential`, `libssl-dev` and `librsvg2-dev`.
+Install Rust through mise or rustup, Node and pnpm. macOS needs Xcode Command Line Tools. Linux needs the GPUI text, Wayland and X11 libraries listed in the native workspace CI job. Install `libwebkit2gtk-4.1-dev` to build the one-time preference reader.
 
 With mise, run `mise install` for the project's Rust toolchain. Prefix commands with `mise exec --` when mise is not active in your shell.
 
 ```bash
 pnpm install
-pnpm tauri:dev
+pnpm dev:native
 pnpm build
 pnpm test
 cd src-tauri
@@ -38,11 +38,11 @@ cd src-tauri
 cargo test --locked --profile ci --lib -- --test-threads=2 --skip secrets::tests::round_trip_set_get_delete --skip ssh::engine_tests::login_methods::pam
 ```
 
-The profile builds in `target/ci`, beside the `dev` build in `target/debug` that `pnpm tauri:dev`, `cargo build` and a plain `cargo test` keep using, so its first run compiles the dependencies once more. Level 1 is deliberate: rustc shares a dependency's generic instantiations with an unoptimised crate only up to that level, and at level 2 the central sync tests gained 15% instead of half.
+The profile builds in `target/ci`, beside the `dev` build in `target/debug` that `pnpm dev:native`, `cargo build` and a plain `cargo test` keep using, so its first run compiles the dependencies once more. Level 1 is deliberate: rustc shares a dependency's generic instantiations with an unoptimised crate only up to that level, and at level 2 the central sync tests gained 15% instead of half.
 
 ## Isolated Development profile
 
-`pnpm tauri:dev` runs **Lunport Dev**. `pnpm tauri:build:dev` builds a release-mode Development bundle. The Development profile uses `dev.ysya.lunport.dev`, the `Lunport Development` credential service and a sandbox home under its data directory. It can run beside Production. Writes remain in that sandbox; updater and login integration are disabled. Selected external import sources are read and copied, preserving the originals.
+`pnpm dev:native` runs **Lunport Dev**. `pnpm tauri:build:dev` builds a release-mode Development bundle. The Development profile uses `dev.ysya.lunport.dev`, the `Lunport Development` credential service and a sandbox home under its data directory. It can run beside Production. Writes remain in that sandbox; updater and login integration are disabled. Selected external import sources are read and copied, preserving the originals.
 
 Records connections use the built-in engine. A build whose Tauri configuration disagrees with its compiled profile on the identifier, product name or main binary refuses initialization. Tauri does not embed the publisher, so only the tests compare it with `identity.rs`.
 
@@ -174,11 +174,11 @@ In **Connections**, open **Cloud SQL ports** to start or stop a configured loopb
 
 **Settings** opens a separate window. On the first native launch, a short-lived WebView reads installed preferences from the matching profile. Changes made while the reader runs take precedence. New preferences are saved by the Rust owner. Open Settings to change appearance, terminal text size and scrollback, whether a dropped SSH terminal reconnects automatically, tray visibility, close-to-tray and the global quick-connect shortcut. The terminal cursor stops blinking when the system asks for reduced motion. On Linux that is the desktop portal's reduced-motion setting or a disabled GNOME animations setting. **Show tags in host list** shows or hides host tags in Connections and the Workspace list. Choose **Manage AI access and activity** to turn AI access on or off, choose Ask or Auto-log, set the single-file transfer limit, allow hosts, Groups and a database's Direct SQL, and add Lunport to a local AI tool. The same page lists this profile's recorded AI requests and follows new ones while it is open. Search them, or narrow them by result or kind of action. The shortcut opens Quick connect in Workspace. On Wayland, Settings shows the shortcut assigned by the desktop. Connections keeps its search when reopening a minimized launcher on a desktop that supplies no activation token. Close-to-tray requires an active shortcut or a visible system tray. Launch at login and signed application updates use the production profile.
 
-To build a Development app with the existing Tauri bundler on macOS, run `pnpm bundle:native --debug --bundles=app`. The GPUI app uses the Development bundle identifier and credential store. The production update flow uses the existing signing keys and checks the selected version and signature before offering to install on exit. On macOS, a start that could not finish renaming an app bundle installed under an earlier name opens **Finish the Lunport rename**. **Finish rename…** restarts the app to try again, and the review stays available under About in Settings.
+To build a Development app on macOS, run `pnpm bundle:native --profile development --debug --bundles=app`. The GPUI app uses the Development bundle identifier and credential store. The production update flow uses the existing signing keys and checks the selected version and signature before offering to install on exit. On macOS, a start that could not finish renaming an app bundle installed under an earlier name opens **Finish the Lunport rename**. **Finish rename…** restarts the app to try again, and the review stays available under About in Settings.
 
 The native owner serves local AI tools itself. A tool starts the desktop executable with `--mcp`, which starts the owner in the background when none is running. A request that needs your approval opens an **AI request** window with the full command, paths, SQL or proposed change. A new or changed server key, a credential or a Privileged Access Manager grant on the way opens its own window and names the AI client. Closing a request's window denies it, and the client can never answer for you. A tunnel or database port that an AI client starts appears in the same panels as your own, where you can stop it.
 
-Each profile has one writable owner. Quit the native owner before returning to the regular Development desktop. To run the native terminal and catalog alongside the original Development service, use `pnpm dev:native --service`.
+Each profile has one writable owner. To compare the desktop with the React reference, run `pnpm exec vite` and open `http://localhost:1420/dev-preview.html`.
 
 ```bash
 pnpm dev:native --build-only

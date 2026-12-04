@@ -7,25 +7,27 @@
 # app's moved), what the app's first start moves to the current identity, and what uninstalling removes and keeps. A failing
 # check is recorded and the run goes on; every failure is reported at the end.
 # Synthetic, nonsecret fixtures only, and only on a disposable GitHub-hosted Windows runner.
+param([string] $PackageDirectory = 'release-assets')
+
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_OS -ne 'Windows') {
     throw 'This installer upgrade check runs only on a disposable Windows CI runner.'
 }
 $repository = Split-Path $PSScriptRoot -Parent
-$tauri = Get-Content -Raw (Join-Path $repository 'src-tauri/tauri.conf.json') | ConvertFrom-Json
+$config = Get-Content -Raw (Join-Path $repository 'src-tauri/tauri.conf.json') | ConvertFrom-Json
 $legacy = (Get-Content -Raw (Join-Path $PSScriptRoot 'legacy-identity.json') | ConvertFrom-Json).production
-# Current names come from the Tauri configuration. In Production the installer identity, login item and credential service are
+# Current names come from the application configuration. In Production the installer identity, login item and credential service are
 # the product name, and the console helper is the main binary's name with -cli (src-tauri/src/identity.rs).
 $new = @{
-    AppId = $tauri.identifier
-    Product = $tauri.productName
-    Publisher = $tauri.bundle.publisher
-    UpgradeCode = $tauri.bundle.windows.wix.upgradeCode
-    Binary = "$($tauri.mainBinaryName).exe"
-    Helper = "$($tauri.mainBinaryName)-cli.exe"
-    Usage = "usage: $($tauri.mainBinaryName) connect <alias>"
-    LoginItem = $tauri.productName
-    CredentialService = $tauri.productName
+    AppId = $config.identifier
+    Product = $config.productName
+    Publisher = $config.bundle.publisher
+    UpgradeCode = $config.bundle.windows.wix.upgradeCode
+    Binary = "$($config.mainBinaryName).exe"
+    Helper = "$($config.mainBinaryName)-cli.exe"
+    Usage = "usage: $($config.mainBinaryName) connect <alias>"
+    LoginItem = $config.productName
+    CredentialService = $config.productName
 }
 # The 1.14.4 names, from scripts/legacy-identity.json (the only script data that may hold them). The earliest installers also
 # named their shortcuts after the installer identity.
@@ -698,7 +700,7 @@ function Get-PendingMoves {
 }
 
 # Waits for the upgraded app's first start to move data, credentials and the login entry, then closes it. With
-# -StartedByInstaller the installer has started it (the updater's /R runs it through nsis_tauri_utils::RunAsUser); when that
+# -StartedByInstaller the installer has started it (the updater's /R runs it); when that
 # instance does not appear, the app is started here so the first-start checks still run.
 function Invoke-FirstStart([string] $Directory, [switch] $StartedByInstaller) {
     $program = Join-Path $Directory $new.Binary
@@ -902,8 +904,8 @@ function Test-MsiUpgrade([string] $Phase) {
 }
 
 # Candidate and baseline packages.
-$newNsis = @(Get-ChildItem 'src-tauri/target/release/bundle/nsis' -Filter '*-setup.exe')
-$newMsi = @(Get-ChildItem 'src-tauri/target/release/bundle/msi' -Filter '*.msi')
+$newNsis = @(Get-ChildItem $PackageDirectory -Filter '*-setup.exe')
+$newMsi = @(Get-ChildItem $PackageDirectory -Filter '*.msi')
 if ($newNsis.Count -ne 1 -or $newMsi.Count -ne 1) { throw 'Expected one candidate installer per format.' }
 $candidateNsis = $newNsis[0].FullName
 $candidateMsi = $newMsi[0].FullName

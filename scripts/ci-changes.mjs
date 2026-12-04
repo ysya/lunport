@@ -16,7 +16,7 @@ export function withoutVersion(path, text) {
     return JSON.stringify(data);
   }
   if (path === "src-tauri/Cargo.toml") return setCargoPackageVersion(text, "0.0.0");
-  if (path === "src-tauri/Cargo.lock") return cargoLockVersion(text, "0.0.0");
+  if (path === "src-tauri/Cargo.lock" || path === "native-terminal/Cargo.lock") return cargoLockVersion(text, "0.0.0");
   return undefined;
 }
 
@@ -31,17 +31,6 @@ function withoutCargoDependencies(text) {
   }).join("\n");
 }
 
-function withoutTauriCommandRegistration(text) {
-  const marker = ".invoke_handler(tauri::generate_handler![";
-  const start = text.indexOf(marker);
-  if (start < 0 || text.indexOf(marker, start + marker.length) >= 0) throw new Error("Tauri command registration changed shape");
-  const closing = /\n[ \t]*\]\)/g;
-  closing.lastIndex = start + marker.length;
-  const end = closing.exec(text);
-  if (!end) throw new Error("Tauri command registration has no closing bracket");
-  return text.slice(0, start) + marker + "…])" + text.slice(end.index + end[0].length);
-}
-
 export function selectChecks(files, readRevision, force = false) {
   const checks = { frontend: force, gpui: force, native: force, profiles: force, packages: force, credentials: force, windows: force, group_compat: force };
   for (const path of files) {
@@ -52,7 +41,7 @@ export function selectChecks(files, readRevision, force = false) {
     }
     if (/\.md$/.test(path)) continue;
     let versionOnly = false;
-    if (["package.json", "src-tauri/tauri.conf.json", "src-tauri/Cargo.toml", "src-tauri/Cargo.lock"].includes(path)) {
+    if (["package.json", "src-tauri/tauri.conf.json", "src-tauri/Cargo.toml", "src-tauri/Cargo.lock", "native-terminal/Cargo.lock"].includes(path)) {
       try {
         versionOnly = withoutVersion(path, readRevision("base", path)) === withoutVersion(path, readRevision("head", path));
       } catch {
@@ -62,7 +51,7 @@ export function selectChecks(files, readRevision, force = false) {
     if (versionOnly) continue;
     if (/^native-terminal\/(?:(?:src|compat|assets|vendor)\/|Cargo\.(?:toml|lock)$)/.test(path)
       || /^src-tauri\/(?:src\/(?:desktop_core(?:\.rs|\/)|native_workspace(?:\.rs|\/)|session\/|mcp(?:\.rs|\/)|mcp_setup\.rs$)|Cargo\.(?:toml|lock)$)/.test(path)
-      || path === "scripts/bundle-native-desktop.mjs" || path.startsWith("src-tauri/maintenance-assets/")
+      || path === "scripts/bundle-native-desktop.mjs"
       || path === "scripts/dev-native-desktop.mjs" || path === "scripts/native-icons.mjs" || path === "scripts/validate-native-wayland.sh" || /^scripts\/validate-native-window\.(?:sh|ps1)$/.test(path)
       || ["src/lib/color-presets.json", "src/lib/theme-notices.txt", "src/brand/product.json",
           "tests/browser/fixtures/ubuntu-vim-startup.json"].includes(path)) checks.gpui = true;
@@ -79,17 +68,11 @@ export function selectChecks(files, readRevision, force = false) {
         checks.profiles = true;
       }
     }
-    if (path === "src-tauri/src/lib.rs") {
-      try {
-        if (withoutTauriCommandRegistration(readRevision("base", path)) !== withoutTauriCommandRegistration(readRevision("head", path))) checks.profiles = true;
-      } catch {
-        checks.profiles = true;
-      }
-    }
+    if (path === "src-tauri/src/lib.rs") checks.profiles = true;
     // A lockfile update changes dependencies, not the app's profile selection.
-    if (/^src-tauri\/(?:build\.rs|tauri(?:\.dev)?\.conf\.json|tests\/app_profile_build\.rs|src\/(?:app_profile|identity|legacy_identity|write_policy)\.rs)$/.test(path) || path.startsWith("src-tauri/src/sync/central/") || path.startsWith("vendor/tauri-runtime-wry/")) checks.profiles = true;
+    if (/^src-tauri\/(?:build\.rs|tauri(?:\.dev)?\.conf\.json|tests\/app_profile_build\.rs|src\/(?:app_profile|identity|legacy_identity|write_policy)\.rs)$/.test(path) || path.startsWith("src-tauri/src/sync/central/")) checks.profiles = true;
     // The Rust tests compare legacy_identity with scripts/legacy-identity.json; the Linux upgrade check reads it and scripts/identity.mjs.
-    if (path.startsWith("src-tauri/") || path.startsWith("vendor/tauri-runtime-wry/") || /^scripts\/(validate-group-order-compat\.sh|compat\/|validate-windows-startup\.ps1|legacy-identity\.json$)/.test(path)) checks.native = true;
+    if (path.startsWith("src-tauri/") || /^scripts\/(validate-group-order-compat\.sh|compat\/|legacy-identity\.json$)/.test(path)) checks.native = true;
     // The archived 1.2.0 fixture is a separate Cargo build. Run it only when the
     // group-order writer or its compatibility harness changes.
     if (/^scripts\/(?:validate-group-order-compat\.sh|compat\/group-order-v1\.2\.rs)$/.test(path)
@@ -108,10 +91,11 @@ export function selectChecks(files, readRevision, force = false) {
 export function validateVersions(read = path => readFileSync(path, "utf8")) {
   const version = JSON.parse(read("package.json")).version;
   assert.match(version, /^\d+\.\d+\.\d+(?:-\d+)?$/);
-  assert.equal(JSON.parse(read("src-tauri/tauri.conf.json")).version, version, "Tauri version differs");
+  assert.equal(JSON.parse(read("src-tauri/tauri.conf.json")).version, version, "Package configuration version differs");
   const cargo = read("src-tauri/Cargo.toml").split(/^\[package\]\s*$/m)[1]?.split(/^\[/m)[0];
   assert.equal(cargo?.match(/^version\s*=\s*"([^"]+)"/m)?.[1], version, "Cargo version differs");
   assert.equal(cargoLockVersion(read("src-tauri/Cargo.lock")), version, "Cargo.lock version differs");
+  assert.equal(cargoLockVersion(read("native-terminal/Cargo.lock")), version, "Native Cargo.lock version differs");
   assert.equal(JSON.parse(read(".release-please-manifest.json"))["."], version, "release-please version differs");
   return version;
 }

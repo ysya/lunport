@@ -1,175 +1,56 @@
-# Builds the Windows installers (NSIS and MSI) the way the Windows leg of beta.yml does — every target of tauri.conf.json, the console
-# helper lunport-cli.exe (src-tauri/cli-helper) built first and bundled through `tauri build --config` (bundle.externalBin) — and checks
-# the result: both installers carry the identity of the Tauri configuration and find the one installs had before 2.0 (legacy.nsh,
-# legacy.wxi), each holds lunport-cli.exe next to lunport.exe, the helper needs no VC++ runtime, and the two run `lunport connect`
-# together, through pipes (the usage and its exit code 2 come back through the helper) and in a console of their own, as a terminal runs
-# them (the GUI lunport.exe reaches the console through AttachConsole and the handles it inherits: the usage on the console's screen, and
-# the refusal of a session pipe another owner made), where the helper also puts back the console a killed program left changed. The
-# upgrade job then installs the published 1.14.4 on a clean runner and upgrades it to this candidate (scripts/validate-windows-rebrand.ps1).
-# Run by hand before a beta. It publishes nothing: no release and no updater artifacts, so no signing key. Not copied from beta.yml: the
-# version stamp (this build keeps the version in the repository) and the sync relay check (the relay URL does not change the bundle).
 name: Packages - Windows upgrade (manual)
 
 on:
   workflow_dispatch:
     inputs:
       candidate_run_id:
-        description: "Reuse this workflow run's unsigned candidate for upgrade-only validation (leave empty to build)"
+        description: Previous successful run of this workflow at the same commit
         required: false
-        default: ""
-      repackage_run_id:
-        description: "Repackage verified runtime binaries from this candidate when only installer templates changed"
-        required: false
-        default: ""
 
 permissions:
   contents: read
   actions: read
 
 jobs:
-  # The job keeps its first id (its Rust cache is keyed by it); it builds and checks both installers now.
   nsis:
-    if: ${{ !inputs.candidate_run_id }}
+    if: inputs.candidate_run_id == ''
     name: installers
     runs-on: windows-latest
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v6.1.0
-        with:
-          version: 11.3.0
-
-      - name: Setup Node
-        uses: actions/setup-node@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: lts/*
-          cache: pnpm
-
-      # The earlier identity the installers look for (legacy.nsh, legacy.wxi) is the one the upgrade job installs and checks.
-      - name: The installers' earlier identity matches scripts/legacy-identity.json
-        run: node --test scripts/legacy-identity.test-node.mjs
-
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Rust cache
-        uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: "./src-tauri -> target"
-          cache-on-failure: true
-
-      # As in beta.yml: scripts/windows-console-helper.mjs builds the helper and gives the argument that bundles it.
-      - name: Build the console helper (Windows)
-        id: helper
-        if: ${{ !inputs.repackage_run_id }}
-        shell: bash
-        run: node scripts/windows-console-helper.mjs
-
-      - name: Install frontend dependencies
-        run: pnpm install
-
-      # The Windows leg's args of beta.yml, and no updater artifacts (they need the signing key). Every target of tauri.conf.json
-      # (`bundle.targets: all`), as the leg builds them: the NSIS installer and the MSI (tauri downloads WiX 3.14 the first time, as the leg
-      # does). No tagName: tauri-action builds and uploads nothing. The JSON values reach tauri whole only because they have no backslash
-      # and no cmd metacharacter: tauri-action runs pnpm.cmd, that is cmd /d /s /c after cross-spawn's escaping, so they must never get a
-      # Windows path or any of % & ^ | < > ( ).
-      - name: Build the installers
-        if: ${{ !inputs.repackage_run_id }}
-        uses: tauri-apps/tauri-action@v1
-        with:
-          args: --verbose ${{ steps.helper.outputs.args }} --config '{"bundle":{"createUpdaterArtifacts":false}}'
-
-      - name: Restore verified runtime binaries for installer-only changes
-        id: restore
-        if: ${{ inputs.repackage_run_id != '' }}
+          workspaces: ./native-terminal -> target/package-production
+      - name: Install Windows installer tools
         shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-          CANDIDATE_RUN_ID: ${{ inputs.repackage_run_id }}
         run: |
-          $candidateRun = $env:CANDIDATE_RUN_ID
-          if ($candidateRun -notmatch '^[1-9][0-9]*$') { throw 'Invalid candidate workflow run id.' }
-          $run = (& gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$candidateRun" | ConvertFrom-Json)
-          if ($LASTEXITCODE -ne 0 -or $run.path -ne '.github/workflows/windows-bundle-check.yml') { throw 'Not a Windows bundle-check candidate.' }
-          $scratch = Join-Path $env:RUNNER_TEMP 'lunport-repackage'
-          & gh run download $candidateRun --repo $env:GITHUB_REPOSITORY --name lunport-rebrand-candidate --dir $scratch
-          if ($LASTEXITCODE -ne 0) { throw 'Cannot download the unsigned candidate.' }
-          $candidate = Get-Content "$scratch/rebrand-candidate.json" -Raw | ConvertFrom-Json
-          if ($candidate.repository -ne $env:GITHUB_REPOSITORY -or $candidate.source -ne $run.head_sha -or $candidate.source -notmatch '^[a-f0-9]{40}$') { throw 'Candidate provenance mismatch.' }
-          $changes = @(& git diff --name-only $candidate.source HEAD)
-          if ($LASTEXITCODE -ne 0) { throw 'Cannot compare candidate source.' }
-          $unexpected = @($changes | Where-Object { $_ -notmatch '^(src-tauri/installers/|docs/|scripts/validate-windows-rebrand\.ps1$|scripts/legacy-identity\.(json|test-node\.mjs)$|\.github/workflows/windows-bundle-check\.yml$|relay/README\.md$)' })
-          if ($unexpected.Count -ne 0) { throw "Runtime source differs from the candidate: $($unexpected -join ', ')" }
-          if (@($candidate.files).Count -ne 2) { throw 'Expected exactly two candidate packages.' }
-          foreach ($file in $candidate.files) {
-            if ($file.path -notmatch '^bundle/(nsis|msi)/[^/\\]+\.(exe|msi)$') { throw 'Unexpected candidate path.' }
-            if ((Get-FileHash (Join-Path $scratch $file.path) -Algorithm SHA256).Hash -ne $file.sha256) { throw 'Candidate package checksum mismatch.' }
+          choco install nsis --yes --no-progress --version=3.11
+          if ($LASTEXITCODE -ne 0) { throw 'Could not install NSIS' }
+          Add-Content $env:GITHUB_PATH "${env:ProgramFiles(x86)}\NSIS"
+          $archive = Join-Path $env:RUNNER_TEMP 'wix.zip'
+          Invoke-WebRequest -Uri 'https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip' -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne '6AC824E1642D6F7277D0ED7EA09411A508F6116BA6FAE0AA5F2C7DAA2FF43D31') {
+            throw 'WiX bundle does not match its pinned checksum'
           }
-          $nsis = @($candidate.files | Where-Object { $_.path.StartsWith('bundle/nsis/') })
-          if ($nsis.Count -ne 1) { throw 'Expected one verified NSIS payload.' }
-          $identity = (node scripts/identity.mjs | Out-String | ConvertFrom-Json).production
-          if ($LASTEXITCODE -ne 0) { throw 'Cannot read the identity values.' }
-          $main = $identity.mainBinary
-          $helper = $identity.consoleHelper
-          $payload = Join-Path $scratch 'payload'
-          & 7z e (Join-Path $scratch $nsis[0].path) "-o$payload" "$main.exe" "$helper.exe" -r -y | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw 'Cannot extract the verified runtime pair.' }
-          New-Item -ItemType Directory -Force src-tauri/target/release | Out-Null
-          Copy-Item "$payload/$main.exe" "src-tauri/target/release/$main.exe" -Force
-          # Into src-tauri/binaries, as the helper step puts a helper it builds, with the argument that bundles it as this step's output.
-          node scripts/windows-console-helper.mjs --from "$payload/$helper.exe"
-          if ($LASTEXITCODE -ne 0) { throw 'Cannot put the verified console helper where tauri bundles it from.' }
-          $runtimeSource = if ($candidate.runtimeSource) { $candidate.runtimeSource } else { $candidate.source }
-          Add-Content $env:GITHUB_ENV "LUNPORT_RUNTIME_SOURCE=$runtimeSource"
-          Write-Output "Verified unchanged runtime from $runtimeSource; only installer and validation sources may differ."
-          exit 0
+          $wix = Join-Path $env:RUNNER_TEMP 'wix'
+          Expand-Archive -LiteralPath $archive -DestinationPath $wix
+          Add-Content $env:GITHUB_PATH $wix
 
-      - name: Repackage the verified runtime with the current installer templates
-        if: ${{ inputs.repackage_run_id != '' }}
+      - name: Build the native installers
+        run: node scripts/bundle-native-desktop.mjs --profile production --output release-assets
+      - name: Verify application identity and upgrade registry searches in the MSI
         shell: pwsh
         run: |
-          pnpm build
-          if ($LASTEXITCODE -ne 0) { throw 'Frontend build failed.' }
-          node node_modules/@tauri-apps/cli/tauri.js bundle --verbose --bundles nsis,msi ${{ steps.restore.outputs.args }} --config '{"bundle":{"createUpdaterArtifacts":false}}'
-          if ($LASTEXITCODE -ne 0) { throw 'Installer-only packaging failed.' }
-
-      # A candidate is saved only when both installers carry the identity of the Tauri configuration (product name, publisher, main
-      # binary) and know where installs from before 2.0 registered (legacy.nsh, legacy.wxi; scripts/legacy-identity.json for the check).
-      - name: Check the installer identities and record the unsigned candidate
-        shell: pwsh
-        run: |
-          $base = (Resolve-Path 'src-tauri/target/release').Path
-          $tauri = Get-Content -Raw src-tauri/tauri.conf.json | ConvertFrom-Json
+          $config = Get-Content -Raw src-tauri/tauri.conf.json | ConvertFrom-Json
           $legacy = (Get-Content -Raw scripts/legacy-identity.json | ConvertFrom-Json).production
-          $currentKey = "Software\$($tauri.bundle.publisher)\$($tauri.productName)"
+          $currentKey = "Software\$($config.bundle.publisher)\$($config.productName)"
           $legacyKey = "Software\$($legacy.manufacturer)\$($legacy.installerIdentity)"
-          $nsi = @(Get-ChildItem "$base/nsis" -Filter 'installer.nsi' -Recurse)
-          if ($nsi.Count -ne 1) { throw 'Expected one rendered NSIS script.' }
-          $nsisScript = Get-Content $nsi[0].FullName -Raw
-          if ($nsisScript -match '\{\{') { throw 'Unexpanded Handlebars expression in the rendered NSIS script.' }
-          $defines = @(
-            "MANUFACTURER `"$($tauri.bundle.publisher)`"", "PRODUCTNAME `"$($tauri.productName)`"", "BUNDLEID `"$($tauri.identifier)`"",
-            "MAINBINARYNAME `"$($tauri.mainBinaryName)`"", 'UNINSTKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${PRODUCTNAME}"',
-            'MANUPRODUCTKEY "${MANUKEY}\${PRODUCTNAME}"'
-          )
-          foreach ($define in $defines) { if (-not $nsisScript.Contains("!define $define")) { throw "The rendered NSIS script lacks !define $define" } }
-          if (-not $nsisScript.Contains('!include "legacy.nsh"')) { throw 'The rendered NSIS script does not include legacy.nsh.' }
-          $wix = @(Get-ChildItem "$base/wix" -Filter 'main.wxs' -Recurse)
-          if ($wix.Count -ne 1) { throw 'Expected one rendered WiX template.' }
-          $rendered = Get-Content $wix[0].FullName -Raw
-          if ($rendered -match '\{\{') { throw 'Unexpanded Handlebars expression in the rendered WiX template.' }
-          $include = [regex]::Match($rendered, '<\?include\s+(\S+)\s*\?>')
-          if (-not $include.Success -or -not (Test-Path -LiteralPath (Join-Path $wix[0].DirectoryName $include.Groups[1].Value))) { throw 'The rendered WiX template does not include legacy.wxi from the installer sources.' }
-          [xml] $xml = $rendered
-          $searches = @($xml.SelectNodes("//*[local-name()='RegistrySearch' and contains(@Id, 'InstallDir')]") | ForEach-Object { "$($_.GetAttribute('Id'))=$($_.GetAttribute('Key'))" })
-          $expected = @('LegacyInstallDirNoName=$(var.LegacyProductKey)', 'LegacyInstallDirWithName=$(var.LegacyProductKey)', "PrevInstallDirNoName=$currentKey", "PrevInstallDirWithName=$currentKey")
-          if (($searches -join '|') -ne ($expected -join '|')) { throw "Unexpected previous-directory searches: $($searches -join ', ')" }
-          # What candle and light made of them: the earlier key from legacy.wxi resolved, the current publisher and the frozen UpgradeCode.
-          $msis = @(Get-ChildItem "$base/bundle/msi" -Filter '*.msi')
+          $msis = @(Get-ChildItem release-assets -Filter '*.msi')
           if ($msis.Count -ne 1) { throw 'Expected one MSI candidate.' }
           # The Windows Installer objects are called late-bound (Type.InvokeMember), as Microsoft's PowerShell samples call them: read through
           # PowerShell's own COM binding, Record.StringData gave the same pointer-like number for every Key of RegLocator.
@@ -206,46 +87,32 @@ jobs:
           $properties = @{}
           foreach ($row in $propertyRows) { $properties[[string] $row[0]] = $row[1] }
           $upgradeCode = [guid]::Empty
-          $mismatch = if ($properties.ProductName -ne $tauri.productName -or $properties.Manufacturer -ne $tauri.bundle.publisher) {
+          $mismatch = if ($properties.ProductName -ne $config.productName -or $properties.Manufacturer -ne $config.bundle.publisher) {
             "The MSI is $($properties.ProductName) by $($properties.Manufacturer)."
-          } elseif (-not [guid]::TryParse("$($properties.UpgradeCode)", [ref] $upgradeCode) -or $upgradeCode -ne [guid] $tauri.bundle.windows.wix.upgradeCode) {
+          } elseif (-not [guid]::TryParse("$($properties.UpgradeCode)", [ref] $upgradeCode) -or $upgradeCode -ne [guid] $config.bundle.windows.wix.upgradeCode) {
             "The MSI UpgradeCode changed: $($properties.UpgradeCode)"
           }
           if ($mismatch) {
             Show-Rows Property @('Property', 'Value') $propertyRows
             throw $mismatch
           }
-          Write-Output "Both installers are $($tauri.productName) by $($tauri.bundle.publisher) and find installs registered as $legacyKey."
-          $packages = @(Get-ChildItem "$base/bundle/nsis" -Filter '*-setup.exe') + @(Get-ChildItem "$base/bundle/msi" -Filter '*.msi')
-          if ($packages.Count -ne 2) { throw 'Expected one NSIS and one MSI candidate.' }
-          $files = @($packages | ForEach-Object {
-            @{ path = [IO.Path]::GetRelativePath($base, $_.FullName).Replace('\', '/'); sha256 = (Get-FileHash $_.FullName -Algorithm SHA256).Hash }
-          })
-          $runtimeSource = if ($env:LUNPORT_RUNTIME_SOURCE) { $env:LUNPORT_RUNTIME_SOURCE } else { $env:GITHUB_SHA }
-          @{ source = $env:GITHUB_SHA; runtimeSource = $runtimeSource; repository = $env:GITHUB_REPOSITORY; files = $files } | ConvertTo-Json -Depth 4 | Set-Content "$base/rebrand-candidate.json"
-
-      - name: Preserve unsigned test installers and generated templates
+          Write-Output "Both installers are $($config.productName) by $($config.bundle.publisher) and find installs registered as $legacyKey."
+      - name: Preserve the candidate for the clean upgrade runner
         uses: actions/upload-artifact@v7
         with:
-          archive: true
           name: lunport-rebrand-candidate
           retention-days: 3
           if-no-files-found: error
           path: |
-            src-tauri/target/release/bundle/nsis/*-setup.exe
-            src-tauri/target/release/bundle/msi/*.msi
-            src-tauri/target/release/rebrand-candidate.json
-            src-tauri/target/release/nsis/**/*.nsi
-            src-tauri/target/release/wix/**/*.wxs
+            release-assets/*-setup.exe
+            release-assets/*.msi
 
-      # 7-Zip (on the runner image) reads NSIS installers: every file the installer writes, by the directory it writes it to. The program
-      # names are the Tauri configuration's main binary and its console helper; the executables from before 2.0 must be gone.
       - name: The NSIS installer holds lunport-cli.exe next to lunport.exe
         shell: pwsh
         run: |
           $main = (Get-Content -Raw src-tauri/tauri.conf.json | ConvertFrom-Json).mainBinaryName
           $legacy = (Get-Content -Raw scripts/legacy-identity.json | ConvertFrom-Json).production
-          $installers = @(Get-ChildItem -Path src-tauri/target/release/bundle/nsis -Filter '*-setup.exe')
+          $installers = @(Get-ChildItem -Path release-assets -Filter '*-setup.exe')
           if ($installers.Count -ne 1) { throw "expected one NSIS installer, found $($installers.Count): $($installers.Name -join ', ')" }
           $installer = $installers[0].FullName
           $listing = & 7z l -slt $installer
@@ -277,7 +144,7 @@ jobs:
         run: |
           $main = (Get-Content -Raw src-tauri/tauri.conf.json | ConvertFrom-Json).mainBinaryName
           $legacy = (Get-Content -Raw scripts/legacy-identity.json | ConvertFrom-Json).production
-          $msis = @(Get-ChildItem -Path src-tauri/target/release/bundle/msi -Filter '*.msi')
+          $msis = @(Get-ChildItem -Path release-assets -Filter '*.msi')
           if ($msis.Count -ne 1) { throw "expected one MSI, found $($msis.Count): $($msis.Name -join ', ')" }
           $msi = $msis[0].FullName
           $image = Join-Path $env:RUNNER_TEMP 'msi image'
@@ -352,61 +219,37 @@ jobs:
           }
           exit 0
 
-  # The published 1.14.4 upgraded to the candidate: by the in-app updater's NSIS run while an earlier MCP adapter runs, by the NSIS
-  # installer run by hand, and by the MSI. One installation under the current identity in the same directory, then the app's first
-  # start moves data, credentials and the login entry, and uninstalling keeps the data. Each failing check is reported at the end.
-  # Installs, credentials and login entries are real, so this runs only on a disposable runner.
+
   upgrade:
     name: upgrade published 1.14.4
     needs: nsis
-    if: ${{ always() && (needs.nsis.result == 'success' || inputs.candidate_run_id != '') }}
+    if: always() && !cancelled() && (needs.nsis.result == 'success' || inputs.candidate_run_id != '')
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-      - name: Download and verify the matching unsigned candidate
-        shell: pwsh
+      - name: Check the earlier candidate's source and workflow
+        if: inputs.candidate_run_id != ''
         env:
           GH_TOKEN: ${{ github.token }}
-          CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id || github.run_id }}
+          RUN_ID: ${{ inputs.candidate_run_id }}
         run: |
-          $candidateRun = $env:CANDIDATE_RUN_ID
-          if ($candidateRun -notmatch '^[1-9][0-9]*$') { throw 'Invalid candidate workflow run id.' }
-          $run = (& gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$candidateRun" | ConvertFrom-Json)
-          if ($LASTEXITCODE -ne 0 -or $run.path -ne '.github/workflows/windows-bundle-check.yml') { throw 'Not a Windows bundle-check candidate.' }
-          & gh run download $candidateRun --repo $env:GITHUB_REPOSITORY --name lunport-rebrand-candidate --dir src-tauri/target/release
-          if ($LASTEXITCODE -ne 0) { throw 'Cannot download the unsigned candidate.' }
-          $base = (Resolve-Path 'src-tauri/target/release').Path
-          $candidate = Get-Content "$base/rebrand-candidate.json" -Raw | ConvertFrom-Json
-          if ($candidate.repository -ne $env:GITHUB_REPOSITORY -or $candidate.source -ne $run.head_sha -or $candidate.source -notmatch '^[a-f0-9]{40}$') { throw 'Candidate provenance mismatch.' }
-          $changes = @(& git diff --name-only $candidate.source HEAD)
-          if ($LASTEXITCODE -ne 0) { throw 'Cannot compare candidate source.' }
-          $unexpected = @($changes | Where-Object { $_ -notmatch '^(docs/|scripts/validate-windows-rebrand\.ps1$|scripts/legacy-identity\.(json|test-node\.mjs)$|\.github/workflows/windows-bundle-check\.yml$|relay/README\.md$)' })
-          if ($unexpected.Count -ne 0) { throw "Product source differs from the candidate: $($unexpected -join ', ')" }
-          if (@($candidate.files).Count -ne 2) { throw 'Expected exactly two candidate packages.' }
-          foreach ($file in $candidate.files) {
-            if ($file.path -notmatch '^bundle/(nsis|msi)/[^/\\]+\.(exe|msi)$') { throw 'Unexpected candidate path.' }
-            if ((Get-FileHash (Join-Path $base $file.path) -Algorithm SHA256).Hash -ne $file.sha256) { throw 'Candidate package checksum mismatch.' }
+          if ($env:RUN_ID -notmatch '^[0-9]+$') { throw 'Expected a numerical GitHub Actions run ID.' }
+          $run = & gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:RUN_ID" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $run.path -ne '.github/workflows/windows-bundle-check.yml' -or
+              $run.head_sha -ne $env:GITHUB_SHA -or $run.conclusion -ne 'success') {
+              throw 'The requested candidate was not built by this workflow at this commit.'
           }
-          Write-Output "Verified unsigned candidate from $($candidate.source)"
-          Get-ChildItem "$base/nsis" -Filter '*.nsi' -Recurse | Select-String '^!(define (MANUFACTURER|PRODUCTNAME|MAINBINARYNAME|MAINBINARYSRCPATH|BUNDLEID|MANUKEY|MANUPRODUCTKEY|UNINSTKEY|LEGACY_\w+) |include "legacy)'
-          exit 0
-      - name: Upgrade published 1.14.4 to the candidate on a clean runner
-        shell: pwsh
+      - uses: actions/download-artifact@v7
+        with:
+          name: lunport-rebrand-candidate
+          path: release-assets
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.candidate_run_id || github.run_id }}
+      - name: Upgrade the published 1.14.4 installers
         env:
           GH_TOKEN: ${{ github.token }}
-        run: ./scripts/validate-windows-rebrand.ps1
+        run: ./scripts/validate-windows-rebrand.ps1 -PackageDirectory release-assets
       - name: Show disposable upgrade logs on failure
         if: failure()
-        shell: pwsh
-        run: |
-          $scratch = Join-Path $env:RUNNER_TEMP 'lunport-upgrade'
-          if (Test-Path $scratch) {
-            Get-ChildItem $scratch -Filter '*.log' | ForEach-Object {
-              Write-Output $_.Name
-              Select-String -Path $_.FullName -Pattern 'INSTALLDIR|InstallDir|FindRelatedProducts|RemoveExistingProducts|Component: Path|Component: RegistryEntries'
-              Get-Content $_.FullName -Tail 100
-            }
-          }
+        run: Get-ChildItem "$env:RUNNER_TEMP/lunport-upgrade" -Filter '*.log' | ForEach-Object { Get-Content $_.FullName -Tail 40 }
