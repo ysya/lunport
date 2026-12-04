@@ -38,16 +38,29 @@ fn dismiss(cx: &mut App) {
     cx.refresh_windows();
 }
 
+/// Identity reminders share a stack so dismissal and actions stay available on both cards.
 pub(crate) fn render(cx: &App) -> Option<AnyElement> {
-    let item = cx.try_global::<Notice>()?.item.as_ref()?;
+    let mcp = cx.try_global::<Notice>().and_then(|notice| notice.item.as_ref())
+        .map(|item| crate::settings::migration_card(item, |_, _, cx| dismiss(cx), true, cx));
+    #[cfg(target_os = "macos")]
+    let credentials = super::permission::notice(cx);
+    #[cfg(not(target_os = "macos"))]
+    let credentials: Option<AnyElement> = None;
+    if mcp.is_none() && credentials.is_none() {
+        return None;
+    }
     let toast = div()
         .id("identity-migration-mcp-settings")
         .absolute()
         .right(rems(1.5))
         .bottom(rems(1.5))
         .w(rems(22.25))
+        .flex()
+        .flex_col()
+        .gap(rems(0.5))
         .occlude()
-        .child(crate::settings::migration_card(item, |_, _, cx| dismiss(cx), true, cx));
+        .children(credentials)
+        .children(mcp);
     Some(gpui::deferred(toast).with_priority(2).into_any_element())
 }
 

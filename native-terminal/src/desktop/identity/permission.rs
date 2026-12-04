@@ -3,16 +3,17 @@
 //! question and why, what Later means, and Later or Continue in a bar under them.
 use crate::ui;
 use gpui::{
-    AnyWindowHandle, App, Bounds, Context, FontWeight, Global, PromptLevel, SharedString, Task,
+    AnyElement, AnyWindowHandle, App, Bounds, Context, Div, FontWeight, Global, SharedString, Task,
     TitlebarOptions, Window, WindowBounds, WindowOptions, div, prelude::*, px, relative, rems,
     size,
 };
 use gpui_component::{ActiveTheme, Disableable, Root, button::ButtonVariants};
 use lunport_service::desktop_core::DesktopCore;
-use lunport_service::identity_migration::{self as migration, MigrationState, MigrationStatus};
+use lunport_service::identity_migration::{self as migration, MigrationState, MigrationStatus, Step};
 use std::sync::Arc;
 
 const DESCRIPTION: &str = "Lunport could not move these saved passwords and keys from the earlier version by itself. For each one, macOS asks whether Lunport Credential Helper may use it, and may ask for your login password: choose “Always Allow”. Nothing is deleted before its copy is saved.";
+const PERMISSION_REMINDER: &str = "They stay where they were, under the earlier version's name, and nothing was deleted. Allow… asks again: choose “Always Allow” when macOS asks. Lunport reminds you each time it starts.";
 const LATER: &str = "Later keeps them where they are; Lunport reminds you of them, and Allow… asks again when you are ready.";
 
 /// How many saved items wait for the person's permission, once the app is open; `None` when none wait.
@@ -50,16 +51,29 @@ fn answered_for(status: &MigrationStatus, answered: Option<u32>) -> Option<u32> 
 struct Sheet {
     answered: Option<u32>,
     window: Option<AnyWindowHandle>,
+    owner: Option<Arc<DesktopCore>>,
+    status: Option<MigrationStatus>,
+    preview: bool,
+    dismissed: bool,
+    retrying: bool,
+    error: Option<(&'static str, String)>,
 }
 impl Global for Sheet {}
 
 /// Asks at the start of a desktop that shows its windows, when saved items wait for the person's permission and they have not put
 /// them off. A start hidden for a client waits for a start that shows a window.
 pub(crate) fn ask(core: Arc<DesktopCore>, hidden: bool, cx: &mut App) {
-    if hidden {
+    if cx.try_global::<Sheet>().is_some_and(|sheet| sheet.preview) {
         return;
     }
     let status = migration::identity_migration_status();
+    let sheet = cx.default_global::<Sheet>();
+    sheet.owner = Some(core.clone());
+    sheet.status = Some(status.clone());
+    cx.refresh_windows();
+    if hidden {
+        return;
+    }
     let Some(count) = waiting(&status) else {
         return;
     };
@@ -82,6 +96,7 @@ pub(crate) fn ask(core: Arc<DesktopCore>, hidden: bool, cx: &mut App) {
 /// saved items still wait for permission.
 pub(crate) fn reopen(core: Arc<DesktopCore>, cx: &mut App) {
     let status = migration::identity_migration_status();
+    cx.default_global::<Sheet>().update_status(status.clone());
     if waiting(&status).is_none() {
         return;
     }
@@ -140,6 +155,8 @@ fn open(
                 let sheet = cx.default_global::<Sheet>();
                 sheet.answered = Some(count);
                 sheet.window = None;
+                sheet.dismissed = false;
+                cx.refresh_windows();
                 true
             });
             cx.new(|cx| Root::new(view, window, cx))
@@ -164,11 +181,17 @@ impl PermissionView {
 
     /// The person answered for `count` items: the sheet stays away for as many, and its window goes once nothing more waits.
     fn answered(&mut self, count: u32, window: &mut Window, cx: &mut Context<Self>) {
-        cx.default_global::<Sheet>().answered = Some(count);
+        let sheet = cx.default_global::<Sheet>();
+        sheet.answered = Some(count);
+        sheet.dismissed = false;
+        if self.core.is_some() {
+            sheet.update_status(self.status.clone());
+        }
         if !shows(self.count(), Some(count)) {
             cx.default_global::<Sheet>().window = None;
             window.remove_window();
         }
+        cx.refresh_windows();
     }
 
     /// Remembers Later for the items that wait now, on a thread of its own, and says for how many. Not remembered (another Lunport
@@ -207,7 +230,7 @@ impl PermissionView {
                 .background_executor()
                 .spawn(async move { migration::review_credentials(true).map_err(|e| e.to_string()) })
                 .await;
-            let restart = matches!(result, Ok((_, true, _)));
+            let restart = matches!(&result, Ok((status, true, None)) if status.credentials_need_permission == 0);
             let _ = cx.update_window(handle, |_, window, cx| {
                 let _ = view.update(cx, |this, cx| {
                     this.busy = false;
@@ -230,44 +253,188 @@ impl PermissionView {
                             this.status = migration::identity_migration_status();
                         }
                     }
+                    if this.core.is_some() {
+                        cx.default_global::<Sheet>().update_status(this.status.clone());
+                        cx.refresh_windows();
+                    }
                     cx.notify();
                 });
             });
             if restart {
-                let _ = cx.update(|cx| offer_restart(core, cx));
+                if let Ok(task) = cx.update(|cx| restart_after_move(core, cx)) {
+                    task.await;
+                }
             }
         })
         .detach();
     }
 }
 
-/// Lunport uses the moved credentials from its next start. The web interface restarts by itself; this desktop asks first, so that
-/// open sessions can be finished.
-fn offer_restart(core: Arc<DesktopCore>, cx: &mut App) {
-    let Some(window) = cx.active_window().or_else(|| cx.windows().into_iter().next()) else {
-        return;
+impl Sheet {
+    fn update_status(&mut self, status: MigrationStatus) {
+        if self.status.as_ref() != Some(&status) {
+            self.dismissed = false;
+        }
+        self.status = Some(status);
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Notice {
+    title: String,
+    description: String,
+    warning: bool,
+    allow: bool,
+    retry: bool,
+}
+
+fn notice_words(status: &MigrationStatus, answered: Option<u32>) -> Option<Notice> {
+    if !matches!(status.state, MigrationState::CredentialsPending | MigrationState::Completed) {
+        return None;
+    }
+    let count = status.credentials_need_permission;
+    let items = if count == 1 { "1 saved item needs".into() } else { format!("{count} saved items need") };
+    let why = status.detail.as_deref().map(|detail| {
+        let detail = detail.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '.' | '…'));
+        format!(" Why: {}.", crate::ai_request::reveal(detail))
+    }).unwrap_or_default();
+    if status.failed_step == Some(Step::Credentials) {
+        let allow = count > 0;
+        let retry = status.credentials_retry_helps || !allow;
+        let reason = "Lunport has not finished moving your saved passwords and keys from the earlier version, so some may be unavailable. Nothing was deleted.";
+        let next = match (retry, allow) {
+            (true, true) => format!(" Retry moves what it can now, and {items} your permission: Allow… asks for it (choose “Always Allow” when macOS asks). Lunport restarts if what it uses has moved."),
+            (false, true) => format!(" {items} your permission: Allow… asks for it again (choose “Always Allow” when macOS asks), and Lunport restarts if what it uses has moved."),
+            _ => " Retry moves them, and Lunport restarts if what it uses has moved.".into(),
+        };
+        return Some(Notice { title: "Saved credentials have not moved yet".into(), description: format!("{reason}{why}{next}"), warning: true, allow, retry });
+    }
+    if count > 0 && !shows(count, answered_for(status, answered)) {
+        let title = if count == 1 { "1 saved item still needs your permission".into() } else { format!("{count} saved items still need your permission") };
+        return Some(Notice { title, description: PERMISSION_REMINDER.into(), warning: false, allow: true, retry: false });
+    }
+    (status.credentials_left > 0).then(|| {
+        let count = status.credentials_left;
+        let summary = if count == 1 { "1 saved credential stays".into() } else { format!("{count} saved credentials stay") };
+        Notice { title: format!("{summary} with the earlier version"),
+            description: format!("Lunport could not move them, and nothing holds back the rest. Nothing was deleted.{why}"),
+            warning: false, allow: false, retry: false }
+    })
+}
+
+const MACOS_ALLOW: &str = "“Always Allow”";
+
+fn permission_words(text: &str) -> Option<impl Iterator<Item = &str>> {
+    let start = text.find(MACOS_ALLOW)?;
+    let after_quote = start + MACOS_ALLOW.len();
+    let end = text[after_quote..].find(char::is_whitespace)
+        .map_or(text.len(), |offset| after_quote + offset);
+    Some(text[..start].split_whitespace()
+        .chain(std::iter::once(&text[start..end]))
+        .chain(text[end..].split_whitespace()))
+}
+
+// GPUI can break before a closing curly quote. Keep macOS's button label and its punctuation together.
+fn permission_paragraph(text: &str) -> Div {
+    let Some(words) = permission_words(text) else {
+        return div().child(text.to_owned());
     };
-    let _ = window.update(cx, |_, window, cx| {
-        let answer = window.prompt(
-            PromptLevel::Info,
-            "Restart Lunport to use the moved credentials?",
-            Some("Restarting ends active SSH sessions and interrupts AI requests. Save your work first."),
-            &["Later", "Restart"],
-            cx,
-        );
-        cx.spawn(async move |cx| {
-            if answer.await.ok() != Some(1) {
-                return;
+    div().flex().flex_wrap().items_start().gap_x(rems(0.21)).children(words.map(|word| {
+        div().flex_none().whitespace_nowrap().child(word.to_owned())
+    }))
+}
+
+pub(super) fn notice(cx: &App) -> Option<AnyElement> {
+    let sheet = cx.try_global::<Sheet>()?;
+    if sheet.dismissed {
+        return None;
+    }
+    let notice = if let Some((title, reason)) = &sheet.error {
+        Notice { title: (*title).into(), description: crate::ai_request::reveal(reason), warning: true, allow: false, retry: false }
+    } else {
+        notice_words(sheet.status.as_ref()?, sheet.answered)?
+    };
+    let theme = cx.theme();
+    let mut actions = div().flex().flex_wrap().gap(rems(0.5));
+    if notice.retry {
+        actions = actions.child(ui::small_button("identity-credentials-retry", None, if sheet.retrying { "Retrying…" } else { "Retry" })
+            .outline()
+            .disabled(sheet.retrying)
+            .on_click(|_, _, cx| retry_credentials(cx)));
+    }
+    if notice.allow {
+        actions = actions.child(ui::small_button("identity-credentials-allow", None, "Allow…")
+            .outline().disabled(sheet.retrying)
+            .on_click(|_, _, cx| {
+                if let Some(core) = cx.global::<Sheet>().owner.clone() {
+                    reopen(core, cx);
+                } else {
+                    #[cfg(debug_assertions)]
+                    preview("credential-permission", cx);
+                }
+            }));
+    }
+    Some(div().id("identity-credentials-notice").flex().items_start().gap(rems(0.625))
+        .p(rems(0.75)).rounded(rems(0.5)).border_1().border_color(theme.border).bg(theme.popover)
+        .text_color(theme.popover_foreground)
+        .child(ui::icon(if notice.warning { "triangle-alert" } else { "info" }).size(rems(1.)).mt(rems(0.125)))
+        .child(div().min_w_0().flex_1().flex().flex_col().gap(rems(0.375))
+            .child(div().text_size(rems(0.875)).font_weight(FontWeight::MEDIUM).child(notice.title))
+            .child(permission_paragraph(&notice.description)
+                .text_size(rems(0.75)).line_height(relative(1.5)).text_color(theme.muted_foreground))
+            .when(notice.allow || notice.retry, |part| part.child(actions)))
+        .child(ui::icon_button("identity-credentials-dismiss", "close", "Dismiss").on_click(|_, _, cx| {
+            let sheet = cx.global_mut::<Sheet>();
+            if sheet.error.take().is_none() { sheet.dismissed = true; }
+            cx.refresh_windows();
+        })).into_any_element())
+}
+
+fn retry_credentials(cx: &mut App) {
+    let sheet = cx.global_mut::<Sheet>();
+    let Some(core) = sheet.owner.clone().filter(|_| !sheet.retrying) else { return };
+    sheet.retrying = true;
+    cx.refresh_windows();
+    let task = cx.background_executor().spawn(async { migration::review_credentials(false) });
+    cx.spawn(async move |cx| {
+        let result = task.await;
+        let restart = matches!(&result, Ok((status, true, None)) if status.credentials_need_permission == 0);
+        let _ = cx.update(|cx| {
+            let sheet = cx.global_mut::<Sheet>();
+            sheet.retrying = false;
+            match result {
+                Ok((status, _, _)) => sheet.update_status(status),
+                Err(error) => sheet.error = Some(("Could not move the saved credentials", error.to_string())),
             }
-            let restarted = cx.update(|cx| restart(core, cx));
-            if let Ok(task) = restarted
-                && let Err(error) = task.await
-            {
-                eprintln!("[identity-migration] Lunport could not restart: {error}");
+            cx.refresh_windows();
+        });
+        if restart && let Ok(task) = cx.update(|cx| restart_after_move(core, cx)) { task.await; }
+    }).detach();
+}
+
+/// Restart after a completed move, once outstanding saves and queries can finish.
+fn restart_after_move(core: Arc<DesktopCore>, cx: &mut App) -> Task<()> {
+    cx.spawn(async move |cx| {
+        loop {
+            match cx.update(|cx| {
+                (!crate::connections::workspace_is_saving(cx)).then(|| restart(core.clone(), cx))
+            }) {
+                Ok(Some(task)) => {
+                    if let Err(error) = task.await {
+                        let _ = cx.update(|cx| {
+                            let sheet = cx.default_global::<Sheet>();
+                            sheet.dismissed = false;
+                            sheet.error = Some(("Restart Lunport", error));
+                            cx.refresh_windows();
+                        });
+                    }
+                    return;
+                }
+                Ok(None) => cx.background_executor().timer(std::time::Duration::from_millis(200)).await,
+                Err(_) => return,
             }
-        })
-        .detach();
-    });
+        }
+    })
 }
 
 /// Restarts Lunport once nothing is being saved, ending this run. Why it cannot, when it cannot.
@@ -332,11 +499,10 @@ impl Render for PermissionView {
                             .child(title(self.count())),
                     )
                     .child(
-                        div()
+                        permission_paragraph(DESCRIPTION)
                             .text_size(rems(0.85))
                             .line_height(relative(1.65))
-                            .text_color(muted)
-                            .child(DESCRIPTION),
+                            .text_color(muted),
                     ),
             )
             .child(paragraph(LATER.into()).text_color(muted))
@@ -395,6 +561,18 @@ pub(crate) fn preview(state: &str, cx: &mut App) {
         credentials_retry_helps: false,
         credentials_permission_put_off: 0,
     };
+    if matches!(state, "credential-permission-reminder" | "credential-permission-warning") {
+        let mut status = status;
+        if state == "credential-permission-warning" {
+            status.failed_step = Some(Step::Credentials);
+            status.credentials_retry_helps = true;
+        } else {
+            status.credentials_permission_put_off = status.credentials_need_permission;
+        }
+        cx.set_global(Sheet { status: Some(status), preview: true, ..Default::default() });
+        cx.refresh_windows();
+        return;
+    }
     let busy = state == "credential-permission-busy";
     let error = (state == "credential-permission-error").then(|| {
         "Lunport could not ask macOS about every saved item: the request was canceled.".to_owned()
@@ -441,6 +619,28 @@ mod tests {
         for state in [MigrationState::NotNeeded, MigrationState::Deferred, MigrationState::Conflict] {
             assert_eq!(waiting(&status(state, 2, 0)), None);
         }
+    }
+
+    #[test]
+    fn permission_wrap_keeps_the_macos_button_label_with_its_punctuation() {
+        let words = permission_words(DESCRIPTION).unwrap().collect::<Vec<_>>();
+        assert!(words.contains(&"“Always Allow”."));
+        assert_eq!(words.join(" "), DESCRIPTION);
+    }
+
+    #[test]
+    fn permission_reminder_appears_after_later_and_a_vault_warning_takes_its_place() {
+        let mut status = status(MigrationState::Completed, 2, 0);
+        assert!(notice_words(&status, None).is_none());
+        let reminder = notice_words(&status, Some(2)).unwrap();
+        assert_eq!(reminder.title, "2 saved items still need your permission");
+        assert!(reminder.allow && !reminder.retry && !reminder.warning);
+        status.failed_step = Some(Step::Credentials);
+        let warning = notice_words(&status, Some(2)).unwrap();
+        assert_eq!(warning.title, "Saved credentials have not moved yet");
+        assert!(warning.allow && !warning.retry && warning.warning);
+        status.credentials_retry_helps = true;
+        assert!(notice_words(&status, Some(2)).unwrap().retry);
     }
 
     #[test]
