@@ -125,7 +125,7 @@ impl Workspace {
         }
         let id = self.next_id;
         self.next_id += 1;
-        let name = format!("{} · SQL", db.name);
+        let name = db.name.clone();
         let view = cx.new(|cx| {
             SqlConsole::new(
                 core.clone(),

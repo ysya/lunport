@@ -237,7 +237,7 @@ fn preview_console(
         view.schema = Some(tree);
         view
     });
-    Some((id, format!("{name} · SQL"), document))
+    Some((id, name, document))
 }
 
 /// Opens a preview console of the preview library's database `database`, as a press on it in the explorer asks.

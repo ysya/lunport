@@ -238,7 +238,7 @@ pub(in super::super) fn smoke(workspace: WeakEntity<Workspace>, window: &mut Win
             assert!(matches!(view.source, Source::Smoke));
             let id = view.next_id;
             view.next_id += 1;
-            view.attach_console(id, "Orders · SQL".into(), document.clone(), window, cx);
+            view.attach_console(id, "Orders".into(), document.clone(), window, cx);
             id
         })
         .unwrap();
