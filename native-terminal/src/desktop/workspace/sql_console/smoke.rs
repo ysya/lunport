@@ -21,6 +21,7 @@ pub(super) struct Fixture {
     result_id: AtomicU32,
     sleeping: AtomicBool,
     cancel: Notify,
+    fail_cancel: AtomicBool,
 }
 
 impl Fixture {
@@ -68,6 +69,9 @@ impl Fixture {
             },
             || async {
                 self.cancel.notify_one();
+                if self.fail_cancel.swap(false, Ordering::AcqRel) {
+                    return Err("Cancellation failed in the fixture.".into());
+                }
                 Ok(())
             },
             requests,
@@ -352,13 +356,27 @@ async fn exercise(
     document.read_with(cx, |view, _| {
         assert!(matches!(view.results[0].outcome, Some(execution::Outcome::Canceled)));
     }).unwrap();
-    cx.update(|window, cx| {
+    let next_table = cx.update(|window, cx| {
         workspace.update(cx, |workspace, cx| {
             assert_eq!(workspace.layout.active, table);
-            let reopened = workspace.open_console_table(id, "public", SLOW_TABLE, window, cx).unwrap();
-            assert_eq!(reopened, table);
+            assert_eq!(workspace.open_console_table(id, "public", SLOW_TABLE, window, cx), Some(table));
             workspace.close(table, window, cx);
             assert!(workspace.tab(table).is_none());
+            assert_eq!(workspace.layout.active, id);
+            workspace.open_console_table(id, "public", SLOW_TABLE, window, cx).unwrap()
+        }).unwrap()
+    }).unwrap();
+    assert_ne!(next_table, table);
+    until(|_| fixture.sleeping.load(Ordering::Acquire), cx).await;
+    fixture.fail_cancel.store(true, Ordering::Release);
+    cx.update(|window, cx| {
+        workspace.update(cx, |workspace, cx| workspace.close(next_table, window, cx)).unwrap();
+    }).unwrap();
+    until(|cx| document.read(cx).phase == Phase::Ready, cx).await;
+    cx.update(|window, cx| {
+        assert!(document.read(cx).status.is_empty());
+        workspace.update(cx, |workspace, cx| {
+            assert!(workspace.tab(next_table).is_none());
             assert_eq!(workspace.layout.active, id);
             assert!(matches!(workspace.tab(id).map(|t| &t.content), Some(Content::Console(v)) if v.entity_id() == document.entity_id()));
             workspace.close(id, window, cx);

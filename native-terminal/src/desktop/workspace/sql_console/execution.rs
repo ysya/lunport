@@ -388,12 +388,12 @@ impl SqlConsole {
                     if this.generation != generation || this.phase != Phase::Running {
                         return false;
                     }
+                    if run_table.is_some_and(|id| !this.tables.contains_key(&id)) {
+                        return true;
+                    }
                     match event {
                         batch::Event::CancelError(error) => this.status = error,
                         batch::Event::Answer(index, answer) => {
-                            if run_table.is_some_and(|id| !this.tables.contains_key(&id)) {
-                                return true;
-                            }
                             let shown = this.table_id == run_table;
                             let (tabs, selected) = if shown {
                                 (&mut this.results, &mut this.selected)
@@ -428,8 +428,7 @@ impl SqlConsole {
                 this.cancel_request = None;
                 if let Some(id) = run_table.filter(|id| !this.tables.contains_key(id)) {
                     this.release_table_results(id);
-                }
-                if let Err(e) = outcome {
+                } else if let Err(e) = outcome {
                     this.status = e.to_string();
                 }
                 cx.notify();
