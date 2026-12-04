@@ -414,7 +414,7 @@ impl Migration {
         let refresh = button("refresh-pending", "Refresh pending migrations", self.busy, cx, |view, window, cx| {
             view.start(Job::Pending, window, cx);
         }).outline();
-        let mut section = ui::section("Pending migrations", None, Some(refresh.into_any_element()), cx);
+        let section = ui::section("Pending migrations", None, Some(refresh.into_any_element()), cx);
         if self.pending_error {
             return section.child(ui::alert("Pending migrations could not be read.", None, cx));
         }
@@ -424,26 +424,26 @@ impl Migration {
         if status.pending.is_empty() {
             return section.child(muted("No pending migrations.", cx));
         }
-        let mut list = ui::table(cx).flex_none();
+        let border = cx.theme().border;
+        let mut list = div().flex().flex_col().gap(rems(1.));
         for (index, item) in status.pending.iter().enumerate() {
             let journal = item.clone();
-            list = list.child(ui::table_row(
-                SharedString::from(format!("pending-{}", item.migration_id)),
-                index + 1 == status.pending.len(),
-                cx,
-            )
-            .child(ui::cell().flex_1().flex().flex_col()
-                .child(div().text_size(rems(0.75)).font_family(ui::mono(cx)).child(crate::ai_request::reveal(&item.migration_id)))
-                .child(ui::hint(format!("{} · {} hosts · {} keys", crate::ai_request::reveal(&item.phase), item.host_count, item.key_count), cx))
-            )
-            .child(ui::cell().flex_none().child(button(
+            let resume = button(
                 SharedString::from(format!("resume-{}", item.migration_id)),
                 "Resume migration", self.busy || item.phase == "invalid", cx,
                 move |view, window, cx| view.resume(journal.clone(), window, cx),
-            ).outline())));
+            ).outline().flex_none();
+            list = list.child(
+                div().flex().flex_wrap().items_start().justify_between()
+                    .gap_x(rems(1.)).gap_y(rems(0.6)).py(rems(0.85))
+                    .when(index > 0, |row| row.border_t_1().border_color(border))
+                    .child(div().min_w_0()
+                        .child(div().text_size(rems(0.75)).font_family(ui::mono(cx)).child(crate::ai_request::reveal(&item.migration_id)))
+                        .child(ui::hint(format!("{} · {} hosts · {} keys", crate::ai_request::reveal(&item.phase), item.host_count, item.key_count), cx)))
+                    .child(resume),
+            );
         }
-        section = section.child(list);
-        section
+        section.child(list)
     }
 }
 
@@ -507,7 +507,7 @@ impl Render for Migration {
         {
             let field = self.source_code("Migration recovery code (optional)", "Supply the original sync code if this device no longer has the staged account key. It is used only for the selected resume operation.", window, cx);
             let empty = self.code.as_ref().is_none_or(|input| input.read(cx).value().is_empty());
-            form = form.child(field.child(div().child(button("clear-recovery", "Clear recovery code", busy || empty, cx,
+            form = form.child(field.child(div().flex().child(button("clear-recovery", "Clear recovery code", busy || empty, cx,
                 |view, _, cx| { view.code = None; cx.notify(); }).outline())));
         }
         form = form.child(self.pending_migrations(cx));
