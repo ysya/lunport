@@ -7,12 +7,15 @@ use gpui_component::{
     ActiveTheme, Disableable,
     button::{Button, ButtonVariants},
 };
-use lunport_service::desktop_core::{DesktopCore, EditableHost, KeySummary, LibrarySnapshot};
+use lunport_service::desktop_core::{
+    DesktopCore, EditableHost, KeyAuthority, KeyHolder, KeyState, KeySummary, LibrarySnapshot,
+};
 use std::sync::Arc;
 
 mod deploy;
 mod dialogs;
 
+use crate::ai_request::reveal;
 use deploy::Deploy;
 use dialogs::KeyDialog;
 
@@ -28,7 +31,46 @@ pub(super) struct KeysState {
     busy: bool,
     /// The keys the preview shows in place of the library's, which has none.
     #[cfg(debug_assertions)]
-    preview: Option<Vec<KeyCard>>,
+    preview: Option<PreviewKeys>,
+}
+
+/// What a key's row and details say beyond its public half: whose it is, the state of its private half, and where an account's
+/// central server keeps that.
+#[derive(Clone, Copy)]
+struct KeyFacts {
+    authority: KeyAuthority,
+    status: KeyState,
+    storage: Option<KeyHolder>,
+}
+
+impl KeyFacts {
+    fn account(&self) -> bool {
+        self.authority == KeyAuthority::Account
+    }
+
+    /// Whether the private half lives outside the vault, on a hardware device or in an SSH agent.
+    fn held_outside(&self) -> bool {
+        matches!(
+            self.storage,
+            Some(KeyHolder::Hardware | KeyHolder::ExternalAgent)
+        )
+    }
+}
+
+/// What the page says of the library as a whole: whether an account's central server manages it, and whether changes to the
+/// account's shared records are paused.
+#[derive(Clone, Copy, Default)]
+struct KeyLibrary {
+    central: bool,
+    writes_blocked: bool,
+}
+
+/// The keys a preview shows, with what each one's row says, and the library they are in.
+#[cfg(debug_assertions)]
+pub(super) struct PreviewKeys {
+    cards: Vec<KeyCard>,
+    facts: Vec<KeyFacts>,
+    library: KeyLibrary,
 }
 
 impl KeysState {
@@ -168,9 +210,51 @@ impl Connections {
     fn key_cards<'a>(&'a self, entries: &'a Entries) -> &'a [KeyCard] {
         #[cfg(debug_assertions)]
         if let Some(preview) = &self.keys.preview {
-            return preview;
+            return &preview.cards;
         }
         &entries.keys
+    }
+
+    /// What the row and details of the key `card` say beyond its public half: the library's word on it, or the preview's.
+    fn key_facts(&self, card: &KeyCard) -> KeyFacts {
+        #[cfg(debug_assertions)]
+        if let Some(preview) = &self.keys.preview
+            && let Some(index) = preview.cards.iter().position(|key| key.id == card.id)
+        {
+            return preview.facts[index];
+        }
+        match self.key_summary(&card.id) {
+            Some(key) => KeyFacts {
+                authority: key.authority,
+                status: key.status,
+                storage: key.storage,
+            },
+            None => KeyFacts {
+                authority: KeyAuthority::Local,
+                status: if card.available {
+                    KeyState::Available
+                } else {
+                    KeyState::NeedsMaterial
+                },
+                storage: None,
+            },
+        }
+    }
+
+    /// Whether an account's central server manages the library, and whether its shared writes are paused.
+    fn key_library_mode(&self) -> KeyLibrary {
+        #[cfg(debug_assertions)]
+        if let Some(preview) = &self.keys.preview {
+            return preview.library;
+        }
+        self.entries
+            .as_ref()
+            .and_then(|entries| entries.snapshot.as_ref())
+            .map(|snapshot| KeyLibrary {
+                central: snapshot.central,
+                writes_blocked: snapshot.shared_writes_blocked,
+            })
+            .unwrap_or_default()
     }
 
     /// The core and the library a key action runs on, when the library can be changed.
@@ -315,7 +399,10 @@ impl Connections {
                     ),
             );
         }
-        body = body.child(self.sync_notice(cx));
+        // An account managed by a central server syncs every key already.
+        if !self.key_library_mode().central {
+            body = body.child(self.sync_notice(cx));
+        }
         let count = shown.len();
         let mut list = div().flex().flex_col().border_t_1().border_color(border);
         for (index, key) in shown {
@@ -391,6 +478,7 @@ impl Connections {
 
     /// What the page shows when no key is listed: none saved yet, or none that matches the search.
     fn keys_empty(&self, searching: bool, cx: &mut Context<Self>) -> Div {
+        let central = self.key_library_mode().central;
         let theme = cx.theme();
         let mut empty = div()
             .flex()
@@ -409,6 +497,8 @@ impl Connections {
             )
             .child(if searching {
                 "Try another name, fingerprint or key type."
+            } else if central {
+                "Generate or import a key to sync it automatically with your approved devices."
             } else {
                 "Generate a key or import one into this device. Sign in and unlock to sync all managed keys automatically."
             });
@@ -439,6 +529,11 @@ impl Connections {
         let chosen = self.keys.selected.as_deref() == Some(key.id.as_str());
         let id = key.id.clone();
         let locked = self.keys.busy;
+        let facts = self.key_facts(key);
+        let central = self.key_library_mode().central;
+        // A conflict always asks for attention; a missing private key does so only in a library of this device.
+        let attention = facts.status == KeyState::Conflict
+            || (!central && facts.status != KeyState::Available);
         div()
             .id(ElementId::NamedInteger("key".into(), index as u64))
             .relative()
@@ -480,13 +575,13 @@ impl Connections {
                         div()
                             .text_size(rems(0.9))
                             .font_weight(FontWeight::MEDIUM)
-                            .child(key.name.clone()),
+                            .child(reveal(&key.name)),
                     )
                     .child(
                         div()
                             .text_size(rems(0.75))
                             .text_color(muted)
-                            .child(format!("{} · Local key", key.kind)),
+                            .child(format!("{} · {}", reveal(&key.kind), whose(facts))),
                     ),
             )
             .child(
@@ -495,8 +590,8 @@ impl Connections {
                     .max_w(rems(9.))
                     .text_right()
                     .text_size(rems(0.75))
-                    .text_color(if key.available { muted } else { danger })
-                    .child(status_label(key)),
+                    .text_color(if attention { danger } else { muted })
+                    .child(status_label(facts, central)),
             )
             .into_any_element()
     }
@@ -532,19 +627,28 @@ impl Connections {
                 .child(div().flex_none().text_color(muted).child(name))
                 .child(div().max_w(relative(0.7)).text_right().child(value))
         };
+        let facts = self.key_facts(key);
+        let KeyLibrary {
+            central,
+            writes_blocked,
+        } = self.key_library_mode();
+        // An account key cannot be renamed or deleted while the account's shared writes are paused.
+        let changes_locked = locked || (facts.account() && writes_blocked);
         let (rename, delete, public) = (key.id.clone(), key.id.clone(), key.public_key.clone());
-        let mut buttons =
-            div()
-                .mt(rems(1.25))
-                .mb(rems(1.5))
-                .flex()
-                .flex_wrap()
-                .gap(rems(0.5))
+        let mut buttons = div()
+            .mt(rems(1.25))
+            .mb(rems(1.5))
+            .flex()
+            .flex_wrap()
+            .gap(rems(0.5));
+        // A key whose identity conflicts with the account's is reviewed before anything changes it.
+        if matches!(facts.status, KeyState::Available | KeyState::NeedsMaterial) {
+            buttons = buttons
                 .child(
                     button("key-rename", Some("pencil-line"), "Rename")
                         .outline()
                         .flex_1()
-                        .disabled(locked)
+                        .disabled(changes_locked)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.rename_key(&rename, window, cx)
                         })),
@@ -553,12 +657,13 @@ impl Connections {
                     button("key-delete", Some("trash-2"), "Delete key")
                         .outline()
                         .flex_1()
-                        .disabled(locked)
+                        .disabled(changes_locked)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.delete_key(&delete, window, cx)
                         })),
                 );
-        if key.available {
+        }
+        if facts.status == KeyState::Available {
             let deploy = key.id.clone();
             buttons =
                 buttons.child(
@@ -580,9 +685,37 @@ impl Connections {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(public.clone()))
                 }),
         );
-        // The ways to bring a missing private key back come before the section's heading.
+        let conflict = (facts.status == KeyState::Conflict).then(|| {
+            task_error(
+                if central {
+                    "Review this key’s identity conflict before connecting."
+                } else {
+                    "Local and account key metadata conflict. Review the key identity before connecting or migrating this library."
+                },
+                cx,
+            )
+        });
+        let missing = (central && facts.status == KeyState::NeedsMaterial).then(|| {
+            div()
+                .text_size(rems(0.875))
+                .line_height(relative(1.43))
+                .text_color(muted)
+                .child(match facts.storage {
+                    Some(KeyHolder::Hardware) => {
+                        "Connect this key’s hardware device to use it on this computer."
+                    }
+                    Some(KeyHolder::ExternalAgent) => {
+                        "Connect the SSH agent that holds this key to use it on this computer."
+                    }
+                    _ => {
+                        "The matching private key is not available on this device. Check sync, or import the matching key and select it in the host’s authentication settings."
+                    }
+                })
+        });
+        // The ways to bring a missing private key back come before the section's heading. A key on a hardware device or in an
+        // SSH agent comes back with that device or agent instead.
         let mut availability = frame();
-        if !key.available {
+        if facts.status == KeyState::NeedsMaterial && !facts.held_outside() {
             availability = availability.child(
                 div()
                     .mb(rems(0.75))
@@ -607,15 +740,22 @@ impl Connections {
                     ),
             );
         }
+        let sync = if !central {
+            "Local library"
+        } else if facts.held_outside() {
+            "Key reference syncs automatically"
+        } else {
+            "Automatic encrypted sync"
+        };
         availability = availability.child(heading("Availability and sync")).child(
             div()
                 .flex()
                 .flex_col()
                 .gap(rems(0.9))
-                .child(field("Type", key.kind.clone()))
-                .child(field("Sync", "Local library".into())),
+                .child(field("Type", reveal(&key.kind)))
+                .child(field("Sync", sync.into())),
         );
-        if key.available {
+        if facts.status == KeyState::Available {
             availability = availability.child(
                 div()
                     .mt(rems(0.75))
@@ -623,12 +763,20 @@ impl Connections {
                     .child("Private key availability is checked when connecting."),
             );
         }
+        if central {
+            availability = availability.child(
+                div()
+                    .mt(rems(0.75))
+                    .text_color(muted)
+                    .child("All managed keys sync automatically to approved devices."),
+            );
+        }
         let mut used = section("Used by");
         if key.used_by.is_empty() {
             used = used.child(div().text_color(muted).child("No hosts use this key yet."));
         }
         for host in &key.used_by {
-            used = used.child(div().child(host.clone()));
+            used = used.child(div().child(reveal(host)));
         }
         let body = div()
             .id("key-details-scroll")
@@ -640,7 +788,7 @@ impl Connections {
                 div()
                     .text_size(rems(1.066667))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(key.name.clone()),
+                    .child(reveal(&key.name)),
             )
             .child(
                 div()
@@ -648,9 +796,11 @@ impl Connections {
                     .font_family(family.clone())
                     .text_size(rems(0.8))
                     .text_color(muted)
-                    .child(format!("Local key · {}", status_label(key))),
+                    .child(format!("{} · {}", whose(facts), status_label(facts, central))),
             )
             .child(buttons)
+            .children(conflict)
+            .children(missing)
             .child(availability)
             .child(
                 section("Fingerprint").child(
@@ -715,18 +865,33 @@ impl Connections {
     }
 }
 
-/// The state a key's row and its details end with. The library tells whether a key's private half is here, not why it is not.
-fn status_label(key: &KeyCard) -> &'static str {
-    if key.available {
-        "Local library"
-    } else {
-        "needs material"
+/// Whose a key is, as its row and details say it.
+fn whose(facts: KeyFacts) -> &'static str {
+    if facts.account() { "Account key" } else { "Local key" }
+}
+
+/// The state a key's row and its details end with, in the web interface's words: ready, or what keeps it from being used. An
+/// account's central server says why a private key is missing; a library of this device only that it is.
+fn status_label(facts: KeyFacts, central: bool) -> &'static str {
+    match facts.status {
+        KeyState::Available if central => "Ready",
+        KeyState::Available => "Local library",
+        KeyState::NeedsMaterial if central => match facts.storage {
+            Some(KeyHolder::Hardware) => "Hardware key required",
+            Some(KeyHolder::ExternalAgent) => "SSH agent required",
+            _ => "Private key unavailable",
+        },
+        KeyState::NeedsMaterial => "needs material",
+        KeyState::Conflict => "conflict",
     }
 }
 
-/// Shows the Keys page in the state a preview document names: `keys`, `keys-empty`, `key` (a key's details), `key-import`,
-/// `key-rename`, `key-delete` or `key-deploy`, once the library has been read. The preview library has no keys, so the page
-/// lists two made up here.
+/// Shows the Keys page in the state a preview document names, once the library has been read: `keys`, `keys-empty`, `key` (a
+/// key's details), `key-import`, `key-import-paste`, `key-rename`, `key-delete` or `key-deploy` in a library of this device;
+/// `key-conflict` (an account key that conflicts with this device's copy); and, in a library an account's central server manages,
+/// `keys-central`, `key-central-missing` (a private key that is not on this device), `key-hardware` (one on a hardware device) and
+/// `key-blocked` (an account key while shared writes are paused). The preview library has no keys, so the page lists keys made up
+/// here.
 #[cfg(debug_assertions)]
 pub(super) fn preview(document: &str, cx: &mut App) {
     let document = document.to_owned();
@@ -762,54 +927,190 @@ pub(super) fn preview(document: &str, cx: &mut App) {
 fn show_preview(view: &Entity<Connections>, document: &str, window: &mut Window, cx: &mut App) {
     view.update(cx, |view, cx| {
         view.show(Page::Keys, window, cx);
-        let cards = if document == "keys-empty" {
-            Vec::new()
-        } else {
-            preview_cards()
+        let central = matches!(
+            document,
+            "keys-central" | "key-central-missing" | "key-hardware" | "key-blocked"
+        );
+        let keys = match document {
+            "keys-empty" => PreviewKeys {
+                cards: Vec::new(),
+                facts: Vec::new(),
+                library: KeyLibrary::default(),
+            },
+            _ if central => preview_central_keys(document == "key-blocked"),
+            "key-conflict" => preview_conflict_keys(),
+            _ => preview_keys(),
         };
-        let first = cards.first().map(|key| key.id.clone());
-        view.keys.preview = Some(cards);
+        let id = |index: usize| keys.cards.get(index).map(|key| key.id.clone());
+        let selected = match document {
+            "key" | "key-rename" | "key-delete" | "key-deploy" | "key-blocked" => id(0),
+            "key-central-missing" | "key-conflict" => id(1),
+            "key-hardware" => id(2),
+            _ => None,
+        };
+        view.keys.preview = Some(keys);
+        view.keys.selected = selected.clone();
+        let id = selected.unwrap_or_default();
         match document {
-            "key" => view.keys.selected = first,
             "key-import" => view.add_key(false, window, cx),
-            "key-rename" | "key-delete" | "key-deploy" => {
-                let id = first.unwrap_or_default();
-                view.keys.selected = Some(id.clone());
-                match document {
-                    "key-rename" => view.rename_key(&id, window, cx),
-                    "key-delete" => view.delete_key(&id, window, cx),
-                    _ => view.deploy_key(&id, window, cx),
-                }
+            "key-import-paste" => {
+                view.add_key(false, window, cx);
+                view.preview_pasted_key(window, cx);
             }
+            "key-rename" => view.rename_key(&id, window, cx),
+            "key-delete" => view.delete_key(&id, window, cx),
+            "key-deploy" => view.deploy_key(&id, window, cx),
             _ => {}
         }
         cx.notify();
     });
 }
 
-/// Two keys with made-up public halves: one whose private half is here and that a host uses, and one whose private half is not.
+/// A key with a made-up public half.
 #[cfg(debug_assertions)]
-fn preview_cards() -> Vec<KeyCard> {
-    vec![
-        KeyCard {
-            id: "00000000000000d1".into(),
-            name: "work_key".into(),
-            kind: "ed25519".into(),
-            fingerprint: "SHA256:5ZbLqv6Rk1nF0dWm8yTcJx3uGh2sAeP9oVi4KtNwQrE".into(),
-            public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f frank@laptop".into(),
-            available: true,
-            used_by: vec!["web-1".into()],
+fn preview_card(
+    id: &str,
+    name: &str,
+    body: &str,
+    comment: &str,
+    available: bool,
+    used_by: &[&str],
+) -> KeyCard {
+    KeyCard {
+        id: id.into(),
+        name: name.into(),
+        kind: "ed25519".into(),
+        fingerprint: format!("SHA256:{}", body.chars().rev().collect::<String>()),
+        public_key: format!("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI{body} {comment}"),
+        available,
+        used_by: used_by.iter().map(|host| (*host).to_owned()).collect(),
+    }
+}
+
+#[cfg(debug_assertions)]
+const fn preview_facts(
+    authority: KeyAuthority,
+    status: KeyState,
+    storage: Option<KeyHolder>,
+) -> KeyFacts {
+    KeyFacts {
+        authority,
+        status,
+        storage,
+    }
+}
+
+/// Two keys of this device: one whose private half is here and that a host uses, and one whose private half is not.
+#[cfg(debug_assertions)]
+fn preview_keys() -> PreviewKeys {
+    PreviewKeys {
+        cards: vec![
+            preview_card(
+                "00000000000000d1",
+                "work_key",
+                "AABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f",
+                "frank@laptop",
+                true,
+                &["web-1"],
+            ),
+            preview_card(
+                "00000000000000d2",
+                "deploy_key",
+                "B8eHRwbGhkYFxYVFBMSERAPDg0MCwoJCAcGBQQDAgEA",
+                "ops@example.com",
+                false,
+                &[],
+            ),
+        ],
+        facts: vec![
+            preview_facts(KeyAuthority::Local, KeyState::Available, None),
+            preview_facts(KeyAuthority::Local, KeyState::NeedsMaterial, None),
+        ],
+        library: KeyLibrary::default(),
+    }
+}
+
+/// A key of this device, and an account key whose public identity differs from the copy this device holds.
+#[cfg(debug_assertions)]
+fn preview_conflict_keys() -> PreviewKeys {
+    let mut keys = preview_keys();
+    keys.facts[1] = preview_facts(KeyAuthority::Account, KeyState::Conflict, None);
+    keys
+}
+
+/// The keys of an account a central server manages: one ready, one whose private half is not on this device, one on a hardware
+/// device, one in an SSH agent, and one whose identity conflicts with the account's.
+#[cfg(debug_assertions)]
+fn preview_central_keys(writes_blocked: bool) -> PreviewKeys {
+    let card = |id: &str, name: &str, body: &str, available: bool, used_by: &[&str]| {
+        preview_card(id, name, body, "frank@example.com", available, used_by)
+    };
+    PreviewKeys {
+        cards: vec![
+            card(
+                "00000000000000d1",
+                "work_key",
+                "AABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f",
+                true,
+                &["web-1"],
+            ),
+            card(
+                "00000000000000d3",
+                "laptop_key",
+                "CAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg",
+                false,
+                &["web-2"],
+            ),
+            card(
+                "00000000000000d4",
+                "yubikey",
+                "DAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAw",
+                false,
+                &[],
+            ),
+            card(
+                "00000000000000d5",
+                "agent_key",
+                "EBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBA",
+                false,
+                &[],
+            ),
+            card(
+                "00000000000000d6",
+                "old_key",
+                "FBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQ",
+                false,
+                &[],
+            ),
+        ],
+        facts: vec![
+            preview_facts(
+                KeyAuthority::Account,
+                KeyState::Available,
+                Some(KeyHolder::Managed),
+            ),
+            preview_facts(
+                KeyAuthority::Account,
+                KeyState::NeedsMaterial,
+                Some(KeyHolder::Managed),
+            ),
+            preview_facts(
+                KeyAuthority::Account,
+                KeyState::NeedsMaterial,
+                Some(KeyHolder::Hardware),
+            ),
+            preview_facts(
+                KeyAuthority::Account,
+                KeyState::NeedsMaterial,
+                Some(KeyHolder::ExternalAgent),
+            ),
+            preview_facts(KeyAuthority::Account, KeyState::Conflict, None),
+        ],
+        library: KeyLibrary {
+            central: true,
+            writes_blocked,
         },
-        KeyCard {
-            id: "00000000000000d2".into(),
-            name: "deploy_key".into(),
-            kind: "ed25519".into(),
-            fingerprint: "SHA256:Qm3TfXc8pLw1RzJk7bVn0yHs4dGa6eUo2iCt9NxPvKA".into(),
-            public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB8eHRwbGhkYFxYVFBMSERAPDg0MCwoJCAcGBQQDAgEA ops@example.com".into(),
-            available: false,
-            used_by: Vec::new(),
-        },
-    ]
+    }
 }
 
 #[cfg(test)]

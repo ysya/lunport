@@ -17,10 +17,25 @@ pub(super) struct AddKey {
     /// Whether the dialog generates a key, rather than importing one.
     generate: bool,
     name: Entity<InputState>,
+    /// Whether the key to import is pasted, rather than read from a file.
+    paste: bool,
     /// The private key file chosen to import.
     path: Option<PathBuf>,
+    /// The pasted private key, drawn only while the Paste key tab is chosen.
+    private: Entity<InputState>,
     error: Option<String>,
-    _watch: gpui::Subscription,
+    _watch: [gpui::Subscription; 2],
+}
+
+impl AddKey {
+    /// Whether the dialog has what it imports: the chosen file, or pasted text, as the chosen tab says.
+    fn has_source(&self, cx: &App) -> bool {
+        if self.paste {
+            !self.private.read(cx).value().trim().is_empty()
+        } else {
+            self.path.is_some()
+        }
+    }
 }
 
 pub(super) struct RenameKey {
@@ -102,14 +117,57 @@ impl Connections {
             window,
             cx,
         );
+        // Enter starts a new line of the key; the dialog is submitted with its button.
+        let private = cx.new(|cx| {
+            InputState::new(window, cx)
+                .multi_line(true)
+                .rows(10)
+                .placeholder("-----BEGIN OPENSSH PRIVATE KEY-----")
+        });
+        let typed = cx.subscribe(&private, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.set_add_error(None, cx);
+                cx.notify();
+            }
+        });
         self.keys.dialog = Some(KeyDialog::Add(AddKey {
             generate,
             name,
+            paste: false,
             path: None,
+            private,
             error: None,
-            _watch: watch,
+            _watch: [watch, typed],
         }));
         cx.notify();
+    }
+
+    /// Chooses where the key to import comes from: a file, or pasted text. The last error goes with the old choice.
+    fn choose_key_source(&mut self, paste: bool, cx: &mut Context<Self>) {
+        if self.keys.busy {
+            return;
+        }
+        if let Some(KeyDialog::Add(add)) = &mut self.keys.dialog {
+            add.paste = paste;
+            add.error = None;
+            cx.notify();
+        }
+    }
+
+    /// The import dialog on its Paste key tab with the start of a key pasted, for a preview.
+    #[cfg(debug_assertions)]
+    pub(super) fn preview_pasted_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.choose_key_source(true, cx);
+        if let Some(KeyDialog::Add(add)) = &self.keys.dialog {
+            let text = concat!(
+                "-----BEGIN OPENSSH ",
+                "PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW"
+            );
+            add.name
+                .update(cx, |input, cx| input.set_value("work_key", window, cx));
+            add.private
+                .update(cx, |input, cx| input.set_value(text, window, cx));
+        }
     }
 
     /// Closes the dialog in front, once its work has finished. A key draft with something in it asks first.
@@ -119,7 +177,9 @@ impl Connections {
         }
         let drafted = match &self.keys.dialog {
             Some(KeyDialog::Add(add)) => {
-                !add.name.read(cx).value().is_empty() || add.path.is_some()
+                !add.name.read(cx).value().is_empty()
+                    || add.path.is_some()
+                    || !add.private.read(cx).value().is_empty()
             }
             Some(KeyDialog::Deploy(deploy)) if deploy.busy() => return,
             _ => false,
@@ -205,10 +265,15 @@ impl Connections {
             return;
         };
         let name = add.name.read(cx).value().trim().to_owned();
-        if self.keys.busy || !valid_name(&name) || (!add.generate && add.path.is_none()) {
+        if self.keys.busy || !valid_name(&name) || (!add.generate && !add.has_source(cx)) {
             return;
         }
-        let (generate, path) = (add.generate, add.path.clone());
+        let generate = add.generate;
+        let source = match (add.paste, add.path.clone()) {
+            _ if generate => None,
+            (true, _) => Some(Err(add.private.read(cx).value().to_string())),
+            (false, path) => path.map(Ok),
+        };
         let Some((core, snapshot)) = self.key_library(cx) else {
             self.set_add_error(
                 Some("Refresh this account before adding a key.".to_owned()),
@@ -220,8 +285,9 @@ impl Connections {
         self.keys.busy = true;
         self.set_add_error(None, cx);
         let work = cx.background_executor().spawn(async move {
-            match path.filter(|_| !generate) {
-                Some(path) => core.import_key_file(&name, &path, &destination),
+            match source {
+                Some(Ok(path)) => core.import_key_file(&name, &path, &destination),
+                Some(Err(text)) => core.import_key_text(&name, &text, &destination),
                 None => core.generate_key_at(&name, &destination),
             }
         });
@@ -458,9 +524,30 @@ impl Connections {
             ui::field_size(Input::new(&add.name)).disabled(busy),
         ));
         if !add.generate {
-            let chosen = add.path.as_ref().map(|path| path.display().to_string());
-            body = body.child(
+            let view = cx.weak_entity();
+            let tabs = ui::tabs(
+                "key-source",
+                &["From a file", "Paste key"],
+                usize::from(add.paste),
+                move |index, _, cx| {
+                    let _ = view.update(cx, |this, cx| this.choose_key_source(index == 1, cx));
+                },
+                cx,
+            );
+            // Pasted text is drawn only while its tab is chosen.
+            let content = if add.paste {
+                div().pt(rems(0.5)).child(ui::field(
+                    "Private key",
+                    Input::new(&add.private)
+                        .h(rems(10.))
+                        .text_size(rems(0.75))
+                        .font_family(ui::mono(cx))
+                        .disabled(busy),
+                ))
+            } else {
+                let chosen = add.path.as_ref().map(|path| reveal(&path.display().to_string()));
                 div()
+                    .pt(rems(0.5))
                     .flex()
                     .flex_col()
                     .gap(rems(0.75))
@@ -482,6 +569,14 @@ impl Connections {
                             .text_color(muted)
                             .child(chosen.unwrap_or_else(|| "No file selected.".into())),
                     )
+            };
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(rems(0.5))
+                    .child(tabs)
+                    .child(content)
                     .child(ui::hint(
                         "OpenSSH private keys, up to 1 MiB. Public keys (.pub), PuTTY and PEM formats are not supported.",
                         cx,
@@ -492,7 +587,7 @@ impl Connections {
             body = body.child(task_error(error.clone(), cx));
         }
         let name = add.name.read(cx).value().trim().to_owned();
-        let ready = valid_name(&name) && (add.generate || add.path.is_some());
+        let ready = valid_name(&name) && (add.generate || add.has_source(cx));
         let footer = ui::dialog_footer(
             div()
                 .child(
@@ -525,10 +620,11 @@ impl Connections {
             ui::dialog_header(
                 if add.generate { "Generate Ed25519 key" } else { "Import private key" },
                 Some(
-                    if add.generate {
-                        "Create an Ed25519 key in this device’s vault. Signing in and unlocking includes all managed keys automatically."
-                    } else {
-                        "Copy a private key into this device’s vault. The source key stays in place."
+                    match (self.key_library_mode().central, add.generate) {
+                        (true, false) => "Copy a private key into your encrypted account vault. The source key stays in place.",
+                        (true, true) => "Create an Ed25519 key in your encrypted account vault.",
+                        (false, false) => "Copy a private key into this device’s vault. The source key stays in place.",
+                        (false, true) => "Create an Ed25519 key in this device’s vault. Signing in and unlocking includes all managed keys automatically.",
                     }
                     .into(),
                 ),
