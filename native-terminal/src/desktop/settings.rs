@@ -193,6 +193,17 @@ pub(crate) fn open_ai_access(cx: &mut App) {
     open_at(Some(Category::Ai), cx);
 }
 
+/// The terminals' text size, in pixels.
+pub(crate) fn terminal_font_size(cx: &App) -> u8 {
+    cx.global::<Settings>().prefs.font_size
+}
+
+/// Sets the terminals' text size, within the sizes the Settings window offers, or the default size for none.
+pub(crate) fn set_terminal_font_size(size: Option<u8>, cx: &mut App) -> Result<(), String> {
+    let size = size.unwrap_or(Preferences::default().font_size).clamp(10, 24);
+    preferences::change(cx, |values| values.terminal_font_size = Some(size))
+}
+
 /// Whether an SSH terminal whose connection dropped connects again without being asked.
 pub(crate) fn auto_reconnect(cx: &App) -> bool {
     cx.global::<Settings>()

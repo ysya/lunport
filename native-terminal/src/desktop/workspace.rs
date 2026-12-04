@@ -155,6 +155,8 @@ struct Shell {
     recovery: reconnect::Recovery,
     // The wait before the next automatic attempt. Dropping it cancels the attempt.
     retry: Option<Task<()>>,
+    /// Automatically reconnect as the person set it for this terminal, over the setting, until the tab closes.
+    reconnects: Option<bool>,
     /// The window of the question the connection is waiting on, open while this is held.
     #[cfg(feature = "owned-core")]
     approval: Option<Entity<crate::terminal::question::Asked>>,
@@ -705,6 +707,7 @@ impl Workspace {
             failed: false,
             recovery: Default::default(),
             retry: None,
+            reconnects: None,
             #[cfg(feature = "owned-core")]
             approval: None,
             _events: events,

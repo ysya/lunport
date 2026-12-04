@@ -421,11 +421,19 @@ impl Workspace {
                 let (cols, rows) = shell.port.dimensions.get();
                 let name = self.tab(id).map(|tab| tab.name.clone()).unwrap_or_default();
                 let status = shell.status.clone();
-                let ended = shell.ended;
                 let waiting = shell.waiting();
+                let reconnects = shell.reconnects(cx);
+                let text_size = crate::settings::terminal_font_size(cx);
+                let keys = shell.view.read(cx).focus_handle();
                 actions = actions
+                    .when(phase == Phase::Open, |actions| {
+                        actions.child(
+                            icon_extra_small(("reconnect", id), "rotate-cw", "Reconnect terminal")
+                                .on_click(cx.listener(move |this, _, window, cx| this.request_reconnect(id, window, cx))),
+                        )
+                    })
                     .child(
-                        icon_extra_small(("find", id), "search", "Find in terminal")
+                        icon_extra_small(("find", id), "search", if cfg!(target_os = "macos") { "Find in terminal (⌘F)" } else { "Find in terminal (Ctrl+F)" })
                             .disabled(!searchable)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if let Some(shell) = this.shell(id) {
@@ -435,14 +443,16 @@ impl Workspace {
                     )
                     .child(
                         icon_extra_small(("terminal-options", id), "ellipsis", "Terminal options")
-                            .dropdown_menu_with_anchor(gpui::Corner::BottomRight, move |menu: PopupMenu, _, _| {
+                            .dropdown_menu_with_anchor(gpui::Corner::BottomRight, move |menu: PopupMenu, window, cx| {
                                 let on = |run: fn(&mut Workspace, usize, &mut Window, &mut Context<Workspace>)| {
                                     let view = view.clone();
                                     move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
                                         let _ = view.update(cx, |this, cx| run(this, id, window, cx));
                                     }
                                 };
-                                let mut menu = menu
+                                let submenu_keys = keys.clone();
+                                let menu = menu
+                                    .action_context(keys.clone())
                                     .item(PopupMenuItem::label(name.clone()))
                                     .item(PopupMenuItem::label(address.clone()))
                                     .item(PopupMenuItem::label(status.clone()))
@@ -451,6 +461,7 @@ impl Workspace {
                                     .item(
                                         PopupMenuItem::new("Find in terminal")
                                             .icon(ui::icon("search"))
+                                            .action(Box::new(crate::terminal::FindTerminal))
                                             .disabled(!searchable)
                                             .on_click(on(|this, id, window, cx| {
                                                 if let Some(shell) = this.shell(id) {
@@ -458,6 +469,66 @@ impl Workspace {
                                                 }
                                             })),
                                     )
+                                    .item(PopupMenuItem::new("Copy selection").icon(ui::icon("copy")).on_click(on(
+                                        |this, id, _, cx| {
+                                            if let Some(view) = this.shell(id).map(|shell| shell.view.clone()) {
+                                                view.update(cx, |view, cx| view.copy_selection(cx));
+                                            }
+                                        },
+                                    )))
+                                    .submenu_with_icon(
+                                        Some(ui::icon("type")),
+                                        format!("Text size · {text_size} px"),
+                                        window,
+                                        cx,
+                                        move |menu, _, _| {
+                                            menu.action_context(submenu_keys.clone())
+                                                .item(
+                                                    PopupMenuItem::new("Increase")
+                                                        .icon(ui::icon("plus"))
+                                                        .action(Box::new(crate::terminal::IncreaseTextSize))
+                                                        .disabled(text_size >= 24)
+                                                        .on_click(|_, _, cx| crate::terminal::change_text_size(Some(1), cx)),
+                                                )
+                                                .item(
+                                                    PopupMenuItem::new("Decrease")
+                                                        .icon(ui::icon("minus"))
+                                                        .action(Box::new(crate::terminal::DecreaseTextSize))
+                                                        .disabled(text_size <= 10)
+                                                        .on_click(|_, _, cx| crate::terminal::change_text_size(Some(-1), cx)),
+                                                )
+                                                .item(
+                                                    PopupMenuItem::new("Reset to default")
+                                                        .action(Box::new(crate::terminal::ResetTextSize))
+                                                        .on_click(|_, _, cx| crate::terminal::change_text_size(None, cx)),
+                                                )
+                                        },
+                                    )
+                                    .separator()
+                                    .item(PopupMenuItem::new("Automatically reconnect").checked(reconnects).on_click({
+                                        let view = view.clone();
+                                        move |_, _, cx| {
+                                            let _ = view.update(cx, |this, cx| this.set_reconnects(id, !reconnects, cx));
+                                        }
+                                    }))
+                                    .item(
+                                        PopupMenuItem::new("Reconnect")
+                                            .icon(ui::icon("rotate-cw"))
+                                            .disabled(matches!(phase, Phase::Connecting | Phase::Question))
+                                            .on_click(on(|this, id, window, cx| this.request_reconnect(id, window, cx))),
+                                    )
+                                    .when(
+                                        matches!(phase, Phase::Open | Phase::Connecting | Phase::Question | Phase::Waiting),
+                                        |menu| {
+                                            menu.item(
+                                                PopupMenuItem::new(if waiting { "Stop retrying" } else { "Disconnect session" })
+                                                    .icon(ui::icon("unplug"))
+                                                    .on_click(on(|this, id, _, cx| this.disconnect_shell(id, cx))),
+                                            )
+                                        },
+                                    );
+                                // The native workspace's own: docking and closing the terminal.
+                                menu.separator()
                                     .item(PopupMenuItem::new(dock_label).icon(ui::icon("panel-bottom")).on_click(on(
                                         |this, id, window, cx| {
                                             if this.layout.docked == Some(id) {
@@ -467,25 +538,11 @@ impl Workspace {
                                             }
                                         },
                                     )))
-                                    .separator()
                                     .item(
-                                        PopupMenuItem::new(if waiting { "Retry now" } else { "Reconnect" })
-                                            .icon(ui::icon("rotate-cw"))
-                                            .disabled(!ended)
-                                            .on_click(on(|this, id, window, cx| this.reconnect_shell(id, window, cx))),
-                                    );
-                                if waiting {
-                                    menu = menu.item(
-                                        PopupMenuItem::new("Stop retrying")
-                                            .icon(ui::icon("unplug"))
-                                            .on_click(on(|this, id, _, cx| this.stop_retrying(id, cx))),
-                                    );
-                                }
-                                menu.item(
-                                    PopupMenuItem::new("Close terminal")
-                                        .icon(ui::icon("close"))
-                                        .on_click(on(|this, id, window, cx| this.request_close(id, window, cx))),
-                                )
+                                        PopupMenuItem::new("Close terminal")
+                                            .icon(ui::icon("close"))
+                                            .on_click(on(|this, id, window, cx| this.request_close(id, window, cx))),
+                                    )
                             }),
                     );
             }

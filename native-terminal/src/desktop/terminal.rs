@@ -13,7 +13,15 @@ use std::{cell::Cell, num::NonZeroU16, ops::Range, rc::Rc};
 
 actions!(
     terminal,
-    [CopySelection, PasteClipboard, FindTerminal, PreviousMatch]
+    [
+        CopySelection,
+        PasteClipboard,
+        FindTerminal,
+        PreviousMatch,
+        IncreaseTextSize,
+        DecreaseTextSize,
+        ResetTextSize
+    ]
 );
 pub struct Reconnect;
 impl gpui::EventEmitter<Reconnect> for TerminalView {}
@@ -38,6 +46,21 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(copy, CopySelection, Some("Terminal")),
         KeyBinding::new(paste, PasteClipboard, Some("Terminal")),
     ]);
+    // The web interface's terminal text size keys.
+    let modifier = if cfg!(target_os = "macos") { "cmd" } else { "ctrl" };
+    cx.bind_keys([
+        KeyBinding::new(&format!("{modifier}-="), IncreaseTextSize, Some("Terminal")),
+        KeyBinding::new(&format!("{modifier}-+"), IncreaseTextSize, Some("Terminal")),
+        KeyBinding::new(&format!("{modifier}--"), DecreaseTextSize, Some("Terminal")),
+        KeyBinding::new(&format!("{modifier}-0"), ResetTextSize, Some("Terminal")),
+    ]);
+}
+
+/// Moves the terminals' text size one pixel up or down, or back to the default size for none.
+pub(crate) fn change_text_size(step: Option<i8>, cx: &mut App) {
+    let size = step.map(|step| crate::settings::terminal_font_size(cx).saturating_add_signed(step));
+    // A size the preferences cannot save leaves the terminals as they are.
+    let _ = crate::settings::set_terminal_font_size(size, cx);
 }
 
 fn special_key(key: &Keystroke, application: bool) -> Option<Vec<u8>> {
@@ -265,6 +288,18 @@ impl TerminalView {
         let (rows, cols) = self.screen.screen().size();
         self.screen = TerminalScreen::with_history_budget(rows, cols, self.history_budget);
         self.output(bytes, cx);
+    }
+
+    /// Puts the selected text on the clipboard, when there is a selection.
+    pub fn copy_selection(&self, cx: &mut App) {
+        if let Some(text) = self.screen.selected_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    /// What the terminal's own keys are bound in, so a menu can show them.
+    pub fn focus_handle(&self) -> FocusHandle {
+        self.focus.clone()
     }
 
     pub fn is_focused(&self, window: &Window) -> bool {
@@ -508,11 +543,10 @@ impl Render for TerminalView {
             .on_action(
                 cx.listener(|view, _: &FindTerminal, window, cx| view.open_search(window, cx)),
             )
-            .on_action(cx.listener(|view, _: &CopySelection, _, cx| {
-                if let Some(text) = view.screen.selected_text() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
-                }
-            }))
+            .on_action(cx.listener(|view, _: &CopySelection, _, cx| view.copy_selection(cx)))
+            .on_action(|_: &IncreaseTextSize, _, cx| change_text_size(Some(1), cx))
+            .on_action(|_: &DecreaseTextSize, _, cx| change_text_size(Some(-1), cx))
+            .on_action(|_: &ResetTextSize, _, cx| change_text_size(None, cx))
             .on_action(cx.listener(|view, _: &PasteClipboard, _, cx| {
                 if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
                     view.send(

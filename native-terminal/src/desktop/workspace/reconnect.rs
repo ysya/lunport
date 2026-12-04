@@ -79,6 +79,12 @@ fn waiting(attempt: usize) -> String {
 }
 
 impl Shell {
+    /// Whether this terminal connects again by itself when its connection drops.
+    pub(super) fn reconnects(&self, cx: &App) -> bool {
+        self.reconnects
+            .unwrap_or_else(|| crate::settings::auto_reconnect(cx))
+    }
+
     /// Whether an automatic attempt is waiting for its turn.
     pub(super) fn waiting(&self) -> bool {
         self.retry.is_some()
@@ -110,7 +116,7 @@ impl Shell {
         window: gpui::AnyWindowHandle,
         cx: &mut Context<Workspace>,
     ) {
-        let automatic = crate::settings::auto_reconnect(cx);
+        let automatic = self.reconnects(cx);
         match self.recovery.ended(retryable, automatic, Instant::now()) {
             Next::Stay => {}
             Next::Paused => self.status = PAUSED.into(),
@@ -152,6 +158,7 @@ impl Workspace {
         let host = shell.host_id.clone();
         let view = shell.view.clone();
         let attempt = shell.attempt + 1;
+        let reconnects = shell.reconnects;
         let mut recovery = shell.recovery;
         if !automatic {
             recovery.manual();
@@ -173,6 +180,7 @@ impl Workspace {
                     );
                 }
                 shell.recovery = recovery;
+                shell.reconnects = reconnects;
                 let tab = self.tabs.iter_mut().find(|tab| tab.id == id).unwrap();
                 tab.content = Content::Shell(shell);
                 if !automatic {
@@ -200,19 +208,88 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let automatic = crate::settings::auto_reconnect(cx);
+        let reconnects = self.shell(id).is_some_and(|shell| shell.reconnects(cx));
         let Some(shell) = self
             .shell_mut(id)
             .filter(|shell| shell.ended && shell.attempt == attempt && shell.waiting())
         else {
             return;
         };
-        if !automatic {
+        if !reconnects {
             self.stop_retrying(id, cx);
             return;
         }
         shell.retry = None;
         self.restart_shell(id, true, window, cx);
+    }
+
+    /// Automatically reconnect, set for this terminal only, as its options menu does. Turning it off
+    /// stops an attempt that is waiting.
+    pub(super) fn set_reconnects(&mut self, id: usize, on: bool, cx: &mut Context<Self>) {
+        if let Some(shell) = self.shell_mut(id) {
+            shell.reconnects = Some(on);
+        }
+        if !on {
+            self.stop_retrying(id, cx);
+        }
+        cx.notify();
+    }
+
+    /// Ends this terminal's connection, or the attempt waiting to replace it, and leaves the tab ended
+    /// until the person reconnects.
+    pub(super) fn disconnect_shell(&mut self, id: usize, cx: &mut Context<Self>) {
+        let Some(shell) = self.shell(id) else {
+            return;
+        };
+        if shell.waiting() {
+            self.stop_retrying(id, cx);
+            return;
+        }
+        if shell.ended {
+            return;
+        }
+        let attempt = shell.attempt;
+        self.receive(id, attempt, Event::Ended(STOPPED.into()), cx);
+        // The person ended it: nothing failed.
+        if let Some(shell) = self.shell_mut(id) {
+            shell.failed = false;
+        }
+        cx.notify();
+    }
+
+    /// Reconnect from the options menu or the status bar. An open connection ends first, after the
+    /// person agrees, as the web interface asks.
+    pub(super) fn request_reconnect(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(shell) = self.shell(id) else {
+            return;
+        };
+        if shell.ended {
+            self.restart_shell(id, false, window, cx);
+            return;
+        }
+        if !shell.port.ready.get() || self.confirming {
+            return;
+        }
+        self.confirming = true;
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            "Reconnect terminal?",
+            Some("This ends the current SSH session and opens a new shell. Running commands may stop. Previous output stays in this tab."),
+            &["Cancel", "Reconnect"],
+            cx,
+        );
+        cx.spawn_in(window, async move |view, cx| {
+            let agreed = answer.await.ok() == Some(1);
+            let _ = view.update_in(cx, |this, window, cx| {
+                this.confirming = false;
+                if agreed {
+                    this.disconnect_shell(id, cx);
+                    this.restart_shell(id, false, window, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn stop_retrying(&mut self, id: usize, cx: &mut Context<Self>) {
@@ -225,15 +302,15 @@ impl Workspace {
         }
     }
 
-    /// Turning automatic reconnection off also ends the attempts that are waiting.
+    /// Turning automatic reconnection off also ends the attempts that are waiting, except in a terminal
+    /// the person set to reconnect.
     pub(super) fn stop_disabled_retries(&mut self, cx: &mut Context<Self>) {
-        if crate::settings::auto_reconnect(cx) {
-            return;
-        }
         let waiting: Vec<_> = self
             .tabs
             .iter()
-            .filter(|tab| matches!(&tab.content, Content::Shell(shell) if shell.waiting()))
+            .filter(|tab| {
+                matches!(&tab.content, Content::Shell(shell) if shell.waiting() && !shell.reconnects(cx))
+            })
             .map(|tab| tab.id)
             .collect();
         for id in waiting {
