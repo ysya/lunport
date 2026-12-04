@@ -54,7 +54,7 @@ pub(crate) fn run(
             },
             |window, cx| {
                 window.set_window_title(WINDOW_TITLE);
-                let view = cx.new(|cx| Migration::new(gate, handle, host, window, cx));
+                let view = cx.new(|cx| Migration::new(gate, handle, host, None, window, cx));
                 let weak = view.downgrade();
                 window.on_window_should_close(cx, move |_, cx| {
                     weak.read_with(cx, |view, _| !view.busy).unwrap_or(true)
@@ -133,6 +133,7 @@ impl Migration {
         gate: Arc<RecordsMigration>,
         runtime: tokio::runtime::Handle,
         host: bool,
+        status: Option<Status>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -147,7 +148,7 @@ impl Migration {
             gate,
             runtime,
             host,
-            status: None,
+            status,
             review: None,
             compatible: false,
             panel: false,
@@ -160,7 +161,9 @@ impl Migration {
             preview: false,
             _keep: Vec::new(),
         };
-        view.start(Job::Status, window, cx);
+        if view.status.is_none() {
+            view.start(Job::Status, window, cx);
+        }
         view
     }
 
@@ -330,16 +333,20 @@ impl Migration {
                 .children(self.error.as_ref().map(|error| ui::alert(crate::ai_request::reveal(error), None, cx))))
     }
 
-    fn source_code(&mut self, label: &'static str, hint: &'static str, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let input = self.code.get_or_insert_with(|| {
-            let input = cx.new(|cx| InputState::new(window, cx).masked(true));
+    fn code_input(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
+        self.code.get_or_insert_with(|| {
+            let input = cx.new(|cx| InputState::new(window, cx).auto_grow(2, usize::MAX).soft_wrap(true));
             cx.subscribe(&input, |_, _, event, cx| {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
                 }
             }).detach();
             input
-        });
+        }).clone()
+    }
+
+    fn source_code(&mut self, label: &'static str, hint: &'static str, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let input = self.code_input(window, cx);
         let theme = cx.theme();
         let fill = match (self.busy, theme.mode.is_dark()) {
             (true, true) => theme.input.opacity(0.8),
@@ -347,7 +354,9 @@ impl Migration {
             (false, true) => theme.input.opacity(0.3),
             (false, false) => gpui::transparent_black(),
         };
-        let control = gpui::Styled::h(Input::new(input).disabled(self.busy), rems(4.0))
+        let control = Input::new(&input)
+            .disabled(self.busy)
+            .min_h(rems(4.27))
             .text_size(rems(0.875))
             .bg(fill);
         ui::field(label, control).child(ui::hint(hint, cx))
@@ -496,9 +505,10 @@ impl Render for Migration {
         if self.receipt.as_ref().is_some_and(|receipt| !receipt.complete)
             || self.status.as_ref().is_some_and(|status| !status.pending.is_empty())
         {
-            form = form.child(self.source_code("Migration recovery code (optional)", "Supply the original sync code if this device no longer has the staged account key. It is used only for the selected resume operation.", window, cx))
-                .child(button("clear-recovery", "Clear recovery code", busy || self.code.as_ref().is_none_or(|input| input.read(cx).value().is_empty()), cx,
-                    |view, _, cx| { view.code = None; cx.notify(); }).outline());
+            let field = self.source_code("Migration recovery code (optional)", "Supply the original sync code if this device no longer has the staged account key. It is used only for the selected resume operation.", window, cx);
+            let empty = self.code.as_ref().is_none_or(|input| input.read(cx).value().is_empty());
+            form = form.child(field.child(div().child(button("clear-recovery", "Clear recovery code", busy || empty, cx,
+                |view, _, cx| { view.code = None; cx.notify(); }).outline())));
         }
         form = form.child(self.pending_migrations(cx));
         if self.status.as_ref().is_some_and(Status::ready) {
@@ -511,7 +521,10 @@ impl Render for Migration {
 /// The review of a saved workspace on a disposable copy, as the preview shows it. What it is asked to migrate is that copy, never
 /// the profile's own files.
 #[cfg(debug_assertions)]
-pub(crate) fn preview(landing: bool, cx: &mut App) {
+pub(crate) fn preview(state: &str, cx: &mut App) {
+    let landing = state == "workspace-landing";
+    let pending = state == "workspace-recovery-code";
+    let sample_code = state == "workspace-code" || pending;
     let opened = lunport_service::desktop_core::startup::isolated_migration_smoke().and_then(
         |(gate, directory, _)| {
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -531,9 +544,15 @@ pub(crate) fn preview(landing: bool, cx: &mut App) {
                 |window, cx| {
                     window.set_window_title(WINDOW_TITLE);
                     let view = cx.new(|cx| {
-                        let mut view = Migration::new(gate, handle, false, window, cx);
+                        let status = pending.then(smoke::pending_fixture);
+                        let mut view = Migration::new(gate, handle, false, status, window, cx);
                         view.preview = true;
                         view.panel = !landing;
+                        if sample_code {
+                            view.code_input(window, cx).update(cx, |input, cx| {
+                                input.set_value("Example recovery text only\nNo account or device is attached.", window, cx);
+                            });
+                        }
                         // The copy and its runtime last as long as the window.
                         view._keep = vec![Box::new(directory), Box::new(runtime)];
                         view
