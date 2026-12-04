@@ -1,9 +1,9 @@
 //! The console's SQL editor: gpui-component's code editor with a PostgreSQL grammar and completion from the schema the
 //! console has read.
 use super::completion::{self, Kind};
-use gpui::{Context, Task, Window};
+use gpui::{App, Context, Task, Window};
 use gpui_component::{
-    RopeExt,
+    ActiveTheme, RopeExt,
     highlighter::{LanguageConfig, LanguageRegistry},
     input::{CompletionProvider, InputState, Rope},
 };
@@ -12,7 +12,11 @@ use lsp_types::{
     TextEdit,
 };
 use lunport_service::desktop_core::sql::SchemaTree;
-use std::{cell::RefCell, rc::Rc, sync::Once};
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    sync::{Arc, Once},
+};
 
 const LANGUAGE: &str = "sql";
 
@@ -79,6 +83,24 @@ fn register_language() {
             ),
         );
     });
+}
+
+/// Gives the code editor the web console's colours: its text and line numbers on the card colour, the line holding the cursor on a
+/// 7% tint of the primary colour. gpui-component paints a code editor's ground, gutter and current line from the highlight theme
+/// whatever ground the input is given, and the console's editor is the only code editor, so the console sets them there. It reads
+/// before it writes, since a write tells every observer of the theme, this one included.
+pub(super) fn match_theme(cx: &mut App) {
+    let theme = cx.theme();
+    let ground = theme.group_box;
+    let current = theme.primary.opacity(0.07);
+    let style = &theme.highlight_theme.style;
+    if style.editor_background == Some(ground) && style.editor_active_line == Some(current) {
+        return;
+    }
+    let mut highlight = (*theme.highlight_theme).clone();
+    highlight.style.editor_background = Some(ground);
+    highlight.style.editor_active_line = Some(current);
+    cx.global_mut::<gpui_component::Theme>().highlight_theme = Arc::new(highlight);
 }
 
 /// The schema completion reads, shared with the console that loads it.
@@ -148,10 +170,7 @@ pub(super) fn state(
     cx: &mut Context<InputState>,
 ) -> InputState {
     register_language();
-    let mut state = InputState::new(window, cx)
-        .code_editor(LANGUAGE)
-        .rows(4)
-        .placeholder("Enter a SQL statement");
+    let mut state = InputState::new(window, cx).code_editor(LANGUAGE).rows(4);
     state.lsp.completion_provider = Some(Rc::new(Completions(names.clone())));
     state
 }

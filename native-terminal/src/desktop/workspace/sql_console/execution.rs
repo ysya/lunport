@@ -7,6 +7,11 @@ use gpui_component::{
 use lunport_service::desktop_core::sql::Truncation;
 
 actions!(native_sql, [RunCurrent, RunAll, CancelQuery]);
+
+/// The editor's text size, line height and where its text starts, in rems: the web console's 12.5, 20 and 35 pixels.
+const EDITOR_TEXT: f32 = 0.833333;
+const EDITOR_LINE: f32 = 1.333333;
+const EDITOR_TEXT_START: f32 = 2.333333;
 struct SqlKeys;
 impl Global for SqlKeys {}
 
@@ -186,12 +191,32 @@ impl SqlConsole {
             }))
     }
 
-    /// The editor in the key context its run keys are bound in. The caller gives it its place in the console.
-    pub(super) fn editor_element(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let theme = cx.theme();
-        // The input paints its line numbers on the highlight theme's editor ground, so the text takes the same one.
-        let ground = theme.highlight_theme.style.editor_background.unwrap_or(theme.background);
+    /// The editor in the key context its run keys are bound in, laid out as the web console's: 12.5-pixel monospace text on lines
+    /// of 20, 4 pixels above the first, on the card colour. The caller gives it its place in the console.
+    pub(super) fn editor_element(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
+        let ground = cx.theme().group_box;
         let mono = crate::ui::mono(cx);
+        let rem = window.rem_size();
+        // gpui-component draws line numbers five digits wide with 16 pixels after them; the web editor's gutter is narrower and
+        // its text starts 35 pixels in. The input is pulled left until its text starts there too, its first digits out of sight.
+        let size = rems(EDITOR_TEXT).to_pixels(rem);
+        let digits = window
+            .text_system()
+            .shape_line(
+                "00000".into(),
+                size,
+                &[gpui::TextRun {
+                    len: 5,
+                    font: gpui::font(mono.clone()),
+                    color: gpui::black(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                }],
+                None,
+            )
+            .width;
+        let pull = (digits + px(16.) - rems(EDITOR_TEXT_START).to_pixels(rem)).max(px(0.));
         div()
             .key_context("SqlEditor")
             .capture_action(cx.listener(|this, action: &input::Enter, window, cx| {
@@ -204,15 +229,25 @@ impl SqlConsole {
             }))
             .on_action(cx.listener(|this, _: &RunCurrent, window, cx| this.run(false, window, cx)))
             .on_action(cx.listener(|this, _: &RunAll, window, cx| this.run(true, window, cx)))
+            .flex()
+            .overflow_hidden()
+            .bg(ground)
             .child(
                 Input::new(&self.editor)
+                    .w_auto()
+                    .flex_1()
                     .h_full()
+                    .ml(-pull)
+                    .pl(px(0.))
+                    .pr(px(2.))
+                    .pt(px(4.))
+                    .pb(px(4.))
                     .bordered(false)
                     .rounded(px(0.))
                     .bg(ground)
                     .font_family(mono)
-                    .text_size(rems(0.833333))
-                    .line_height(rems(1.333333)),
+                    .text_size(rems(EDITOR_TEXT))
+                    .line_height(rems(EDITOR_LINE)),
             )
     }
 

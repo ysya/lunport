@@ -137,6 +137,9 @@ impl SqlConsole {
         cx: &mut Context<Self>,
     ) -> Self {
         execution::bind_keys(cx);
+        editor::match_theme(cx);
+        cx.observe_global::<gpui_component::Theme>(|_, cx| editor::match_theme(cx))
+            .detach();
         let names = editor::SchemaNames::default();
         let editor = cx.new(|cx| editor::state(&names, window, cx));
         let password = Self::password_field(window, cx);
@@ -506,7 +509,7 @@ impl Drop for SqlConsole {
 }
 
 impl Render for SqlConsole {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (background, border) = (theme.background, theme.border);
         let mut main = div()
@@ -524,7 +527,7 @@ impl Render for SqlConsole {
         } else {
             main = main
                 .child(
-                    self.editor_element(cx)
+                    self.editor_element(window, cx)
                         .flex_none()
                         .h(relative(0.38))
                         .min_h(rems(8.))
