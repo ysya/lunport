@@ -709,7 +709,7 @@ pub(super) fn preview(document: &str, cx: &mut App) -> bool {
     }
     let state = document.to_owned();
     cx.spawn(async move |cx| {
-        // The library can take minutes to read on a busy computer; the preview waits for it however long that takes.
+        // The preview waits for the library however long it takes to be read.
         loop {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(25))
