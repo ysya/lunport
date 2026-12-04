@@ -78,6 +78,24 @@ pub(crate) fn ask(core: Arc<DesktopCore>, hidden: bool, cx: &mut App) {
     }
 }
 
+/// Shows the sheet again when the person asks for it from Settings, as the web interface's Allow… does: even after Later, while
+/// saved items still wait for permission.
+pub(crate) fn reopen(core: Arc<DesktopCore>, cx: &mut App) {
+    let status = migration::identity_migration_status();
+    if waiting(&status).is_none() {
+        return;
+    }
+    if let Some(handle) = cx.try_global::<Sheet>().and_then(|sheet| sheet.window)
+        && handle.update(cx, |_, window, _| window.activate_window()).is_ok()
+    {
+        return;
+    }
+    match open(Some(core), status, |_| {}, cx) {
+        Ok(handle) => cx.default_global::<Sheet>().window = Some(handle),
+        Err(error) => eprintln!("Could not open the window that asks for saved credentials: {error}"),
+    }
+}
+
 /// Opens the sheet's window on `status`. `prepare` sees the view before it is first drawn.
 fn open(
     core: Option<Arc<DesktopCore>>,

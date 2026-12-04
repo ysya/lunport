@@ -4,7 +4,7 @@
 #[cfg(target_os = "macos")]
 mod permission;
 #[cfg(target_os = "macos")]
-pub(crate) use permission::{ask as ask_credential_permission, restart};
+pub(crate) use permission::{ask as ask_credential_permission, reopen as reopen_credential_permission, restart};
 #[cfg(all(debug_assertions, target_os = "macos"))]
 pub(crate) use permission::preview as preview_credential_permission;
 use crate::ai_request::reveal;

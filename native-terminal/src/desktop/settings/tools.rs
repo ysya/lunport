@@ -234,6 +234,17 @@ impl Tools {
         cx.notify();
     }
 
+    /// Asks for the saved credentials' permission in the same sheet the start shows, as the web interface's Allow… does.
+    fn allow_credentials(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        if let Some(core) = cx.global::<Settings>().owner.clone() {
+            let _ = window;
+            crate::identity::reopen_credential_permission(core, cx);
+            return;
+        }
+        self.review_credentials(true, window, cx);
+    }
+
     fn review_credentials(&mut self, allow: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
@@ -545,7 +556,7 @@ impl Tools {
                     ui::small_button("allow-migration", None, "Review credential permissions…")
                         .outline()
                         .disabled(self.busy)
-                        .on_click(cx.listener(|v, _, w, cx| v.review_credentials(true, w, cx))),
+                        .on_click(cx.listener(|v, _, w, cx| v.allow_credentials(w, cx))),
                 );
             }
             if status.credentials_retry_helps {
