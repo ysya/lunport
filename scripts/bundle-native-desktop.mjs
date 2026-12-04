@@ -5,7 +5,14 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-const args = process.argv.slice(2);
+let args = process.argv.slice(2);
+if (args[0] === "--tauri-action") {
+  const [, command, option, triple, ...extra] = args;
+  if (command !== "build" || extra.length || (option !== undefined && (option !== "--target" || !triple))) {
+    throw new Error("Expected tauri-action to call build with at most a target triple.");
+  }
+  args = triple ? ["--production", `--target=${triple}`] : ["--production"];
+}
 const production = args.includes("--production");
 const debug = args.includes("--debug");
 const target = args.find(arg => arg.startsWith("--target="))?.slice("--target=".length);

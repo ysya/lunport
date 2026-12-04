@@ -4,18 +4,9 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { appendFileSync, readFileSync, realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
-import { cratePackageName } from "./identity.mjs";
-import { setCargoPackageVersion } from "./set-app-version.mjs";
+import { cargoLockVersion, setCargoPackageVersion } from "./set-app-version.mjs";
 
-// The application crate's package name: the root package of its Cargo.lock.
-const APPLICATION_PACKAGE = cratePackageName(readFileSync(new URL("../src-tauri/Cargo.toml", import.meta.url), "utf8"));
-const escaped = text => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-
-export function cargoLockVersion(text, replacement) {
-  const match = new RegExp(`\\[\\[package\\]\\]\\r?\\nname = "${escaped(APPLICATION_PACKAGE)}"\\r?\\nversion = "([^"]+)"`).exec(text);
-  assert.ok(match, "Cargo.lock must contain the application package");
-  return replacement === undefined ? match[1] : text.replace(match[0], match[0].replace(`version = "${match[1]}"`, `version = "${replacement}"`));
-}
+export { cargoLockVersion } from "./set-app-version.mjs";
 
 export function withoutVersion(path, text) {
   if (path === "package.json" || path === "src-tauri/tauri.conf.json") {

@@ -1,12 +1,24 @@
 #!/usr/bin/env node
-// Stamps a beta version (X.Y.Z-N) into the three files that carry it, in the CI workspace only —
-// beta builds never commit this back (release-please keeps owning the version on main):
+// Stamp the application manifests and both Cargo lockfiles in the beta CI workspace.
 //
 //   node scripts/set-app-version.mjs 0.16.1-1
+import assert from "node:assert/strict";
 import { readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
 import { BETA_VERSION_RE, workflowCommandMessage } from "./beta-channel.mjs";
+import { cratePackageName } from "./identity.mjs";
+
+// The application crate's package name: the root package of its Cargo.lock.
+const APPLICATION_PACKAGE = cratePackageName(readFileSync(new URL("../src-tauri/Cargo.toml", import.meta.url), "utf8"));
+const escaped = text => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+export function cargoLockVersion(text, replacement) {
+  const match = new RegExp(`\\[\\[package\\]\\]\\r?\\nname = "${escaped(APPLICATION_PACKAGE)}"\\r?\\nversion = "([^"]+)"`).exec(text);
+  assert.ok(match, "Cargo.lock must contain the application package");
+  return replacement === undefined ? match[1] : text.replace(match[0], match[0].replace(`version = "${match[1]}"`, `version = "${replacement}"`));
+}
+
 
 /** Replace the `version` key of the `[package]` table only; dependency tables keep theirs. */
 export function setCargoPackageVersion(toml, version) {
@@ -51,6 +63,9 @@ function main(version) {
   }
   const cargo = "src-tauri/Cargo.toml";
   writeFileSync(cargo, setCargoPackageVersion(readFileSync(cargo, "utf8"), version));
+  for (const file of ["src-tauri/Cargo.lock", "native-terminal/Cargo.lock"]) {
+    writeFileSync(file, cargoLockVersion(readFileSync(file, "utf8"), version));
+  }
   console.log(`app version set to ${version}`);
 }
 
