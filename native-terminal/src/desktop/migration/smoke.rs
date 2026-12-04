@@ -52,35 +52,7 @@ pub(crate) fn smoke(window: &mut Window, cx: &mut App) {
                 if ready {break;}
                 cx.background_executor().timer(Duration::from_millis(12)).await;
             }
-            let input = view.update_in(cx, |view, window, cx| {
-                if !view.status.as_ref().is_some_and(Status::can_preview) {
-                    return None;
-                }
-                view.panel = true;
-                let input = view.code_input(window, cx);
-                input.update(cx, |input, cx| {
-                    input.focus(window, cx);
-                    input.insert("example recovery text", window, cx);
-                });
-                cx.notify();
-                Some(input)
-            }).unwrap();
-            if let Some(input) = input {
-                let (send, receive) = async_channel::bounded(1);
-                cx.on_next_frame(move |_, _| { let _ = send.try_send(()); });
-                receive.recv().await.unwrap();
-                cx.update(|window, cx| {
-                    assert!(window.dispatch_keystroke(gpui::Keystroke::parse("enter").unwrap(), cx));
-                    input.update(cx, |input, cx| input.insert("another line", window, cx));
-                }).unwrap();
-                view.update(cx, |view, cx| {
-                    assert!(!view.busy && view.review.is_none());
-                    assert_eq!(view.take_code(cx).unwrap().as_str(), "example recovery text\nanother line");
-                    assert!(view.code.is_none());
-                }).unwrap();
-                println!("Verified that Enter inserts a new line in the recovery field and that taking the code clears the field.");
-            }
-            view.update_in(cx, |view, window, cx| {
+            let (journal, input) = view.update_in(cx, |view, window, cx| {
                 let status = pending_fixture();
                 assert!(!status.can_preview());
                 let journal = status.pending[0].clone();
@@ -88,12 +60,33 @@ pub(crate) fn smoke(window: &mut Window, cx: &mut App) {
                 view.panel = true;
                 view.preview = true;
                 let input = view.code_input(window, cx);
-                input.update(cx, |input, cx| input.set_value("example recovery text\nanother line", window, cx));
+                input.update(cx, |input, cx| {
+                    input.focus(window, cx);
+                    input.insert("example recovery text", window, cx);
+                });
+                cx.notify();
+                (journal, input)
+            }).unwrap();
+            for _ in 0..2 {
+                let (send, receive) = async_channel::bounded(1);
+                cx.on_next_frame(move |window, _| {
+                    window.refresh();
+                    let _ = send.try_send(());
+                });
+                receive.recv().await.unwrap();
+            }
+            cx.update(|window, cx| {
+                assert!(window.dispatch_keystroke(gpui::Keystroke::parse("enter").unwrap(), cx));
+                input.update(cx, |input, cx| input.insert("another line", window, cx));
+            }).unwrap();
+            view.update_in(cx, |view, window, cx| {
                 view.resume(journal, window, cx);
                 assert!(!view.busy && view.receipt.is_none());
                 assert_eq!(view.take_code(cx).unwrap().as_str(), "example recovery text\nanother line");
+                assert!(view.code.is_none());
                 cx.notify();
             }).unwrap();
+            println!("Verified that Enter inserts a new line in the recovery field, preview Resume leaves the draft alone, and taking the code clears the field.");
             assert_eq!(std::fs::read(&source).unwrap(),original);
             println!("Rendered and refreshed the Legacy workspace review without changing its saved state.");
             drop(runtime);
