@@ -521,9 +521,13 @@ impl Workspace {
                                         matches!(phase, Phase::Open | Phase::Connecting | Phase::Question | Phase::Waiting),
                                         |menu| {
                                             menu.item(
-                                                PopupMenuItem::new(if waiting { "Stop retrying" } else { "Disconnect session" })
-                                                    .icon(ui::icon("unplug"))
-                                                    .on_click(on(|this, id, _, cx| this.disconnect_shell(id, cx))),
+                                                ui::danger_item(
+                                                    if waiting { "Stop retrying" } else { "Disconnect session" },
+                                                    Some("unplug"),
+                                                    false,
+                                                    cx,
+                                                )
+                                                .on_click(on(|this, id, _, cx| this.disconnect_shell(id, cx))),
                                             )
                                         },
                                     );
@@ -575,7 +579,7 @@ impl Workspace {
                     )
                     .child(
                         icon_extra_small(("tmux-options", id), "ellipsis", "tmux options")
-                            .dropdown_menu_with_anchor(gpui::Corner::BottomRight, move |menu: PopupMenu, _, _| {
+                            .dropdown_menu_with_anchor(gpui::Corner::BottomRight, move |menu: PopupMenu, _, cx| {
                                 let (view, tmux) = (view.clone(), tmux.clone());
                                 let find = tmux.clone();
                                 let mut menu = menu
@@ -606,7 +610,7 @@ impl Workspace {
                                         [("Terminate window…", false), ("Terminate session…", true)]
                                     {
                                         let tmux = tmux.clone();
-                                        menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                                        menu = menu.item(ui::danger_item(label, None, false, cx).on_click(move |_, window, cx| {
                                             let _ = tmux.update(cx, |view, cx| view.request_end(session, window, cx));
                                         }));
                                     }

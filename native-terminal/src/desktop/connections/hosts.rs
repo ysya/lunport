@@ -636,7 +636,7 @@ impl Connections {
         let view = cx.entity().downgrade();
         let (id, address, iap) = (host.id.clone(), host.address.clone(), host.iap);
         surface
-            .context_menu(move |menu, _, _| host_menu(menu, &view, &id, &address, ready, iap, editable))
+            .context_menu(move |menu, _, cx| host_menu(menu, &view, &id, &address, ready, iap, editable, cx))
             .into_any_element()
     }
 
@@ -1227,6 +1227,7 @@ fn host_menu(
     ready: bool,
     iap: bool,
     editable: bool,
+    cx: &App,
 ) -> PopupMenu {
     let on = |change: fn(&mut Connections, &str, &mut Window, &mut Context<Connections>)| {
         let (view, id) = (view.clone(), id.to_owned());
@@ -1288,9 +1289,7 @@ fn host_menu(
         )
         .separator()
         .item(
-            PopupMenuItem::new("Delete host…")
-                .icon(ui::icon("trash-2"))
-                .disabled(!editable)
+            ui::danger_item("Delete host…", Some("trash-2"), !editable, cx)
                 .on_click(on(|this, id, window, cx| this.open_organize(vec![id.to_owned()], Kind::Delete, window, cx))),
         )
 }

@@ -50,6 +50,27 @@ pub(crate) fn icon(name: &str) -> Icon {
     Icon::default().path(SharedString::from(format!("icons/{name}.svg")))
 }
 
+/// A menu entry that ends or removes something, in the danger colour as the web interface's destructive menu items are, at
+/// half strength while `disabled`.
+pub(crate) fn danger_item(
+    label: impl Into<SharedString>,
+    icon_name: Option<&str>,
+    disabled: bool,
+    cx: &App,
+) -> gpui_component::menu::PopupMenuItem {
+    let label = label.into();
+    let shade = move |cx: &App| {
+        let danger = cx.theme().danger;
+        if disabled { danger.opacity(0.5) } else { danger }
+    };
+    let item = gpui_component::menu::PopupMenuItem::element(move |_, cx| div().text_color(shade(cx)).child(label.clone()))
+        .disabled(disabled);
+    match icon_name {
+        Some(name) => item.icon(icon(name).text_color(shade(cx))),
+        None => item,
+    }
+}
+
 /// The family that addresses, fingerprints and other exact text are set in.
 pub(crate) fn mono(cx: &App) -> SharedString {
     cx.theme().mono_font_family.clone()
