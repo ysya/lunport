@@ -42,12 +42,33 @@ impl Form {
         window: &mut Window,
         cx: &mut App,
     ) -> Self {
-        let mut rule = original.clone().unwrap_or_else(new_rule);
+        Self::starting(original.clone(), original, hosts, window, cx)
+    }
+
+    /// The editor of a new rule that opens holding `draft`, host included.
+    pub(super) fn prefilled(
+        draft: TunnelRule,
+        hosts: &[(String, String)],
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
+        Self::starting(None, Some(draft), hosts, window, cx)
+    }
+
+    fn starting(
+        original: Option<TunnelRule>,
+        start: Option<TunnelRule>,
+        hosts: &[(String, String)],
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
+        let held = start.is_some();
+        let mut rule = start.unwrap_or_else(new_rule);
         let mut items: Vec<_> = hosts
             .iter()
             .map(|(id, name)| (name.clone(), id.clone()))
             .collect();
-        let selected = if original.is_some() {
+        let selected = if held {
             Some(rule.host_id.clone())
         } else {
             items.first().map(|(_, id)| id.clone())

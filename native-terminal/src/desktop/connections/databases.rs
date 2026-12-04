@@ -6,7 +6,7 @@ use crate::{
     ui,
     workspace::{
         DatabaseClosed, DatabaseEditor, DatabaseSaved, PortAction, PortsDocument, Source,
-        has_password, kind_label, shown, tls_description, tls_label,
+        create_tunnel, has_password, kind_label, shown, tls_description, tls_label,
     },
 };
 use gpui::{
@@ -27,6 +27,7 @@ use lunport_service::desktop_core::{
         SavedDatabase, ServerTarget, TlsMode,
     },
     sql::ports::{DatabaseEnvironment, DatabaseLive, DatabasePhase, DatabaseStep, DatabaseView},
+    tunnels::{ForwardKind, ForwardSpec, TunnelRule},
 };
 use std::{
     sync::Arc,
@@ -565,6 +566,31 @@ impl DatabasesPage {
             }
             "database" => self.select(Some(ORDERS.into()), cx),
             "database-server" => self.select(Some(WAREHOUSE.into()), cx),
+            "database-create-tunnel" => {
+                self.select(Some(WAREHOUSE.into()), cx);
+                // The port panel reads the databases after the page opens; Create tunnel… is pressed once Warehouse is listed.
+                cx.spawn_in(window, async move |page, cx| {
+                    for _ in 0..1200 {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(25))
+                            .await;
+                        let pressed = page.update_in(cx, |page, window, cx| {
+                            let Some(Ok(views)) = page.views(cx) else {
+                                return false;
+                            };
+                            let warehouse = views.into_iter().find(|view| view.database.id == WAREHOUSE);
+                            if let Some(draft) = warehouse.and_then(|view| tunnel_draft(&view.database)) {
+                                page.create_tunnel(draft, window, cx);
+                            }
+                            true
+                        });
+                        if pressed.unwrap_or(true) {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+            }
             "new-database" => self.edit(None, hosts, window, cx),
             "new-database-postgres" | "new-database-cloud" | "new-database-error" => {
                 self.preview.editor = Some(match state {
@@ -587,6 +613,14 @@ impl DatabasesPage {
 }
 
 impl Connections {
+    /// Shows the Tunnels page with the editor of a new rule holding `draft`, as a database's Create tunnel… asks.
+    fn create_tunnel(&mut self, draft: TunnelRule, window: &mut Window, cx: &mut Context<Self>) {
+        self.show(Page::Tunnels, window, cx);
+        if let Some(page) = self.pages.get(&Page::Tunnels) {
+            create_tunnel(&page.view, draft, window, cx);
+        }
+    }
+
     /// Opens on the Databases page what `action` asks for there: a new or a saved database's editor, or the ports, which the page
     /// runs. Gives back an action that is not for the page.
     pub(super) fn database_action(
@@ -626,12 +660,13 @@ impl Connections {
 /// The Databases page in the state `document` names, once the library has been read; false for a document of another page.
 #[cfg(debug_assertions)]
 pub(super) fn preview(document: &str, cx: &mut App) -> bool {
-    const DOCUMENTS: [&str; 13] = [
+    const DOCUMENTS: [&str; 14] = [
         "databases",
         "databases-empty",
         "database-unsupported",
         "database",
         "database-server",
+        "database-create-tunnel",
         "ports",
         "new-database",
         "new-database-postgres",
@@ -691,6 +726,25 @@ fn active(live: &DatabaseLive) -> bool {
 }
 
 /// The host the database is reached through, by id.
+/// The rule Create tunnel… opens the tunnel editor with: named after the database, through the host the database is reached
+/// through, listening on 127.0.0.1 on whatever port is free, to the server's host and port as that host reaches them. None for a
+/// server reached directly.
+fn tunnel_draft(database: &SavedDatabase) -> Option<TunnelRule> {
+    let (host, server) = (route_host(database)?, database.server.as_ref()?);
+    Some(TunnelRule {
+        id: String::new(),
+        name: database.name.clone(),
+        host_id: host.to_owned(),
+        forward: ForwardSpec {
+            kind: ForwardKind::Local,
+            bind_address: "127.0.0.1".into(),
+            port: 0,
+            target_host: server.host.clone(),
+            target_port: server.port,
+        },
+    })
+}
+
 fn route_host(database: &SavedDatabase) -> Option<&str> {
     (database.network == DatabaseNetwork::Private)
         .then_some(database.via_host.as_deref())
@@ -1605,8 +1659,35 @@ impl DatabasesPage {
         }
         let mut parts = vec![connection.into_any_element()];
         parts.push(self.ai_access(view, library, cx).into_any_element());
+        if alias.is_some()
+            && let Some(draft) = tunnel_draft(database)
+        {
+            parts.push(
+                div()
+                    .child(
+                        ui::small_button("database-create-tunnel", Some("arrow-left-right"), "Create tunnel…")
+                            .outline()
+                            .disabled(self.busy || !library.editable)
+                            .on_click(cx.listener(move |page, _, window, cx| {
+                                page.create_tunnel(draft.clone(), window, cx)
+                            })),
+                    )
+                    .into_any_element(),
+            );
+        }
         parts.push(self.record_buttons(view, library, cx).into_any_element());
         parts
+    }
+
+    /// Opens the Tunnels page with the editor of a new rule holding `draft`.
+    fn create_tunnel(&mut self, draft: TunnelRule, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(connections) = self.connections.upgrade() else {
+            return;
+        };
+        // The window shows the Tunnels page on its next turn, as it does for a page the sidebar opens.
+        window.defer(cx, move |window, cx| {
+            connections.update(cx, |connections, cx| connections.create_tunnel(draft, window, cx));
+        });
     }
 
     /// The details of a Cloud SQL database: its AI access, whether it is started, and what other apps connect to its local port with.

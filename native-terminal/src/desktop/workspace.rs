@@ -50,6 +50,7 @@ pub(crate) use {
         tls_description, tls_label,
     },
     database_ports::{Action as PortAction, PortsDocument},
+    tunnels::create_tunnel,
 };
 
 use super::{

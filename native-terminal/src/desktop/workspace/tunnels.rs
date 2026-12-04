@@ -1,7 +1,7 @@
 //! The human-operated SSH tunnels document. Dropping a tab leaves its running tunnels in the owner.
 use super::{Content, Source, Tab, Workspace};
 use crate::approval::ApprovalView;
-use gpui::{Context, Entity, PromptLevel, Task, Window, prelude::*};
+use gpui::{AnyView, App, Context, Entity, PromptLevel, Task, Window, prelude::*};
 use gpui_component::input::InputState;
 use lunport_service::desktop_core::{DesktopCore, terminal::Prompt, tunnels::*};
 use std::{collections::HashMap, sync::Arc, time::Duration};
@@ -141,11 +141,48 @@ impl TunnelDocument {
         cx.notify();
     }
     fn edit(&mut self, original: Option<TunnelRule>, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_form(original, None, window, cx);
+    }
+    /// Opens the editor of a new rule holding `draft`, once the rules have been read; an editor already open is left as it is.
+    fn edit_draft(&mut self, draft: TunnelRule, window: &mut Window, cx: &mut Context<Self>) {
+        if self.form.is_some() {
+            return;
+        }
+        if self.catalog.is_some() {
+            return self.open_form(None, Some(draft), window, cx);
+        }
+        let core = self.core.clone();
+        cx.spawn_in(window, async move |view, cx| {
+            let catalog = cx
+                .background_executor()
+                .spawn(async move { core.tunnel_catalog() })
+                .await;
+            let _ = view.update_in(cx, |view, window, cx| {
+                if view.catalog.is_none() {
+                    view.loaded(catalog, cx);
+                }
+                if view.form.is_none() {
+                    view.open_form(None, Some(draft), window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+    fn open_form(
+        &mut self,
+        original: Option<TunnelRule>,
+        draft: Option<TunnelRule>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(catalog) = &self.catalog else { return };
         if self.busy || !catalog.editable {
             return;
         }
-        let f = Form::new(original, &catalog.hosts, window, cx);
+        let f = match draft {
+            Some(draft) => Form::prefilled(draft, &catalog.hosts, window, cx),
+            None => Form::new(original, &catalog.hosts, window, cx),
+        };
         self._kind = Some(f.watch_kind(cx));
         self.form = Some(f);
         self.error = None;
@@ -247,6 +284,14 @@ impl TunnelDocument {
         })
         .detach();
         cx.notify();
+    }
+}
+
+/// Opens the Tunnels page's editor on a new rule holding `draft`, as a database's Create tunnel… does. Nothing is saved until the
+/// person saves it.
+pub(crate) fn create_tunnel(page: &AnyView, draft: TunnelRule, window: &mut Window, cx: &mut App) {
+    if let Ok(document) = page.clone().downcast::<TunnelDocument>() {
+        document.update(cx, |document, cx| document.edit_draft(draft, window, cx));
     }
 }
 
