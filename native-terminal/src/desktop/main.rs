@@ -205,6 +205,8 @@ fn run() -> Result<(), String> {
         }
         #[cfg(feature = "owned-core")]
         if let Source::Owned { core, .. } = &source {
+            #[cfg(target_os = "macos")]
+            let installed_owner = listener.is_some();
             if let Some(listener) = listener {
                 listener.attach(host, cx);
                 identity::mcp_notice::load(cx);
@@ -229,7 +231,9 @@ fn run() -> Result<(), String> {
                 connections::preview(document.to_str().unwrap_or_default(), cx);
             }
             #[cfg(target_os = "macos")]
-            installation::init(core.clone(), hidden, cx);
+            if installed_owner {
+                installation::init(core.clone(), hidden, cx);
+            }
             return;
         }
         let smoke = matches!(source, Source::Smoke);
