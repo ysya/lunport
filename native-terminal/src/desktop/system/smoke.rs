@@ -73,9 +73,14 @@ pub(crate) fn run(mode: &std::ffi::OsStr, cx: &mut App) {
             }
         }).unwrap();
         let deadline = Instant::now() + Duration::from_secs(if wayland { 45 } else { 20 });
-        if test_hotkey && !wayland {
+        if test_hotkey {
             loop {
-                if cx.update(|cx| connections::smoke_quick_connect(cx)).unwrap() {
+                let opened = cx.update(|cx| {
+                    connections::smoke_quick_connect(cx).is_some_and(|workspace| {
+                        !wayland || workspace.update(cx, |_, window, _| window.is_window_active()).unwrap_or(false)
+                    })
+                }).unwrap();
+                if opened {
                     break;
                 }
                 assert!(Instant::now() < deadline, "The shortcut did not open Quick connect in Workspace.");
@@ -96,8 +101,7 @@ pub(crate) fn run(mode: &std::ffi::OsStr, cx: &mut App) {
                     handle
                 } else { handle };
                 let restored = cx.windows().contains(&handle) && !cx.global::<System>().hidden.iter().any(|h| h.handle == handle);
-                (restored && (!wayland || !test_hotkey ||
-                    handle.update(cx, |_, window, _| window.is_window_active()).unwrap_or(false))).then_some(handle)
+                restored.then_some(handle)
             }).unwrap();
             if let Some(handle) = ready { break handle; }
             assert!(Instant::now() < deadline, "The desktop did not restore Connections.");
@@ -113,7 +117,7 @@ pub(crate) fn run(mode: &std::ffi::OsStr, cx: &mut App) {
             if requires_tray {
                 println!("Verified native tray creation, backgrounding and reopening the same Connections window.");
             } else {
-                println!("Verified the Wayland shortcut restored keyboard focus to Connections.");
+                println!("Verified the Wayland shortcut focused Quick connect and the saved Connections search was preserved.");
             }
             route_event(Event::Menu("quit".into()), cx);
         }).unwrap();

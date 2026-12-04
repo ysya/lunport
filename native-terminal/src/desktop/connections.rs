@@ -262,7 +262,16 @@ fn when_read(then: impl Fn(&mut Connections, &mut Window, &mut Context<Connectio
 
 #[cfg(target_os = "linux")]
 pub(crate) fn open_from_shortcut(token: Option<String>, cx: &mut App) {
-    present(None, token, cx);
+    if let Err(error) = show_workspace(Open::QuickConnect, active_display(cx), cx) {
+        eprintln!("{error}");
+        present(None, token, cx);
+        return;
+    }
+    if let Some(token) = token
+        && let Some(handle) = cx.global::<Windows>().workspace.as_ref().map(|(handle, _)| *handle)
+    {
+        let _ = handle.update(cx, |_, window, cx| crate::system::activate_from_portal(token, window, cx));
+    }
 }
 
 fn present(display: Option<DisplayId>, token: Option<String>, cx: &mut App) {
@@ -379,13 +388,9 @@ pub(crate) fn restore_wayland_launcher(handle: AnyWindowHandle, cx: &mut App) ->
 }
 
 #[cfg(debug_assertions)]
-pub(crate) fn smoke_quick_connect(cx: &App) -> bool {
-    cx.global::<Windows>()
-        .workspace
-        .as_ref()
-        .filter(|(handle, _)| cx.windows().contains(handle))
-        .and_then(|(_, view)| view.upgrade())
-        .is_some_and(|view| view.read(cx).smoke_palette_open())
+pub(crate) fn smoke_quick_connect(cx: &App) -> Option<AnyWindowHandle> {
+    let (handle, view) = cx.global::<Windows>().workspace.as_ref()?;
+    (cx.windows().contains(handle) && view.upgrade()?.read(cx).smoke_palette_open()).then_some(*handle)
 }
 
 #[cfg(all(target_os = "linux", debug_assertions))]
