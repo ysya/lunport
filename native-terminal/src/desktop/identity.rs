@@ -56,13 +56,13 @@ fn open(status: MigrationStatus, preview: bool, cx: &mut App) -> Result<AnyWindo
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
-                title: Some("Library migration".into()),
+                title: Some("Lunport".into()),
                 ..Default::default()
             }),
             ..crate::window_options()
         },
         move |window, cx| {
-            window.set_window_title("Library migration");
+            window.set_window_title("Lunport");
             let panel = cx.new(|_| Folders {
                 status,
                 busy: false,
