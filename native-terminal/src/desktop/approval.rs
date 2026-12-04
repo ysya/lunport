@@ -1121,26 +1121,28 @@ fn window_size(prompt: &Prompt) -> gpui::Size<gpui::Pixels> {
 }
 
 pub(crate) fn open_window(
-    title: &'static str,
     target: Option<String>,
     prompt: Prompt,
     answer: impl Fn(&Prompt, Option<String>) -> Result<(), String> + 'static,
     cx: &mut App,
 ) -> Result<gpui::AnyWindowHandle, String> {
-    let handle = open(title, target, prompt, answer, |_| {}, cx)?;
+    let handle = open(target, prompt, answer, |_| {}, cx)?;
     cx.activate(true);
     Ok(handle)
 }
 
 /// Opens the window of one question. `prepare` sees the view before it is first drawn.
 fn open(
-    title: &'static str,
     target: Option<String>,
     prompt: Prompt,
     answer: impl Fn(&Prompt, Option<String>) -> Result<(), String> + 'static,
     prepare: impl FnOnce(&mut ApprovalView) + 'static,
     cx: &mut App,
 ) -> Result<gpui::AnyWindowHandle, String> {
+    let title = match &prompt {
+        Prompt::HostKey(_) => "Lunport",
+        Prompt::Authentication(_) => "Lunport — Authentication",
+    };
     let answer = std::rc::Rc::new(answer);
     let dismiss = answer.clone();
     let current = prompt.clone();
@@ -1314,17 +1316,7 @@ pub(crate) fn preview(state: &str, cx: &mut App) {
             return;
         }
     };
-    let asked_by_ai = match &prompt {
-        Prompt::HostKey(r) => r.ai.is_some(),
-        Prompt::Authentication(r) => r.ai.is_some(),
-    };
-    let title = if asked_by_ai {
-        "AI request verification"
-    } else {
-        "Terminal verification"
-    };
     match open(
-        title,
         None,
         prompt,
         |_, _| Ok(()),

@@ -15,13 +15,8 @@ pub(crate) fn ask(
     cx: &mut App,
 ) -> Entity<Asked> {
     let asked = cx.new(|_| Asked);
-    // The titles of the web interface's own windows for these questions.
-    let title = match &prompt {
-        Prompt::HostKey(_) => "Lunport",
-        Prompt::Authentication(_) => "Lunport — Authentication",
-    };
     // A window that cannot open has refused the question already.
-    if let Ok(window) = crate::approval::open_window(title, None, prompt, answer, cx) {
+    if let Ok(window) = crate::approval::open_window(None, prompt, answer, cx) {
         cx.observe_release(&asked, move |_, cx| {
             cx.defer(move |cx| {
                 let _ = window.update(cx, |_, window, _| window.remove_window());

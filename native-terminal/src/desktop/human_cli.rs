@@ -76,16 +76,7 @@ fn display(id: u64, prompt: Option<Prompt>, cx: &mut App) {
     }
     let Some(prompt) = prompt else { return };
     let clients = cx.global::<Host>().clients.clone();
-    let asked_by_ai = match &prompt {
-        Prompt::HostKey(request) => request.ai.is_some(),
-        Prompt::Authentication(request) => request.ai.is_some(),
-    };
     if let Ok(handle) = crate::approval::open_window(
-        if asked_by_ai {
-            "AI request verification"
-        } else {
-            "Terminal verification"
-        },
         None,
         prompt,
         move |p, value| clients.answer(id, p, value),
