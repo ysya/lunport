@@ -1,5 +1,5 @@
 use super::*;
-use gpui::{App, EntityInputHandler, Focusable, Global, KeyBinding, KeyDownEvent, actions, px};
+use gpui::{App, EntityInputHandler, Focusable, Global, KeyBinding, KeyDownEvent, Pixels, actions, px};
 use gpui_component::{
     ActiveTheme, RopeExt,
     input::{self, Input},
@@ -8,10 +8,27 @@ use lunport_service::desktop_core::sql::Truncation;
 
 actions!(native_sql, [RunCurrent, RunAll, CancelQuery]);
 
-/// The editor's text size, line height and where its text starts, in rems: the web console's 12.5, 20 and 35 pixels.
+/// The editor's text size and line height in rems: the web console's 12.5 and 20 pixels.
 const EDITOR_TEXT: f32 = 0.833333;
 const EDITOR_LINE: f32 = 1.333333;
-const EDITOR_TEXT_START: f32 = 2.333333;
+
+pub(super) fn line_number_digits(lines: usize) -> usize {
+    lines.max(1).ilog10() as usize + 1
+}
+
+fn reserved_gutter_digits(lines: usize) -> usize {
+    // gpui-component reserves one extra digit, within its five-to-eight digit range.
+    (line_number_digits(lines) + 1).clamp(5, 8)
+}
+
+fn gutter_pull(lines: usize, digit: Pixels, rem: Pixels) -> Pixels {
+    let reserved_width = digit * reserved_gutter_digits(lines) as f32 + px(16.);
+    // CodeMirror's line-number box is at least 20 px, or the number plus 8 px of padding. Its other gutter and code padding
+    // use another 15 px at the default text size.
+    let shown_width = (digit * line_number_digits(lines) as f32 + px(8.)).max(px(20.)) + rem;
+    (reserved_width - shown_width).max(px(0.))
+}
+
 struct SqlKeys;
 impl Global for SqlKeys {}
 
@@ -212,16 +229,16 @@ impl SqlConsole {
         let ground = cx.theme().group_box;
         let mono = crate::ui::mono(cx);
         let rem = window.rem_size();
-        // gpui-component draws line numbers five digits wide with 16 pixels after them; the web editor's gutter is narrower and
-        // its text starts 35 pixels in. The input is pulled left until its text starts there too, its first digits out of sight.
+        // Pull only the unused part of the gutter out of sight.
+        let line_count = self.editor.read(cx).text().lines_len();
         let size = rems(EDITOR_TEXT).to_pixels(rem);
-        let digits = window
+        let digit = window
             .text_system()
             .shape_line(
-                "00000".into(),
+                "+".into(),
                 size,
                 &[gpui::TextRun {
-                    len: 5,
+                    len: 1,
                     font: gpui::font(mono.clone()),
                     color: gpui::black(),
                     background_color: None,
@@ -231,7 +248,7 @@ impl SqlConsole {
                 None,
             )
             .width;
-        let pull = (digits + px(16.) - rems(EDITOR_TEXT_START).to_pixels(rem)).max(px(0.));
+        let pull = gutter_pull(line_count, digit, rem);
         div()
             .key_context("SqlEditor")
             .capture_action(cx.listener(|this, action: &input::Enter, window, cx| {
@@ -452,6 +469,18 @@ impl SqlConsole {
 mod tests {
     use super::*;
     use gpui::{KeyContext, Keymap, Keystroke};
+
+    #[test]
+    fn line_number_gutter_keeps_all_digits_as_the_document_grows() {
+        let digit = px(7.5);
+        let gutter = |lines| digit * reserved_gutter_digits(lines) as f32 + px(16.)
+            - gutter_pull(lines, digit, px(15.));
+        assert_eq!(gutter(1), px(35.));
+        assert_eq!(gutter(10), px(38.));
+        assert_eq!(gutter(1_000), px(53.));
+        assert_eq!(gutter(10_000), px(60.5));
+        assert_eq!(gutter(100_000), px(68.));
+    }
 
     #[test]
     fn keyboard_actions_require_this_editor_and_cancel_requires_a_run() {

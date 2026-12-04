@@ -2,8 +2,8 @@
 //! database's explorer beside a toolbar, the SQL editor and the results of the last run.
 use gpui::{Context, Entity, FocusHandle, Window, div, prelude::*, relative, rems};
 use gpui_component::{
-    ActiveTheme,
-    input::InputState,
+    ActiveTheme, RopeExt,
+    input::{InputEvent, InputState},
 };
 use lunport_service::desktop_core::{
     DesktopCore,
@@ -165,6 +165,17 @@ impl SqlConsole {
             .detach();
         let names = editor::SchemaNames::default();
         let editor = cx.new(|cx| editor::state(&names, window, cx));
+        let mut digits = execution::line_number_digits(editor.read(cx).text().lines_len());
+        cx.subscribe(&editor, move |_, editor, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                let next = execution::line_number_digits(editor.read(cx).text().lines_len());
+                if digits != next {
+                    digits = next;
+                    cx.notify();
+                }
+            }
+        })
+        .detach();
         let password = Self::password_field(window, cx);
         let explorer = cx.new(|cx| explorer::Explorer::new(&database_id, window, cx));
         let mut this = Self {
