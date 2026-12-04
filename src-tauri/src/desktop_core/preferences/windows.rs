@@ -1,14 +1,14 @@
 use super::{has_store, Fixture, Page};
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use std::sync::mpsc;
 use webview2_com::{
-    take_pwstr, wait_with_pump, BrowserProcessExitedEventHandler, CoTaskMemPWSTR,
-    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
-    ExecuteScriptCompletedHandler, Microsoft::Web::WebView2::Win32::*,
-    NavigationCompletedEventHandler, NavigationStartingEventHandler,
-    WebResourceRequestedEventHandler,
+    take_pwstr, wait_with_pump, CoTaskMemPWSTR, CreateCoreWebView2ControllerCompletedHandler,
+    CreateCoreWebView2EnvironmentCompletedHandler, ExecuteScriptCompletedHandler,
+    Microsoft::Web::WebView2::Win32::*, NavigationCompletedEventHandler,
+    NavigationStartingEventHandler, WebResourceRequestedEventHandler,
 };
 use windows::{
     core::{w, Error, Interface, HSTRING, PCWSTR, PWSTR},
@@ -20,6 +20,10 @@ use windows::{
         },
         UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP},
     },
+};
+use windows_sys::Win32::{
+    Foundation::WAIT_OBJECT_0,
+    System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE},
 };
 
 pub(super) fn read(page: Page<'_>, fixture: Option<Fixture<'_>>) -> Result<Option<String>, String> {
@@ -36,7 +40,9 @@ pub(super) fn read(page: Page<'_>, fixture: Option<Fixture<'_>>) -> Result<Optio
     };
     run_webview(page, &directory, wait_for_exit)
         .map(Some)
-        .map_err(|_| "Could not read preferences from Microsoft Edge WebView2.".into())
+        .map_err(|error| {
+            format!("Could not read preferences from Microsoft Edge WebView2. {error}")
+        })
 }
 
 struct Apartment;
@@ -95,7 +101,7 @@ fn run_webview(
     directory: &Path,
     wait_for_exit: bool,
 ) -> webview2_com::Result<String> {
-    let _apartment = Apartment::new()?;
+    let apartment = Apartment::new()?;
     let window = HiddenWindow::new()?;
 
     let (tx, rx) = mpsc::channel();
@@ -132,33 +138,41 @@ fn run_webview(
     }
     let controller = wait_with_pump(rx)??;
     let result = evaluate(&environment, &controller, page);
-
-    if wait_for_exit {
-        // Fixture processes share only their disposable data folder. Wait for the browser
-        // to finish flushing it before the next process reads it or tries to delete it.
-        let environment = environment.cast::<ICoreWebView2Environment5>()?;
-        let (tx, rx) = mpsc::channel();
-        let mut token = 0;
-        // SAFETY: the environment lives until after the exit handler is removed.
-        unsafe {
-            environment.add_BrowserProcessExited(
-                &BrowserProcessExitedEventHandler::create(Box::new(move |_, _| {
-                    let _ = tx.send(());
-                    Ok(())
-                })),
-                &mut token,
-            )?;
-            controller.Close()?;
-            drop(controller);
-            wait_with_pump(rx)?;
-            environment.remove_BrowserProcessExited(token)?;
+    let browser = (wait_for_exit && result.is_ok())
+        .then(|| browser_process(&controller))
+        .transpose();
+    // SAFETY: the controller was created on this thread and its parent is still alive.
+    unsafe { controller.Close()? };
+    drop(controller);
+    drop(environment);
+    drop(window);
+    drop(apartment);
+    if let Some(browser) = browser? {
+        // The fixture has an isolated profile. Wait for its browser to exit so the
+        // next process must load the settings from disk. A production reader only
+        // owns its controller and may share the browser with an older version.
+        // SAFETY: our process handle stays open throughout the wait.
+        if unsafe { WaitForSingleObject(browser.as_raw_handle(), 5_000) } != WAIT_OBJECT_0 {
+            return Err(webview2_com::Error::CallbackError(
+                "The isolated WebView2 browser did not exit after shutdown.".into(),
+            ));
         }
-    } else {
-        // A previous version's background browser may still share this user data folder.
-        // The reader only owns its controller and may return once it releases it.
-        unsafe { controller.Close()? };
     }
     result
+}
+
+fn browser_process(controller: &ICoreWebView2Controller) -> windows::core::Result<OwnedHandle> {
+    let mut pid = 0;
+    // SAFETY: the controller is live on this thread, and OpenProcess returns a new
+    // handle belonging to this process. Only request permission to wait for it.
+    unsafe {
+        controller.CoreWebView2()?.BrowserProcessId(&mut pid)?;
+        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if handle.is_null() {
+            return Err(Error::from_win32());
+        }
+        Ok(OwnedHandle::from_raw_handle(handle))
+    }
 }
 
 /// Policy and environment variables can redirect the user data folder. Verify the effective
