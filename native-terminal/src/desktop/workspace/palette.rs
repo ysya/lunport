@@ -462,9 +462,9 @@ impl Workspace {
                     return;
                 }
                 palette.chosen = if down {
-                    (palette.chosen + 1) % count
+                    (palette.chosen + 1).min(count - 1)
                 } else {
-                    (palette.chosen + count - 1) % count
+                    palette.chosen.saturating_sub(1)
                 };
                 // The list's children are the groups' headings and rows: the row's place counts the headings before it.
                 let chosen = palette.chosen;
