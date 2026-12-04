@@ -95,7 +95,7 @@ impl TmuxView {
             cx.notify();
             return;
         }
-        let pane = active.active_pane_id.clone();
+        let pane = self.location.pane(active).to_owned();
         let result = self.port.borrow_mut().command(|c| match split {
             Some(direction) => c.split_pane(&pane, direction),
             None => c.new_window(),
@@ -103,6 +103,9 @@ impl TmuxView {
         match result {
             Ok(()) => {
                 self.layout_from_pane = Some(pane);
+                if split.is_some() {
+                    self.focus_on_attach = true;
+                }
                 self.focus.focus(window);
             }
             Err(reason) => self.status = reason,
@@ -123,7 +126,7 @@ impl TmuxView {
             .overflow_x_scroll();
         for (i, w) in model.windows.iter().enumerate() {
             let id = w.id.clone();
-            let chosen = id == model.active_window_id;
+            let chosen = self.active().is_some_and(|active| active.id == id);
             windows = windows.child(
                 Button::new(("tmux-window", i))
                     .ghost()
@@ -148,6 +151,10 @@ impl TmuxView {
                         if this.port.borrow_mut().command(|c| c.select_window(&id)).is_ok() {
                             this.focus.focus(window);
                             this.focus_window = Some(id.clone());
+                            this.location.switch_window(&id);
+                            this.sync_panes(cx);
+                            #[cfg(feature = "owned-core")]
+                            this.remember_workspace(false, cx);
                             cx.notify();
                         }
                     })),
@@ -244,6 +251,20 @@ impl TmuxView {
             );
         }
         let name = fresh_name(sessions);
+        #[cfg(feature = "owned-core")]
+        let resume = self.remembered.as_ref().map(|saved| {
+            if let Some(previous) = sessions.iter().find(|row| saved.session.matches(&row.id, &row.created, &row.server)) {
+                let (session, saved) = (previous.clone(), saved.clone());
+                small("resume-tmux", Some("rotate-cw"), format!("Resume {}", session.name.escape_debug()))
+                    .outline()
+                    .on_click(cx.listener(move |view, _, window, cx| view.choose_remembered(session.clone(), &saved, window, cx)))
+                    .into_any_element()
+            } else {
+                div().child("Your last tmux session is no longer available.").into_any_element()
+            }
+        });
+        #[cfg(not(feature = "owned-core"))]
+        let resume: Option<AnyElement> = None;
         div()
             .id("tmux-picker")
             .w_full()
@@ -263,6 +284,7 @@ impl TmuxView {
                     .text_color(theme.foreground)
                     .child("Choose a tmux session"),
             )
+            .children(resume)
             .when(!matches!(self.status.as_str(), "Choose a remote session." | "No remote sessions."), |picker| {
                 picker.child(div().text_color(theme.danger).child(self.status.clone()))
             })
@@ -448,7 +470,7 @@ impl TmuxView {
             } else {
                 view.terminal.clone().into_any_element()
             };
-            let chosen = pane.id == active.active_pane_id && active.panes.iter().filter(|p| p.visible).count() > 1;
+            let chosen = pane.id == self.location.pane(active) && active.panes.iter().filter(|p| p.visible).count() > 1;
             area = area.child(
                 div()
                     .absolute()
@@ -460,7 +482,15 @@ impl TmuxView {
                     .bg(theme.background)
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _, _, _| this.command(|c| c.select_pane(&id))),
+                        cx.listener(move |this, _, _, cx| {
+                            if this.active().is_some_and(|active| active.active_pane_id != id) {
+                                this.command(|c| c.select_pane(&id));
+                            }
+                            this.location.switch_pane(&id);
+                            #[cfg(feature = "owned-core")]
+                            this.remember_workspace(false, cx);
+                            cx.notify();
+                        }),
                     )
                     .child(contents)
                     .when(chosen, |pane| {
@@ -480,7 +510,7 @@ impl Render for TmuxView {
         if !self.ended
             && let Some(active) = self.active()
         {
-            let current = active.active_pane_id.clone();
+            let current = self.location.pane(active).to_owned();
             let requested_window = self.focus_window.as_deref() == Some(active.id.as_str());
             let layout_changed = self
                 .layout_from_pane

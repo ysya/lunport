@@ -5,6 +5,8 @@ use crate::{
     workspace::reconnect::{self, Next, Recovery},
 };
 use gpui::{prelude::*, *};
+#[cfg(feature = "owned-core")]
+use lunport_service::desktop_core::recent::{TmuxIdentity, TmuxWorkspace};
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -13,10 +15,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod location;
 mod render;
 mod terminate;
 pub(crate) use render::spinner;
 pub use terminate::SessionTerminated;
+use location::Location;
 
 /// The person asked to leave the session from the status bar: the tab closes the way its own close does.
 pub struct DetachRequested;
@@ -73,6 +77,11 @@ pub struct TmuxView {
     status: String,
     sessions: Option<Vec<TmuxSession>>,
     snapshot: Option<Snapshot>,
+    location: Location,
+    #[cfg(feature = "owned-core")]
+    remembered: Option<TmuxWorkspace>,
+    #[cfg(feature = "owned-core")]
+    workspace_active: bool,
     panes: HashMap<String, PaneView>,
     pending_captures: HashMap<String, usize>,
     opened: bool,
@@ -111,6 +120,11 @@ impl TmuxView {
             status: "Looking up remote tmux sessions…".into(),
             sessions: None,
             snapshot: None,
+            location: Location::default(),
+            #[cfg(feature = "owned-core")]
+            remembered: None,
+            #[cfg(feature = "owned-core")]
+            workspace_active: false,
             panes: HashMap::new(),
             pending_captures: HashMap::new(),
             opened: false,
@@ -138,9 +152,30 @@ impl TmuxView {
     pub fn open_owned(
         core: std::sync::Arc<lunport_service::desktop_core::DesktopCore>,
         host_id: &str,
+        resume: Option<TmuxWorkspace>,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::connect(Source::Owned(core), host_id, cx)
+        let mut this = Self::connect(Source::Owned(core), host_id, cx);
+        if let Some(saved) = resume {
+            this.location.switch_window(&saved.window_id);
+            this.location.switch_pane(&saved.pane_id);
+            this.target = Some(TmuxSession {
+                id: saved.session.id,
+                name: saved.session.name,
+                created: saved.session.created,
+                server: saved.session.server,
+                destroy_unattached: false,
+            });
+            this.focus_on_attach = true;
+        }
+        this
+    }
+
+    #[cfg(feature = "owned-core")]
+    pub(crate) fn matches_workspace(&self, host: &str, saved: &TmuxWorkspace) -> bool {
+        (!self.ended || self.retry.is_some())
+            && self.host_id.as_deref() == Some(host)
+            && self.target.as_ref().is_some_and(|target| saved.session.matches(&target.id, &target.created, &target.server))
     }
 
     fn connect(source: Source, host_id: &str, cx: &mut Context<Self>) -> Self {
@@ -264,7 +299,11 @@ impl TmuxView {
         next.focus_on_attach = true;
         if !choose_again {
             next.target = self.target.take();
+            next.location = self.snapshot.as_ref().map(|model| self.location.for_reconnect(model))
+                .unwrap_or_else(|| self.location.clone());
         }
+        #[cfg(feature = "owned-core")]
+        { next.workspace_active = self.workspace_active; }
         if automatic && !next.ended {
             next.recovery = self.recovery;
             next.status = next.recovery.reconnecting();
@@ -297,11 +336,7 @@ impl TmuxView {
     }
 
     fn active(&self) -> Option<&TmuxWindow> {
-        let snapshot = self.snapshot.as_ref()?;
-        snapshot
-            .windows
-            .iter()
-            .find(|w| w.id == snapshot.active_window_id)
+        self.location.window(self.snapshot.as_ref()?)
     }
 
     pub fn active_terminal(&self) -> Option<&Entity<TerminalView>> {
@@ -309,7 +344,7 @@ impl TmuxView {
             return None;
         }
         self.panes
-            .get(&self.active()?.active_pane_id)
+            .get(self.location.pane(self.active()?))
             .map(|pane| &pane.terminal)
     }
 
@@ -362,7 +397,7 @@ impl TmuxView {
             Event::Status(message) => self.status = message,
             Event::Ended(message) => self.after_end(message, false, cx),
             Event::Lost(message) => self.after_end(message, true, cx),
-            Event::TmuxSessions(sessions) => self.discover_sessions(sessions),
+            Event::TmuxSessions(sessions) => self.discover_sessions(sessions, cx),
             Event::Output(bytes) => {
                 let changes = self.port.borrow_mut().control.feed(&bytes);
                 self.apply(changes, cx);
@@ -371,7 +406,8 @@ impl TmuxView {
         cx.notify();
     }
 
-    fn discover_sessions(&mut self, sessions: Vec<TmuxSession>) {
+    fn discover_sessions(&mut self, sessions: Vec<TmuxSession>, cx: &mut Context<Self>) {
+        let mut unavailable = None;
         self.status = if sessions.is_empty() { "No remote sessions." } else { "Choose a remote session." }.into();
         if let Some(target) = self.target.take() {
             if let Some(row) = sessions.iter().find(|row| same_session(&target, row)) {
@@ -393,10 +429,75 @@ impl TmuxView {
                 }
             } else {
                 self.status = "The tmux session you were using is no longer available.".into();
+                unavailable = Some(target);
             }
+            self.location = Location::default();
             self.recovery.stop();
         }
         self.sessions = Some(sessions);
+        #[cfg(feature = "owned-core")]
+        self.read_remembered(unavailable, cx);
+        #[cfg(not(feature = "owned-core"))]
+        let _ = (unavailable, cx);
+    }
+
+    #[cfg(feature = "owned-core")]
+    fn read_remembered(&mut self, unavailable: Option<TmuxSession>, cx: &mut Context<Self>) {
+        let Some((Source::Owned(core), host)) = &self.host else { return };
+        let (core, host) = (core.clone(), host.clone());
+        let read = cx.background_executor().spawn(async move {
+            if let Some(session) = unavailable {
+                let _ = core.forget_tmux_workspace(&host, &tmux_identity(&session));
+            }
+            core.recent_tmux_workspace(&host).ok().flatten()
+        });
+        self.tasks.push(cx.spawn(async move |view, cx| {
+            let remembered = read.await;
+            let _ = view.update(cx, |view, cx| {
+                if view.sessions.is_some() && !view.ended {
+                    view.remembered = remembered;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    #[cfg(feature = "owned-core")]
+    pub(crate) fn workspace_active(&self) -> bool {
+        self.workspace_active
+    }
+
+    #[cfg(feature = "owned-core")]
+    pub(crate) fn set_workspace_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        self.workspace_active = active;
+        self.remember_workspace(true, cx);
+    }
+
+    #[cfg(feature = "owned-core")]
+    fn remember_workspace(&mut self, activated: bool, cx: &mut Context<Self>) {
+        if self.ended || !self.workspace_active {
+            return;
+        }
+        let (Some((Source::Owned(core), host)), Some(session), Some(window)) = (&self.host, &self.target, self.active()) else {
+            return;
+        };
+        let mut workspace = TmuxWorkspace {
+            session: tmux_identity(session),
+            window_id: window.id.clone(),
+            pane_id: self.location.pane(window).to_owned(),
+            updated_at: 0,
+        };
+        if !activated && self.remembered.as_ref().is_some_and(|last| {
+            last.session == workspace.session && last.window_id == workspace.window_id && last.pane_id == workspace.pane_id
+        }) {
+            return;
+        }
+        let (core, host) = (core.clone(), host.clone());
+        workspace.touch();
+        self.remembered = Some(workspace.clone());
+        cx.background_executor().spawn(async move {
+            let _ = core.remember_tmux_workspace(&host, workspace);
+        }).detach();
     }
 
     /// Adds the host to the recent connections once its first session is attached. The record is optional, and a view without
@@ -441,9 +542,16 @@ impl TmuxView {
                     }
                     self.status = model.session_name.clone();
                     self.detach_warning = model.destroy_unattached;
+                    if let Some(id) = self.focus_window.as_ref().filter(|id| model.windows.iter().any(|window| &window.id == *id)) {
+                        self.location.switch_window(id);
+                    }
+                    self.location.reconcile(&model);
                     self.snapshot = Some(model);
                     self.sync_panes(cx);
+                    #[cfg(feature = "owned-core")]
+                    self.remember_workspace(false, cx);
                 }
+                Update::NewWindow(id) => self.focus_window = Some(id),
                 Update::Capture(id, bytes) => {
                     if finish_capture(&mut self.pending_captures, &id)
                         && let Some(pane) = self.panes.get(&id).filter(|pane| pane.error.is_none())
@@ -471,6 +579,7 @@ impl TmuxView {
                 }
                 Update::Error(reason) => {
                     self.layout_from_pane = None;
+                    self.focus_window = None;
                     self.status = reason;
                 }
                 Update::SessionEnded => cx.emit(SessionTerminated),
@@ -683,6 +792,37 @@ impl TmuxView {
             Err(error) => self.status = error,
         }
         cx.notify();
+    }
+
+    #[cfg(feature = "owned-core")]
+    fn choose_remembered(&mut self, row: TmuxSession, saved: &TmuxWorkspace, window: &mut Window, cx: &mut Context<Self>) {
+        self.choose(Some(row), window, cx);
+        if self.sessions.is_none() {
+            self.location.switch_window(&saved.window_id);
+            self.location.switch_pane(&saved.pane_id);
+        }
+    }
+
+    #[cfg(all(debug_assertions, feature = "owned-core"))]
+    pub(crate) fn preview_picker(&mut self, stale: bool) {
+        let Some(mut session) = self.target.take() else { return };
+        self.remembered = Some(TmuxWorkspace {
+            session: tmux_identity(&session), window_id: "@0".into(), pane_id: "%1".into(), updated_at: 1,
+        });
+        if stale {
+            session.created = "2".into();
+        }
+        self.snapshot = None;
+        self.panes.clear();
+        self.sessions = Some(vec![session]);
+        self.status = "Choose a remote session.".into();
+    }
+}
+
+#[cfg(feature = "owned-core")]
+fn tmux_identity(session: &TmuxSession) -> TmuxIdentity {
+    TmuxIdentity {
+        id: session.id.clone(), name: session.name.clone(), created: session.created.clone(), server: session.server.clone(),
     }
 }
 

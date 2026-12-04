@@ -78,6 +78,7 @@ impl Snapshot {
 pub enum Update {
     Topology,
     Snapshot(Snapshot),
+    NewWindow(String),
     Capture(String, Vec<u8>),
     CaptureError(String, String),
     SnapshotError(String),
@@ -325,6 +326,7 @@ pub enum Split {
 
 enum Kind {
     Layout,
+    NewWindow,
     Snapshot,
     Capture(String),
     Action,
@@ -451,7 +453,7 @@ impl Control {
     }
     pub fn new_window(&mut self) -> Result<Vec<u8>, String> {
         let session = self.session_id()?;
-        self.enqueue(Kind::Layout, vec![format!("new-window -t '{session}:'")])
+        self.enqueue(Kind::NewWindow, vec![format!("new-window -P -F '#{{window_id}}' -t '{session}:'")])
     }
 
     pub fn split_pane(&mut self, pane: &str, direction: Split) -> Result<Vec<u8>, String> {
@@ -687,7 +689,7 @@ impl Control {
             out.push(match req.kind {
                 Kind::Capture(pane) => Update::CaptureError(pane, reason),
                 Kind::Snapshot => Update::SnapshotError(reason),
-                Kind::Action | Kind::Layout | Kind::EndSession => Update::Error(reason),
+                Kind::Action | Kind::Layout | Kind::NewWindow | Kind::EndSession => Update::Error(reason),
             });
             return;
         }
@@ -703,6 +705,13 @@ impl Control {
             Kind::Layout => {
                 self.dirty = true;
                 return;
+            }
+            Kind::NewWindow => {
+                self.dirty = true;
+                match req.replies[0].as_slice() {
+                    [row] => std::str::from_utf8(row).ok().and_then(|value| id(value, b'@').ok()),
+                    _ => None,
+                }.map_or_else(|| Update::Error("Could not identify the new tmux window.".into()), |id| Update::NewWindow(id.to_owned()))
             }
             Kind::Action => return,
             Kind::EndSession => Update::SessionEnded,
@@ -843,8 +852,8 @@ mod tests {
             b"$0|2|4:5|@0|0|1|80|24|0|%0|0|0|80|24|1|off|shell\n",
         ));
         assert!(c.split_pane("@1", Split::Horizontal).is_err());
-        assert_eq!(c.new_window().unwrap(), b"new-window -t '$0:'\n");
-        assert!(matches!(&c.feed(&frame(1, b""))[..], [Update::Topology]));
+        assert_eq!(c.new_window().unwrap(), b"new-window -P -F '#{window_id}' -t '$0:'\n");
+        assert!(matches!(&c.feed(&frame(1, b"@2\n"))[..], [Update::NewWindow(id), Update::Topology] if id == "@2"));
         assert_eq!(
             c.split_pane("%12", Split::Horizontal).unwrap(),
             b"split-window -h -t %12\n"

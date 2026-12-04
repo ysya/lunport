@@ -21,9 +21,9 @@ Active: \x1b[32mactive (running)\x1b[0m since Mon 2026-11-24 05:33:10 UTC\r\nfra
 impl Workspace {
     /// Shows the state named after `workspace-`. Returns whether the name is one of the terminals' states.
     pub(super) fn preview_terminals(&mut self, state: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        const STATES: [&str; 18] = [
-            "tabs", "connecting", "reconnecting", "reconnect-attempt", "disconnected", "failed", "missing-key", "hostkey", "split", "tmux", "tmux-reconnecting", "files",
-            "palette", "palette-search", "palette-fuzzy", "palette-environments", "palette-database", "palette-empty",
+        const STATES: [&str; 21] = [
+            "tabs", "connecting", "reconnecting", "reconnect-attempt", "disconnected", "failed", "missing-key", "hostkey", "split", "tmux", "tmux-reconnecting", "tmux-picker", "tmux-picker-stale", "files",
+            "palette", "palette-search", "palette-tmux", "palette-fuzzy", "palette-environments", "palette-database", "palette-empty",
         ];
         if !STATES.contains(&state) {
             return false;
@@ -95,11 +95,13 @@ impl Workspace {
                 let shell = self.preview_shell(WEB_1, "web-1", Some(SESSION), window, cx);
                 self.dock(shell, window, cx);
             }
-            "tmux" | "tmux-reconnecting" => {
+            "tmux" | "tmux-reconnecting" | "tmux-picker" | "tmux-picker-stale" => {
                 let view = cx.new(|cx| {
                     let mut view = crate::tmux_view::TmuxView::preview(WEB_1, cx);
                     if state == "tmux-reconnecting" {
                         view.preview_waiting(cx);
+                    } else if state.starts_with("tmux-picker") {
+                        view.preview_picker(state == "tmux-picker-stale");
                     }
                     view
                 });
@@ -141,6 +143,14 @@ impl Workspace {
                 self.select(id, window, cx);
             }
             // Quick connect over the Workspace, with web-2 connected to last.
+            "palette-tmux" => {
+                use lunport_service::desktop_core::recent::{TmuxIdentity, TmuxWorkspace};
+                self.preview_palette("tmux", &[], window, cx);
+                self.preview_recent_tmux(WEB_1, TmuxWorkspace {
+                    session: TmuxIdentity { id: "$0".into(), name: "main".into(), created: "1".into(), server: "1:1".into() },
+                    window_id: "@0".into(), pane_id: "%1".into(), updated_at: 1,
+                }, cx);
+            }
             "palette" | "palette-search" | "palette-fuzzy" => {
                 self.preview_shell(WEB_1, "web-1", Some(SESSION), window, cx);
                 let query = match state {

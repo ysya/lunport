@@ -498,6 +498,38 @@ impl Workspace {
     }
 
     fn open_tmux(&mut self, record_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_tmux(record_id, window, cx, |source, host, cx| match source {
+            #[cfg(feature = "owned-core")]
+            Source::Owned { core, .. } => TmuxView::open_owned(core.clone(), host, None, cx),
+            Source::Backend(path) => TmuxView::open(path, host, cx),
+            Source::Smoke => TmuxView::smoke(cx),
+        });
+    }
+
+    #[cfg(feature = "owned-core")]
+    fn resume_tmux(
+        &mut self, host: &str, saved: lunport_service::desktop_core::recent::TmuxWorkspace,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        #[cfg(debug_assertions)]
+        if self.previewing {
+            return;
+        }
+        if let Some(tab) = self.tabs.iter().find(|tab| {
+            matches!(&tab.content, Content::Tmux(view) if view.read(cx).matches_workspace(host, &saved))
+        }) {
+            self.select(tab.id, window, cx);
+            return;
+        }
+        let Source::Owned { core, .. } = &self.source else { return };
+        let core = core.clone();
+        self.start_tmux(host, window, cx, |_, host, cx| TmuxView::open_owned(core, host, Some(saved), cx));
+    }
+
+    fn start_tmux(
+        &mut self, record_id: &str, window: &mut Window, cx: &mut Context<Self>,
+        open: impl FnOnce(&Source, &str, &mut Context<TmuxView>) -> TmuxView,
+    ) {
         if !self.has_terminal_space(cx) {
             return;
         }
@@ -509,14 +541,7 @@ impl Workspace {
         else {
             return;
         };
-        let view = match &self.source {
-            #[cfg(feature = "owned-core")]
-            Source::Owned { core, .. } => {
-                cx.new(|cx| TmuxView::open_owned(core.clone(), &host.id, cx))
-            }
-            Source::Backend(path) => cx.new(|cx| TmuxView::open(path, &host.id, cx)),
-            Source::Smoke => cx.new(TmuxView::smoke),
-        };
+        let view = cx.new(|cx| open(&self.source, &host.id, cx));
         let id = self.next_id;
         self.next_id += 1;
         self.notice = None;

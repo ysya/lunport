@@ -11,7 +11,7 @@ use gpui_component::{
     ActiveTheme,
     input::{Input, InputEvent, InputState},
 };
-use lunport_service::desktop_core::sql::ports::DatabaseEnvironment;
+use lunport_service::desktop_core::{recent::TmuxWorkspace, sql::ports::DatabaseEnvironment};
 use std::collections::{HashMap, HashSet};
 
 /// How many hosts Recent lists before All hosts lists the rest.
@@ -25,6 +25,7 @@ pub(super) struct Palette {
     input: Entity<InputState>,
     chosen: usize,
     recent: HashMap<String, u64>,
+    recent_tmux: HashMap<String, TmuxWorkspace>,
     scroll: ScrollHandle,
     _events: Subscription,
 }
@@ -38,6 +39,7 @@ enum Choice {
     Database(usize),
     /// A saved host, and whether it has what a connection needs.
     Host(String, bool),
+    RecentTmux(String, TmuxWorkspace),
     /// A saved database whose console opens.
     SavedDatabase(String),
     /// A host opened in a terminal below the database tab in front.
@@ -111,10 +113,12 @@ impl Workspace {
                 cx.notify();
             }
         });
+        let palette_id = input.entity_id();
         self.palette = Some(Palette {
             input,
             chosen: 0,
             recent: HashMap::new(),
+            recent_tmux: HashMap::new(),
             scroll: ScrollHandle::new(),
             _events: events,
         });
@@ -127,13 +131,15 @@ impl Workspace {
             && !previewing
         {
             let core = core.clone();
-            let read = cx.background_executor().spawn(async move { core.recent_connections() });
+            let read = cx.background_executor().spawn(async move {
+                (core.recent_connections().unwrap_or_default(), core.recent_tmux_workspaces().unwrap_or_default())
+            });
             cx.spawn(async move |this, cx| {
-                // Without the record, nothing is listed as recent.
-                let recent = read.await.unwrap_or_default();
+                let (recent, recent_tmux) = read.await;
                 let _ = this.update(cx, |this, cx| {
-                    if let Some(palette) = this.palette.as_mut() {
+                    if let Some(palette) = this.palette.as_mut().filter(|palette| palette.input.entity_id() == palette_id) {
                         palette.recent = recent;
+                        palette.recent_tmux = recent_tmux;
                         cx.notify();
                     }
                 });
@@ -152,6 +158,14 @@ impl Workspace {
             let input = palette.input.clone();
             let query = query.to_owned();
             input.update(cx, |input, cx| input.set_value(query, window, cx));
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    pub(super) fn preview_recent_tmux(&mut self, host: &str, saved: TmuxWorkspace, cx: &mut Context<Self>) {
+        if let Some(palette) = self.palette.as_mut() {
+            palette.recent_tmux.insert(host.to_owned(), saved);
+            cx.notify();
         }
     }
 
@@ -314,6 +328,21 @@ impl Workspace {
             .filter_map(|id| hosts.iter().find(|host| host.id == *id))
             .map(host_row)
             .collect();
+        let mut workspaces: Vec<_> = hosts.iter().filter(|host| host.ready)
+            .filter_map(|host| palette.recent_tmux.get(&host.id).map(|workspace| (host, workspace)))
+            .collect();
+        workspaces.sort_by(|a, b| b.1.updated_at.cmp(&a.1.updated_at));
+        let recent_tmux = workspaces.into_iter().map(|(host, workspace)| {
+            let title = format!("{} / {}", host.name, workspace.session.name.escape_debug());
+            Row {
+                choice: Choice::RecentTmux(host.id.clone(), workspace.clone()),
+                icon: Some("square-terminal"),
+                text: format!("{title} tmux {}", host.text),
+                title,
+                detail: None,
+                trailing: Trailing::Arrow,
+            }
+        }).collect();
         let shown: Vec<&str> = recent_ids.iter().take(RECENT).copied().collect();
         let others: Vec<Row> = hosts.iter().filter(|host| !shown.contains(&host.id.as_str())).map(host_row).collect();
         let saved: Vec<Row> = self
@@ -363,6 +392,7 @@ impl Workspace {
             ("Open SSH sessions", sessions),
             ("Open databases", consoles),
             ("Recent", recent),
+            ("Recent tmux workspaces", recent_tmux),
             ("All hosts", others),
             ("Saved databases", saved),
             ("Open below the database", below),
@@ -466,7 +496,7 @@ impl Workspace {
         let ready = |this: &Self, id: &str| this.palette_hosts().iter().any(|host| host.id == id && host.ready);
         match choice {
             // Command or Control Enter edits the host of a host or session row in the library window's drawer.
-            Choice::Host(id, _) | Choice::Session(_, Some(id)) if edit => {
+            Choice::Host(id, _) | Choice::RecentTmux(id, _) | Choice::Session(_, Some(id)) if edit => {
                 self.close_palette(window, cx);
                 crate::connections::open_in_library(crate::connections::Open::EditHost(id), cx);
             }
@@ -474,7 +504,7 @@ impl Workspace {
                 self.close_palette(window, cx);
                 self.dock(tab, window, cx);
             }
-            Choice::Host(id, true) if below && can_dock => {
+            Choice::Host(id, true) | Choice::RecentTmux(id, _) if below && can_dock => {
                 self.close_palette(window, cx);
                 self.open_below(&id, window, cx);
             }
@@ -501,6 +531,12 @@ impl Workspace {
             Choice::Host(id, false) => {
                 self.close_palette(window, cx);
                 crate::connections::open_in_library(crate::connections::Open::EditHost(id), cx);
+            }
+            Choice::RecentTmux(id, saved) => {
+                self.close_palette(window, cx);
+                if ready(self, &id) {
+                    self.resume_tmux(&id, saved, window, cx);
+                }
             }
             Choice::SavedDatabase(id) => {
                 self.close_palette(window, cx);

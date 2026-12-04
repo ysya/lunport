@@ -122,7 +122,7 @@ impl TmuxView {
             Target::Window { id, .. } => self
                 .active()
                 .filter(|window| &window.id == id)
-                .map(|window| window.active_pane_id.clone()),
+                .map(|window| self.location.pane(window).to_owned()),
             Target::Session { .. } => None,
         };
         let result = self.port.borrow_mut().command(|control| match &target {

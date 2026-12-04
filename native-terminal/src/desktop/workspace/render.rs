@@ -448,6 +448,15 @@ impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // A changed preference redraws every window, which is when a waiting attempt learns of it.
         self.stop_disabled_retries(cx);
+        #[cfg(feature = "owned-core")]
+        for tab in &self.tabs {
+            let Content::Tmux(view) = &tab.content else { continue };
+            let active = (!self.layout.maximized && self.layout.active == tab.id)
+                || (self.layout.dock_visible && self.layout.docked == Some(tab.id));
+            if view.read(cx).workspace_active() != active {
+                view.update(cx, |view, cx| view.set_workspace_active(active, cx));
+            }
+        }
         let colors = crate::settings::palette(cx);
         let mut content = div()
             .flex()
