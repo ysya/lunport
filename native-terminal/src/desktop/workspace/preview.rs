@@ -150,7 +150,7 @@ impl Workspace {
                 self.preview_palette("web-1", &[], window, cx);
             }
             // Nothing open yet, and nothing matches what was typed.
-            "palette-empty" => self.preview_palette("staging", &[], window, cx),
+            "palette-empty" => self.preview_palette("acme-qa", &[], window, cx),
             _ => unreachable!("every state is listed above"),
         }
         cx.notify();

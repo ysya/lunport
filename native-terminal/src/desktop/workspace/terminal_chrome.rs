@@ -601,6 +601,7 @@ impl Workspace {
                                         },
                                     ));
                                 if attached {
+                                    menu = menu.separator();
                                     for (label, session) in
                                         [("Terminate window…", false), ("Terminate session…", true)]
                                     {
@@ -609,7 +610,6 @@ impl Workspace {
                                             let _ = tmux.update(cx, |view, cx| view.request_end(session, window, cx));
                                         }));
                                     }
-                                    menu = menu.separator();
                                 }
                                 menu
                             }),
