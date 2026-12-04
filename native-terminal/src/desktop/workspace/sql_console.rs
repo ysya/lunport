@@ -1,6 +1,6 @@
 //! A direct PostgreSQL console backed by the workspace's owned session, laid out as the web interface's database console: the
 //! database's explorer beside a toolbar, the SQL editor and the results of the last run.
-use gpui::{Context, Entity, Window, div, prelude::*, relative, rems};
+use gpui::{Context, Entity, FocusHandle, Window, div, prelude::*, relative, rems};
 use gpui_component::{
     ActiveTheme,
     input::InputState,
@@ -104,6 +104,8 @@ pub(super) struct SqlConsole {
     results: Vec<ResultTab>,
     selected: usize,
     cancel_request: Option<watch::Sender<u64>>,
+    run_in_table: bool,
+    table_focus: FocusHandle,
     schema: Option<SchemaTree>,
     schema_error: Option<String>,
     /// The schema tree's open branches; none until one is opened or closed, which shows the first schema's tables.
@@ -185,6 +187,8 @@ impl SqlConsole {
             results: Vec::new(),
             selected: 0,
             cancel_request: None,
+            run_in_table: false,
+            table_focus: cx.focus_handle(),
             schema: None,
             schema_error: None,
             tree_open: None,
@@ -564,6 +568,7 @@ impl SqlConsole {
             relation: relation.to_owned(),
             columns: false,
         });
+        self.table_focus.focus(window);
         self.refresh_table(window, cx);
     }
 
@@ -601,7 +606,10 @@ impl Render for SqlConsole {
             // A question the connection asks stands where the editor and its results are, until it is answered.
             main = main.child(div().flex_1().min_h_0().child(approval));
         } else if let Some(table) = &self.table {
-            main = main.child(if table.columns { self.table_columns(table, cx) } else { self.results(cx) });
+            main = main
+                .track_focus(&self.table_focus)
+                .on_key_down(cx.listener(Self::table_key_down))
+                .child(if table.columns { self.table_columns(table, cx) } else { self.results(cx) });
         } else {
             main = main
                 .child(

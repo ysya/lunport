@@ -14,6 +14,7 @@ use tokio::sync::Notify;
 
 const SCRIPT: &str = "SELECT '🐟';\nSELECT 20;\nSELECT 3;";
 const SLOW: &str = "SELECT pg_sleep(10);";
+const SLOW_TABLE: &str = "slow_orders";
 
 #[derive(Default)]
 pub(super) struct Fixture {
@@ -29,32 +30,37 @@ impl Fixture {
         requests: watch::Receiver<u64>,
         events: async_channel::Sender<batch::Event>,
     ) {
+        let slow_table = lunport_service::desktop_core::sql::table_preview_sql("public", SLOW_TABLE);
         batch::execute(
             statements,
-            |sql, _| async move {
-                let value = match sql.as_ref() {
-                    "SELECT '🐟';" => "🐟",
-                    "SELECT 20;" => "20",
-                    "SELECT 3;" => "3",
-                    "SELECT 2" => "2",
-                    SLOW => {
+            |sql, _| {
+                let slow = sql.as_ref() == SLOW || sql.as_ref() == slow_table;
+                async move {
+                    if slow {
                         self.sleeping.store(true, Ordering::Release);
                         self.cancel.notified().await;
+                        self.sleeping.store(false, Ordering::Release);
                         return Ok(ConsoleRun::Canceled { elapsed_ms: 1 });
                     }
-                    other => return Err(format!("Unexpected fixture statement {other}")),
-                };
-                Ok(ConsoleRun::Rows {
-                    result_id: self.result_id.fetch_add(1, Ordering::Relaxed),
-                    columns: vec![ConsoleColumn {
-                        name: "value".into(),
-                        type_name: "text".into(),
-                    }],
-                    row_count: 1,
-                    truncated: None,
-                    elapsed_ms: 1,
-                    first_page: vec![vec![Some(value.into())]],
-                })
+                    let value = match sql.as_ref() {
+                        "SELECT '🐟';" => "🐟",
+                        "SELECT 20;" => "20",
+                        "SELECT 3;" => "3",
+                        "SELECT 2" => "2",
+                        other => return Err(format!("Unexpected fixture statement {other}")),
+                    };
+                    Ok(ConsoleRun::Rows {
+                        result_id: self.result_id.fetch_add(1, Ordering::Relaxed),
+                        columns: vec![ConsoleColumn {
+                            name: "value".into(),
+                            type_name: "text".into(),
+                        }],
+                        row_count: 1,
+                        truncated: None,
+                        elapsed_ms: 1,
+                        first_page: vec![vec![Some(value.into())]],
+                    })
+                }
             },
             || async {
                 self.cancel.notify_one();
@@ -318,12 +324,23 @@ async fn exercise(
     .unwrap();
     complete(document, editor, cx).await;
     cx.update(|window, cx| {
+        document.update(cx, |view, cx| view.browse("public", SLOW_TABLE, window, cx));
+    })
+    .unwrap();
+    until(|_| fixture.sleeping.load(Ordering::Acquire), cx).await;
+    press("escape", cx).await;
+    until(|cx| document.read(cx).phase == Phase::Ready, cx).await;
+    document.read_with(cx, |view, _| {
+        assert!(matches!(view.results[0].outcome, Some(execution::Outcome::Canceled)));
+    }).unwrap();
+    cx.update(|window, cx| {
         workspace.update(cx, |workspace, cx| {
             assert_eq!(workspace.layout.active, id);
             assert!(matches!(workspace.tab(id).map(|t| &t.content), Some(Content::Console(v)) if v.entity_id() == document.entity_id()));
             workspace.close(id, window, cx);
         }).unwrap();
         println!("Verified SQL keyboard selection, current statement, Run all results and Escape cancellation in the active document.");
+        println!("Verified Escape cancels the table load in the active document.");
         println!("Verified schema-aware completion, its Enter and Escape keys and the PostgreSQL grammar in the SQL editor.");
         crate::connections::smoke(window, cx, crate::workspace::records_editor::smoke);
     }).unwrap();

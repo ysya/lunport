@@ -326,6 +326,7 @@ pub(in super::super) fn preview(
                 view.results = vec![ResultTab::pending(sql.into(), None)];
                 view.phase = Phase::Running;
                 view.cancel_request = Some(watch::channel(0).0);
+                view.run_in_table = true;
             }
             "console-lock" => {
                 // The instance turned down the read-only lock, and the console asks whether to open without it.
@@ -349,6 +350,9 @@ pub(in super::super) fn preview(
         }
     });
     workspace.attach_console(id, name, document.clone(), window, cx);
+    if document.read(cx).table.is_some() {
+        document.read(cx).table_focus.focus(window);
+    }
     if state == "console-sources" {
         // A second console, still connecting, whose database the first console's explorer shows open beneath its own.
         if let Some((other, name, warehouse)) = preview_console(workspace, "preview-00000000000000d3", window, cx) {

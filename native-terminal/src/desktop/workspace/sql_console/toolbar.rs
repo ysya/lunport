@@ -240,7 +240,7 @@ impl SqlConsole {
                     .on_click(cx.listener(|this, _, window, cx| this.run(true, window, cx))),
             )
         };
-        if self.phase == Phase::Running {
+        if self.running_here() {
             bar = bar.child(
                 tool_button("cancel-sql", Some("square"), "Cancel", None)
                     .custom(outlined(cx))

@@ -1,5 +1,5 @@
 use super::*;
-use gpui::{App, EntityInputHandler, Focusable, Global, KeyBinding, actions, px};
+use gpui::{App, EntityInputHandler, Focusable, Global, KeyBinding, KeyDownEvent, actions, px};
 use gpui_component::{
     ActiveTheme, RopeExt,
     input::{self, Input},
@@ -28,11 +28,10 @@ pub(super) fn bind_keys(cx: &mut App) {
     cx.bind_keys(bindings());
 }
 
-fn bindings() -> [KeyBinding; 4] {
+fn bindings() -> [KeyBinding; 3] {
     [
         KeyBinding::new(KEYS.0, RunCurrent, Some("SqlEditor > Input")),
         KeyBinding::new(KEYS.1, RunAll, Some("SqlEditor > Input")),
-        KeyBinding::new("escape", CancelQuery, Some("RunningSqlConsole")),
         KeyBinding::new(
             "escape",
             CancelQuery,
@@ -173,15 +172,14 @@ impl SqlConsole {
 
     pub(super) fn console_element(&self, cx: &mut Context<Self>) -> gpui::Div {
         div()
-            .key_context(if self.phase == Phase::Running {
+            .key_context(if self.running_here() && self.table.is_none() {
                 "RunningSqlConsole"
             } else {
                 "SqlConsole"
             })
             .on_action(cx.listener(|this, _: &CancelQuery, window, cx| {
-                if this
-                    .editor
-                    .update(cx, |e, cx| e.marked_text_range(window, cx).is_some())
+                if !this.running_here()
+                    || this.editor.update(cx, |e, cx| e.marked_text_range(window, cx).is_some())
                 {
                     cx.propagate();
                 } else if !this.completion_key(&input::Escape, window, cx) {
@@ -189,6 +187,23 @@ impl SqlConsole {
                     this.cancel(cx);
                 }
             }))
+    }
+
+    pub(super) fn running_here(&self) -> bool {
+        self.phase == Phase::Running && self.run_in_table == self.table.is_some()
+    }
+
+    /// The table pane can cancel a load it owns. Menus consume Escape before this bubbling key handler.
+    pub(super) fn table_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.key == "escape"
+            && !event.is_held
+            && !window.default_prevented()
+            && self.running_here()
+        {
+            window.prevent_default();
+            cx.stop_propagation();
+            self.cancel(cx);
+        }
     }
 
     /// The editor in the key context its run keys are bound in, laid out as the web console's: 12.5-pixel monospace text on lines
@@ -325,6 +340,7 @@ impl SqlConsole {
         let id = self.id.clone();
         // A table's rows are kept apart from the SQL editor's, so reading a table again discards only that table's results.
         let for_table = self.table.is_some();
+        self.run_in_table = for_table;
         let document = if for_table { format!("{}:table", self.tab_id) } else { self.tab_id.clone() };
         let generation = self.generation;
         let fixture = self.fixture.clone();
@@ -462,10 +478,7 @@ mod tests {
             action("escape", &running),
             Some(gpui::Action::name(&CancelQuery).to_owned())
         );
-        assert_eq!(
-            action("escape", &["Workspace", "RunningSqlConsole", "Button"]),
-            Some(gpui::Action::name(&CancelQuery).to_owned())
-        );
+        assert!(action("escape", &["Workspace", "RunningSqlConsole", "Button"]).is_none());
         assert!(action("escape", &editor).is_none());
         assert!(action("enter", &editor).is_none());
         assert!(action(KEYS.0, &["Workspace", "Input"]).is_none());
