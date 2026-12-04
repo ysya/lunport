@@ -4,8 +4,8 @@ name: Recovery - Release platform (manual)
 # EXISTING release (by tag). Used when a single matrix leg of the release
 # workflow fails (e.g. a runner-image quirk) — re-running the original job
 # would reuse the old workflow definition, so this builds with current main.
-# Stable tags only. Afterwards run "update beta channel" for the same tag: the rebuilt installers
-# have new signatures, and this workflow does not refresh the Beta update manifest's copy.
+# Afterwards run the Beta manifest recovery for the same tag. This workflow rebuilds
+# installers with new signatures and does not refresh the channel's copy.
 on:
   workflow_dispatch:
     inputs:
@@ -22,27 +22,43 @@ on:
           - macos-latest
           - windows-latest
       args:
-        description: "Extra tauri build args (e.g. --target aarch64-apple-darwin). On Windows, --target breaks the MSI build: src-tauri/installers/main.wxs includes legacy.wxi by a path relative to target/release/wix/<arch>"
+        description: "Extra tauri build args (e.g. --target aarch64-apple-darwin). On Windows, --target breaks the stable MSI build: src-tauri/installers/main.wxs includes legacy.wxi relative to target/release/wix/<arch>"
         required: false
         default: ""
+      native_beta:
+        description: "Recover Windows installers for an existing native GPUI beta"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
+
+concurrency:
+  group: ${{ inputs.native_beta && 'publish-beta' || format('rebuild-platform-{0}', github.run_id) }}
+  cancel-in-progress: false
 
 jobs:
   build:
     runs-on: ${{ inputs.platform }}
     steps:
-      # Betas have a dash in their tag (vX.Y.Z-N). This workflow builds the tag's commit without
-      # the beta version stamp (scripts/set-app-version.mjs, applied by beta.yml only), so its
-      # installers would carry the stable version. Fail before anything is built.
-      - name: Refuse beta tags
+      - name: Validate the recovery target
         shell: bash
         env:
           TAG: ${{ inputs.tag }}
+          PLATFORM: ${{ inputs.platform }}
+          EXTRA_ARGS: ${{ inputs.args }}
+          NATIVE_BETA: ${{ inputs.native_beta }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          if [[ "$TAG" == *-* ]]; then
-            echo '::error::build-platform.yml is for stable tags; re-run the failed job of the "publish beta" run instead.'
+          if [[ "$NATIVE_BETA" == true ]]; then
+            if [[ "$PLATFORM" != windows-latest || -n "$EXTRA_ARGS" || ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-[0-9]+$ ]]; then
+              echo '::error::Native beta recovery requires Windows, a numeric beta tag and no extra build arguments.'
+              exit 1
+            fi
+            gh release view "$TAG" --json isPrerelease,isDraft | jq -e '.isPrerelease and (.isDraft | not)' >/dev/null
+          elif [[ "$TAG" == *-* ]]; then
+            echo '::error::Select native beta recovery for an existing Windows GPUI beta, or re-run its original release job.'
             exit 1
           fi
 
@@ -54,7 +70,7 @@ jobs:
       # This workflow's own build scripts beside the tag's tree: the tag may be older than they are. They read the names they need from
       # the tree they build. The list is the helper script and the modules it imports (scripts/windows-console-helper.test-node.mjs).
       - name: Check out this workflow's build scripts
-        if: inputs.platform == 'windows-latest'
+        if: inputs.platform == 'windows-latest' && !inputs.native_beta
         uses: actions/checkout@v7
         with:
           path: .workflow-scripts
@@ -89,13 +105,25 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: "./src-tauri -> target"
+          workspaces: ${{ inputs.native_beta && './native-terminal -> target/package-production' || './src-tauri -> target' }}
+
+      - name: Prepare tagged native beta packaging
+        if: inputs.native_beta
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          node scripts/set-app-version.mjs "${TAG#v}"
+          # The tagged WiX template includes this original file relative to the generated template.
+          mkdir -p native-terminal/target/installers
+          cp src-tauri/installers/legacy.wxi native-terminal/target/installers/legacy.wxi
+          echo "CARGO_TARGET_DIR=$GITHUB_WORKSPACE/native-terminal/target/package-production" >> "$GITHUB_ENV"
 
       # The console helper, as in release.yml, by this workflow's script for the tag's tree, under the name the helper has there. A tag
       # from before the helper has no src-tauri/cli-helper: its Windows installers are built as they were then.
       - name: Build the console helper (Windows)
         id: helper
-        if: inputs.platform == 'windows-latest' && hashFiles('src-tauri/cli-helper/Cargo.toml') != ''
+        if: inputs.platform == 'windows-latest' && !inputs.native_beta && hashFiles('src-tauri/cli-helper/Cargo.toml') != ''
         shell: bash
         run: node .workflow-scripts/scripts/windows-console-helper.mjs --root .
 
@@ -124,4 +152,6 @@ jobs:
         with:
           releaseId: ${{ steps.target-release.outputs.id }}
           tagName: ${{ inputs.tag }}
+          prerelease: ${{ inputs.native_beta }}
+          tauriScript: ${{ inputs.native_beta && 'pnpm bundle:native --tauri-action' || '' }}
           args: ${{ inputs.args }} ${{ steps.helper.outputs.args }}

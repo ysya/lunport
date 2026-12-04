@@ -260,7 +260,7 @@ For each release, check the README, user guide and installer names against the a
 
 For a beta, run **publish beta** in GitHub Actions with a new `X.Y.Z-N` version, using a numeric suffix. Select **Package the native GPUI desktop** to build installers with the native Workspace. The workflow stamps the version, creates the prerelease, builds the platforms and updates the `updater-beta` manifest. Beta-channel devices can receive Stable releases too. The native Linux AppImage uses the host's Vulkan loader and drivers. Install Vulkan support for the host GPU, or a software Vulkan driver when no supported GPU is available.
 
-If a build fails, use **Re-run failed jobs** on that run to keep the same source and inputs. Do not use `build-platform.yml` for a beta: it does not stamp the beta version or update that channel. Use a new version for changed release content; preserve published tags, installers and signatures.
+If a build fails, use **Re-run failed jobs** to keep the same source and inputs. To rebuild Windows installers from an existing GPUI beta tag with the current packaging workflow, select **Recover Windows installers for an existing native GPUI beta** in **Recovery - Release platform**. Run **Recovery - Beta manifest** for the same tag after all installers are available. Use a new version for changed application source.
 
 The **update beta channel** workflow can reconcile the Beta manifest with an existing release. It checks that the release manifest is complete, never moves the channel backwards and leaves an already current channel alone.
 
