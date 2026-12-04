@@ -428,7 +428,7 @@ mod tests {
         assert_eq!(lost(&mut recovery, now), Next::Stay);
         assert_eq!(
             waiting(2),
-            "Waiting to reconnect (2/5) · Enter to retry now"
+            "Waiting to reconnect (2/5)"
         );
     }
 
