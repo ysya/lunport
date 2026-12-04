@@ -178,7 +178,7 @@ impl DatabaseEditor {
             return None;
         }
         let via = |id: &String| {
-            let alias = self.hosts.iter().find(|host| &host.0 == id).map(|h| &h.1);
+            let alias = self.hosts.iter().find(|host| &host.id == id).map(|host| &host.alias);
             match alias {
                 Some(alias) if sensitive_field(alias) => "via a hidden host name".to_owned(),
                 Some(alias) => format!("via {}", shown(alias)),

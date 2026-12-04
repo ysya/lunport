@@ -1,6 +1,6 @@
 //! Exercise the same form rendered by the database editor using only synthetic records.
 use super::super::{DatabaseEditor, PasswordAction};
-use super::{Field, Form, TYPES};
+use super::{Field, Form, RouteHost, TYPES};
 use crate::workspace::smoke::next_frame;
 use gpui::{App, AsyncWindowContext, Entity, Focusable, Window, prelude::*};
 use lunport_service::desktop_core::{DesktopCore, database_editor::*};
@@ -11,7 +11,7 @@ use std::{
 use tokio::runtime::Handle;
 
 pub(in super::super::super) fn smoke(window: &mut Window, cx: &mut App) {
-    let hosts: Vec<(String, String)> = vec![("00000000000000d1".into(), "web-1".into())];
+    let hosts = vec![RouteHost::smoke("00000000000000d1", "web-1", Some("acme-dev-654321"))];
     for (kind, _) in TYPES {
         let mut record = new_database(kind);
         record.name = "Orders".into();
@@ -38,7 +38,7 @@ pub(in super::super::super) fn smoke(window: &mut Window, cx: &mut App) {
             file.path = "/data/orders.sqlite".into();
         } else {
             record.network = DatabaseNetwork::Private;
-            record.via_host = Some(hosts[0].0.clone());
+            record.via_host = Some(hosts[0].id.clone());
         }
         assert_eq!(
             Form::new(record.clone(), true, &hosts, window, cx)
@@ -149,7 +149,7 @@ async fn helpers(
     editor: &Entity<DatabaseEditor>,
     core: Arc<DesktopCore>,
     runtime: Handle,
-    hosts: Vec<(String, String)>,
+    hosts: Vec<RouteHost>,
     cx: &mut AsyncWindowContext,
 ) {
     // A pasted URL fills the server fields, hands its password to the password field and leaves the URL field empty.
@@ -224,7 +224,7 @@ async fn helpers(
                             instance("orders", false, true),
                             instance("reports", true, false),
                         ],
-                        jump_hosts: vec![hosts[0].0.clone()],
+                        jump_hosts: vec![hosts[0].id.clone()],
                     },
                 );
                 editor
@@ -260,7 +260,7 @@ async fn helpers(
             );
             assert_eq!(picked.name, "orders");
             assert_eq!(picked.default_database, "postgres");
-            assert_eq!(picked.via_host.as_deref(), Some(hosts[0].0.as_str()));
+            assert_eq!(picked.via_host.as_deref(), Some(hosts[0].id.as_str()));
             assert_eq!(picked.network, DatabaseNetwork::Private);
         })
         .unwrap();

@@ -21,7 +21,7 @@ mod suggestions;
 mod testing;
 mod url;
 pub(super) use form::smoke::smoke;
-pub(crate) use form::{kind_label, tls_description, tls_label};
+pub(crate) use form::{RouteHost, kind_label, tls_description, tls_label};
 use form::{Extras, Form, NEW_KINDS, segmented};
 
 /// The editor saved the database `id`. `lost` says why the password typed for it was not kept, when it was not: the record is
@@ -33,7 +33,9 @@ pub(crate) struct DatabaseSaved {
 impl EventEmitter<DatabaseSaved> for DatabaseEditor {}
 
 /// The editor is to close without saving.
-pub(crate) struct DatabaseClosed;
+pub(crate) struct DatabaseClosed {
+    pub(crate) create_iap_host: bool,
+}
 impl EventEmitter<DatabaseClosed> for DatabaseEditor {}
 
 /// Text a server, Google or a pasted URL supplied, on one line without control characters.
@@ -64,7 +66,7 @@ pub(crate) struct DatabaseEditor {
     core: Arc<DesktopCore>,
     runtime: Handle,
     original: Option<EditableDatabase>,
-    hosts: Vec<(String, String)>,
+    hosts: Vec<RouteHost>,
     form: Option<Form>,
     /// The kind the kind step has chosen, before Continue opens its form.
     kind: Option<DatabaseKind>,
@@ -109,7 +111,7 @@ impl DatabaseEditor {
         core: Arc<DesktopCore>,
         runtime: Handle,
         initial: Option<(EditableDatabase, PasswordState)>,
-        hosts: Vec<(String, String)>,
+        hosts: Vec<RouteHost>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -182,6 +184,11 @@ impl DatabaseEditor {
                 })
             })
             .collect();
+        self._checks.push(cx.subscribe(&form.route_search, |_, _, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        }));
         self.opened = Some(form.read_for_test(cx));
         self.form = Some(form);
         self.suggestions = Default::default();
@@ -204,11 +211,15 @@ impl DatabaseEditor {
     /// Cancel, the close button, Escape and a press beside the drawer: nothing while a save is under way, and only once the
     /// person has said that changes may be lost.
     pub(crate) fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_with(false, window, cx);
+    }
+
+    fn close_with(&mut self, create_iap_host: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
         if !self.dirty(cx) {
-            cx.emit(DatabaseClosed);
+            cx.emit(DatabaseClosed { create_iap_host });
             return;
         }
         let answer = window.prompt(
@@ -220,7 +231,7 @@ impl DatabaseEditor {
         );
         cx.spawn(async move |view, cx| {
             if answer.await.ok() == Some(1) {
-                let _ = view.update(cx, |_, cx| cx.emit(DatabaseClosed));
+                let _ = view.update(cx, |_, cx| cx.emit(DatabaseClosed { create_iap_host }));
             }
         })
         .detach();
@@ -565,7 +576,7 @@ impl DatabaseEditor {
                 if let Some(form) = &mut self.form {
                     form.fill_project("acme-prod-123456", window, cx);
                 }
-                let jump_hosts = self.hosts.first().map(|host| host.0.clone()).into_iter().collect();
+                let jump_hosts = self.hosts.first().map(|host| host.id.clone()).into_iter().collect();
                 self.smoke_list_instances(
                     "acme-prod-123456",
                     ProjectInstances {
@@ -573,6 +584,11 @@ impl DatabaseEditor {
                         jump_hosts,
                     },
                 );
+            }
+            "route" => {
+                if let Some(form) = &mut self.form {
+                    form.preview_private_route(window, cx);
+                }
             }
             "tested" => self.preview_test(cx),
             "grant" => {
@@ -759,11 +775,7 @@ impl Workspace {
             return;
         }
         let runtime = runtime.clone();
-        let hosts: Vec<_> = snapshot
-            .hosts
-            .iter()
-            .map(|h| (h.id.clone(), h.draft.alias.clone()))
-            .collect();
+        let hosts = RouteHost::from_library(snapshot);
         let id = id.map(str::to_owned);
         let core = core.clone();
         let read = cx.background_executor().spawn(async move {
@@ -791,8 +803,11 @@ impl Workspace {
                         workspace.refresh(cx);
                     })
                     .detach();
-                    cx.subscribe_in(&view, window, move |workspace, _, _: &DatabaseClosed, window, cx| {
+                    cx.subscribe_in(&view, window, move |workspace, _, closed: &DatabaseClosed, window, cx| {
                         workspace.close(id, window, cx);
+                        if closed.create_iap_host {
+                            window.defer(cx, |_, cx| crate::connections::edit_host_in_library(None, cx));
+                        }
                     })
                     .detach();
                     this.tabs.push(Tab {

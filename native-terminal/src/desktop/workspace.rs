@@ -46,7 +46,7 @@ pub(crate) use records_editor::{Closed, Connect, Edit, RecordsEditor, Saved};
 #[cfg(feature = "owned-core")]
 pub(crate) use {
     database_editor::{
-        DatabaseClosed, DatabaseEditor, DatabaseSaved, has_password, kind_label, shown,
+        DatabaseClosed, DatabaseEditor, DatabaseSaved, RouteHost, has_password, kind_label, shown,
         tls_description, tls_label,
     },
     database_ports::{Action as PortAction, PortsDocument},

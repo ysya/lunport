@@ -15,6 +15,10 @@ use std::{cell::Cell, rc::Rc};
 
 use super::super::choices::{Choices, choices};
 
+#[path = "route_hosts.rs"]
+mod route_hosts;
+pub(crate) use route_hosts::RouteHost;
+
 pub(super) struct Text {
     label: &'static str,
     pub(super) input: Entity<InputState>,
@@ -288,8 +292,8 @@ pub(super) struct Form {
     route: Choices<Option<String>>,
     pub(super) database: Text,
     target: Target,
-    /// The library's hosts a database can be reached through: identity and alias.
-    hosts: Vec<(String, String)>,
+    hosts: Vec<RouteHost>,
+    pub(super) route_search: Entity<InputState>,
     /// Whether a server's Advanced box is open.
     advanced: bool,
     /// Whether a Cloud SQL instance is offered to other apps on a local port.
@@ -427,7 +431,7 @@ impl Form {
     pub(super) fn new(
         draft: SavedDatabase,
         saved: bool,
-        hosts: &[(String, String)],
+        hosts: &[RouteHost],
         window: &mut Window,
         cx: &mut App,
     ) -> Self {
@@ -445,16 +449,11 @@ impl Form {
             },
             None,
         )];
-        routes.extend(hosts.iter().map(|(id, name)| {
-            let name = if sensitive_field(name) {
-                "Hidden host name"
-            } else {
-                name
-            };
-            (format!("Via {name}"), Some(id.clone()))
+        routes.extend(hosts.iter().map(|host| {
+            (format!("Via {}", host.shown_alias()), Some(host.id.clone()))
         }));
         if let Some(id) = &draft.via_host
-            && !hosts.iter().any(|h| &h.0 == id)
+            && !hosts.iter().any(|host| &host.id == id)
         {
             routes.push(("Saved route host unavailable".into(), Some(id.clone())));
         }
@@ -558,6 +557,8 @@ impl Form {
             target,
             route,
             hosts: hosts.to_vec(),
+            route_search: cx.new(|cx| InputState::new(window, cx)
+                .placeholder("Search hosts by name, address or Group…")),
             advanced,
             touched: Vec::new(),
         }
@@ -992,6 +993,7 @@ impl Form {
     }
 
     fn set_route(&mut self, through: bool, window: &mut Window, cx: &mut App) {
+        self.clear_route_search(window, cx);
         let current = self.route.read(cx).selected_value().cloned();
         self.route.update(cx, |route, cx| match (through, current) {
             (false, _) => route.set_selected_value(&None, window, cx),
@@ -999,92 +1001,6 @@ impl Form {
             (true, Some(Some(_))) => {}
             (true, _) => route.set_selected_index(None::<IndexPath>, window, cx),
         });
-    }
-
-    /// The hosts a route can go through, with the one chosen marked, and what the choice is.
-    fn host_picker(&self, busy: bool, cx: &mut Context<DatabaseEditor>) -> Div {
-        let theme = cx.theme();
-        let (muted, warning, border, background, chosen_ground, hover) = (
-            theme.muted_foreground,
-            theme.warning,
-            theme.border,
-            theme.background,
-            ui::selected(cx),
-            ui::mix(theme.muted, gpui::transparent_black(), 0.4),
-        );
-        let chosen = self.route.read(cx).selected_value().cloned().flatten();
-        let alias = chosen
-            .as_ref()
-            .and_then(|id| self.hosts.iter().find(|(host, _)| host == id))
-            .map(|(_, alias)| shown_alias(alias));
-        let status = match (&chosen, &alias) {
-            (Some(_), None) => div().text_color(warning).child("Host unavailable"),
-            (Some(_), Some(alias)) => div().text_color(muted).child(format!("Selected host: {alias}")),
-            (None, _) => div().text_color(muted).child(NO_HOST),
-        };
-        let mut list = div()
-            .flex()
-            .flex_col()
-            .p(rems(0.25))
-            .border_1()
-            .border_color(border)
-            .rounded(rems(0.5))
-            .bg(background)
-            .text_size(rems(0.875))
-            .child(
-                div()
-                    .px(rems(0.5))
-                    .py(rems(0.375))
-                    .text_size(rems(0.75))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(muted)
-                    .child("Library hosts"),
-            );
-        if self.hosts.is_empty() {
-            list = list.child(
-                div()
-                    .px(rems(0.5))
-                    .py(rems(1.))
-                    .text_center()
-                    .text_color(muted)
-                    .child("No hosts available."),
-            );
-        }
-        for (index, (id, name)) in self.hosts.iter().enumerate() {
-            let on = chosen.as_deref() == Some(id.as_str());
-            let pick = id.clone();
-            list = list.child(
-                div()
-                    .id(ElementId::NamedInteger("route-host".into(), index as u64))
-                    .px(rems(0.5))
-                    .py(rems(0.375))
-                    .rounded(rems(0.375))
-                    .flex()
-                    .items_center()
-                    .gap(rems(0.5))
-                    .when(on, |row| row.bg(chosen_ground))
-                    .when(!busy, |row| {
-                        row.cursor_pointer()
-                            .when(!on, |row| row.hover(move |row| row.bg(hover)))
-                            .on_click(cx.listener(move |editor, _, window, cx| {
-                                if let Some(form) = &mut editor.form {
-                                    form.route.update(cx, |route, cx| {
-                                        route.set_selected_value(&Some(pick.clone()), window, cx)
-                                    });
-                                }
-                                cx.notify();
-                            }))
-                    })
-                    .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(shown_alias(name)))
-                    .when(on, |row| row.child(ui::icon("check").size(rems(0.875)))),
-            );
-        }
-        div()
-            .flex()
-            .flex_col()
-            .gap(rems(0.5))
-            .child(div().text_size(rems(0.75)).child(status))
-            .child(list)
     }
 
     /// The route of a server or an instance: directly or over the public IP, or through a host of the library.
@@ -1470,15 +1386,6 @@ pub(super) fn parse_connection_name(text: &str) -> Option<(String, String, Strin
             Some(((*project).into(), (*region).into(), (*instance).into()))
         }
         _ => None,
-    }
-}
-
-/// A host's alias as the form shows it: one that holds a connection string is not shown.
-fn shown_alias(alias: &str) -> String {
-    if sensitive_field(alias) {
-        "Hidden host name".into()
-    } else {
-        super::shown(alias)
     }
 }
 

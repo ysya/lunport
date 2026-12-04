@@ -5,7 +5,7 @@ use super::{Connections, DismissEditor, Open, Page, Windows};
 use crate::{
     ui,
     workspace::{
-        DatabaseClosed, DatabaseEditor, DatabaseSaved, PortAction, PortsDocument, Source,
+        DatabaseClosed, DatabaseEditor, DatabaseSaved, PortAction, PortsDocument, RouteHost, Source,
         create_tunnel, has_password, kind_label, shown, tls_description, tls_label,
     },
 };
@@ -205,14 +205,6 @@ impl Library {
             .is_none_or(|database| database.1)
     }
 
-    /// The hosts as the editor lists them: each id with its alias.
-    fn editor_hosts(&self) -> Vec<(String, String)> {
-        self.hosts
-            .iter()
-            .map(|host| (host.0.clone(), host.1.clone()))
-            .collect()
-    }
-
     /// The Groups the host `id` is in, innermost first, each by its id and name.
     fn groups_of(&self, id: &str) -> Vec<(&str, &str)> {
         let mut next = self
@@ -329,7 +321,7 @@ impl DatabasesPage {
     pub(super) fn edit(
         &mut self,
         id: Option<String>,
-        hosts: Vec<(String, String)>,
+        hosts: Vec<RouteHost>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -401,7 +393,7 @@ impl DatabasesPage {
         core: Arc<DesktopCore>,
         runtime: Handle,
         initial: Option<(EditableDatabase, PasswordState)>,
-        hosts: Vec<(String, String)>,
+        hosts: Vec<RouteHost>,
         (syncs, used): (bool, Vec<u16>),
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -419,8 +411,11 @@ impl DatabasesPage {
                 page.error = saved.lost.clone();
                 page.select(Some(saved.id.clone()), cx);
             }),
-            cx.subscribe_in(&editor, window, |page, _, _: &DatabaseClosed, window, cx| {
-                page.close_drawer(window, cx)
+            cx.subscribe_in(&editor, window, |page, _, closed: &DatabaseClosed, window, cx| {
+                page.close_drawer(window, cx);
+                if closed.create_iap_host {
+                    page.launch(Open::NewIapHost, window, cx);
+                }
             }),
         ];
         #[cfg(debug_assertions)]
@@ -568,7 +563,7 @@ impl DatabasesPage {
     /// The editor in the state the interface preview names: `new`, `postgres`, `cloud` or `error` for a new database, `edit`,
     /// `edit-cloud`, `edit-grant` or `tested` for a saved one.
     #[cfg(debug_assertions)]
-    fn preview(&mut self, state: &str, hosts: Vec<(String, String)>, window: &mut Window, cx: &mut Context<Self>) {
+    fn preview(&mut self, state: &str, hosts: Vec<RouteHost>, window: &mut Window, cx: &mut Context<Self>) {
         const ORDERS: &str = "00000000000000d1";
         const STAGING: &str = "00000000000000d2";
         const WAREHOUSE: &str = "00000000000000d3";
@@ -622,6 +617,11 @@ impl DatabasesPage {
             }
             "database-edit" => self.edit(Some(STAGING.into()), hosts, window, cx),
             "database-edit-cloud" => self.edit(Some(ORDERS.into()), hosts, window, cx),
+            "database-edit-route" => {
+                self.preview.editor = Some("route");
+                let hosts = vec![RouteHost::preview()];
+                self.edit(Some(ORDERS.into()), hosts, window, cx);
+            }
             "database-edit-grant" => {
                 self.preview.editor = Some("grant");
                 self.edit(Some(ORDERS.into()), hosts, window, cx);
@@ -637,6 +637,11 @@ impl DatabasesPage {
 }
 
 impl Connections {
+    fn database_editor_hosts(&self) -> Vec<RouteHost> {
+        self.entries.as_ref().and_then(|entries| entries.snapshot.as_ref())
+            .map_or_else(Vec::new, RouteHost::from_library)
+    }
+
     /// Shows the Tunnels page with the editor of a new rule holding `draft`, as a database's Create tunnel… asks.
     fn create_tunnel(&mut self, draft: TunnelRule, window: &mut Window, cx: &mut Context<Self>) {
         self.show(Page::Tunnels, window, cx);
@@ -663,13 +668,7 @@ impl Connections {
             return Some(action);
         }
         self.show(Page::Databases, window, cx);
-        let hosts = self.entries.as_ref().map_or_else(Vec::new, |entries| {
-            entries
-                .hosts
-                .iter()
-                .map(|host| (host.id.clone(), host.name.clone()))
-                .collect()
-        });
+        let hosts = self.database_editor_hosts();
         if let Some(page) = self.databases.clone() {
             page.update(cx, |page, cx| match action {
                 Open::NewDatabase => page.edit(None, hosts, window, cx),
@@ -684,7 +683,7 @@ impl Connections {
 /// The Databases page in the state `document` names, once the library has been read; false for a document of another page.
 #[cfg(debug_assertions)]
 pub(super) fn preview(document: &str, cx: &mut App) -> bool {
-    const DOCUMENTS: [&str; 18] = [
+    const DOCUMENTS: [&str; 19] = [
         "databases",
         "databases-empty",
         "databases-earlier",
@@ -701,6 +700,7 @@ pub(super) fn preview(document: &str, cx: &mut App) -> bool {
         "new-database-error",
         "database-edit",
         "database-edit-cloud",
+        "database-edit-route",
         "database-edit-tested",
         "database-edit-grant",
     ];
@@ -725,7 +725,7 @@ pub(super) fn preview(document: &str, cx: &mut App) -> bool {
                     return false;
                 }
                 let _ = handle.update(cx, |_, window, cx| {
-                    let hosts = Library::read(&view.downgrade(), cx).editor_hosts();
+                    let hosts = view.read(cx).database_editor_hosts();
                     let page = view.update(cx, |connections, cx| {
                         connections.show(Page::Databases, window, cx);
                         connections.databases.clone()
