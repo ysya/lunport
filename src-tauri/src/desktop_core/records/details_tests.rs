@@ -1,7 +1,20 @@
 use super::*;
 use crate::desktop_core::{groups, tests::open_fixture};
 use crate::sync::testkit::MemKeychain;
+use crate::sync::transports::{RouteChange, TransportKind};
 use std::sync::Arc;
+
+fn iap_route(project: &str, account: Option<&str>) -> TransportKind {
+    TransportKind::GcpIap {
+        project: project.into(),
+        zone: "asia-east1-b".into(),
+        instance: "web-1".into(),
+        interface: "nic0".into(),
+        account: account.map(str::to_owned),
+        os_login: account.is_some(),
+        pam: None,
+    }
+}
 
 fn draft(alias: &str) -> HostDraft {
     HostDraft {
@@ -226,12 +239,33 @@ fn a_duplicated_host_keeps_the_source_group_and_settings_under_its_own_name() {
     owner
         .move_host_to_group(&snapshot.hosts[0], Some(&snapshot.groups.entries[0]))
         .unwrap();
+    let moved = owner.snapshot().unwrap().hosts.remove(0);
+    // The source reaches its instance through an IAP route, saved with it in the same write.
+    let route = iap_route("acme-dev-654321", Some("frank@example.com"));
+    owner
+        .save_host_with_route(
+            Some(&moved),
+            &moved.draft,
+            &moved.details,
+            HostAuthentication::Keep,
+            Some(&RouteChange {
+                expected: None,
+                kind: Some(route.clone()),
+            }),
+        )
+        .unwrap();
     let source = owner.snapshot().unwrap().hosts.remove(0);
 
     let mut copy = source.draft.clone();
     copy.alias = "web-1-copy".into();
     owner
-        .duplicate_host(&source, &copy, &source.details, HostAuthentication::Keep)
+        .duplicate_host(
+            &source,
+            &copy,
+            &source.details,
+            HostAuthentication::Keep,
+            Some(route.clone()),
+        )
         .unwrap();
     let hosts = owner.snapshot().unwrap().hosts;
     assert_eq!(hosts.len(), 2);
@@ -243,12 +277,101 @@ fn a_duplicated_host_keeps_the_source_group_and_settings_under_its_own_name() {
     assert!(duplicate.password_auth);
     assert!(duplicate.fingerprint().is_none());
     assert!(hosts.iter().any(|h| h.id == source.id && h.draft.alias == "web-1"));
+    // The copy has a route of its own, the source's, and the source keeps its route.
+    let route_of = |id: &str| owner.host_route(Some(id)).unwrap().route.map(|r| r.kind);
+    assert_eq!(route_of(&duplicate.id), Some(route.clone()));
+    assert_eq!(route_of(&source.id), Some(route.clone()));
+
+    // A copy the person switched to Address is saved without a route.
+    let mut plain = source.draft.clone();
+    plain.alias = "web-1-plain".into();
+    owner
+        .duplicate_host(&source, &plain, &source.details, HostAuthentication::Keep, None)
+        .unwrap();
+    let plain = owner
+        .snapshot()
+        .unwrap()
+        .hosts
+        .into_iter()
+        .find(|h| h.draft.alias == "web-1-plain")
+        .unwrap();
+    assert_eq!(route_of(&plain.id), None);
 
     assert_eq!(
         owner
-            .duplicate_host(&source, &draft("web 2"), &source.details, HostAuthentication::Keep)
+            .duplicate_host(
+                &source,
+                &draft("web 2"),
+                &source.details,
+                HostAuthentication::Keep,
+                None
+            )
             .err()
             .as_deref(),
         Some("Enter a valid alias without spaces.")
     );
+}
+
+#[test]
+fn the_host_editor_saves_a_route_with_the_host_and_removes_it_with_address() {
+    let root = tempfile::tempdir().unwrap();
+    let owner = open_fixture(root.path(), Arc::new(MemKeychain::default())).unwrap();
+    let route = iap_route("acme-prod-123456", None);
+    // A new IAP host has no hostname of its own: it takes the instance's.
+    let mut fresh = draft("web-1");
+    fresh.hostname.clear();
+    owner
+        .save_host_with_route(
+            None,
+            &fresh,
+            &HostDetails::default(),
+            HostAuthentication::Keep,
+            Some(&RouteChange {
+                expected: None,
+                kind: Some(route.clone()),
+            }),
+        )
+        .unwrap();
+    let host = owner.snapshot().unwrap().hosts.remove(0);
+    assert_eq!(host.draft.hostname, "web-1");
+    assert!(host.iap_route);
+    let saved = owner.host_route(Some(&host.id)).unwrap();
+    assert_eq!(saved.route.as_ref().map(|r| r.kind.clone()), Some(route.clone()));
+    assert!(saved.writable);
+    assert!(crate::desktop_core::cloud::route_problem(&route).is_none());
+
+    // A save that leaves the route as it is sends no route change; one that expects no route where there is one is refused.
+    let mut renamed = host.draft.clone();
+    renamed.user = "deploy".into();
+    owner
+        .save_host_with_route(Some(&host), &renamed, &host.details, HostAuthentication::Keep, None)
+        .unwrap();
+    let host = owner.snapshot().unwrap().hosts.remove(0);
+    assert_eq!(host.draft.user, "deploy");
+    assert!(owner
+        .save_host_with_route(
+            Some(&host),
+            &host.draft,
+            &host.details,
+            HostAuthentication::Keep,
+            Some(&RouteChange { expected: None, kind: None }),
+        )
+        .is_err());
+
+    // Address removes the route.
+    let host = owner.snapshot().unwrap().hosts.remove(0);
+    owner
+        .save_host_with_route(
+            Some(&host),
+            &host.draft,
+            &host.details,
+            HostAuthentication::Keep,
+            Some(&RouteChange {
+                expected: saved.route.clone(),
+                kind: None,
+            }),
+        )
+        .unwrap();
+    assert!(owner.host_route(Some(&host.id)).unwrap().route.is_none());
+    assert!(!owner.snapshot().unwrap().hosts[0].iap_route);
 }
