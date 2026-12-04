@@ -3,7 +3,7 @@
 use gpui::{Context, Entity, Window, div, prelude::*, relative, rems};
 use gpui_component::{
     ActiveTheme,
-    input::{InputEvent, InputState},
+    input::InputState,
 };
 use lunport_service::desktop_core::{
     DesktopCore,
@@ -20,6 +20,7 @@ mod batch;
 mod completion;
 mod editor;
 mod execution;
+mod explorer;
 mod format;
 mod grid;
 #[cfg(debug_assertions)]
@@ -29,8 +30,9 @@ mod statements;
 mod toolbar;
 mod tree;
 use execution::ResultTab;
+pub(super) use explorer::ExplorerRequest;
 #[cfg(debug_assertions)]
-pub(super) use preview::preview;
+pub(super) use preview::{preview, preview_database};
 pub(super) use smoke::smoke;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -68,6 +70,14 @@ struct Record {
     via: Option<String>,
 }
 
+/// The table a console shows in place of its SQL editor, as the web workspace shows a table in a tab of its own: its rows, or
+/// its columns.
+pub(super) struct TablePreview {
+    pub(super) schema: String,
+    pub(super) relation: String,
+    pub(super) columns: bool,
+}
+
 pub(super) struct Closed;
 impl gpui::EventEmitter<Closed> for SqlConsole {}
 
@@ -100,9 +110,14 @@ pub(super) struct SqlConsole {
     tree_open: Option<HashSet<String>>,
     /// The branches folded while a filter is typed; cleared when the filter changes.
     filter_folded: HashSet<String>,
-    filter: Entity<InputState>,
-    /// Whether the database's branch of the explorer is open.
-    source_open: bool,
+    /// The explorer's filter and open databases, shared by the Workspace's consoles.
+    explorer: Entity<explorer::Explorer>,
+    explorer_watch: Vec<gpui::Subscription>,
+    explorer_scroll: gpui::ScrollHandle,
+    /// The Workspace the console is a tab of, which lists its other consoles.
+    workspace: Option<gpui::WeakEntity<super::Workspace>>,
+    /// The table shown in place of the SQL editor, if one is.
+    table: Option<TablePreview>,
     open_task: Option<tokio::task::AbortHandle>,
     generation: u64,
     /// Where the result grid has scrolled to: its columns sideways, its rows under the column names.
@@ -146,15 +161,8 @@ impl SqlConsole {
         let names = editor::SchemaNames::default();
         let editor = cx.new(|cx| editor::state(&names, window, cx));
         let password = Self::password_field(window, cx);
-        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter…"));
-        cx.subscribe(&filter, |this, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                this.filter_folded.clear();
-                cx.notify();
-            }
-        })
-        .detach();
-        Self {
+        let explorer = cx.new(|cx| explorer::Explorer::new(&database_id, window, cx));
+        let mut this = Self {
             core,
             runtime,
             database: database_id,
@@ -178,13 +186,18 @@ impl SqlConsole {
             schema_error: None,
             tree_open: None,
             filter_folded: HashSet::new(),
-            filter,
-            source_open: true,
+            explorer,
+            explorer_watch: Vec::new(),
+            explorer_scroll: gpui::ScrollHandle::new(),
+            workspace: None,
+            table: None,
             open_task: None,
             generation: 0,
             grid_scroll: gpui::ScrollHandle::new(),
             grid_rows_scroll: gpui::ScrollHandle::new(),
-        }
+        };
+        this.watch_explorer(cx);
+        this
     }
 
     fn password_field(window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
@@ -242,6 +255,7 @@ impl SqlConsole {
             self.id = format!("{}-{generation}", self.tab_id);
         }
         self.read_record(cx);
+        self.refresh_listing(cx);
         self.phase = Phase::Connecting;
         self.status = "Connecting…".into();
         self.connection_info = None;
@@ -499,6 +513,13 @@ impl SqlConsole {
         cx.notify();
     }
 
+    /// Shows the SQL editor in place of a table, with the editor's results, and gives the editor the focus.
+    pub(super) fn show_sql_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.table = None;
+        self.editor.update(cx, |editor, cx| editor.focus(window, cx));
+        cx.notify();
+    }
+
     /// Runs the first page of `relation`, as a press on a table of the explorer asks.
     fn browse(&mut self, schema: &str, relation: &str, window: &mut Window, cx: &mut Context<Self>) {
         let sql = lunport_service::desktop_core::sql::table_preview_sql(schema, relation);
@@ -548,7 +569,7 @@ impl Render for SqlConsole {
             .flex()
             .bg(background)
             .text_size(rems(0.866667))
-            .child(self.explorer(cx))
+            .child(self.explorer_panel(window, cx))
             .child(main)
     }
 }

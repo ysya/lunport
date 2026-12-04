@@ -1,6 +1,7 @@
-//! The console on synthetic data, for the library window's preview documents `workspace-console…`. Nothing connects: the console
-//! names a database the library does not have, so a press on Reconnect fails before it reaches any network, and a Run is answered
-//! by the smoke's fixture.
+//! The console on synthetic data, for the library window's preview documents `workspace-console…`. Nothing connects: each console
+//! names a database the library does not have (the preview library's own, behind a `preview-` prefix), so a press on Reconnect fails
+//! before it reaches any network, and a Run is answered by the smoke's fixture. The explorer lists the preview library's databases
+//! under those names, and a press on one opens another such console.
 use super::*;
 use crate::workspace::{Source, Workspace};
 use gpui::EntityInputHandler;
@@ -172,56 +173,99 @@ fn many_rows() -> ConsoleRun {
     }
 }
 
+/// The name a preview console gives the preview library's database `id`: Orders is the first console's, the others are prefixed.
+fn preview_id(id: &str, name: &str) -> String {
+    if name == "Orders" { "preview-console".into() } else { format!("preview-{id}") }
+}
+
+/// The saved database a preview console stands for, as the library lists it.
+fn preview_record(core: &Arc<DesktopCore>, database: &str) -> Option<Record> {
+    core.sql().database_views().ok()?.into_iter().find_map(|view| {
+        (preview_id(&view.database.id, &view.database.name) == database).then(|| Record {
+            environment: view.environment,
+            database: view.database,
+            via: None,
+        })
+    })
+}
+
+/// A console of `database` in the Workspace, open and idle on the synthetic schema.
+fn preview_console(
+    workspace: &mut Workspace,
+    database: &str,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Option<(usize, String, Entity<SqlConsole>)> {
+    let Source::Owned { core, runtime } = &workspace.source else {
+        return None;
+    };
+    let (core, runtime) = (core.clone(), runtime.clone());
+    let id = workspace.next_id;
+    workspace.next_id += 1;
+    let record = preview_record(&core, database);
+    let name = record.as_ref().map_or_else(|| "Database".to_owned(), |r| r.database.name.clone());
+    let listing = explorer::read_listing(&core).ok().map(|listing| {
+        listing
+            .into_iter()
+            .map(|mut entry| {
+                entry.id = preview_id(&entry.id, &entry.name);
+                entry
+            })
+            .collect()
+    });
+    let database = database.to_owned();
+    let document = cx.new(|cx| {
+        let mut view = SqlConsole::disconnected(core, runtime, database, format!("workspace-{id}"), window, cx);
+        if let Some(listing) = listing {
+            view.explorer.update(cx, |explorer, _| explorer.listed = explorer::Listed::Ready(listing));
+        }
+        view.fixture = Some(Arc::new(smoke::Fixture::default()));
+        let server = record.as_ref().is_some_and(|r| r.database.server.is_some());
+        view.record = record;
+        view.opened = Some(ConsoleOpened {
+            read_only: if server { ReadOnlyMode::Transaction } else { ReadOnlyMode::Locked },
+            user: if server { "app" } else { "frank@example.com" }.into(),
+            server_version: "16.4".into(),
+            tls: server.then_some(lunport_service::desktop_core::sql::TlsState::Verified),
+        });
+        view.phase = Phase::Ready;
+        let tree = schema();
+        let mut open = tree::first_open(&tree);
+        open.insert("relation\0public\0orders".to_owned());
+        view.tree_open = Some(open);
+        view.names.set(Some(tree.clone()));
+        view.schema = Some(tree);
+        view
+    });
+    Some((id, format!("{name} · SQL"), document))
+}
+
+/// Opens a preview console of the preview library's database `database`, as a press on it in the explorer asks.
+pub(in super::super) fn preview_database(
+    workspace: &mut Workspace,
+    database: &str,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    if let Some((id, name, document)) = preview_console(workspace, database, window, cx) {
+        workspace.attach_console(id, name, document, window, cx);
+    }
+}
+
 /// Opens a console tab in the state `state` names: `console`, `console-results`, `console-error`, `console-running`,
-/// `console-record`, `console-scrolled` (a long, wide result scrolled down and sideways) or `console-completion`.
+/// `console-record`, `console-scrolled` (a long, wide result scrolled down and sideways), `console-sources` (a second console open,
+/// still connecting) or `console-completion`.
 pub(in super::super) fn preview(
     workspace: &mut Workspace,
     state: &str,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let Source::Owned { core, runtime } = &workspace.source else {
+    let Some((id, name, document)) = preview_console(workspace, "preview-console", window, cx) else {
         return;
     };
-    let (core, runtime) = (core.clone(), runtime.clone());
-    let id = workspace.next_id;
-    workspace.next_id += 1;
-    // The preview library's Orders database gives the connection details their words; the console itself names none.
-    let record = core.sql().database_views().ok().and_then(|views| {
-        views
-            .into_iter()
-            .find(|view| view.database.name == "Orders")
-            .map(|view| Record {
-                environment: view.environment,
-                database: view.database,
-                via: None,
-            })
-    });
     let state = state.to_owned();
-    let document = cx.new(|cx| {
-        let mut view = SqlConsole::disconnected(
-            core,
-            runtime,
-            "preview-console".into(),
-            format!("workspace-{id}"),
-            window,
-            cx,
-        );
-        view.fixture = Some(Arc::new(smoke::Fixture::default()));
-        view.record = record;
-        view.opened = Some(ConsoleOpened {
-            read_only: ReadOnlyMode::Locked,
-            user: "frank@example.com".into(),
-            server_version: "16.4".into(),
-            tls: None,
-        });
-        view.phase = Phase::Ready;
-        let tree = schema();
-        let mut open = tree::first_open(&tree);
-        open.insert(format!("relation\0public\0orders"));
-        view.tree_open = Some(open);
-        view.names.set(Some(tree.clone()));
-        view.schema = Some(tree);
+    document.update(cx, |view, cx| {
         view.editor
             .update(cx, |editor, cx| editor.set_value(DRAFT, window, cx));
         let answered = |sql: &str| {
@@ -264,9 +308,21 @@ pub(in super::super) fn preview(
             }
             _ => {}
         }
-        view
     });
-    workspace.attach_console(id, "Orders · SQL".into(), document.clone(), window, cx);
+    workspace.attach_console(id, name, document.clone(), window, cx);
+    if state == "console-sources" {
+        // A second console, still connecting, whose database the first console's explorer shows open beneath its own.
+        if let Some((other, name, warehouse)) = preview_console(workspace, "preview-00000000000000d3", window, cx) {
+            warehouse.update(cx, |view, _| {
+                view.phase = Phase::Connecting;
+                view.opened = None;
+                view.schema = None;
+                view.status = "Connecting…".into();
+            });
+            workspace.attach_console(other, name, warehouse, window, cx);
+            workspace.select(id, window, cx);
+        }
+    }
     if state == "console-completion" {
         let editor = document.read(cx).editor.clone();
         window

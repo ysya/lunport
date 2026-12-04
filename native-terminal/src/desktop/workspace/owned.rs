@@ -2,7 +2,7 @@
 use super::records_editor::{
     Closed as EditorClosed, Connect, Edit, ManageIap, RecordsEditor, Saved,
 };
-use super::sql_console::{Closed, SqlConsole};
+use super::sql_console::{Closed, ExplorerRequest, SqlConsole};
 use super::*;
 use lunport_service::desktop_core::{DesktopCore, LibrarySnapshot};
 use std::sync::Arc;
@@ -154,6 +154,28 @@ impl Workspace {
             this.close(id, window, cx);
         })
         .detach();
+        // The consoles share one explorer, which lists every console-capable database: a press on one opens its console here, as
+        // the library window does, or shows its tab.
+        cx.subscribe_in(&view, window, |this, _, request: &ExplorerRequest, window, cx| match request {
+            ExplorerRequest::Open(database) => {
+                #[cfg(debug_assertions)]
+                if this.previewing {
+                    super::sql_console::preview_database(this, database, window, cx);
+                    return;
+                }
+                this.open_console(database, window, cx);
+            }
+            ExplorerRequest::Show(tab) => this.select(*tab, window, cx),
+        })
+        .detach();
+        // Another console's explorer draws this console's schema, so a change to it draws the Workspace again.
+        cx.observe(&view, |_, _, cx| cx.notify()).detach();
+        let shared = self.tabs.iter().find_map(|tab| match &tab.content {
+            Content::Console(other) => Some(other.read(cx).shared_explorer()),
+            _ => None,
+        });
+        let workspace = cx.weak_entity();
+        view.update(cx, |console, cx| console.join(workspace, shared, cx));
         self.tabs.push(Tab {
             id,
             name,
