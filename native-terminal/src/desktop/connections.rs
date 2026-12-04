@@ -436,8 +436,14 @@ pub(crate) fn preview(document: &str, cx: &mut App) {
             };
             let _ = handle.update(cx, |_, window, cx| {
                 view.update(cx, |view, cx| {
+                    let transfer = matches!(action, Open::SavedWorkspaces);
                     view.launch(action, window, cx);
-                    if let Some(page) = view.pages.get(&view.page) {
+                    let page = if transfer {
+                        view.transfer.as_ref().map(|transfer| &transfer.page)
+                    } else {
+                        view.pages.get(&view.page)
+                    };
+                    if let Some(page) = page {
                         pages::preview(page, &state, window, cx);
                     }
                 })
@@ -501,6 +507,9 @@ pub(crate) fn preview(document: &str, cx: &mut App) {
     }
     if document.starts_with("sync") {
         return shown(Open::Sync, cx);
+    }
+    if document.starts_with("import-transfer") {
+        return shown(Open::SavedWorkspaces, cx);
     }
     if document.starts_with("import") {
         return shown(Open::LibraryFiles, cx);
@@ -673,6 +682,12 @@ struct Drawer {
 struct GroupDialog {
     editor: Entity<GroupEditor>,
     _events: [gpui::Subscription; 2],
+}
+
+/// The saved workspaces dialog over the current page.
+struct SavedWorkspaces {
+    page: LibraryPage,
+    _closed: gpui::Subscription,
 }
 
 /// One summary of sync for the status bar, in the web interface's words.
@@ -953,6 +968,7 @@ struct Connections {
     tags_open: bool,
     drawer: Option<Drawer>,
     group: Option<GroupDialog>,
+    transfer: Option<SavedWorkspaces>,
     /// The terminals installed on this computer that connections can open in.
     terminals: Vec<lunport_service::desktop_core::system::TerminalInfo>,
     /// The Keys page's search, chosen key and open dialog.
@@ -1027,6 +1043,7 @@ impl Connections {
             tags_open: true,
             drawer: None,
             group: None,
+            transfer: None,
             terminals: lunport_service::desktop_core::system::detect_terminals(),
             keys: keys::KeysState::new(window, cx),
             pages: Default::default(),
@@ -1263,6 +1280,7 @@ impl Connections {
     /// Whether one of the window's pages or its editor is in the middle of a change.
     fn saving(&self, cx: &App) -> bool {
         self.pages.values().any(|page| page.busy(cx))
+            || self.transfer.as_ref().is_some_and(|transfer| transfer.page.busy(cx))
             || self.keys.working()
             || self.databases.as_ref().is_some_and(|page| page.read(cx).saving(cx))
             || self
@@ -1306,19 +1324,30 @@ impl Connections {
             pages::export_library(core, window, cx);
             return None;
         }
+        if let (Open::SavedWorkspaces, Source::Owned { core, .. }) = (&action, cx.global::<Windows>().source.clone()) {
+            if self.transfer.is_none() {
+                let (page, closed) = pages::saved_workspaces(core, window, cx, |this, import, window, cx| {
+                    this.transfer = None;
+                    if import {
+                        this.show(Page::LibraryFiles, window, cx);
+                    }
+                    cx.notify();
+                });
+                self.transfer = Some(SavedWorkspaces { page, _closed: closed });
+                cx.notify();
+            }
+            return None;
+        }
         let page = match &action {
             Open::Tunnels if owned => Page::Tunnels,
             Open::Cloud if owned => Page::Cloud,
             Open::Sync if owned => Page::Sync,
-            Open::LibraryFiles | Open::SavedWorkspaces if owned => Page::LibraryFiles,
+            Open::LibraryFiles if owned => Page::LibraryFiles,
             Open::Activity if owned => Page::Activity,
             Open::Keys => Page::Keys,
             _ => return Some(action),
         };
         self.show(page, window, cx);
-        if let (Open::SavedWorkspaces, Some(files)) = (&action, self.pages.get(&Page::LibraryFiles)) {
-            pages::open_saved_workspaces(files, cx);
-        }
         None
     }
 

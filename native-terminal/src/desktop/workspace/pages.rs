@@ -1,6 +1,11 @@
 //! The library's own pages, made for the library window to show beside its navigation.
-use super::{cloud::CloudDocument, library_files::LibraryFiles, sync::SyncDocument, tunnels::TunnelDocument};
-use gpui::{AnyView, App, AppContext, Window};
+use super::{
+    cloud::CloudDocument,
+    library_files::{LibraryFiles, TransferEvent},
+    sync::SyncDocument,
+    tunnels::TunnelDocument,
+};
+use gpui::{AnyView, App, AppContext, Context, Subscription, Window};
 use lunport_service::desktop_core::DesktopCore;
 use std::sync::Arc;
 use tokio::runtime::Handle;
@@ -56,7 +61,7 @@ pub(crate) fn sync(core: Arc<DesktopCore>, window: &mut Window, cx: &mut App) ->
     }
 }
 
-/// The page that imports hosts and Groups, with the dialog of saved workspaces and exports.
+/// The page that imports hosts and Groups.
 pub(crate) fn library_files(core: Arc<DesktopCore>, window: &mut Window, cx: &mut App) -> LibraryPage {
     let view = cx.new(|cx| LibraryFiles::new(core, window, cx));
     LibraryPage {
@@ -67,10 +72,27 @@ pub(crate) fn library_files(core: Arc<DesktopCore>, window: &mut Window, cx: &mu
 
 pub(crate) use super::library_files::export_library;
 
-/// Opens the dialog of saved workspaces and exports over the Import page.
-pub(crate) fn open_saved_workspaces(page: &LibraryPage, cx: &mut App) {
+/// Opens the saved workspaces dialog and reports whether it closed to open Import settings.
+pub(crate) fn saved_workspaces<T: 'static>(
+    core: Arc<DesktopCore>,
+    window: &mut Window,
+    cx: &mut Context<T>,
+    closed: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + 'static,
+) -> (LibraryPage, Subscription) {
+    let view = LibraryFiles::dialog(core, window, cx);
+    let subscription = cx.subscribe_in(&view, window, move |parent, _, event, window, cx| {
+        closed(parent, matches!(event, TransferEvent::Import), window, cx);
+    });
+    let page = LibraryPage {
+        view: view.clone().into(),
+        busy: Box::new(move |cx| view.read(cx).busy),
+    };
+    (page, subscription)
+}
+
+pub(crate) fn dismiss_saved_workspaces(page: &LibraryPage, cx: &mut App) {
     if let Ok(view) = page.view.clone().downcast::<LibraryFiles>() {
-        view.update(cx, |view, cx| view.open_transfer(cx));
+        view.update(cx, |view, cx| view.close_transfer(false, cx));
     }
 }
 

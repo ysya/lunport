@@ -700,6 +700,9 @@ impl Render for Connections {
             .relative()
             .key_context("Connections")
             .on_action(cx.listener(|this, _: &DismissEditor, window, cx| {
+                if let Some(transfer) = &this.transfer {
+                    return pages::dismiss_saved_workspaces(&transfer.page, cx);
+                }
                 if let Some(group) = &this.group {
                     return group.editor.clone().update(cx, |editor, cx| editor.request_close(window, cx));
                 }
@@ -736,5 +739,6 @@ impl Render for Connections {
             .children(drawer)
             .children(group)
             .children(self.organize_dialog(window, cx))
+            .children(self.transfer.iter().map(|transfer| transfer.page.view.clone()))
     }
 }
