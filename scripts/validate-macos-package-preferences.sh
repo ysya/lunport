@@ -30,39 +30,63 @@ mkdir -p "$fixture/MacOS"
 cp "$previous/Contents/Info.plist" "$fixture/Info.plist"
 /usr/libexec/PlistBuddy -c "Set CFBundleExecutable write-preferences-fixture" "$fixture/Info.plist"
 cat > "$scratch/fixture.m" <<'SOURCE'
+#include <CoreFoundation/CoreFoundation.h>
 #include <stdio.h>
+#include <string.h>
 int lunport_read_wk_preferences(const char *, const char *, const char *,
                                 const char *, const unsigned char *, char *, size_t);
 
 int main(int argc, char **argv) {
-    if (argc != 2)
+    if (argc != 3)
+        return 2;
+    const int write = strcmp(argv[2], "write") == 0;
+    if (!write && strcmp(argv[2], "read") != 0)
         return 2;
     char output[16];
-    const char *script = "localStorage.setItem('lunport-settings', JSON.stringify({version:1,state:{"
-                         "theme:'dark',terminalFontSize:19,autoCheckUpdates:false,updateChannel:'beta'}}));"
-                         "'written'";
+    const char *script = write
+        ? "localStorage.setItem('lunport-settings', JSON.stringify({version:1,state:{"
+          "theme:'dark',terminalFontSize:19,autoCheckUpdates:false,updateChannel:'beta'}}));"
+          "'written'"
+        : "JSON.parse(localStorage.getItem('lunport-settings') ?? 'null')?.state?.terminalFontSize === 19"
+          " ? 'persisted' : 'missing'";
     int status = lunport_read_wk_preferences("tauri://localhost/fixture", "<!doctype html>",
                                             script, argv[1], NULL, output, sizeof output);
-    if (status == 0)
+    if (status == 0) {
+        // Let WebKit finish its asynchronous local storage write before exiting.
+        if (write)
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 3.0, false);
         puts(output);
+    }
     return status;
 }
 SOURCE
-clang -fobjc-arc -framework AppKit -framework WebKit "$scratch/fixture.m"   src-tauri/src/desktop_core/preferences/macos.m -o "$fixture/MacOS/write-preferences-fixture"
+clang -fobjc-arc -framework AppKit -framework WebKit -framework CoreFoundation "$scratch/fixture.m"   src-tauri/src/desktop_core/preferences/macos.m -o "$fixture/MacOS/write-preferences-fixture"
 codesign --sign - "$scratch/PreferenceFixture.app"
 
-# Run the fixture and the real production migration in separate processes.
+# Confirm that a separate writer and reader agree on the persisted fixture
+# before the production migration opens it.
 fixture_output="$scratch/fixture.log"
-"$fixture/MacOS/write-preferences-fixture" "$app_id" > "$fixture_output" &
-owner=$!
-for attempt in {1..20}; do
-  kill -0 "$owner" 2>/dev/null || break
-  test "$attempt" -lt 20
-  sleep 1
+run_fixture() {
+  "$fixture/MacOS/write-preferences-fixture" "$app_id" "$1" > "$fixture_output" &
+  owner=$!
+  for attempt in {1..20}; do
+    kill -0 "$owner" 2>/dev/null || break
+    test "$attempt" -lt 20
+    sleep 1
+  done
+  wait "$owner"
+  owner=''
+}
+for attempt in {1..3}; do
+  run_fixture write
+  grep -Fx 'written' "$fixture_output"
+  run_fixture read
+  if grep -Fx 'persisted' "$fixture_output"; then break; fi
+  if [[ "$attempt" == 3 ]]; then
+    echo 'The legacy WebView fixture could not read its own persisted settings.' >&2
+    exit 1
+  fi
 done
-wait "$owner"
-owner=''
-grep -Fx 'written' "$fixture_output"
 reader="$("$app/Contents/MacOS/$product_exe" --read-legacy-window-preferences installed)"
 echo "$reader" | jq -e '.theme == "dark" and .terminalFontSize == 19 and .autoCheckUpdates == false and .updateChannel == "beta"'
 

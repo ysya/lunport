@@ -95,3 +95,6 @@ foreach ($baseline in $baselineVersions) {
     Confirm-Desktop $newDirectory
     Install-Package 'msiexec.exe' ('/x {0} /qn /norestart' -f $newProduct[0].PSChildName) @(0, 3010)
 }
+Write-Output 'Verified both Windows installer families from every baseline.'
+# The console helper deliberately exits with 2 for its usage screen.
+exit 0

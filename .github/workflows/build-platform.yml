@@ -115,6 +115,9 @@ jobs:
           # Use the workflow's validation script even when resuming an earlier tag.
           git fetch --no-tags origin "$WORKFLOW_REVISION"
           git show "$WORKFLOW_REVISION:scripts/validate-native-package-upgrades.sh" > "$RUNNER_TEMP/validate-native-package-upgrades.sh"
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            git show "$WORKFLOW_REVISION:scripts/validate-macos-package-preferences.sh" > "$RUNNER_TEMP/validate-macos-package-preferences.sh"
+          fi
           bash "$RUNNER_TEMP/validate-native-package-upgrades.sh" release-assets "$VERSION"
 
       - name: Upgrade the published Windows installers
