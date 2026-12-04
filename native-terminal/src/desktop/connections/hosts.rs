@@ -748,8 +748,8 @@ impl Connections {
                                     .on_click(move |_, window, cx| launch(&view, open.clone(), window, cx))
                             };
                             menu.item(item("Import hosts and Groups", "upload", Open::LibraryFiles))
-                                .item(item("Export hosts and Groups…", "download", Open::LibraryFiles))
-                                .item(item("Choose a saved workspace…", "download", Open::LibraryFiles))
+                                .item(item("Export hosts and Groups…", "download", Open::ExportLibrary))
+                                .item(item("Choose a saved workspace…", "download", Open::SavedWorkspaces))
                                 .item(item("New group", "folder-plus", Open::NewGroup(None)))
                         }),
                 ),

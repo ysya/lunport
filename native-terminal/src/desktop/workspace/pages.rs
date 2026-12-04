@@ -65,6 +65,15 @@ pub(crate) fn library_files(core: Arc<DesktopCore>, window: &mut Window, cx: &mu
     }
 }
 
+pub(crate) use super::library_files::export_library;
+
+/// Opens the dialog of saved workspaces and exports over the Import page.
+pub(crate) fn open_saved_workspaces(page: &LibraryPage, cx: &mut App) {
+    if let Ok(view) = page.view.clone().downcast::<LibraryFiles>() {
+        view.update(cx, |view, cx| view.open_transfer(cx));
+    }
+}
+
 /// Puts a page in the state the preview names, where the page has one of that name.
 #[cfg(debug_assertions)]
 pub(crate) fn preview(page: &LibraryPage, state: &str, window: &mut Window, cx: &mut App) {

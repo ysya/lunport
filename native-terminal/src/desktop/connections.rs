@@ -48,6 +48,10 @@ pub(crate) enum Open {
     EditGroup(String),
     /// Importing and exporting hosts and Groups.
     LibraryFiles,
+    /// Exporting the library's hosts and Groups straight to a file.
+    ExportLibrary,
+    /// The dialog of saved workspaces and exports.
+    SavedWorkspaces,
     Sync,
     Tunnels,
     /// The record of what AI clients did.
@@ -1225,11 +1229,15 @@ impl Connections {
     /// Shows the page `action` asks for, and gives back an action that is not for one of the window's pages.
     fn page_of(&mut self, action: Open, window: &mut Window, cx: &mut Context<Self>) -> Option<Open> {
         let owned = matches!(cx.global::<Windows>().source, Source::Owned { .. });
+        if let (Open::ExportLibrary, Source::Owned { core, .. }) = (&action, cx.global::<Windows>().source.clone()) {
+            pages::export_library(core, window, cx);
+            return None;
+        }
         let page = match &action {
             Open::Tunnels if owned => Page::Tunnels,
             Open::Cloud | Open::CloudRoute(_) if owned => Page::Cloud,
             Open::Sync if owned => Page::Sync,
-            Open::LibraryFiles if owned => Page::LibraryFiles,
+            Open::LibraryFiles | Open::SavedWorkspaces if owned => Page::LibraryFiles,
             Open::Activity if owned => Page::Activity,
             Open::Keys => Page::Keys,
             _ => return Some(action),
@@ -1243,6 +1251,9 @@ impl Connections {
             self.pages.insert(Page::Cloud, made);
         }
         self.show(page, window, cx);
+        if let (Open::SavedWorkspaces, Some(files)) = (&action, self.pages.get(&Page::LibraryFiles)) {
+            pages::open_saved_workspaces(files, cx);
+        }
         None
     }
 

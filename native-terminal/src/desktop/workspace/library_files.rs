@@ -18,7 +18,9 @@ use gpui_component::{
 };
 use lunport_service::desktop_core::{
     DesktopCore,
-    library_files::{ImportPreview, ImportReceipt, PendingImport, ReviewedImport, SavedWorkspace},
+    library_files::{
+        ImportPreview, ImportReceipt, PendingImport, ReviewedImport, SavedWorkspace, saved_time,
+    },
 };
 use std::{collections::BTreeSet, sync::Arc};
 
@@ -28,9 +30,14 @@ pub(super) struct LibraryFiles {
     pub(super) busy: bool,
     workspaces: Vec<SavedWorkspace>,
     pending: Vec<PendingImport>,
-    /// Whether the saved workspaces and pending imports have been read once.
+    /// Whether the saved workspaces and pending imports have been read once, and whether their last reading failed.
     loaded: bool,
+    workspaces_failed: bool,
+    pending_failed: bool,
     review: Option<ReviewedImport>,
+    /// The review of an import already submitted, kept on the page when that import did not finish, as the web interface keeps
+    /// it with a way to preview the file again.
+    consumed: Option<ImportPreview>,
     copies: BTreeSet<String>,
     /// The file to preview, as typed or chosen, and the one the review shows.
     source: Entity<InputState>,
@@ -50,6 +57,9 @@ pub(super) struct LibraryFiles {
     /// The preview's hold on the page's scrolling, which keeps it at its end where a state names that.
     #[cfg(debug_assertions)]
     end: Option<gpui::ScrollHandle>,
+    /// Whether the preview shows its review as already submitted, as after an import that did not finish.
+    #[cfg(debug_assertions)]
+    submitted: bool,
 }
 
 /// What the dialog of saved workspaces and exports asks of the page that opened it.
@@ -107,7 +117,10 @@ impl LibraryFiles {
             workspaces: vec![],
             pending: vec![],
             loaded: false,
+            workspaces_failed: false,
+            pending_failed: false,
             review: None,
+            consumed: None,
             copies: BTreeSet::new(),
             source,
             reviewed_source: None,
@@ -121,6 +134,8 @@ impl LibraryFiles {
             previewing: false,
             #[cfg(debug_assertions)]
             end: None,
+            #[cfg(debug_assertions)]
+            submitted: false,
         };
         view.refresh(cx);
         view
@@ -155,14 +170,11 @@ impl LibraryFiles {
                     cx.notify();
                     return;
                 }
-                v.workspaces = saved.unwrap_or_else(|e| {
-                    v.error = Some(e);
-                    vec![]
-                });
-                v.pending = pending.unwrap_or_else(|e| {
-                    v.error = Some(e);
-                    vec![]
-                });
+                // Each list says on its own that it could not be read, in the web interface's words.
+                v.workspaces_failed = saved.is_err();
+                v.pending_failed = pending.is_err();
+                v.workspaces = saved.unwrap_or_default();
+                v.pending = pending.unwrap_or_default();
                 cx.notify();
             });
         })
@@ -177,63 +189,17 @@ impl LibraryFiles {
         self.busy = true;
         self.transfer_message = None;
         let core = self.core.clone();
-        let read = core.clone();
-        let snapshot = cx
-            .background_executor()
-            .spawn(async move { read.library_export(workspace.as_deref()) });
         cx.spawn_in(window, async move |view, cx| {
-            let result: Result<Option<String>, String> = async {
-                let export = snapshot.await?;
-                let chosen = cx
-                    .update(|_, cx| {
-                        cx.prompt_for_new_path(&export.directory, Some("lunport-hosts.json"))
-                    })
-                    .map_err(|e| e.to_string())?;
-                let Some(path) = chosen
-                    .await
-                    .map_err(|_| "Save dialog closed unexpectedly.")?
-                    .map_err(|e| e.to_string())?
-                else {
-                    return Ok(None);
-                };
-                let check = core.clone();
-                let target = cx
-                    .background_executor()
-                    .spawn(async move { check.review_export_target(&path) })
-                    .await?;
-                let name = target.path().display().to_string();
-                if target.exists() {
-                    let answer = cx
-                        .update(|w, cx| {
-                            w.prompt(
-                                PromptLevel::Warning,
-                                "Replace this export file?",
-                                Some(&name.escape_debug().to_string()),
-                                &["Cancel", "Replace"],
-                                cx,
-                            )
-                        })
-                        .map_err(|e| e.to_string())?;
-                    if answer.await.ok() != Some(1) {
-                        return Ok(None);
-                    }
-                }
-                let message = format!(
-                    "Exported {} hosts and {} Groups to {}. Import this file into your local library. Assign SSH keys afterward.",
-                    export.hosts,
-                    export.groups,
-                    name.escape_debug()
-                );
-                cx.background_executor()
-                    .spawn(async move { core.save_library_export(export, target) })
-                    .await?;
-                Ok(Some(message))
-            }
-            .await;
+            let result = write_export(core, workspace, cx).await;
             let _ = view.update(cx, |v, cx| {
                 v.busy = false;
                 v.transfer_message = match result {
-                    Ok(message) => message.map(|message| (message, false)),
+                    Ok(written) => written.map(|(hosts, groups, name)| {
+                        (
+                            format!("Exported {hosts} hosts and {groups} Groups to {name}. Import this file into your local library. Assign SSH keys afterward."),
+                            false,
+                        )
+                    }),
                     Err(error) => Some((error, true)),
                 };
                 cx.notify();
@@ -241,6 +207,17 @@ impl LibraryFiles {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Opens the dialog of saved workspaces and exports, reading the saved workspaces afresh as the web interface does each time
+    /// it opens.
+    pub(super) fn open_transfer(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.transfer = true;
+        self.transfer_message = None;
+        self.refresh(cx);
     }
 
     /// Asks for the file to import and puts its path in the source field.
@@ -320,6 +297,11 @@ impl LibraryFiles {
                         v.review = Some(review);
                         v.reviewed_source = Some(shown);
                         v.receipt = None;
+                        #[cfg(debug_assertions)]
+                        if v.submitted {
+                            v.consumed = v.review.take().map(|review| review.preview().clone());
+                            v.error = Some("Import preview expired. Review this source again.".into());
+                        }
                     }
                     Some(Err(error)) => {
                         v.discard_review();
@@ -336,6 +318,7 @@ impl LibraryFiles {
 
     fn discard_review(&mut self) {
         self.review = None;
+        self.consumed = None;
         self.reviewed_source = None;
         self.copies.clear();
     }
@@ -350,6 +333,7 @@ impl LibraryFiles {
             return;
         }
         let mut approved_review = None;
+        let resumed = resume.is_some();
         let detail = if let Some(id) = &resume {
             format!(
                 "Continue the saved import {} in this library.",
@@ -397,8 +381,8 @@ impl LibraryFiles {
                         .as_ref()
                         .is_some_and(|review| review.token() == token)
                     {
-                        v.copies.clear();
-                        v.reviewed_source = None;
+                        // The review stays on the page, submitted, until the import finishes.
+                        v.consumed = v.review.as_ref().map(|review| review.preview().clone());
                         v.review.take()
                     } else {
                         None
@@ -427,7 +411,15 @@ impl LibraryFiles {
                         group_ids,
                         copied_key_ids,
                         ..
-                    }) => v.receipt = Some((host_ids.len(), group_ids.len(), copied_key_ids.len())),
+                    }) => {
+                        v.receipt = Some((host_ids.len(), group_ids.len(), copied_key_ids.len()));
+                        // A resumed import leaves a review on the page as it is, as the web interface does.
+                        if !resumed {
+                            v.consumed = None;
+                            v.copies.clear();
+                            v.reviewed_source = None;
+                        }
+                    }
                     Err(error) => v.error = Some(error),
                 }
                 v.refresh(cx);
@@ -450,9 +442,12 @@ impl LibraryFiles {
         cx.notify();
     }
 
-    /// The import preview the page shows.
+    /// The import preview the page shows: the one under review, or the one already submitted.
     fn shown_preview(&self) -> Option<&ImportPreview> {
-        self.review.as_ref().map(|review| review.preview())
+        self.review
+            .as_ref()
+            .map(|review| review.preview())
+            .or(self.consumed.as_ref())
     }
 }
 
@@ -573,7 +568,7 @@ impl LibraryFiles {
                         Checkbox::new(SharedString::from(format!("key-{id}")))
                             .label(format!("Copy {}", reference.value.escape_debug()))
                             .text_size(rems(0.875))
-                            .disabled(self.busy || reference.resolved_path.is_none())
+                            .disabled(self.busy || self.consumed.is_some() || reference.resolved_path.is_none())
                             .checked(self.copies.contains(&id))
                             .on_click(cx.listener(move |v, checked, _, cx| {
                                 if *checked {
@@ -671,6 +666,8 @@ impl LibraryFiles {
         );
         if !self.loaded {
             section = section.child(text("Loading pending imports…", true, cx));
+        } else if self.pending_failed {
+            section = section.child(task_error("Pending imports could not be read.", cx));
         } else if self.pending.is_empty() {
             section = section.child(text("No pending imports.", true, cx));
         } else {
@@ -715,16 +712,7 @@ impl LibraryFiles {
                 "Import hosts and Groups",
                 None,
                 Some("Review an SSH configuration, a Lunport host export, or an old Lunport sync-state.json. Saved-workspace imports restore hosts and Groups; assign new SSH keys afterward. Source files stay in place.".into()),
-                Some(div().child(
-                    ui::button("open-transfer", Some("download"), "Saved workspaces and exports…")
-                        .outline()
-                        .disabled(self.busy)
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            v.transfer = true;
-                            v.transfer_message = None;
-                            cx.notify();
-                        })),
-                )),
+                None,
                 cx,
             )
             .into_any_element(),
@@ -790,15 +778,22 @@ impl LibraryFiles {
                     review = review.child(div().flex().flex_col().gap(rems(1.)).children(self.review(shown, cx)));
                 }
                 let copies = self.copies.len();
+                let consumed = self.consumed.is_some();
                 review = review.child(action_bar(
-                    Some(format!("{copies} private key {} selected.", if copies == 1 { "copy" } else { "copies" }).into()),
+                    Some(if consumed {
+                        "This preview was already submitted. Resume a pending import below, or preview the file again.".into()
+                    } else {
+                        format!("{copies} private key {} selected.", if copies == 1 { "copy" } else { "copies" }).into()
+                    }),
                     div()
                         .child(
-                            ui::button("discard-preview", None, "Cancel import")
+                            ui::button("discard-preview", None, if consumed { "Preview again" } else { "Cancel import" })
                                 .outline()
                                 .disabled(self.busy)
-                                .on_click(cx.listener(|v, _, _, cx| {
+                                .on_click(cx.listener(|v, _, window, cx| {
                                     v.discard_review();
+                                    v.error = None;
+                                    v.source.update(cx, |input, cx| input.focus(window, cx));
                                     cx.notify();
                                 })),
                         )
@@ -815,7 +810,7 @@ impl LibraryFiles {
                                 },
                             )
                             .primary()
-                            .disabled(self.busy || (hosts == 0 && groups == 0))
+                            .disabled(self.busy || consumed || (hosts == 0 && groups == 0))
                             .on_click(cx.listener(|v, _, w, cx| v.confirm_import(None, w, cx))),
                         ),
                     cx,
@@ -839,6 +834,8 @@ impl LibraryFiles {
             .child(text("Choose a source, export it, then open Import settings to preview hosts and Groups before adding them to this library.", true, cx));
         if !self.loaded {
             saved = saved.child(text("Looking for saved workspaces…", false, cx));
+        } else if self.workspaces_failed {
+            saved = saved.child(text("Could not list saved workspaces. Existing files are retained.", false, cx));
         } else if self.workspaces.is_empty() {
             saved = saved.child(text("No saved workspaces found.", false, cx));
         }
@@ -854,6 +851,7 @@ impl LibraryFiles {
                 }))
                 .child(small(row.service.as_deref().unwrap_or("Local / older sync").escape_debug().to_string(), cx))
                 .child(code(row.id.clone(), cx))
+                .children(row.modified_ms.map(|ms| small(format!("Saved {}", saved_time(ms)), cx)))
                 .child(match &row.error {
                     Some(error) => text(error.clone(), false, cx).text_color(cx.theme().danger),
                     None => text(format!("{} hosts · {} Groups", row.hosts, row.groups), false, cx),
@@ -931,6 +929,92 @@ impl LibraryFiles {
     }
 }
 
+/// Writes the host and Group settings of the current library, or of the saved workspace `workspace`, to a file the person
+/// chooses, asking before it replaces one. Gives back the hosts and Groups written and the file's path, or nothing when the
+/// person cancelled.
+async fn write_export(
+    core: Arc<DesktopCore>,
+    workspace: Option<String>,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<Option<(usize, usize, String)>, String> {
+    let read = core.clone();
+    let export = cx
+        .background_executor()
+        .spawn(async move { read.library_export(workspace.as_deref()) })
+        .await?;
+    let chosen = cx
+        .update(|_, cx| cx.prompt_for_new_path(&export.directory, Some("lunport-hosts.json")))
+        .map_err(|e| e.to_string())?;
+    let Some(path) = chosen
+        .await
+        .map_err(|_| "Save dialog closed unexpectedly.")?
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(None);
+    };
+    let check = core.clone();
+    let target = cx
+        .background_executor()
+        .spawn(async move { check.review_export_target(&path) })
+        .await?;
+    let name = target.path().display().to_string().escape_debug().to_string();
+    if target.exists() {
+        let answer = cx
+            .update(|w, cx| {
+                w.prompt(
+                    PromptLevel::Warning,
+                    "Replace this export file?",
+                    Some(&name),
+                    &["Cancel", "Replace"],
+                    cx,
+                )
+            })
+            .map_err(|e| e.to_string())?;
+        if answer.await.ok() != Some(1) {
+            return Ok(None);
+        }
+    }
+    let (hosts, groups) = (export.hosts, export.groups);
+    cx.background_executor()
+        .spawn(async move { core.save_library_export(export, target) })
+        .await?;
+    Ok(Some((hosts, groups, name)))
+}
+
+/// Whether the library's own export is being written, so that a second request waits for it rather than asking for another file.
+static EXPORTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Exports the current library's host and Group settings straight to a file, as the web interface's Hosts menu does, and says
+/// how it went. The web interface says so in a passing notification; this window has none, so a native message says it.
+pub(crate) fn export_library(core: Arc<DesktopCore>, window: &mut Window, cx: &mut App) {
+    use std::sync::atomic::Ordering;
+    if EXPORTING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    window
+        .spawn(cx, async move |cx| {
+            let result = write_export(core, None, cx).await;
+            EXPORTING.store(false, Ordering::SeqCst);
+            let (level, title, detail) = match result {
+                Ok(None) => return,
+                Ok(Some((hosts, groups, _))) => (
+                    PromptLevel::Info,
+                    format!("Exported {hosts} hosts and {groups} Groups"),
+                    "Passwords, SSH private keys and account credentials are excluded. Import this file on your other device, then assign SSH keys.".to_owned(),
+                ),
+                Err(error) => (
+                    PromptLevel::Critical,
+                    "Could not export host settings".to_owned(),
+                    error.escape_debug().to_string(),
+                ),
+            };
+            if let Ok(answer) = cx.update(|window, cx| window.prompt(level, &title, Some(&detail), &["OK"], cx)) {
+                let _ = answer.await;
+            }
+        })
+        .detach();
+}
+
 /// The name of what a review lists.
 fn entry_name(name: String) -> gpui::Div {
     div().text_size(rems(0.875)).font_weight(FontWeight::MEDIUM).child(name)
@@ -945,8 +1029,9 @@ fn ui_box(cx: &App) -> gpui::Div {
 impl LibraryFiles {
     /// The page in the state the preview names after `import`: `-review` previews a synthetic SSH configuration (scrolled to
     /// the import's buttons as `-review-end`), `-done` has
-    /// finished an import, `-pending` holds an interrupted one, and `-transfer` opens the dialog of saved workspaces with two of
-    /// them. `import` alone is the page with nothing chosen.
+    /// finished an import, `-pending` holds an interrupted one, `-consumed` shows a review already submitted whose import did not
+    /// finish, `-unread` could not read the pending imports, `-transfer` opens the dialog of saved workspaces with two of them, and
+    /// `-transfer-unread` opens it unable to list them. `import` alone is the page with nothing chosen.
     pub(super) fn preview_state(&mut self, state: &str, window: &mut Window, cx: &mut Context<Self>) {
         let workspace = |id: &str, active, service: Option<&str>, hosts, groups| SavedWorkspace {
             id: id.into(),
@@ -954,7 +1039,8 @@ impl LibraryFiles {
             service: service.map(Into::into),
             hosts,
             groups,
-            modified_ms: None,
+            // 4 December 2026, in the morning.
+            modified_ms: (!active).then_some(1_796_374_800_000),
             error: None,
         };
         // The preview's library is read-only, so its own list of pending imports cannot be read: each state shows its own.
@@ -965,6 +1051,19 @@ impl LibraryFiles {
             return self.preview_state(state, window, cx);
         }
         match state {
+            "consumed" => {
+                self.submitted = true;
+                return self.preview_state("review", window, cx);
+            }
+            "unread" => {
+                self.loaded = true;
+                self.pending_failed = true;
+            }
+            "transfer-unread" => {
+                self.loaded = true;
+                self.transfer = true;
+                self.workspaces_failed = true;
+            }
             "review" => {
                 let folder = std::env::temp_dir().join("lunport-preview-import");
                 let path = folder.join("config");

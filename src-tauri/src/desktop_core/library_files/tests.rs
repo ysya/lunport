@@ -26,6 +26,16 @@ fn seed(core: &DesktopCore) {
 }
 
 #[test]
+fn saved_time_reads_as_the_web_interface_shows_a_saved_workspace() {
+    use chrono::TimeZone;
+    let morning = chrono::Utc.with_ymd_and_hms(2026, 12, 4, 9, 5, 0).unwrap();
+    assert_eq!(saved_time_in(morning), "12/4/2026, 9:05:00 AM");
+    let evening = chrono::Utc.with_ymd_and_hms(2026, 1, 15, 21, 30, 7).unwrap();
+    assert_eq!(saved_time_in(evening), "1/15/2026, 9:30:07 PM");
+    assert!(!saved_time(0).is_empty());
+}
+
+#[test]
 fn settings_export_import_requires_current_source_owner_generation_and_token() {
     let (source, _src) = fixture();
     let (dest, _dst) = fixture();

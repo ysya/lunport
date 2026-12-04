@@ -107,6 +107,20 @@ fn valid_file(path: &Path) -> Result<Option<FileStamp>, AppError> {
     }))
 }
 
+/// When a saved workspace was last written, `ms` after the epoch, as this computer's date and time in the form the web
+/// interface shows it: `12/4/2026, 9:05:00 AM`.
+pub fn saved_time(ms: u64) -> String {
+    let time = std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms);
+    saved_time_in(chrono::DateTime::<chrono::Local>::from(time))
+}
+
+fn saved_time_in<Tz: chrono::TimeZone>(time: chrono::DateTime<Tz>) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    time.format("%-m/%-d/%Y, %-I:%M:%S %p").to_string()
+}
+
 impl DesktopCore {
     pub(super) fn settings_root(&self) -> Result<&Path, AppError> {
         let parent = self
