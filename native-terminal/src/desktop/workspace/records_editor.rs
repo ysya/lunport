@@ -95,7 +95,6 @@ fn hinted(
 
 /// The record was saved, moved or deleted, and the editor has nothing more to show.
 pub(crate) struct Saved;
-pub(crate) struct ManageIap(pub String);
 /// The person closed the editor without saving.
 pub(crate) struct Closed;
 /// The person asked for a terminal on the saved host with this id.
@@ -123,7 +122,6 @@ pub(crate) struct RecordsEditor {
 }
 
 impl EventEmitter<Saved> for RecordsEditor {}
-impl EventEmitter<ManageIap> for RecordsEditor {}
 impl EventEmitter<Closed> for RecordsEditor {}
 impl EventEmitter<Connect> for RecordsEditor {}
 

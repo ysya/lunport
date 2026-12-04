@@ -94,7 +94,6 @@ impl Workspace {
             Open::NewKey if editable => self.edit(Edit::NewKey, window, cx),
             Open::Sync => self.open_sync(window, cx),
             Open::Cloud => self.open_cloud(window, cx),
-            Open::CloudRoute(id) => self.open_cloud_document(Some(&id), window, cx),
             Open::Tunnels => self.open_tunnels(window, cx),
             Open::Activity => crate::settings::open(cx),
             Open::DatabasePorts => self.open_database_ports(window, cx),

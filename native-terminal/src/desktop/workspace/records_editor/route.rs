@@ -20,6 +20,8 @@ type NoteKey = (Option<String>, String, bool);
 /// The route half of the editor's draft: the choice, and the IAP fields as last typed. They stay while Address is chosen, so
 /// switching back finds them; only the choice decides what is saved.
 pub(super) struct ConnectVia {
+    /// Whether a new host begins on Google Cloud IAP, as the Google Cloud page's New IAP host asks.
+    prefer_iap: bool,
     /// The host's saved route as it was read, where it is kept, and whether a route can be written; none until it is read.
     begun: Option<HostRoute>,
     /// Why the saved route could not be read. The route is then left as it is.
@@ -109,6 +111,7 @@ impl ConnectVia {
             fields: None,
             note: None,
             accounts: false,
+            prefer_iap: false,
             _watch: Vec::new(),
         }
     }
@@ -223,7 +226,7 @@ impl RecordsEditor {
                 let began = begun.route.as_ref().map(|route| route.kind.clone());
                 let fields = IapFields::new(began.as_ref(), window, cx);
                 self.route._watch = fields.watch(Self::route_changed, cx);
-                self.route.iap = began.is_some();
+                self.route.iap = began.is_some() || self.route.prefer_iap;
                 self.route.fields = Some(fields);
                 self.route.begun = Some(begun);
                 #[cfg(debug_assertions)]
@@ -286,6 +289,14 @@ impl RecordsEditor {
         let core = self.core.clone();
         if let Some(fields) = self.route.fields.as_mut() {
             fields.look_up(&core, Self::route_fields, cx);
+        }
+    }
+
+    /// Begins a new host on Google Cloud IAP, as the Google Cloud page's New IAP host does.
+    pub(crate) fn start_on_iap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.route.prefer_iap = true;
+        if self.route.fields.is_some() {
+            self.choose_via(true, window, cx);
         }
     }
 

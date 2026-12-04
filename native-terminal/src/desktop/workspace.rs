@@ -42,7 +42,7 @@ use gpui::Focusable;
 #[cfg(feature = "owned-core")]
 pub(crate) use group_editor::GroupEditor;
 #[cfg(feature = "owned-core")]
-pub(crate) use records_editor::{Closed, Connect, Edit, ManageIap, RecordsEditor, Saved};
+pub(crate) use records_editor::{Closed, Connect, Edit, RecordsEditor, Saved};
 #[cfg(feature = "owned-core")]
 pub(crate) use {
     database_editor::{

@@ -664,7 +664,7 @@ impl CloudDocument {
                         alias
                             .cursor_pointer()
                             .hover(move |alias| alias.text_color(primary))
-                            .on_click(cx.listener(move |v, _, w, cx| v.open_route(Some(chosen.clone()), w, cx)))
+                            .on_click(move |_, _, cx| crate::connections::edit_host_in_library(Some(chosen.host.id.clone()), cx))
                     });
                 let mut about = div()
                     .flex_1().min_w(rems(12.))
@@ -1161,7 +1161,7 @@ impl Render for CloudDocument {
                 ui::button("cloud-new-iap", Some("plus"), "New IAP host")
                     .primary()
                     .disabled(self.busy() || !writable)
-                    .on_click(cx.listener(|v, _, w, cx| v.open_route(None, w, cx))),
+                    .on_click(|_, _, cx| crate::connections::edit_host_in_library(None, cx)),
             )
         });
         let view = cx.weak_entity();

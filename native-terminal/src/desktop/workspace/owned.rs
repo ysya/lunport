@@ -1,6 +1,6 @@
 //! Documents and library navigation backed by this window's Records owner.
 use super::records_editor::{
-    Closed as EditorClosed, Connect, Edit, ManageIap, RecordsEditor, Saved,
+    Closed as EditorClosed, Connect, Edit, RecordsEditor, Saved,
 };
 use super::sql_console::{Closed, ExplorerRequest, SqlConsole};
 use super::*;
@@ -82,9 +82,6 @@ impl Workspace {
         let editor = cx.new(|cx| {
             RecordsEditor::new(core.clone(), runtime.clone(), edit, snapshot, window, cx)
         });
-        cx.subscribe_in(&editor, window, |this, _, request: &ManageIap, window, cx| {
-            this.open_cloud_document(Some(&request.0), window, cx);
-        }).detach();
         cx.subscribe_in(&editor, window, move |this, _, _: &Saved, window, cx| {
             this.close(id, window, cx);
             this.refresh(cx);

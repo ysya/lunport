@@ -5,7 +5,7 @@ use crate::{
     databases, settings,
     workspace::{
         QuickConnect,
-        Closed, Connect, Edit, GroupEditor, ManageIap, RecordsEditor, Saved, Source, Workspace,
+        Closed, Connect, Edit, GroupEditor, RecordsEditor, Saved, Source, Workspace,
         pages::{self, LibraryPage},
     },
 };
@@ -58,8 +58,8 @@ pub(crate) enum Open {
     Activity,
     DatabasePorts,
     Cloud,
-    /// The Google Cloud page, at the route of the host with this id.
-    CloudRoute(String),
+    /// A new host that begins on Google Cloud IAP.
+    NewIapHost,
 }
 
 struct Windows {
@@ -213,6 +213,19 @@ pub(crate) fn show_host_in_library(id: String, cx: &mut App) {
             view.selected = Some(id.clone());
             view.inspected = Some(id.clone());
             cx.notify();
+        },
+        cx,
+    );
+}
+
+/// Opens the host editor in the library window, as the Google Cloud page's hosts do: on the host with this id, or on a new host
+/// that begins on Google Cloud IAP.
+pub(crate) fn edit_host_in_library(id: Option<String>, cx: &mut App) {
+    open(None, cx);
+    when_read(
+        move |view, window, cx| {
+            let action = id.clone().map_or(Open::NewIapHost, Open::EditHost);
+            view.launch(action, window, cx);
         },
         cx,
     );
@@ -487,6 +500,7 @@ pub(crate) fn preview(document: &str, cx: &mut App) {
         "host" | "host-end" | "host-iap" | "host-iap-options" => Some(Open::EditHost(HOST.into())),
         "host-duplicate" => Some(Open::DuplicateHost(HOST.into())),
         "new-host" => Some(Open::NewHost),
+        "new-iap-host" => Some(Open::NewIapHost),
         "new-key" => Some(Open::NewKey),
         "group" => Some(Open::EditGroup(GROUP.into())),
         "new-group" => Some(Open::NewGroup(None)),
@@ -642,7 +656,7 @@ struct Entries {
 /// The editor open over the window's right edge, and what follows its saving and closing.
 struct Drawer {
     editor: Entity<RecordsEditor>,
-    _events: [gpui::Subscription; 4],
+    _events: [gpui::Subscription; 3],
 }
 
 /// The Group editor open over the middle of the window, and what follows its saving and closing.
@@ -1130,7 +1144,7 @@ impl Connections {
             return self.edit_group(action, core, window, cx);
         }
         let edit = match &action {
-            Open::NewHost => Edit::NewHost,
+            Open::NewHost | Open::NewIapHost => Edit::NewHost,
             Open::NewKey | Open::Key(_) => return self.open_key(action, window, cx),
             Open::EditHost(id) => match snapshot.hosts.iter().find(|host| &host.id == id) {
                 Some(host) => Edit::Host(Box::new(host.clone())),
@@ -1151,6 +1165,9 @@ impl Connections {
             return None;
         }
         let editor = cx.new(|cx| RecordsEditor::new(core, runtime, edit, snapshot, window, cx));
+        if matches!(action, Open::NewIapHost) {
+            editor.update(cx, |editor, cx| editor.start_on_iap(window, cx));
+        }
         let events = [
             cx.subscribe_in(&editor, window, |this, _, _: &Saved, window, cx| {
                 this.close_drawer(window, cx);
@@ -1158,9 +1175,6 @@ impl Connections {
             }),
             cx.subscribe_in(&editor, window, |this, _, _: &Closed, window, cx| {
                 this.close_drawer(window, cx)
-            }),
-            cx.subscribe_in(&editor, window, |this, _, route: &ManageIap, window, cx| {
-                this.launch(Open::CloudRoute(route.0.clone()), window, cx)
             }),
             cx.subscribe_in(&editor, window, |this, _, host: &Connect, window, cx| {
                 this.launch(Open::Host(host.0.clone(), false), window, cx)
@@ -1284,21 +1298,13 @@ impl Connections {
         }
         let page = match &action {
             Open::Tunnels if owned => Page::Tunnels,
-            Open::Cloud | Open::CloudRoute(_) if owned => Page::Cloud,
+            Open::Cloud if owned => Page::Cloud,
             Open::Sync if owned => Page::Sync,
             Open::LibraryFiles | Open::SavedWorkspaces if owned => Page::LibraryFiles,
             Open::Activity if owned => Page::Activity,
             Open::Keys => Page::Keys,
             _ => return Some(action),
         };
-        // A host's route opens the page on that route, unless the page is in the middle of a change.
-        if let (Open::CloudRoute(host), Source::Owned { core, runtime }) =
-            (&action, cx.global::<Windows>().source.clone())
-            && !self.pages.get(&Page::Cloud).is_some_and(|page| page.busy(cx))
-        {
-            let made = pages::cloud(core, runtime, Some(host), window, cx);
-            self.pages.insert(Page::Cloud, made);
-        }
         self.show(page, window, cx);
         if let (Open::SavedWorkspaces, Some(files)) = (&action, self.pages.get(&Page::LibraryFiles)) {
             pages::open_saved_workspaces(files, cx);
