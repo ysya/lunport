@@ -51,7 +51,7 @@ pub(super) struct SyncDocument {
     /// When the server's cooldown ends, and the timer that counts its seconds down on the page.
     cooldown_deadline: Option<Instant>,
     cooldown_ticker: Option<gpui::Task<()>>,
-    /// Whether the last read of the status failed while an earlier one is still shown.
+    /// Whether the latest status read failed, independent of any account action.
     refresh_failed: bool,
     /// What each device list last said on its own: why it could not be read, or how a revocation went.
     account_error: Option<String>,
@@ -193,6 +193,7 @@ impl SyncDocument {
         }
         self.loading = true;
         self.dirty = false;
+        cx.notify();
         let core = self.core.clone();
         let read = cx
             .background_executor()
@@ -224,19 +225,14 @@ impl SyncDocument {
         }
         let status = match result {
             Ok(status) => status,
-            // As the web interface does, a failed read keeps showing the status read before it, with a way to read again.
-            Err(_) if self.status.is_some() => {
+            Err(_) => {
                 self.refresh_failed = true;
-                self.schedule_poll(cx);
-                return;
-            }
-            Err(error) => {
-                self.status = None;
-                self.clear_secrets(cx);
-                self.forget_devices();
-                self.methods = None;
-                self.change_origin = None;
-                self.set_error(error, false);
+                if self.status.is_none() {
+                    self.clear_secrets(cx);
+                    self.forget_devices();
+                    self.methods = None;
+                    self.change_origin = None;
+                }
                 self.schedule_poll(cx);
                 return;
             }
@@ -881,7 +877,7 @@ impl Render for SyncDocument {
         );
         let body: AnyElement = match self.status.clone() {
             None => {
-                let failed = self.error.is_some();
+                let failed = self.refresh_failed && !self.loading;
                 let notice = ui::notice(cx)
                     .gap(rems(0.75))
                     .child(if failed {
@@ -893,11 +889,7 @@ impl Render for SyncDocument {
                         notice.child(
                             ui::button("sync-retry", None, "Retry loading sync status")
                                 .outline()
-                                .disabled(self.loading)
-                                .on_click(cx.listener(|view, _, _, cx| {
-                                    view.error = None;
-                                    view.refresh(cx);
-                                })),
+                                .on_click(cx.listener(|view, _, _, cx| view.refresh(cx))),
                         )
                     });
                 notice.w(rems(48.)).max_w_full().into_any_element()
@@ -911,7 +903,7 @@ impl Render for SyncDocument {
             Some(s) => self.account_card(&s, window, cx).into_any_element(),
         };
         // A failed read over a status already shown says so above the card, which keeps showing what was read before.
-        let stale = self.refresh_failed.then(|| {
+        let stale = (self.refresh_failed && self.status.as_ref().is_some_and(|s| s.available)).then(|| {
             ui::notice(cx)
                 .flex_none()
                 .w(rems(48.))

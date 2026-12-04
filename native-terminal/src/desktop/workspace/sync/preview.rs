@@ -47,8 +47,8 @@ impl SyncDocument {
     /// The page in the state the preview names after `sync`: `-ready`, `-failure`, `-conflicts`, `-devices` (scrolled to its lists), `-cooldown`
     /// (counting down), `-setup`, `-unlock`, `-revoked`, `-reconnecting`, `-signing-in` (a new account waiting for the browser),
     /// `-settings` (the settings open before their lists arrive), `-stale` (the last read failed over a status already shown) or
-    /// `-unreadable` (a new server whose sign-in methods could not be read). `sync` alone is the preview library's own state:
-    /// sync not set up.
+    /// `-unreadable` (a new server whose sign-in methods could not be read) or `-unavailable` (the first status read failed).
+    /// `sync` alone is the preview library's own state: sync not set up.
     pub(in super::super) fn preview(&mut self, state: &str, window: &mut Window, cx: &mut Context<Self>) {
         let mut status = ready();
         let mut preview = Preview::default();
@@ -70,11 +70,12 @@ impl SyncDocument {
             status.automatic_sync = false;
             service.update(cx, |field, cx| field.set_value("https://sync.example.com", window, cx));
         };
-        match state.trim_start_matches("sync").trim_start_matches('-') {
+        let state = state.trim_start_matches("sync").trim_start_matches('-');
+        match state {
             "ready" => {}
             "failure" => status.error = Some("Invalid central sync protocol data.".into()),
             "cooldown" => status.cooldown_seconds = 25,
-            "stale" => self.refresh_failed = true,
+            "stale" | "unavailable" => self.refresh_failed = true,
             "settings" => self.settings_open = true,
             "signing-in" => {
                 new_account(&mut status, window, cx);
@@ -167,7 +168,8 @@ impl SyncDocument {
         }
         self.reviews.conflicts_asked = true;
         self.reviews.progress_asked = true;
-        self.status = Some(status);
+        self.status = (state != "unavailable").then_some(status);
+        self.loading = false;
         self.preview = Some(preview);
         self.poll = None;
         self.start_cooldown(cx);
