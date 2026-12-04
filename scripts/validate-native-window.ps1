@@ -17,8 +17,10 @@ try {
     if (-not $ready) { throw "The Windows shortcut did not become ready." }
     $shell = New-Object -ComObject WScript.Shell
     $shell.SendKeys("^%k")
-    if (-not $process.WaitForExit(20000)) { throw "The shortcut did not restore the window." }
-    if ($process.ExitCode -ne 0 -or -not (Select-String -Quiet -Path $out -SimpleMatch "reopening the same Connections window")) {
+    if (-not $process.WaitForExit(25000)) { throw "The shortcut and tray window checks did not finish." }
+    if ($process.ExitCode -ne 0 -or
+        -not (Select-String -Quiet -Path $out -SimpleMatch "global shortcut opened Quick connect in Workspace") -or
+        -not (Select-String -Quiet -Path $out -SimpleMatch "reopening the same Connections window")) {
         throw "The native Windows window verification failed."
     }
     Get-Content $out

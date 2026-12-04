@@ -377,6 +377,16 @@ pub(crate) fn restore_wayland_launcher(handle: AnyWindowHandle, cx: &mut App) ->
     true
 }
 
+#[cfg(debug_assertions)]
+pub(crate) fn smoke_quick_connect(cx: &App) -> bool {
+    cx.global::<Windows>()
+        .workspace
+        .as_ref()
+        .filter(|(handle, _)| cx.windows().contains(handle))
+        .and_then(|(_, view)| view.upgrade())
+        .is_some_and(|view| view.read(cx).smoke_palette_open())
+}
+
 #[cfg(all(target_os = "linux", debug_assertions))]
 pub(crate) fn smoke_launcher(
     cx: &mut App,

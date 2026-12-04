@@ -72,6 +72,21 @@ pub(crate) fn run(mode: &std::ffi::OsStr, cx: &mut App) {
                 route_event(Event::Menu("connections".into()), cx);
             }
         }).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(if wayland { 45 } else { 20 });
+        if test_hotkey && !wayland {
+            loop {
+                if cx.update(|cx| connections::smoke_quick_connect(cx)).unwrap() {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "The shortcut did not open Quick connect in Workspace.");
+                cx.background_executor().timer(Duration::from_millis(25)).await;
+            }
+            cx.update(|cx| {
+                assert!(cx.global::<System>().hidden.iter().any(|h| h.handle == handle));
+                println!("Verified the global shortcut opened Quick connect in Workspace.");
+                route_event(Event::Menu("connections".into()), cx);
+            }).unwrap();
+        }
         let handle = loop {
             let ready = cx.update(|cx| {
                 #[cfg(target_os = "linux")]

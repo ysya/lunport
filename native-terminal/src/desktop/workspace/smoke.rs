@@ -23,6 +23,11 @@ pub(super) async fn press(key: &str, cx: &mut gpui::AsyncWindowContext) {
 }
 
 impl Workspace {
+    #[cfg(all(debug_assertions, feature = "owned-core"))]
+    pub(crate) fn smoke_palette_open(&self) -> bool {
+        self.palette.is_some()
+    }
+
     pub(crate) fn smoke(&self, window: &mut Window, cx: &mut Context<Self>) {
         cx.on_next_frame(window, |this, window, cx| {
             this.open_database(&databases::smoke_database().id, window, cx);

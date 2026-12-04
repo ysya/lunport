@@ -28,6 +28,7 @@ for ((attempt=0; attempt<150; attempt++)); do
   sleep 0.1
 done
 wait "$window_pid" || { cat "$XDG_RUNTIME_DIR/quick-connect.log"; exit 1; }
+grep -q 'global shortcut opened Quick connect in Workspace' "$XDG_RUNTIME_DIR/quick-connect.log"
 grep -q 'reopening the same Connections window' "$XDG_RUNTIME_DIR/quick-connect.log"
 window_pid=
 "$desktop" >"$XDG_RUNTIME_DIR/workspace.log" 2>&1 &
