@@ -11,10 +11,11 @@ use super::*;
 use crate::ui;
 use gpui::{AnyElement, EventEmitter, FontWeight, PathPromptOptions, rems};
 use gpui_component::{
-    ActiveTheme, Disableable,
+    ActiveTheme, Disableable, WindowExt,
     button::ButtonVariants,
     checkbox::Checkbox,
     input::{Input, InputEvent, InputState},
+    notification::Notification,
 };
 use lunport_service::desktop_core::{
     DesktopCore,
@@ -45,9 +46,9 @@ pub(super) struct LibraryFiles {
     /// What went wrong on the page, and the counts of the last import that finished.
     error: Option<String>,
     receipt: Option<(usize, usize, usize)>,
-    /// Whether the dialog of saved workspaces and exports is open, and what its last export said.
+    /// Whether the dialog of saved workspaces and exports is open, and why its last export failed.
     transfer: bool,
-    transfer_message: Option<(String, bool)>,
+    transfer_error: Option<String>,
     /// Whether this view is that dialog alone, shown over another page.
     dialog_only: bool,
     sources_open: bool,
@@ -127,7 +128,7 @@ impl LibraryFiles {
             error: None,
             receipt: None,
             transfer: false,
-            transfer_message: None,
+            transfer_error: None,
             dialog_only: false,
             sources_open: false,
             #[cfg(debug_assertions)]
@@ -187,23 +188,20 @@ impl LibraryFiles {
             return;
         }
         self.busy = true;
-        self.transfer_message = None;
+        self.transfer_error = None;
         let core = self.core.clone();
         cx.spawn_in(window, async move |view, cx| {
             let result = write_export(core, workspace, cx).await;
             let _ = view.update(cx, |v, cx| {
                 v.busy = false;
-                v.transfer_message = match result {
-                    Ok(written) => written.map(|(hosts, groups, name)| {
-                        (
-                            format!("Exported {hosts} hosts and {groups} Groups to {name}. Import this file into your local library. Assign SSH keys afterward."),
-                            false,
-                        )
-                    }),
-                    Err(error) => Some((error, true)),
-                };
+                v.transfer_error = result.as_ref().err().cloned();
                 cx.notify();
             });
+            if let Ok(Some((hosts, groups))) = result {
+                let _ = cx.update(|window, cx| {
+                    window.push_notification(saved_workspace_exported(hosts, groups), cx);
+                });
+            }
         })
         .detach();
         cx.notify();
@@ -424,7 +422,7 @@ impl LibraryFiles {
             return;
         }
         self.transfer = false;
-        self.transfer_message = None;
+        self.transfer_error = None;
         if self.dialog_only {
             cx.emit(if import { TransferEvent::Import } else { TransferEvent::Closed });
         }
@@ -879,12 +877,8 @@ impl LibraryFiles {
                     ),
             )
             .child(saved);
-        if let Some((message, failed)) = &self.transfer_message {
-            body = body.child(if *failed {
-                task_error(message.escape_debug().to_string(), cx)
-            } else {
-                text(message.clone(), false, cx)
-            });
+        if let Some(error) = &self.transfer_error {
+            body = body.child(task_error(error.escape_debug().to_string(), cx));
         }
         let parts = vec![
             ui::dialog_header(
@@ -919,13 +913,13 @@ impl LibraryFiles {
 }
 
 /// Writes the host and Group settings of the current library, or of the saved workspace `workspace`, to a file the person
-/// chooses, asking before it replaces one. Gives back the hosts and Groups written and the file's path, or nothing when the
-/// person cancelled.
+/// chooses, asking before it replaces one. Gives back the numbers of hosts and Groups written, or nothing if the person
+/// cancelled.
 async fn write_export(
     core: Arc<DesktopCore>,
     workspace: Option<String>,
     cx: &mut gpui::AsyncWindowContext,
-) -> Result<Option<(usize, usize, String)>, String> {
+) -> Result<Option<(usize, usize)>, String> {
     let read = core.clone();
     let export = cx
         .background_executor()
@@ -967,14 +961,13 @@ async fn write_export(
     cx.background_executor()
         .spawn(async move { core.save_library_export(export, target) })
         .await?;
-    Ok(Some((hosts, groups, name)))
+    Ok(Some((hosts, groups)))
 }
 
 /// Whether the library's own export is being written, so that a second request waits for it rather than asking for another file.
 static EXPORTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Exports the current library's host and Group settings straight to a file, as the web interface's Hosts menu does, and says
-/// how it went. The web interface says so in a passing notification; this window has none, so a native message says it.
+/// Exports the current library's host and Group settings straight to a file, as the web interface's Hosts menu does.
 pub(crate) fn export_library(core: Arc<DesktopCore>, window: &mut Window, cx: &mut App) {
     use std::sync::atomic::Ordering;
     if EXPORTING.swap(true, Ordering::SeqCst) {
@@ -984,24 +977,23 @@ pub(crate) fn export_library(core: Arc<DesktopCore>, window: &mut Window, cx: &m
         .spawn(cx, async move |cx| {
             let result = write_export(core, None, cx).await;
             EXPORTING.store(false, Ordering::SeqCst);
-            let (level, title, detail) = match result {
+            let notice = match result {
                 Ok(None) => return,
-                Ok(Some((hosts, groups, _))) => (
-                    PromptLevel::Info,
-                    format!("Exported {hosts} hosts and {groups} Groups"),
-                    "Passwords, SSH private keys and account credentials are excluded. Import this file on your other device, then assign SSH keys.".to_owned(),
-                ),
-                Err(error) => (
-                    PromptLevel::Critical,
-                    "Could not export host settings".to_owned(),
-                    error.escape_debug().to_string(),
-                ),
+                Ok(Some((hosts, groups))) => Notification::success(
+                    "Passwords, SSH private keys and account credentials are excluded. Import this file on your other device, then assign SSH keys.",
+                )
+                .title(format!("Exported {hosts} hosts and {groups} Groups")),
+                Err(error) => Notification::error(error.escape_debug().to_string())
+                    .title("Could not export host settings"),
             };
-            if let Ok(answer) = cx.update(|window, cx| window.prompt(level, &title, Some(&detail), &["OK"], cx)) {
-                let _ = answer.await;
-            }
+            let _ = cx.update(|window, cx| window.push_notification(notice, cx));
         })
         .detach();
+}
+
+fn saved_workspace_exported(hosts: usize, groups: usize) -> Notification {
+    Notification::success("Import this file into your local library. Assign SSH keys afterward.")
+        .title(format!("Exported {hosts} hosts and {groups} Groups"))
 }
 
 /// The name of what a review lists.
@@ -1020,7 +1012,8 @@ impl LibraryFiles {
     /// the import's buttons as `-review-end`), `-done` has
     /// finished an import, `-pending` holds an interrupted one, `-consumed` shows a review already submitted whose import did not
     /// finish, `-unread` could not read the pending imports, `-transfer` opens the dialog of saved workspaces with two of them, and
-    /// `-transfer-unread` opens it unable to list them. `import` alone is the page with nothing chosen.
+    /// `-transfer-unread` opens it unable to list them. `-transfer-exported` shows the export notification over it. `import`
+    /// alone is the page with nothing chosen.
     pub(super) fn preview_state(&mut self, state: &str, window: &mut Window, cx: &mut Context<Self>) {
         let workspace = |id: &str, active, service: Option<&str>, hosts, groups| SavedWorkspace {
             id: id.into(),
@@ -1080,13 +1073,16 @@ impl LibraryFiles {
                     key_count: 0,
                 }];
             }
-            "transfer" => {
+            "transfer" | "transfer-exported" => {
                 self.transfer = true;
                 self.loaded = true;
                 self.workspaces = vec![
                     workspace("original", false, None, 21, 4),
                     workspace(&"1".repeat(32), true, Some("https://sync.example.com"), 2, 2),
                 ];
+                if state == "transfer-exported" {
+                    window.push_notification(saved_workspace_exported(21, 4).autohide(false), cx);
+                }
             }
             _ => {}
         }

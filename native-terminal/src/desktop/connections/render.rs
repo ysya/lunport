@@ -774,5 +774,8 @@ impl Render for Connections {
             .children(group)
             .children(self.organize_dialog(window, cx))
             .children(self.transfer.iter().map(|transfer| transfer.page.view.clone()))
+            .children(gpui_component::Root::render_notification_layer(window, cx).map(|layer| {
+                gpui::deferred(layer).with_priority(2)
+            }))
     }
 }

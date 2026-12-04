@@ -561,5 +561,13 @@ impl Render for Workspace {
                 let palette: Option<gpui::AnyElement> = None;
                 palette
             })
+            .children({
+                #[cfg(feature = "owned-core")]
+                let notifications = gpui_component::Root::render_notification_layer(window, cx)
+                    .map(|layer| gpui::deferred(layer).with_priority(2));
+                #[cfg(not(feature = "owned-core"))]
+                let notifications: Option<gpui::AnyElement> = None;
+                notifications
+            })
     }
 }
