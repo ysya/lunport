@@ -9,6 +9,12 @@
     },
     "path_in_vcs": "crates/ui"
   },
-  "changed_files": ["src/input/popovers/completion_menu.rs", "src/menu/popup_menu.rs"],
-  "omitted_packaging_files": ["Cargo.lock"]
+  "changed_files": [
+    "src/input/popovers/completion_menu.rs",
+    "src/menu/dropdown_menu.rs",
+    "src/menu/popup_menu.rs"
+  ],
+  "omitted_packaging_files": [
+    "Cargo.lock"
+  ]
 }

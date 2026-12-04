@@ -476,6 +476,10 @@ impl Workspace {
                 let reconnects = shell.reconnects(cx);
                 let text_size = crate::settings::terminal_font_size(cx);
                 let keys = shell.view.read(cx).focus_handle();
+                #[cfg(all(debug_assertions, feature = "owned-core"))]
+                let preview_options = self.preview_terminal_options;
+                #[cfg(not(all(debug_assertions, feature = "owned-core")))]
+                let preview_options = false;
                 actions = actions
                     .when(phase == Phase::Open, |actions| {
                         actions.child(
@@ -503,6 +507,7 @@ impl Workspace {
                                 };
                                 let submenu_keys = keys.clone();
                                 let menu = menu
+                                    .check_side(gpui_component::Side::Right)
                                     .action_context(keys.clone())
                                     .item(PopupMenuItem::label(name.clone()))
                                     .item(PopupMenuItem::label(address.clone()))
@@ -599,7 +604,8 @@ impl Workspace {
                                             .icon(ui::icon("close"))
                                             .on_click(on(|this, id, window, cx| this.request_close(id, window, cx))),
                                     )
-                            }),
+                            })
+                            .default_open(preview_options),
                     );
             }
             Content::Tmux(tmux) => {

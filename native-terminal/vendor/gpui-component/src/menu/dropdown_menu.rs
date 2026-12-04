@@ -37,6 +37,7 @@ pub struct DropdownMenuPopover<T: Selectable + IntoElement + 'static> {
     id: ElementId,
     style: StyleRefinement,
     anchor: Corner,
+    default_open: bool,
     trigger: T,
     builder: Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>,
 }
@@ -55,6 +56,7 @@ where
             id: SharedString::from(format!("dropdown-menu:{:?}", id)).into(),
             style: StyleRefinement::default(),
             anchor: anchor.into(),
+            default_open: false,
             trigger,
             builder: Rc::new(builder),
         }
@@ -63,6 +65,12 @@ where
     /// Set the anchor corner for the dropdown menu popover.
     pub fn anchor(mut self, anchor: impl Into<Corner>) -> Self {
         self.anchor = anchor.into();
+        self
+    }
+
+    /// Choose whether a newly created dropdown starts open.
+    pub fn default_open(mut self, open: bool) -> Self {
+        self.default_open = open;
         self
     }
 
@@ -89,6 +97,7 @@ where
 
         Popover::new(SharedString::from(format!("popover:{}", self.id)))
             .appearance(false)
+            .default_open(self.default_open)
             .overlay_closable(false)
             .trigger(self.trigger)
             .trigger_style(self.style)

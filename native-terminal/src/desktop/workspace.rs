@@ -240,6 +240,8 @@ pub struct Workspace {
     /// A preview shows synthetic sessions: no terminal it starts ever connects.
     #[cfg(all(debug_assertions, feature = "owned-core"))]
     previewing: bool,
+    #[cfg(all(debug_assertions, feature = "owned-core"))]
+    preview_terminal_options: bool,
     #[cfg(feature = "owned-core")]
     pending_connections: std::collections::VecDeque<crate::connections::Open>,
     window_handle: gpui::AnyWindowHandle,
@@ -282,6 +284,8 @@ impl Workspace {
             source,
             #[cfg(all(debug_assertions, feature = "owned-core"))]
             previewing: false,
+            #[cfg(all(debug_assertions, feature = "owned-core"))]
+            preview_terminal_options: false,
             #[cfg(feature = "owned-core")]
             pending_connections: Default::default(),
             window_handle: window.window_handle(),

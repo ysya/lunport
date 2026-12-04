@@ -21,8 +21,8 @@ Active: \x1b[32mactive (running)\x1b[0m since Mon 2026-11-24 05:33:10 UTC\r\nfra
 impl Workspace {
     /// Shows the state named after `workspace-`. Returns whether the name is one of the terminals' states.
     pub(super) fn preview_terminals(&mut self, state: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        const STATES: [&str; 22] = [
-            "tabs", "connecting", "reconnecting", "reconnect-attempt", "disconnected", "failed", "missing-key", "hostkey", "split", "tmux", "tmux-reconnecting", "tmux-picker", "tmux-picker-stale", "tmux-resume-stale", "files",
+        const STATES: [&str; 23] = [
+            "tabs", "terminal-options", "connecting", "reconnecting", "reconnect-attempt", "disconnected", "failed", "missing-key", "hostkey", "split", "tmux", "tmux-reconnecting", "tmux-picker", "tmux-picker-stale", "tmux-resume-stale", "files",
             "palette", "palette-search", "palette-tmux", "palette-fuzzy", "palette-environments", "palette-database", "palette-empty",
         ];
         if !STATES.contains(&state) {
@@ -35,6 +35,12 @@ impl Workspace {
                 let web_1 = self.preview_shell(WEB_1, "web-1", Some(SESSION), window, cx);
                 self.preview_shell(WEB_2, "web-2", Some("frank@web-2:~$ "), window, cx);
                 self.select(web_1, window, cx);
+            }
+            "terminal-options" => {
+                let shell = self.preview_shell(WEB_1, "web-1", Some(SESSION), window, cx);
+                self.select(shell, window, cx);
+                self.preview_terminal_options = true;
+                cx.on_next_frame(window, |_, _, cx| cx.notify());
             }
             "connecting" => {
                 self.preview_shell(WEB_2, "web-2", Some("frank@web-2:~$ "), window, cx);
