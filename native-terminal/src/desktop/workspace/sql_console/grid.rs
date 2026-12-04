@@ -4,7 +4,7 @@
 use super::{execution::Outcome, format, *};
 use crate::ui;
 use gpui::{
-    AnyElement, ClickEvent, ClipboardItem, Corner, Div, ElementId, FontWeight,
+    AnyElement, App, ClickEvent, ClipboardItem, Corner, Div, ElementId, FontWeight,
     Stateful, px,
 };
 use gpui_component::{
@@ -674,6 +674,7 @@ impl SqlConsole {
                                     pager_button_outline(
                                         ElementId::NamedInteger("full-value".into(), column as u64),
                                         if full { "Show less" } else { "Show full value" },
+                                        cx,
                                     )
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if let Some(grid) = this
@@ -744,8 +745,8 @@ impl SqlConsole {
 }
 
 /// An outlined button of the smallest size with a label alone.
-fn pager_button_outline(id: impl Into<ElementId>, label: &'static str) -> Button {
-    Button::new(id).outline().xsmall().h(rems(1.5)).px(rems(0.5)).child(
+fn pager_button_outline(id: impl Into<ElementId>, label: &'static str, cx: &App) -> Button {
+    Button::new(id).custom(super::toolbar::outlined(cx)).xsmall().h(rems(1.5)).px(rems(0.5)).child(
         div()
             .text_size(rems(0.75))
             .line_height(relative(1.))

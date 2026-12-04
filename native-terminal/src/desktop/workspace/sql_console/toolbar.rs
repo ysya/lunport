@@ -6,7 +6,7 @@ use crate::ui;
 use gpui::{AnyElement, App, Corner, Div, FontWeight, Hsla, SharedString, px};
 use gpui_component::{
     Disableable, Sizable,
-    button::{Button, ButtonVariants},
+    button::{Button, ButtonCustomVariant, ButtonVariants},
     popover::Popover,
     spinner::Spinner,
 };
@@ -128,6 +128,21 @@ fn tool_button(
     )
 }
 
+/// The console uses the same fill as its other outlined controls, including the translucent input colour in dark mode.
+pub(super) fn outlined(cx: &App) -> ButtonCustomVariant {
+    let theme = cx.theme();
+    let (fill, border, hover) = if theme.is_dark() {
+        (theme.input.opacity(0.30), theme.input, theme.input.opacity(0.50))
+    } else {
+        (theme.background, theme.border, theme.muted)
+    };
+    ButtonCustomVariant::new(cx)
+        .color(fill)
+        .border(border)
+        .hover(hover)
+        .active(hover)
+}
+
 /// A button of the table controls: the web console's small size, with its larger icon before the label.
 fn table_button(id: &'static str, icon_name: Option<&str>, label: &'static str) -> Button {
     Button::new(id).small().h(rems(1.75)).px(rems(0.625)).child(
@@ -184,7 +199,7 @@ impl SqlConsole {
         )
         .child(
             table_button("show-sql-editor", Some("code"), "SQL editor")
-                .outline()
+                .custom(outlined(cx))
                 .on_click(cx.listener(|this, _, window, cx| this.show_sql_editor(window, cx))),
         )
     }
@@ -220,7 +235,7 @@ impl SqlConsole {
             )
             .child(
                 tool_button("run-all-sql", None, "Run all", Some((ALL_KEY, foreground)))
-                    .outline()
+                    .custom(outlined(cx))
                     .disabled(!can_run)
                     .on_click(cx.listener(|this, _, window, cx| this.run(true, window, cx))),
             )
@@ -228,7 +243,7 @@ impl SqlConsole {
         if self.phase == Phase::Running {
             bar = bar.child(
                 tool_button("cancel-sql", Some("square"), "Cancel", None)
-                    .outline()
+                    .custom(outlined(cx))
                     .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
             );
         }
@@ -349,7 +364,12 @@ impl SqlConsole {
             }))
             .child(ui::icon("chevron-down").size(rems(0.75)));
         let mut trigger = Button::new("connection-details")
-            .outline()
+            .custom(
+                ButtonCustomVariant::new(cx)
+                    .border(theme.border)
+                    .hover(theme.accent)
+                    .active(theme.accent),
+            )
             .small()
             .h(rems(1.866667))
             .px(rems(0.4))
@@ -403,7 +423,7 @@ impl SqlConsole {
                         details.child(
                             div().flex().justify_end().child(
                                 ui::small_button("close-sql", None, "Disconnect")
-                                    .outline()
+                                    .custom(outlined(cx))
                                     .on_click(move |_, window, cx| {
                                         popover.update(cx, |popover, cx| popover.dismiss(window, cx));
                                         let _ = view.update(cx, |this, cx| this.disconnect(window, cx));
@@ -453,7 +473,7 @@ impl SqlConsole {
                         }))
                         .into_any_element(),
                     ui::small_button("decline-unlocked-sql", None, "Close")
-                        .outline()
+                        .custom(outlined(cx))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.disconnect(window, cx);
                             cx.emit(Closed);
