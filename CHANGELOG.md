@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.4.0](https://github.com/ysya/lunport/compare/v2.2.0...v2.4.0) (2026-12-04)
+
+
+### Features
+
+* **desktop:** add the native GPUI desktop with AI access, files and editing parity ([#26](https://github.com/ysya/lunport/issues/26)) ([479b632](https://github.com/ysya/lunport/commit/479b632204516f7c9ba5df7eef71f36d4c5955ff))
+* **desktop:** release the native GPUI desktop ([7af6247](https://github.com/ysya/lunport/commit/7af6247cc3d0622599512051258fb35054be3218))
+
 ## [2.2.0](https://github.com/ysya/lunport/compare/v2.1.0...v2.2.0) (2026-12-02)
 
 
