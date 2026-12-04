@@ -123,7 +123,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}
-        run: ./scripts/validate-native-windows-upgrades.ps1 -PackageDirectory release-assets -Version $env:VERSION
+          WORKFLOW_REVISION: ${{ github.workflow_sha }}
+        run: |
+          git fetch --no-tags origin $env:WORKFLOW_REVISION
+          if ($LASTEXITCODE -ne 0) { throw 'Could not fetch the validation revision.' }
+          $validator = Join-Path $env:RUNNER_TEMP 'validate-native-windows-upgrades.ps1'
+          git show "$($env:WORKFLOW_REVISION):scripts/validate-native-windows-upgrades.ps1" | Set-Content -Encoding utf8 $validator
+          if ($LASTEXITCODE -ne 0) { throw 'Could not load the upgrade validator.' }
+          & $validator -PackageDirectory release-assets -Version $env:VERSION
 
       - uses: actions/upload-artifact@v7
         with:
