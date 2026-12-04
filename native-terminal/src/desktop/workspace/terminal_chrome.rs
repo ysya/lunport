@@ -527,9 +527,10 @@ impl Workspace {
                                             }
                                         },
                                     )))
-                                    .submenu_with_icon(
+                                    .submenu_with_icon_and_hint(
                                         Some(ui::icon("type")),
-                                        format!("Text size · {text_size} px"),
+                                        "Text size",
+                                        Some(format!("{text_size} px").into()),
                                         window,
                                         cx,
                                         move |menu, _, _| {

@@ -58,6 +58,7 @@ pub enum PopupMenuItem {
     Submenu {
         icon: Option<Icon>,
         label: SharedString,
+        hint: Option<SharedString>,
         disabled: bool,
         menu: Entity<PopupMenu>,
     },
@@ -102,6 +103,7 @@ impl PopupMenuItem {
         PopupMenuItem::Submenu {
             icon: None,
             label: label.into(),
+            hint: None,
             disabled: false,
             menu,
         }
@@ -613,9 +615,22 @@ impl PopupMenu {
 
     /// Add a Submenu item with icon
     pub fn submenu_with_icon(
+        self,
+        icon: Option<Icon>,
+        label: impl Into<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        f: impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static,
+    ) -> Self {
+        self.submenu_with_icon_and_hint(icon, label, None, window, cx, f)
+    }
+
+    /// Add a submenu with a right-aligned hint before its arrow.
+    pub fn submenu_with_icon_and_hint(
         mut self,
         icon: Option<Icon>,
         label: impl Into<SharedString>,
+        hint: Option<SharedString>,
         window: &mut Window,
         cx: &mut Context<Self>,
         f: impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static,
@@ -626,9 +641,13 @@ impl PopupMenu {
             view.parent_menu = Some(parent_menu);
         });
 
-        self.menu_items.push(
-            PopupMenuItem::submenu(label, submenu).when_some(icon, |this, icon| this.icon(icon)),
-        );
+        self.menu_items.push(PopupMenuItem::Submenu {
+            icon,
+            label: label.into(),
+            hint,
+            disabled: false,
+            menu: submenu,
+        });
         self
     }
 
@@ -1158,6 +1177,7 @@ impl PopupMenu {
             PopupMenuItem::Submenu {
                 icon,
                 label,
+                hint,
                 menu,
                 disabled,
             } => this
@@ -1184,7 +1204,18 @@ impl PopupMenu {
                                 .items_center()
                                 .justify_between()
                                 .child(label.clone())
-                                .child(IconName::ChevronRight),
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .children(hint.clone().map(|hint| {
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(hint)
+                                        }))
+                                        .child(IconName::ChevronRight),
+                                ),
                         ),
                 )
                 .when(selected, |this| {
