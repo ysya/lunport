@@ -207,7 +207,7 @@ fn task_error(text: impl Into<SharedString>, cx: &App) -> Div {
 
 impl Connections {
     /// The keys the page lists: the library's, or the preview's in a preview.
-    fn key_cards<'a>(&'a self, entries: &'a Entries) -> &'a [KeyCard] {
+    pub(super) fn key_cards<'a>(&'a self, entries: &'a Entries) -> &'a [KeyCard] {
         #[cfg(debug_assertions)]
         if let Some(preview) = &self.keys.preview {
             return &preview.cards;

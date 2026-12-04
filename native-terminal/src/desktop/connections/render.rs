@@ -52,7 +52,7 @@ impl Connections {
                         "page-keys",
                         "key-round",
                         "Keys",
-                        entries.map(|rows| rows.keys.len()),
+                        entries.map(|rows| self.key_cards(rows).len()),
                         self.page == Page::Keys,
                         collapsed,
                         cx,
