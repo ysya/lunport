@@ -701,7 +701,7 @@ impl Connections {
             body = body.child(
                 div()
                     .child(text("Hosts currently using this key:".into()))
-                    .children(delete.hosts.iter().map(|host| text(host.clone().into()))),
+                    .children(delete.hosts.iter().map(|host| text(reveal(host).into()))),
             );
         }
         let force = delete.force;
@@ -779,7 +779,7 @@ impl Connections {
                 Some(
                     format!(
                         "Remove “{}” from your library. With encrypted library sync enabled, this deletion also syncs to your approved devices.",
-                        delete.name
+                        reveal(&delete.name)
                     )
                     .into(),
                 ),
