@@ -256,7 +256,7 @@ pub(in super::super) fn preview_database(
 /// `console-record`, `console-scrolled` (a long, wide result scrolled down and sideways), `console-sources` (a second console open,
 /// still connecting), `console-table` (the orders table in its own tab), `console-table-columns` (its columns),
 /// `console-table-loading` (its rows still being read), `console-lock` (the read-only lock turned down, with the choice to open
-/// without it), `console-ended` (the session ended, with Reconnect) or `console-completion`.
+/// without it), `console-ended` (the session ended, with Reconnect) or `console-completion` and `console-completion-edge`.
 pub(in super::super) fn preview(
     workspace: &mut Workspace,
     state: &str,
@@ -357,16 +357,39 @@ pub(in super::super) fn preview(
             workspace.select(id, window, cx);
         }
     }
-    if state == "console-completion" {
+    if matches!(state.as_str(), "console-completion" | "console-completion-edge") {
+        let edge = state == "console-completion-edge";
         let editor = document.read(cx).editor.clone();
         window
             .spawn(cx, async move |cx| {
                 crate::workspace::smoke::next_frame(cx).await;
                 let _ = cx.update(|window, cx| {
                     editor.update(cx, |input, cx| {
-                        let text = "SELECT * FROM public.";
+                        let query = "SELECT * FROM public.";
+                        let text = if edge {
+                            let rem = window.rem_size();
+                            let digit = window.text_system().shape_line(
+                                "0".into(),
+                                rems(0.833333).to_pixels(rem),
+                                &[gpui::TextRun {
+                                    len: 1,
+                                    font: gpui::font(crate::ui::mono(cx)),
+                                    color: gpui::black(),
+                                    background_color: None,
+                                    underline: None,
+                                    strikethrough: None,
+                                }],
+                                None,
+                            ).width;
+                            let available = window.viewport_size().width - rems(23.).to_pixels(rem);
+                            let columns = (f32::from(available) / f32::from(digit)).floor() as usize;
+                            format!("{}{query}", " ".repeat(columns.saturating_sub(query.len())))
+                        } else {
+                            query.to_owned()
+                        };
+                        let cursor = text.len();
                         input.set_value(text, window, cx);
-                        input.set_cursor_position(input.text().offset_to_position(text.len()), window, cx);
+                        input.set_cursor_position(input.text().offset_to_position(cursor), window, cx);
                         input.focus(window, cx);
                     });
                 });

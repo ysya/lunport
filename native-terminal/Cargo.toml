@@ -56,6 +56,8 @@ objc2 = { version = "0.6", optional = true }
 windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"], optional = true }
 
 [patch.crates-io]
+# Keep editor completion within the window using the same published component version.
+gpui-component = { path = "vendor/gpui-component" }
 # Use the same WebView runtime fixes as the shared desktop service.
 tauri-runtime-wry = { path = "../src-tauri/vendor/tauri-runtime-wry" }
 # GPUI depends on zed-async-tar and its xattr 0.2 API.
