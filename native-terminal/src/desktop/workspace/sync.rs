@@ -414,6 +414,11 @@ impl SyncDocument {
     /// progress, and the device lists whose disclosures are open. Each is asked for once for the observed account, and again
     /// when the account changes or an action makes it stale; their own buttons ask again.
     fn follow_up(&mut self, cx: &mut Context<Self>) {
+        // The preview's account is made up: the core has nothing to answer for it.
+        #[cfg(debug_assertions)]
+        if self.preview.is_some() {
+            return;
+        }
         let Some(s) = self.status.clone() else { return };
         // The web interface drops its list of conflicts when none is left, and reads it afresh when one appears again.
         if s.conflicts == 0 {
