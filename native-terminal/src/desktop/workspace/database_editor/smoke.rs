@@ -1,6 +1,6 @@
 //! Exercise the same form rendered by the database editor using only synthetic records.
 use super::super::{DatabaseEditor, PasswordAction};
-use super::{Form, TYPES};
+use super::{Field, Form, TYPES};
 use crate::workspace::smoke::next_frame;
 use gpui::{App, AsyncWindowContext, Entity, Focusable, Window, prelude::*};
 use lunport_service::desktop_core::{DesktopCore, database_editor::*};
@@ -46,6 +46,20 @@ pub(in super::super::super) fn smoke(window: &mut Window, cx: &mut App) {
                 .unwrap(),
             record
         );
+    }
+    for kind in [DatabaseKind::CloudSql, DatabaseKind::Postgres] {
+        let form = Form::new(new_database(kind), false, &hosts, window, cx);
+        let user = form.checked_text(Field::User).map(|user| (user, 128));
+        for (field, limit) in [(&form.name, 128), (&form.database, 63)].into_iter().chain(user) {
+            let boundary = format!("{}🦀", "a".repeat(limit - 2));
+            field.input.update(cx, |input, cx| {
+                input.set_value("", window, cx);
+                input.insert(boundary.clone(), window, cx);
+                assert_eq!(input.value().as_ref(), boundary);
+                input.insert("x", window, cx);
+                assert_eq!(input.value().as_ref(), boundary);
+            });
+        }
     }
     let mut record = new_database(DatabaseKind::Postgres);
     let unfilled = Form::new(record.clone(), false, &[], window, cx);

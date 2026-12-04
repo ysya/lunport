@@ -11,7 +11,7 @@ use gpui_component::{
     switch::Switch,
 };
 use lunport_service::desktop_core::database_editor::*;
-use std::rc::Rc;
+use std::{cell::Cell, rc::Rc};
 
 use super::super::choices::{Choices, choices};
 
@@ -19,6 +19,7 @@ pub(super) struct Text {
     label: &'static str,
     pub(super) input: Entity<InputState>,
     hidden: Option<String>,
+    filling: Rc<Cell<bool>>,
 }
 
 impl Text {
@@ -27,14 +28,22 @@ impl Text {
         value: &str,
         placeholder: &'static str,
         multiline: bool,
+        max_length: Option<usize>,
         window: &mut Window,
         cx: &mut App,
     ) -> Self {
         let hidden = sensitive_field(value);
+        let filling = Rc::new(Cell::new(false));
         let input = cx.new(|cx| {
             let mut field = InputState::new(window, cx);
             if multiline {
                 field = field.multi_line(true).rows(4);
+            }
+            if let Some(max_length) = max_length {
+                let filling = filling.clone();
+                field = field.validate(move |value, _| {
+                    filling.get() || value.encode_utf16().count() <= max_length
+                });
             }
             if hidden {
                 field.placeholder("Hidden saved value · leave blank to keep")
@@ -46,6 +55,7 @@ impl Text {
             label,
             input,
             hidden: hidden.then(|| value.to_owned()),
+            filling,
         }
     }
 
@@ -94,17 +104,25 @@ impl Text {
         if self.hidden.is_some() {
             return self.fill(value, window, cx);
         }
-        self.input
-            .update(cx, |input, cx| input.set_value(value.to_owned(), window, cx));
+        self.write_value(value, false, window, cx);
     }
 
     /// Replace the field with a value read for the person, including a hidden saved one.
     fn fill(&mut self, value: &str, window: &mut Window, cx: &mut App) {
         self.hidden = None;
+        self.write_value(value, true, window, cx);
+    }
+
+    fn write_value(&self, value: &str, reset_placeholder: bool, window: &mut Window, cx: &mut App) {
+        // Saved values and URL imports are assigned by the editor, not typed into the field.
+        self.filling.set(true);
         self.input.update(cx, |input, cx| {
-            input.set_placeholder("", window, cx);
+            if reset_placeholder {
+                input.set_placeholder("", window, cx);
+            }
             input.set_value(value.to_owned(), window, cx);
         });
+        self.filling.set(false);
     }
 }
 
@@ -455,25 +473,30 @@ impl Form {
                 server.ca_pem.as_deref().unwrap_or_default(),
                 "-----BEGIN CERTIFICATE-----",
                 true,
+                None,
                 window,
                 cx,
             )
         });
-        let mut field = |label, value: &str, placeholder| {
-            Text::new(label, value, placeholder, false, window, cx)
+        let mut text = |label, value: &str, placeholder, max_length| {
+            Text::new(label, value, placeholder, false, max_length, window, cx)
         };
-        let name = field("Name", &draft.name, "Orders");
         let cloud = draft.is_cloud_sql();
-        let database = field(
+        let limit = cloud || draft.server.is_some();
+        let name = text("Name", &draft.name, "Orders", limit.then_some(128));
+        let database = text(
             if cloud { "Default database" } else { "Database" },
             &draft.default_database,
             if cloud { "postgres" } else { "orders" },
+            limit.then_some(63),
         );
-        let target = if let (Some(server), Some(tls), Some(ca)) = (&draft.server, tls, ca) {
+        let user = draft.server.as_ref().map(|server| text("User", &server.user, "app", Some(128)));
+        let mut field = |label, value: &str, placeholder| text(label, value, placeholder, None);
+        let target = if let (Some(server), Some(tls), Some(ca), Some(user)) = (&draft.server, tls, ca, user) {
             Target::Server {
                 host: field("Host", &server.host, "db.example.com"),
                 port: field("Port", &server.port.to_string(), ""),
-                user: field("User", &server.user, "app"),
+                user,
                 tls,
                 ca,
                 options: (draft.kind() == DatabaseKind::Postgres).then(|| {
