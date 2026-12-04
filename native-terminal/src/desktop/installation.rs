@@ -1,10 +1,11 @@
 //! A rename of the installed macOS app bundle that this launch could not finish: what happened, and a
 //! restart that tries again. Each desktop start attempts the rename before it opens anything.
 use gpui::{
-    AnyWindowHandle, App, Bounds, Context, FontWeight, Global, PromptLevel, TitlebarOptions,
-    Window, WindowBounds, WindowOptions, div, prelude::*, px, relative, rems, size,
+    AnyWindowHandle, App, Bounds, Context, Entity, FontWeight, Global, PromptLevel,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, div, prelude::*, px, relative, rems,
+    size,
 };
-use gpui_component::{ActiveTheme, Disableable, Root, button::Button};
+use gpui_component::{ActiveTheme, Disableable, Root};
 use lunport_service::{
     desktop_core::DesktopCore,
     macos_install::{InstallStatus, app_installation_status},
@@ -19,34 +20,49 @@ const CONSEQUENCE: &str = "Restarting ends active SSH sessions and interrupts AI
 struct Installation {
     core: Arc<DesktopCore>,
     window: Option<AnyWindowHandle>,
+    /// The section of Settings' About while the rename needs the person, kept so that a restart it started outlives a redraw.
+    section: Option<Entity<Review>>,
 }
 impl Global for Installation {}
 
 /// Shows the review when the rename needs the person. A start hidden for a client waits until
-/// Settings is opened.
+/// Settings is opened. The same start asks for the saved credentials that wait for the person's permission.
 pub(crate) fn init(core: Arc<DesktopCore>, hidden: bool, cx: &mut App) {
-    cx.set_global(Installation { core, window: None });
+    cx.set_global(Installation {
+        core: core.clone(),
+        window: None,
+        section: None,
+    });
     if !hidden && app_installation_status().needs_attention {
         open(cx);
     }
+    crate::identity::ask_credential_permission(core, hidden, cx);
 }
 
-/// The way back to the review from Settings, while the rename still needs the person.
-pub(crate) fn settings_entry(cx: &App) -> Option<impl IntoElement + use<>> {
-    (cx.has_global::<Installation>() && app_installation_status().needs_attention).then(|| {
-        div()
-            .mt_2()
-            .flex()
-            .flex_col()
-            .items_start()
-            .gap_2()
-            .child(TITLE)
-            .child(
-                Button::new("review-installation-rename")
-                    .label("Review…")
-                    .on_click(|_, _, cx| open(cx)),
-            )
-    })
+/// The rename's section in Settings' About, laid out as the web interface's: the title over the installer's message, what
+/// finishing does, and the button that asks before restarting. Nothing once the rename no longer needs the person.
+pub(crate) fn settings_entry(cx: &mut App) -> Option<gpui::AnyElement> {
+    let installation = cx.try_global::<Installation>()?;
+    let status = app_installation_status();
+    if !status.needs_attention {
+        return None;
+    }
+    let section = match installation.section.clone() {
+        Some(section) => section,
+        None => {
+            let core = Some(installation.core.clone());
+            let section = cx.new(|_| Review {
+                core,
+                status,
+                busy: false,
+                error: None,
+                in_settings: true,
+            });
+            cx.global_mut::<Installation>().section = Some(section.clone());
+            section
+        }
+    };
+    Some(section.into_any_element())
 }
 
 fn open(cx: &mut App) {
@@ -93,6 +109,7 @@ fn open_review(
                 status,
                 busy: false,
                 error: None,
+                in_settings: false,
             });
             let weak = review.downgrade();
             window.on_window_should_close(cx, move |_, cx| {
@@ -110,6 +127,8 @@ struct Review {
     status: InstallStatus,
     busy: bool,
     error: Option<String>,
+    /// Whether the review is a section of Settings' About rather than a window of its own.
+    in_settings: bool,
 }
 
 impl Review {
@@ -147,37 +166,17 @@ impl Review {
             self.busy = false;
             return;
         };
-        if crate::connections::workspace_is_saving(cx) {
-            self.fail(
-                "Wait for active queries and workspace saves to finish before restarting.".into(),
-            );
-            return;
-        }
-        if crate::updates::begin_workspace_change(cx).is_err() {
-            self.fail("Finish the pending update before restarting.".into());
-            return;
-        }
-        let task = cx
-            .background_executor()
-            .spawn(async move { core.restart_on_exit() });
-        cx.spawn(async move |view, cx| match task.await {
-            Ok(()) => {
-                let _ = cx.update(|cx| cx.quit());
-            }
-            Err(reason) => {
-                let _ = cx.update(crate::updates::cancel_workspace_change);
+        let restarting = crate::identity::restart(core, cx);
+        cx.spawn(async move |view, cx| {
+            if let Err(reason) = restarting.await {
                 let _ = view.update(cx, |this, cx| {
-                    this.fail(reason);
+                    this.busy = false;
+                    this.error = Some(reason);
                     cx.notify();
                 });
             }
         })
         .detach();
-    }
-
-    fn fail(&mut self, reason: String) {
-        self.busy = false;
-        self.error = Some(reason);
     }
 }
 
@@ -186,19 +185,31 @@ impl Review {
 impl Render for Review {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let (muted, danger) = (theme.muted_foreground, theme.danger);
-        div()
-            .id("installation-rename")
-            .size_full()
-            .overflow_y_scroll()
-            .pt(rems(1.3))
-            .px(rems(1.5))
-            .pb(rems(1.5))
+        let (muted, danger, border) = (theme.muted_foreground, theme.danger, theme.border);
+        let frame = if self.in_settings {
+            // A section of About after the product's description, ruled off from it as Settings' sections are.
+            div()
+                .id("installation-rename")
+                .flex_none()
+                .min_w_0()
+                .pt(rems(1.1))
+                .border_t_1()
+                .border_color(border)
+        } else {
+            div()
+                .id("installation-rename")
+                .size_full()
+                .overflow_y_scroll()
+                .pt(rems(1.3))
+                .px(rems(1.5))
+                .pb(rems(1.5))
+                .bg(theme.background)
+                .text_color(theme.foreground)
+        };
+        frame
             .flex()
             .flex_col()
             .items_start()
-            .bg(theme.background)
-            .text_color(theme.foreground)
             .child(
                 div()
                     .flex_none()

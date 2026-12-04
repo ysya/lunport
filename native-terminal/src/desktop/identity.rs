@@ -1,5 +1,12 @@
 //! A blocked profile opens only its migration window, before creating a Records owner. The window is laid out as the web
 //! interface's page for a move that has not finished: the product's mark over the title, what happened, and the ways on.
+//! Saved credentials that wait for the person's permission once the app is open are asked for in a sheet of their own.
+#[cfg(any(target_os = "macos", debug_assertions))]
+mod permission;
+#[cfg(target_os = "macos")]
+pub(crate) use permission::{ask as ask_credential_permission, restart};
+#[cfg(debug_assertions)]
+pub(crate) use permission::preview as preview_credential_permission;
 use crate::ai_request::reveal;
 use crate::ui;
 use gpui::{
@@ -58,6 +65,7 @@ fn open(status: MigrationStatus, preview: bool, cx: &mut App) -> Result<AnyWindo
             let panel = cx.new(|_| Folders {
                 status,
                 busy: false,
+                retrying: false,
                 error: None,
                 preview,
             });
@@ -75,6 +83,8 @@ fn open(status: MigrationStatus, preview: bool, cx: &mut App) -> Result<AnyWindo
 struct Folders {
     status: MigrationStatus,
     busy: bool,
+    /// Whether what keeps the window busy is a retry, which its button says.
+    retrying: bool,
     error: Option<String>,
     /// Whether the window is a preview, which neither moves a folder nor starts the app.
     preview: bool,
@@ -126,6 +136,7 @@ impl Folders {
             )),
         };
         self.busy = true;
+        self.retrying = matches!(action, FolderAction::Retry);
         self.error = None;
         let prompt = confirm.map(|(title, detail, action)| {
             window.prompt(
@@ -155,6 +166,7 @@ impl Folders {
             };
             let _ = view.update(cx, |this, cx| {
                 this.busy = false;
+                this.retrying = false;
                 match result {
                     Some(Ok(status)) => this.status = status,
                     Some(Err(error)) => {
@@ -232,7 +244,6 @@ impl Render for Folders {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (muted, danger) = (theme.muted_foreground, theme.danger);
-        let busy = self.busy;
         let failed = self.status.failed_step.and_then(folder);
         let title = match self.status.state {
             MigrationState::Conflict => "Choose which Lunport data to keep",
@@ -305,8 +316,12 @@ impl Render for Folders {
                     );
             }
             MigrationState::Deferred => {
-                column = match failed {
-                    None => column
+                column = match (self.status.failed_step, failed) {
+                    (Some(_), None) => column.child(paragraph(
+                        "Lunport could not finish moving its data. Nothing has been deleted or merged.",
+                        cx,
+                    )),
+                    (None, _) => column
                         .child(paragraph(
                             "This version of Lunport keeps your hosts, keys and settings in a new folder. Another Lunport window, or an AI client connected to an earlier Lunport, is still using the old folder, so the move could not finish.",
                             cx,
@@ -315,7 +330,7 @@ impl Render for Folders {
                             "Quit other Lunport windows and AI client connections, then retry. Nothing has been deleted or merged.",
                             cx,
                         )),
-                    Some((what, without)) => column
+                    (Some(_), Some((what, without))) => column
                         .child(paragraph(
                             format!("{what} Nothing has been deleted or merged."),
                             cx,
@@ -340,7 +355,7 @@ impl Render for Folders {
                         .child(
                             self.button(
                                 "retry",
-                                if busy { "Retrying…" } else { "Retry" },
+                                if self.retrying { "Retrying…" } else { "Retry" },
                                 FolderAction::Retry,
                                 cx,
                             )
@@ -370,7 +385,6 @@ impl Render for Folders {
             }
         }
         let column = column
-            .when(busy, |column| column.child(paragraph("Checking library folders…", cx)))
             .when_some(self.error.clone(), |column, error| {
                 column.child(
                     div()
