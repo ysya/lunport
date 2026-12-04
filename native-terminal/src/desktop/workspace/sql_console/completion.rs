@@ -43,7 +43,7 @@ pub(super) enum Kind {
 pub(super) struct Suggestion {
     /// The name as the catalog holds it, or the keyword.
     pub(super) label: String,
-    /// A column's type, or what kind of object a name is.
+    /// A column's PostgreSQL type.
     pub(super) detail: Option<String>,
     pub(super) kind: Kind,
     /// What replaces the typed text: the name, in quotes when PostgreSQL needs them.
@@ -320,16 +320,6 @@ fn aliases(statement: &[(Token, Range<usize>)]) -> Vec<(Typed, Vec<Typed>)> {
     found
 }
 
-fn relation_kind(kind: lunport_service::desktop_core::sql::RelationKind) -> &'static str {
-    use lunport_service::desktop_core::sql::RelationKind::*;
-    match kind {
-        Table => "table",
-        View => "view",
-        MaterializedView => "materialized view",
-        ForeignTable => "foreign table",
-    }
-}
-
 /// The text to replace before `cursor` (a byte offset in `text`) and what to offer in its place. Nothing is offered inside a
 /// string or a comment, after a number, or before anything was typed of an unqualified name.
 pub(super) fn suggest(
@@ -440,12 +430,11 @@ pub(super) fn suggest(
             }
             for node in schemas.iter().filter(|node| node.name == DEFAULT_SCHEMA) {
                 for relation in &node.relations {
-                    let kind = relation_kind(relation.kind);
-                    offer(&relation.name, Some(kind.into()), Kind::Relation);
+                    offer(&relation.name, None, Kind::Relation);
                 }
             }
             for node in schemas {
-                offer(&node.name, Some("schema".into()), Kind::Schema);
+                offer(&node.name, None, Kind::Schema);
             }
         }
         [one] => {
@@ -454,8 +443,7 @@ pub(super) fn suggest(
             } else {
                 for node in schemas.iter().filter(|node| one.names(&node.name)) {
                     for relation in &node.relations {
-                        let kind = relation_kind(relation.kind);
-                        offer(&relation.name, Some(kind.into()), Kind::Relation);
+                        offer(&relation.name, None, Kind::Relation);
                     }
                 }
                 columns_of(std::slice::from_ref(one), &mut offer);
@@ -479,7 +467,7 @@ pub(super) fn suggest(
                     0,
                     Suggestion {
                         label: alias.text.clone(),
-                        detail: Some("alias".into()),
+                        detail: None,
                         kind: Kind::Relation,
                         insert,
                         matched,

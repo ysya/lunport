@@ -168,3 +168,15 @@ fn names_are_written_bare_only_when_postgresql_reads_them_back_unchanged() {
     assert_eq!(identifier("say \"hi\""), "\"say \"\"hi\"\"\"");
     assert_eq!(identifier("name"), "name");
 }
+
+#[test]
+fn only_columns_show_a_detail_by_their_name() {
+    let tree = tree();
+    let text = "SELECT orders.O";
+    let (_, found) = suggest(text, text.len(), Some(&tree)).unwrap();
+    assert_eq!(found[0].detail.as_deref(), Some("numeric"));
+    let text = "SELECT * FROM public.ord";
+    let (_, found) = suggest(text, text.len(), Some(&tree)).unwrap();
+    assert_eq!(found.len(), 2);
+    assert!(found.iter().all(|name| name.detail.is_none()));
+}
