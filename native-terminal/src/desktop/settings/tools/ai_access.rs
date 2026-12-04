@@ -23,6 +23,7 @@ use lunport_service::desktop_core::{
         SetupOverview,
     },
 };
+use lunport_service::identity_migration::{self as migration, mcp_configs::McpNotice};
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 /// How often an open page reads the status again.
@@ -293,15 +294,44 @@ pub(super) struct AiAccess {
     filters: Entity<SelectState<Vec<&'static str>>>,
     /// What was copied last, for its button to say so.
     copied: Option<&'static str>,
+    /// What the move to the new program did to the AI tools' MCP settings, until the person dismisses it.
+    migration: Option<McpNotice>,
+    /// What was failing in the notice when the person dismissed it in this window: only something else failing brings it back.
+    migration_seen: Option<Vec<Option<SetupClient>>>,
     /// A preview's status and grants, which the core does not replace.
     fixed: bool,
     _subscriptions: Vec<Subscription>,
+}
+
+/// Names in a sentence: "A", "A and B", "A, B and C".
+fn listed(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => (*one).to_owned(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// Whether the MCP settings notice is shown, given what was failing when it was dismissed in this window (`None`: not dismissed
+/// here): only something that newly fails brings it back.
+fn shows_notice(notice: Option<&McpNotice>, seen: Option<&[Option<SetupClient>]>) -> bool {
+    notice.is_some_and(|notice| {
+        seen.is_none_or(|seen| notice.failed.iter().any(|failed| !seen.contains(&failed.client)))
+    })
 }
 
 impl AiAccess {
     /// The page, when this desktop owns a library.
     pub(super) fn new_entity<T>(window: &mut Window, cx: &mut Context<T>) -> Option<Entity<Self>> {
         let core = cx.global::<Settings>().owner.clone()?;
+        #[cfg(debug_assertions)]
+        if let Some(state) = preview::state() {
+            return Some(cx.new(|cx| {
+                let mut page = Self::blank(core, window, cx);
+                preview::apply(&mut page, &state, window, cx);
+                page
+            }));
+        }
         Some(cx.new(|cx| Self::new(core, window, cx)))
     }
 
@@ -309,6 +339,7 @@ impl AiAccess {
         let mut page = Self::blank(core, window, cx);
         page.reload(window, cx);
         page.inspect_clients(cx);
+        page.read_migration(cx);
         if page
             .rows
             .as_ref()
@@ -395,9 +426,140 @@ impl AiAccess {
             formats,
             filters,
             copied: None,
+            migration: None,
+            migration_seen: None,
             fixed: false,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// Reads what the move to the new program did to the AI tools' MCP settings.
+    fn read_migration(&mut self, cx: &mut Context<Self>) {
+        let read = cx
+            .background_executor()
+            .spawn(async { migration::mcp_notice() });
+        cx.spawn(async move |view, cx| {
+            let notice = read.await;
+            let _ = view.update(cx, |this, cx| {
+                this.migration = notice;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Closes the MCP settings notice, here and for later starts. A dismissal that cannot be recorded still holds in this window.
+    fn dismiss_migration(&mut self, cx: &mut Context<Self>) {
+        let Some(notice) = &self.migration else {
+            return;
+        };
+        let seen: Vec<Option<SetupClient>> =
+            notice.failed.iter().map(|failed| failed.client).collect();
+        self.migration_seen = Some(seen.clone());
+        cx.notify();
+        if self.fixed {
+            return;
+        }
+        cx.background_executor()
+            .spawn(async move {
+                if let Err(error) = migration::dismiss_mcp_notice(&seen) {
+                    eprintln!("The MCP settings notice's dismissal was not recorded: {error}");
+                }
+            })
+            .detach();
+    }
+
+    /// The notice of what the move to the new program did to the AI tools' MCP settings: the clients it updated, which need a
+    /// restart, what it could not update and why, and the setups it cannot reach, which are added again by hand.
+    fn migration_notice(&self, notice: &McpNotice, cx: &mut Context<Self>) -> Div {
+        let theme = cx.theme();
+        let foreground = theme.foreground;
+        let names: Vec<&str> = notice.updated.iter().map(|client| client.name()).collect();
+        let unchecked: Vec<&str> = notice
+            .failed
+            .iter()
+            .filter(|failed| failed.client.is_none())
+            .map(|failed| failed.reason.as_str())
+            .collect();
+        let clients: Vec<(SetupClient, &str)> = notice
+            .failed
+            .iter()
+            .filter_map(|failed| failed.client.map(|client| (client, failed.reason.as_str())))
+            .collect();
+        let title = if !clients.is_empty() {
+            "Some AI tools still start the earlier program"
+        } else if !unchecked.is_empty() {
+            "Lunport could not check your AI tools"
+        } else {
+            "Add Lunport to Cursor and VS Code again"
+        };
+        let line = |text: String| div().child(text);
+        let mut card = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .gap(rems(0.375))
+            .p(rems(1.))
+            .border_1()
+            .border_color(theme.border)
+            .rounded(rems(0.5))
+            .bg(theme.popover)
+            .shadow_lg()
+            .text_size(rems(0.75))
+            .line_height(relative(1.5))
+            .text_color(theme.muted_foreground)
+            .child(
+                div()
+                    .absolute()
+                    .top(rems(0.5))
+                    .right(rems(0.5))
+                    .child(
+                        ui::icon_button("ai-migration-dismiss", "close", "Dismiss")
+                            .on_click(cx.listener(|this, _, _, cx| this.dismiss_migration(cx))),
+                    ),
+            )
+            .child(
+                div()
+                    .pr(rems(1.5))
+                    .text_size(rems(0.875))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(foreground)
+                    .child(title),
+            );
+        if !names.is_empty() {
+            card = card.child(line(format!(
+                "Lunport updated {} to start the new program. Restart {}: a session that is already running keeps the earlier program until it restarts.",
+                listed(&names),
+                if names.len() == 1 { "it" } else { "them" }
+            )));
+        }
+        for reason in unchecked {
+            card = card.child(line(shown(reason)));
+        }
+        if !clients.is_empty() {
+            card = card
+                .child(line("Lunport could not update these:".into()))
+                .child(div().pl(rems(1.)).flex().flex_col().gap(rems(0.25)).children(
+                    clients.into_iter().map(|(client, reason)| {
+                        div()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(foreground)
+                                    .child(format!("• {}:", client.name())),
+                            )
+                            .child(shown(reason))
+                            .flex()
+                            .flex_wrap()
+                            .gap(rems(0.25))
+                    }),
+                ));
+        }
+        if !notice.failed.is_empty() {
+            card = card.child(line("Lunport checks them again the next time it starts.".into()));
+        }
+        card.child(line("Cursor and VS Code keep the setup they installed from a link, which still starts the earlier program. In Settings → AI access, choose Cursor or VS Code and add Lunport again.".into()))
+            .child(line("Export or copy MCP configurations you made earlier again, too.".into()))
     }
 
     /// Lists `view` in the resource access card, with the search that suits it.
@@ -1983,14 +2145,40 @@ impl AiAccess {
                     .min_h(rems(3.4))
                     .p(rems(0.8))
                     .flex()
-                    .items_start()
-                    .gap(rems(0.5))
+                    .items_center()
+                    .justify_between()
+                    .gap(rems(1.))
                     .child(
                         div()
-                            .mt(rems(0.125))
-                            .child(ui::icon("bot").size(rems(1.)).text_color(muted)),
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_start()
+                            .gap(rems(0.5))
+                            .child(
+                                div()
+                                    .mt(rems(0.125))
+                                    .child(ui::icon("bot").size(rems(1.)).text_color(muted)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(rems(0.875))
+                                    .line_height(relative(1.5))
+                                    .child(line),
+                            ),
                     )
-                    .child(div().flex_1().min_w_0().text_size(rems(0.875)).child(line)),
+                    .child(
+                        ui::small_button("ai-open-activity", None, "Open AI activity")
+                            .outline()
+                            .on_click(|_, _, cx| {
+                                crate::connections::open_in_library(
+                                    crate::connections::Open::Activity,
+                                    cx,
+                                )
+                            }),
+                    ),
             ),
         )
     }
@@ -2261,11 +2449,17 @@ impl Render for AiAccess {
         let dialog = self
             .risk
             .map(|acknowledged| self.risk_dialog(acknowledged, window, cx));
+        let migration = self
+            .migration
+            .clone()
+            .filter(|notice| shows_notice(Some(notice), self.migration_seen.as_deref()))
+            .map(|notice| self.migration_notice(&notice, cx));
         div()
             .min_w_0()
             .flex()
             .flex_col()
             .gap(rems(1.6))
+            .children(migration)
             .child(access)
             .child(
                 div()
@@ -2281,90 +2475,24 @@ impl Render for AiAccess {
     }
 }
 
-/// The AI access settings with made-up hosts, Groups, databases and clients, in a window of their own.
-#[cfg(debug_assertions)]
-pub(super) fn preview(state: &str, cx: &mut App) {
-    let Some(core) = cx.global::<Settings>().owner.clone() else {
-        return;
-    };
-    let state = state.to_owned();
-    cx.defer(move |cx| {
-        let bounds = gpui::Bounds::centered(None, gpui::size(gpui::px(1000.), gpui::px(760.)), cx);
-        let opened = cx.open_window(
-            gpui::WindowOptions {
-                window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
-                titlebar: Some(gpui::TitlebarOptions {
-                    title: Some("Settings".into()),
-                    ..Default::default()
-                }),
-                ..crate::window_options()
-            },
-            |window, cx| {
-                window.set_window_title("Settings");
-                let access = cx.new(|cx| {
-                    let mut page = AiAccess::blank(core, window, cx);
-                    preview::apply(&mut page, &state, window, cx);
-                    page
-                });
-                let view = cx.new(|_| preview::Page { access });
-                cx.new(|cx| gpui_component::Root::new(view, window, cx))
-            },
-        );
-        if let Err(error) = opened {
-            eprintln!("Could not open the AI access preview: {error}");
-        }
-    });
-}
-
 #[cfg(debug_assertions)]
 mod preview {
     use super::*;
     use lunport_service::desktop_core::ai::{AccessRow, ClientSetup, GroupAccessRow, HostScope};
+    use lunport_service::identity_migration::McpFailure;
     use lunport_service::mcp::{McpAuditEntry, McpReview};
 
     const EXECUTABLE: &str = "/Applications/Lunport.app/Contents/MacOS/lunport";
 
-    /// The settings category the section belongs to, over the section, as the Settings window shows it.
-    pub(super) struct Page {
-        pub(super) access: Entity<AiAccess>,
-    }
-
-    impl Render for Page {
-        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            let theme = cx.theme();
-            div()
-                .id("ai-access-preview")
-                .size_full()
-                .overflow_y_scroll()
-                .bg(theme.background)
-                .text_color(theme.foreground)
-                .child(
-                    div()
-                        .max_w(rems(56.))
-                        .px(rems(2.))
-                        .py(rems(1.75))
-                        .flex()
-                        .flex_col()
-                        .gap(rems(1.6))
-                        .child(
-                            div()
-                                .child(
-                                    div()
-                                        .text_size(rems(1.25))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child("AI access"),
-                                )
-                                .child(
-                                    div()
-                                        .mt(rems(0.25))
-                                        .text_size(rems(0.875))
-                                        .text_color(theme.muted_foreground)
-                                        .child("Manage AI resources, approvals and local tools."),
-                                ),
-                        )
-                        .child(self.access.clone()),
-                )
-        }
+    /// The AI access state the preview was started on, after `settings-`: `ai-hosts`, `ai-databases`, `ai-approvals`,
+    /// `ai-autolog`, `ai-clients`, `ai-manual`, `ai-migration` or any other `ai-` name for the Groups.
+    pub(super) fn state() -> Option<String> {
+        let mut args = std::env::args().skip_while(|arg| arg != "--preview");
+        args.next()?;
+        args.next()?
+            .strip_prefix("settings-")
+            .filter(|state| state.starts_with("ai-"))
+            .map(str::to_owned)
     }
 
     /// The configuration of a made-up installation, as the core writes it.
@@ -2560,7 +2688,58 @@ mod preview {
                 page.client = Some(SetupClient::ClaudeCode);
                 page.manual = true;
             }
+            "ai-migration" => {
+                page.migration = Some(McpNotice {
+                    updated: vec![SetupClient::Codex, SetupClient::ClaudeCode],
+                    failed: vec![McpFailure {
+                        client: Some(SetupClient::ClaudeDesktop),
+                        reason: "Its settings file could not be read: Permission denied (os error 13).".into(),
+                    }],
+                });
+            }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lunport_service::identity_migration::McpFailure;
+
+    #[test]
+    fn names_are_listed_as_a_sentence_says_them() {
+        assert_eq!(listed(&[]), "");
+        assert_eq!(listed(&["Codex"]), "Codex");
+        assert_eq!(listed(&["Codex", "Claude Code"]), "Codex and Claude Code");
+        assert_eq!(
+            listed(&["Codex", "Claude Code", "Claude Desktop"]),
+            "Codex, Claude Code and Claude Desktop"
+        );
+    }
+
+    #[test]
+    fn a_dismissed_notice_comes_back_only_for_something_that_newly_fails() {
+        let failing = |clients: &[Option<SetupClient>]| McpNotice {
+            updated: vec![],
+            failed: clients
+                .iter()
+                .map(|client| McpFailure {
+                    client: *client,
+                    reason: "busy".into(),
+                })
+                .collect(),
+        };
+        assert!(!shows_notice(None, None));
+        assert!(shows_notice(Some(&failing(&[])), None));
+        assert!(!shows_notice(Some(&failing(&[])), Some(&[])));
+        let code = Some(SetupClient::ClaudeCode);
+        assert!(!shows_notice(Some(&failing(&[code])), Some(&[code])));
+        assert!(shows_notice(
+            Some(&failing(&[code, Some(SetupClient::Codex)])),
+            Some(&[code])
+        ));
+        assert!(shows_notice(Some(&failing(&[None])), Some(&[code])));
+        assert!(!shows_notice(Some(&failing(&[None])), Some(&[None])));
     }
 }
