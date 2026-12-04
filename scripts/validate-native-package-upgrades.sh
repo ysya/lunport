@@ -50,7 +50,7 @@ for old in "${baseline[@]}"; do
       cmp "$mount/Lunport.app/Contents/MacOS/lunport" "$work/Lunport.app/Contents/MacOS/lunport"
       hdiutil detach "$mount"
       mount=''
-      bash scripts/validate-macos-package-preferences.sh "$work/Previous.app" "$work/Lunport.app"
+      bash "$(dirname "$0")/validate-macos-package-preferences.sh" "$work/Previous.app" "$work/Lunport.app"
     fi
     continue
   fi
