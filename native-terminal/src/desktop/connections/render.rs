@@ -451,13 +451,27 @@ impl Connections {
     fn status_bar(&self, entries: Option<&Entries>, owned: bool, cx: &mut Context<Self>) -> Div {
         let theme = cx.theme();
         let (border, muted, card) = (theme.border, theme.muted_foreground, theme.group_box);
-        let (state, action) = match entries {
-            None if self.loading => ("Loading the library…".to_owned(), None),
-            None => ("The library is unavailable.".to_owned(), None),
-            Some(rows) => match &rows.sync {
-                Some((text, action)) => (text.clone(), Some(*action)),
-                None => ("Local library".to_owned(), None),
-            },
+        let (status, failed) = self
+            .pages
+            .get(&Page::Sync)
+            .and_then(|page| pages::sync_reading(page, cx))
+            .unwrap_or_else(|| {
+                let status = entries.and_then(|rows| rows.sync_status.clone());
+                let failed = owned && entries.is_some() && status.is_none();
+                (status, failed)
+            });
+        let (state, action) = if owned && (entries.is_some() || failed || status.is_some()) {
+            let (text, action) = status.as_ref().map(sync_summary).unwrap_or_else(|| {
+                ("Checking sync status…".to_owned(), "Open sync")
+            });
+            let text = if failed { "Sync status unavailable · Open to retry".to_owned() } else { text };
+            (text, Some(action))
+        } else if entries.is_some() {
+            ("Local library".to_owned(), None)
+        } else if self.loading {
+            ("Loading the library…".to_owned(), None)
+        } else {
+            ("The library is unavailable.".to_owned(), None)
         };
         let mut bar = div()
             .min_h(rems(ui::STATUS_HEIGHT))
@@ -474,15 +488,20 @@ impl Connections {
             .text_color(muted)
             .child(
                 div()
+                    .id("sync-status-link")
                     .flex()
                     .items_center()
                     .gap(rems(0.5))
                     .child(ui::icon("cloud").size(rems(0.875)).text_color(muted))
-                    .child(state),
+                    .child(state)
+                    .when(action.is_some(), |link| {
+                        link.cursor_pointer().on_click(cx.listener(|this, _, window, cx| {
+                            this.launch(Open::Sync, window, cx);
+                        }))
+                    }),
             );
         if let Some(action) = action.filter(|_| owned) {
             // Sync now runs a round when one can run, as the web interface's does; every other action opens Sync.
-            let status = entries.and_then(|rows| rows.sync_status.clone());
             let round = status
                 .clone()
                 .filter(|status| action == "Sync now" && status.can_sync);

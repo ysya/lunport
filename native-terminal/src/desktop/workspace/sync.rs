@@ -171,6 +171,16 @@ impl SyncDocument {
                 .as_ref()
                 .is_some_and(|(files, _)| files.read(cx).busy)
     }
+    pub(super) fn status_for_footer(&self) -> Option<(Option<Status>, bool)> {
+        // A made-up account cannot back the footer's Sync now action.
+        #[cfg(debug_assertions)]
+        if self.preview.is_some() && self.status.is_some() {
+            return None;
+        }
+        let failed = self.refresh_failed && (self.status.is_some() || !self.loading);
+        (self.status.is_some() || self.refresh_failed).then(|| (self.status.clone(), failed))
+    }
+
     pub(super) fn clear_secrets(&mut self, cx: &mut Context<Self>) {
         #[cfg(debug_assertions)]
         if self.preview.is_some() {
