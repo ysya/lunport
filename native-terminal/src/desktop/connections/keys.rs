@@ -953,9 +953,10 @@ fn show_preview(view: &Entity<Connections>, document: &str, window: &mut Window,
         let id = selected.unwrap_or_default();
         match document {
             "key-import" => view.add_key(false, window, cx),
-            "key-import-paste" => {
+            "key-import-paste" | "key-import-paste-long" | "key-import-paste-busy" => {
                 view.add_key(false, window, cx);
-                view.preview_pasted_key(window, cx);
+                view.preview_pasted_key(document == "key-import-paste-long", window, cx);
+                view.keys.busy = document == "key-import-paste-busy";
             }
             "key-rename" => view.rename_key(&id, window, cx),
             "key-delete" => view.delete_key(&id, window, cx),

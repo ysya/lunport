@@ -120,8 +120,7 @@ impl Connections {
         // Enter starts a new line of the key; the dialog is submitted with its button.
         let private = cx.new(|cx| {
             InputState::new(window, cx)
-                .multi_line(true)
-                .rows(10)
+                .auto_grow(9, 15)
                 .placeholder("-----BEGIN OPENSSH PRIVATE KEY-----")
         });
         let typed = cx.subscribe(&private, |this, _, event: &InputEvent, cx| {
@@ -156,13 +155,18 @@ impl Connections {
 
     /// The import dialog on its Paste key tab with the start of a key pasted, for a preview.
     #[cfg(debug_assertions)]
-    pub(super) fn preview_pasted_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn preview_pasted_key(&mut self, long: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.choose_key_source(true, cx);
         if let Some(KeyDialog::Add(add)) = &self.keys.dialog {
             let text = concat!(
                 "-----BEGIN OPENSSH ",
                 "PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW"
             );
+            let text = if long {
+                format!("{text}\n{}", "example-preview-key-line\n".repeat(20))
+            } else {
+                text.to_owned()
+            };
             add.name
                 .update(cx, |input, cx| input.set_value("work_key", window, cx));
             add.private
@@ -525,10 +529,11 @@ impl Connections {
         ));
         if !add.generate {
             let view = cx.weak_entity();
-            let tabs = ui::tabs(
+            let tabs = ui::tabs_with_disabled(
                 "key-source",
                 &["From a file", "Paste key"],
                 usize::from(add.paste),
+                busy,
                 move |index, _, cx| {
                     let _ = view.update(cx, |this, cx| this.choose_key_source(index == 1, cx));
                 },
@@ -539,8 +544,10 @@ impl Connections {
                 div().pt(rems(0.5)).child(ui::field(
                     "Private key",
                     Input::new(&add.private)
-                        .h(rems(10.))
+                        .min_h(rems(10.))
+                        .max_h(rems(16.))
                         .text_size(rems(0.75))
+                        .line_height(rems(1.))
                         .font_family(ui::mono(cx))
                         .disabled(busy),
                 ))

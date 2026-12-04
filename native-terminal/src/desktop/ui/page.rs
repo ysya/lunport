@@ -315,6 +315,17 @@ pub(crate) fn tabs(
     choose: impl Fn(usize, &mut Window, &mut App) + 'static,
     cx: &App,
 ) -> Div {
+    tabs_with_disabled(id, labels, chosen, false, choose, cx)
+}
+
+pub(crate) fn tabs_with_disabled(
+    id: &'static str,
+    labels: &[&'static str],
+    chosen: usize,
+    disabled: bool,
+    choose: impl Fn(usize, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> Div {
     let theme = cx.theme();
     let (muted, foreground, input) = (theme.muted_foreground, theme.foreground, theme.input);
     let choose = std::rc::Rc::new(choose);
@@ -337,7 +348,8 @@ pub(crate) fn tabs(
                     .justify_center()
                     .border_1()
                     .rounded(rems(0.4))
-                    .cursor_pointer()
+                    .when(disabled, |tab| tab.opacity(0.5))
+                    .when(!disabled, |tab| tab.cursor_pointer())
                     .text_size(rems(0.875))
                     .font_weight(FontWeight::MEDIUM)
                     .when(index == chosen, |tab| {
@@ -348,9 +360,9 @@ pub(crate) fn tabs(
                     .when(index != chosen, |tab| {
                         tab.border_color(gpui::transparent_black())
                             .text_color(muted)
-                            .hover(move |tab| tab.text_color(foreground))
+                            .when(!disabled, |tab| tab.hover(move |tab| tab.text_color(foreground)))
                     })
-                    .on_click(move |_, window, cx| choose(index, window, cx))
+                    .when(!disabled, |tab| tab.on_click(move |_, window, cx| choose(index, window, cx)))
                     .child(*label)
             })),
     )
