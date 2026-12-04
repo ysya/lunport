@@ -4,7 +4,7 @@ import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { nativeAppImageExclusions, nativeLinuxPackages } from "./native-linux-bundle.mjs";
-import { staticWindowsRuntime, windowsRuntimeImports } from "./native-windows-bundle.mjs";
+import { stageWindowsWixInclude, staticWindowsRuntime, windowsRuntimeImports } from "./native-windows-bundle.mjs";
 import { BINARIES, bundledName, hostTriple } from "./windows-console-helper.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -97,6 +97,7 @@ if (windowsHost) {
       if (imports.length) throw new Error(`Native Windows bundle requires a Visual C++ redistributable: ${imports.join(", ")}`);
     }
   }
+  stageWindowsWixInclude(root, dirname(binaryPath));
   bundleArgs.push("--config", JSON.stringify({bundle:{externalBin:[`binaries/${name}`]}}));
 }
 const isJs = /\.[cm]?js$/i.test(pnpm);

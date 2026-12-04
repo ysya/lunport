@@ -1,3 +1,14 @@
+import { copyFileSync, mkdirSync } from "node:fs";
+import { join, resolve } from "node:path";
+
+export function stageWindowsWixInclude(root, profileDirectory) {
+  // Tauri generates wix/<arch>/main.wxs under the binary's profile directory.
+  // The shared WiX template looks four levels up from there for the include.
+  const directory = resolve(profileDirectory, "..", "..", "installers");
+  mkdirSync(directory, { recursive: true });
+  copyFileSync(join(root, "src-tauri", "installers", "legacy.wxi"), join(directory, "legacy.wxi"));
+}
+
 export function staticWindowsRuntime(env) {
   if (env.CARGO_ENCODED_RUSTFLAGS !== undefined) {
     const CARGO_ENCODED_RUSTFLAGS =
