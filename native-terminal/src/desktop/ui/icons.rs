@@ -29,6 +29,7 @@ pub(super) const ICONS: &[(&str, &[u8])] = &[
     ("icons/close.svg", include_bytes!("../../../assets/icons/close.svg")),
     ("icons/cloud-check.svg", include_bytes!("../../../assets/icons/cloud-check.svg")),
     ("icons/cloud.svg", include_bytes!("../../../assets/icons/cloud.svg")),
+    ("icons/code.svg", include_bytes!("../../../assets/icons/code.svg")),
     ("icons/columns-2.svg", include_bytes!("../../../assets/icons/columns-2.svg")),
     ("icons/command.svg", include_bytes!("../../../assets/icons/command.svg")),
     ("icons/copy-plus.svg", include_bytes!("../../../assets/icons/copy-plus.svg")),

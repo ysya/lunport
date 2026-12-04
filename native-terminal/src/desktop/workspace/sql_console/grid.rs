@@ -18,6 +18,8 @@ use lunport_service::desktop_core::sql::Truncation;
 const COLUMNS: usize = 32;
 /// The characters of a value a grid cell holds, past what its widest column shows.
 const GRID_CHARS: usize = 512;
+/// The rows a table's preview reads, as `table_preview_sql` limits them.
+const TABLE_ROWS: u32 = 200;
 
 /// A button of the web console's smallest size, as the pager holds; `after` puts the icon after the label.
 fn pager_button(id: &'static str, icon_name: &str, label: &'static str, after: bool) -> Button {
@@ -82,6 +84,11 @@ fn column_width(name: &str, values: impl Iterator<Item = usize>) -> f32 {
 }
 
 impl SqlConsole {
+    /// What a result is called in its tab and its messages: a table's one result is its preview.
+    fn result_title(&self, index: usize) -> String {
+        if self.table.is_some() { "Preview".into() } else { format!("Result {}", index + 1) }
+    }
+
     /// The lines a run said along the way: each command's tag, and why a statement failed or was canceled.
     fn messages(&self) -> Vec<String> {
         self.results
@@ -93,8 +100,8 @@ impl SqlConsole {
                     command_tag,
                     elapsed_ms,
                 } => Some(format!("{command_tag} · {elapsed_ms} ms")),
-                Outcome::Failed(message) => Some(format!("Result {} · {message}", index + 1)),
-                Outcome::Canceled => Some(format!("Result {} · Canceled", index + 1)),
+                Outcome::Failed(message) => Some(format!("{} · {message}", self.result_title(index))),
+                Outcome::Canceled => Some(format!("{} · Canceled", self.result_title(index))),
             })
             .collect()
     }
@@ -165,7 +172,7 @@ impl SqlConsole {
             .border_b_1()
             .border_color(border);
         for (index, tab) in self.results.iter().enumerate() {
-            tabs = tabs.child(self.result_tab(index, format!("Result {}", index + 1), Some(summary(tab)), cx));
+            tabs = tabs.child(self.result_tab(index, self.result_title(index), Some(summary(tab)), cx));
         }
         tabs = tabs.child(self.result_tab(messages_tab, "Messages".into(), None, cx));
         let outcome = |text: String, color| {
@@ -178,7 +185,9 @@ impl SqlConsole {
                 .text_color(color)
                 .child(text)
         };
-        let section = section.child(tabs);
+        // A table's preview shows its rows without the tabs, unless the run said something.
+        let previewing = self.table.is_some();
+        let section = section.when(!previewing || !self.messages().is_empty(), |section| section.child(tabs));
         if self.selected == messages_tab {
             return section.child(
                 div()
@@ -227,6 +236,9 @@ impl SqlConsole {
             )),
             (Some(Outcome::Failed(message)), _) => section.child(outcome(format::block(message, None), danger)),
             (Some(Outcome::Canceled), _) => section.child(outcome("Canceled".into(), foreground)),
+            (None, _) if previewing && self.phase == Phase::Running => {
+                section.child(outcome("Loading rows…".into(), foreground))
+            }
             _ => section.child(div().text_color(muted)),
         }
     }
@@ -397,14 +409,22 @@ impl SqlConsole {
             .border_t_1()
             .border_color(theme.border)
             .text_size(rems(0.8))
-            .text_color(theme.muted_foreground)
-            .child(format!(
+            .text_color(theme.muted_foreground);
+        let previewing = self.table.is_some();
+        pager = if previewing {
+            let rows = if grid.count == 1 { "row" } else { "rows" };
+            pager
+                .child(format!("{} {rows} in preview", format::count(grid.count)))
+                .child(format!("Limit {TABLE_ROWS}"))
+        } else {
+            pager.child(format!(
                 "Rows {}–{} of {}",
                 format::count(first),
                 format::count(shown),
                 format::count(grid.count)
             ))
-            .children(truncation(truncated, grid.count));
+        };
+        pager = pager.children(truncation(truncated, grid.count));
         let wide = grid.columns.len() > COLUMNS;
         if wide {
             pager = pager.child(format!(
@@ -442,17 +462,20 @@ impl SqlConsole {
         }
         let view = cx.entity().downgrade();
         let kept = truncated.map(|_| format!("Exports the {} rows Lunport kept.", format::count(grid.count)));
+        if !previewing {
+            pager = pager
+                .child(
+                    pager_button("prev-rows", "chevron-left", "Previous", false)
+                        .disabled(!live || grid.offset == 0)
+                        .on_click(cx.listener(|this, _, _, cx| this.page(false, cx))),
+                )
+                .child(
+                    pager_button("next-rows", "chevron-right", "Next", true)
+                        .disabled(!live || shown >= grid.count)
+                        .on_click(cx.listener(|this, _, _, cx| this.page(true, cx))),
+                );
+        }
         pager
-            .child(
-                pager_button("prev-rows", "chevron-left", "Previous", false)
-                    .disabled(!live || grid.offset == 0)
-                    .on_click(cx.listener(|this, _, _, cx| this.page(false, cx))),
-            )
-            .child(
-                pager_button("next-rows", "chevron-right", "Next", true)
-                    .disabled(!live || shown >= grid.count)
-                    .on_click(cx.listener(|this, _, _, cx| this.page(true, cx))),
-            )
             .child(
                 pager_button("row-details", "panel-right", "Details", false)
                     .selected(grid.details && grid.selected_row.is_some())
@@ -481,6 +504,82 @@ impl SqlConsole {
                         }))
                     }),
             )
+    }
+
+    /// A table's columns in place of its rows: each column's name, its type and whether it is part of the primary key, from the
+    /// schema the console read.
+    pub(super) fn table_columns(&self, table: &TablePreview, cx: &mut Context<Self>) -> Div {
+        let theme = cx.theme();
+        let (border, head, foreground) = (theme.border, theme.muted, theme.foreground);
+        let mono = ui::mono(cx);
+        let section = div().flex_1().min_h_0().min_w_0().flex().flex_col();
+        let say = |text: &'static str| {
+            div()
+                .px(rems(0.8))
+                .py(rems(0.533333))
+                .font_family(mono.clone())
+                .text_size(rems(0.8))
+                .text_color(foreground)
+                .child(text)
+        };
+        let relation = self
+            .schema
+            .as_ref()
+            .and_then(|tree| tree.schemas.iter().find(|schema| schema.name == table.schema))
+            .and_then(|schema| schema.relations.iter().find(|relation| relation.name == table.relation));
+        let Some(relation) = relation else {
+            return section.child(say("Column metadata is unavailable."));
+        };
+        if relation.columns.is_empty() {
+            return section.child(say("No columns."));
+        }
+        let rows: Vec<[String; 3]> = relation
+            .columns
+            .iter()
+            .map(|column| {
+                let key = if column.primary_key { "Primary key" } else { "" };
+                [format::block(&column.name, None), format::block(&column.type_name, None), key.to_owned()]
+            })
+            .collect();
+        let headings = ["Column", "Type", "Key"];
+        // The table spans the pane and shares the room out by each column's widest text, as a browser lays out a full-width table.
+        let shares: Vec<f32> = (0..3)
+            .map(|index| {
+                let widest = rows.iter().map(|row| row[index].chars().count()).max().unwrap_or(0);
+                (widest as f32 * 7.2).max(headings[index].len() as f32 * 7.) + 24.
+            })
+            .collect();
+        let cell = |share: f32| {
+            let mut cell = div().flex_basis(px(0.)).min_w_0().px(rems(0.8)).truncate();
+            cell.style().flex_grow = Some(share);
+            cell
+        };
+        let heading = div()
+            .flex_none()
+            .flex()
+            .bg(head)
+            .border_b_1()
+            .border_color(border)
+            .text_size(rems(0.833333))
+            .line_height(rems(1.25))
+            .font_weight(FontWeight::SEMIBOLD)
+            .children(headings.iter().zip(&shares).map(|(text, share)| cell(*share).py(px(6.)).child(*text)));
+        let body = div()
+            .id("sql-table-columns")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .font_family(mono.clone())
+            .text_size(rems(0.8))
+            .line_height(rems(1.2))
+            .children(rows.into_iter().map(|row| {
+                div()
+                    .flex()
+                    .border_b_1()
+                    .border_color(border.opacity(0.6))
+                    .children(row.into_iter().zip(&shares).map(|(text, share)| cell(*share).py(px(4.)).child(text)))
+            }));
+        section.child(heading).child(body)
     }
 
     /// The selected row's fields beside the grid: each column's name and type, its value, and a button that copies it.
@@ -658,6 +757,12 @@ fn pager_button_outline(id: impl Into<ElementId>, label: &'static str) -> Button
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_table_preview_reads_as_many_rows_as_its_pager_says() {
+        let sql = lunport_service::desktop_core::sql::table_preview_sql("public", "orders");
+        assert!(sql.ends_with(&format!("LIMIT {TABLE_ROWS};")), "{sql}");
+    }
 
     #[test]
     fn a_column_is_as_wide_as_its_name_or_value_within_the_limit() {

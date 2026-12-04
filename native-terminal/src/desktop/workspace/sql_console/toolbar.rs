@@ -128,11 +128,71 @@ fn tool_button(
     )
 }
 
+/// A button of the table controls: the web console's small size, with its larger icon before the label.
+fn table_button(id: &'static str, icon_name: Option<&str>, label: &'static str) -> Button {
+    Button::new(id).small().h(rems(1.75)).px(rems(0.625)).child(
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(rems(0.25))
+            .text_size(rems(0.8))
+            .line_height(relative(1.))
+            .font_weight(FontWeight::MEDIUM)
+            .children(icon_name.map(|name| ui::icon(name).size(rems(0.875))))
+            .child(label),
+    )
+}
+
 impl SqlConsole {
+    /// What the toolbar holds while a table shows: the table's name, its Data and Columns views, Refresh data and the way back to
+    /// the SQL editor.
+    fn table_controls(&self, table: &TablePreview, bar: Div, cx: &mut Context<Self>) -> Div {
+        let name = format::block(&format!("{}.{}", table.schema, table.relation), None);
+        let view = |id: &'static str, label: &'static str, columns: bool| {
+            let button = table_button(id, None, label);
+            let button = if table.columns == columns { button } else { button.ghost() };
+            button.on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(table) = this.table.as_mut() {
+                    table.columns = columns;
+                }
+                cx.notify();
+            }))
+        };
+        bar.child(
+            div()
+                .min_w_0()
+                .max_w(rems(16.))
+                .truncate()
+                .text_size(rems(0.866667))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(name),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .child(view("table-data", "Data", false))
+                .child(view("table-columns", "Columns", true)),
+        )
+        .child(
+            table_button("refresh-table", Some("rotate-cw"), "Refresh data")
+                .ghost()
+                .disabled(self.phase != Phase::Ready)
+                .on_click(cx.listener(|this, _, window, cx| this.refresh_table(window, cx))),
+        )
+        .child(
+            table_button("show-sql-editor", Some("code"), "SQL editor")
+                .outline()
+                .on_click(cx.listener(|this, _, window, cx| this.show_sql_editor(window, cx))),
+        )
+    }
+
     pub(super) fn toolbar(&self, cx: &mut Context<Self>) -> Div {
         let theme = cx.theme();
         let can_run = self.phase == Phase::Ready;
-        let mut bar = div()
+        let bar = div()
             .flex_none()
             .min_h(rems(2.8))
             .px(rems(0.666667))
@@ -142,24 +202,29 @@ impl SqlConsole {
             .items_center()
             .gap(rems(0.4))
             .border_b_1()
-            .border_color(theme.border)
-            .child(
+            .border_color(theme.border);
+        let (primary_foreground, foreground, muted) = (theme.primary_foreground, theme.foreground, theme.muted_foreground);
+        let mut bar = if let Some(table) = &self.table {
+            self.table_controls(table, bar, cx)
+        } else {
+            bar.child(
                 tool_button(
                     "run-sql",
                     Some("play"),
                     "Run",
-                    Some((RUN_KEY, theme.primary_foreground)),
+                    Some((RUN_KEY, primary_foreground)),
                 )
                 .primary()
                 .disabled(!can_run)
                 .on_click(cx.listener(|this, _, window, cx| this.run(false, window, cx))),
             )
             .child(
-                tool_button("run-all-sql", None, "Run all", Some((ALL_KEY, theme.foreground)))
+                tool_button("run-all-sql", None, "Run all", Some((ALL_KEY, foreground)))
                     .outline()
                     .disabled(!can_run)
                     .on_click(cx.listener(|this, _, window, cx| this.run(true, window, cx))),
-            );
+            )
+        };
         if self.phase == Phase::Running {
             bar = bar.child(
                 tool_button("cancel-sql", Some("square"), "Cancel", None)
@@ -171,10 +236,11 @@ impl SqlConsole {
             bar = bar.child(
                 Spinner::new()
                     .icon(ui::icon("loader-circle"))
-                    .color(theme.muted_foreground),
+                    .color(muted),
             );
         }
-        bar.child(div().ml_auto().child(self.connection(cx)))
+        // A growing spacer, not an automatic margin: in a wrapping row the margin leaves a gap of room for each item.
+        bar.child(div().flex_1()).child(self.connection(cx))
     }
 
     /// The rows of the connection details: a server's address, route, encryption and mode, or a Cloud SQL instance, its project,

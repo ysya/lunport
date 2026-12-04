@@ -322,7 +322,10 @@ impl SqlConsole {
         let (send, events) = async_channel::bounded(1);
         let core = self.core.clone();
         let id = self.id.clone();
-        let document = self.tab_id.clone();
+        // A table's rows are kept apart from the SQL editor's, so reading a table again discards only that table's results.
+        let for_table = self.table.is_some();
+        let document = if for_table { format!("{}:table", self.tab_id) } else { self.tab_id.clone() };
+        let count = statements.len();
         let generation = self.generation;
         let fixture = self.fixture.clone();
         let job = self.runtime.spawn(async move {
@@ -357,15 +360,24 @@ impl SqlConsole {
                         batch::Event::CancelError(error) => this.status = error,
                         batch::Event::Answer(index, answer) => {
                             completed = index + 1;
-                            let stopped = this.results[index].answer(answer);
+                            // The view the run belongs to may have gone out of sight; its results then go to the stash.
+                            let shown = this.table.is_some() == for_table;
+                            let (tabs, selected) = if shown {
+                                (&mut this.results, &mut this.selected)
+                            } else if let Some((tabs, selected)) = this.stash.as_mut() {
+                                (tabs, selected)
+                            } else {
+                                return true;
+                            };
+                            let Some(tab) = tabs.get_mut(index) else { return true };
+                            let stopped = tab.answer(answer);
                             if stopped {
-                                this.selected = index;
-                                if this.editor.read(cx).focus_handle(cx).is_focused(window) {
+                                *selected = index;
+                                if shown && this.editor.read(cx).focus_handle(cx).is_focused(window) {
                                     this.place_error(index, window, cx);
                                 }
-                            } else if completed < this.results.len() {
-                                this.status =
-                                    format!("Running {} of {}…", completed + 1, this.results.len());
+                            } else if completed < count {
+                                this.status = format!("Running {} of {count}…", completed + 1);
                             }
                         }
                     }
@@ -385,11 +397,7 @@ impl SqlConsole {
                 this.cancel_request = None;
                 this.status = match outcome {
                     Err(e) => e.to_string(),
-                    Ok(()) if completed < this.results.len() => format!(
-                        "Stopped · {} of {} statements ran",
-                        completed,
-                        this.results.len()
-                    ),
+                    Ok(()) if completed < count => format!("Stopped · {completed} of {count} statements ran"),
                     Ok(()) => String::new(),
                 };
                 cx.notify();

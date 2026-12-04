@@ -118,6 +118,9 @@ pub(super) struct SqlConsole {
     workspace: Option<gpui::WeakEntity<super::Workspace>>,
     /// The table shown in place of the SQL editor, if one is.
     table: Option<TablePreview>,
+    /// The results of the view not in sight, with the one selected: the SQL editor's while a table shows, and the last table's
+    /// while the SQL editor shows.
+    stash: Option<(Vec<ResultTab>, usize)>,
     open_task: Option<tokio::task::AbortHandle>,
     generation: u64,
     /// Where the result grid has scrolled to: its columns sideways, its rows under the column names.
@@ -191,6 +194,7 @@ impl SqlConsole {
             explorer_scroll: gpui::ScrollHandle::new(),
             workspace: None,
             table: None,
+            stash: None,
             open_task: None,
             generation: 0,
             grid_scroll: gpui::ScrollHandle::new(),
@@ -515,14 +519,44 @@ impl SqlConsole {
 
     /// Shows the SQL editor in place of a table, with the editor's results, and gives the editor the focus.
     pub(super) fn show_sql_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.table = None;
+        if self.table.take().is_some() {
+            let table = (std::mem::take(&mut self.results), self.selected);
+            (self.results, self.selected) = self.stash.replace(table).unwrap_or_default();
+            self.reset_grid_scroll();
+        }
         self.editor.update(cx, |editor, cx| editor.focus(window, cx));
         cx.notify();
     }
 
-    /// Runs the first page of `relation`, as a press on a table of the explorer asks.
+    /// Shows `relation` in place of the SQL editor and reads its first rows, as a press on a table of the explorer asks. The table
+    /// already in sight keeps the rows it read until Refresh data.
     fn browse(&mut self, schema: &str, relation: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let sql = lunport_service::desktop_core::sql::table_preview_sql(schema, relation);
+        if self.phase != Phase::Ready {
+            return;
+        }
+        if self
+            .table
+            .as_ref()
+            .is_some_and(|table| table.schema == schema && table.relation == relation)
+        {
+            cx.notify();
+            return;
+        }
+        if self.table.is_none() {
+            self.stash = Some((std::mem::take(&mut self.results), self.selected));
+        }
+        self.table = Some(TablePreview {
+            schema: schema.to_owned(),
+            relation: relation.to_owned(),
+            columns: false,
+        });
+        self.refresh_table(window, cx);
+    }
+
+    /// Reads the first rows of the table in sight again.
+    fn refresh_table(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(table) = &self.table else { return };
+        let sql = lunport_service::desktop_core::sql::table_preview_sql(&table.schema, &table.relation);
         self.start_batch(vec![(None, sql.into())], window, cx);
     }
 }
@@ -552,6 +586,8 @@ impl Render for SqlConsole {
         if let Some(approval) = self.approval.clone() {
             // A question the connection asks stands where the editor and its results are, until it is answered.
             main = main.child(div().flex_1().min_h_0().child(approval));
+        } else if let Some(table) = &self.table {
+            main = main.child(if table.columns { self.table_columns(table, cx) } else { self.results(cx) });
         } else {
             main = main
                 .child(

@@ -37,6 +37,7 @@ const ICONS = {
   "table-2": "table-2",
   "clock-3": "clock-3",
   type: "type",
+  "code": "code",
 };
 
 const escaped = value => String(value).replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");

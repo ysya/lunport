@@ -254,7 +254,8 @@ pub(in super::super) fn preview_database(
 
 /// Opens a console tab in the state `state` names: `console`, `console-results`, `console-error`, `console-running`,
 /// `console-record`, `console-scrolled` (a long, wide result scrolled down and sideways), `console-sources` (a second console open,
-/// still connecting) or `console-completion`.
+/// still connecting), `console-table` (the orders table shown in place of the editor), `console-table-columns` (its columns) or
+/// `console-completion`.
 pub(in super::super) fn preview(
     workspace: &mut Workspace,
     state: &str,
@@ -299,6 +300,19 @@ pub(in super::super) fn preview(
                 }));
                 view.results = vec![answered(DRAFT), failed];
                 view.selected = 1;
+            }
+            "console-table" | "console-table-columns" => {
+                // The SQL editor's results wait aside while the table shows.
+                view.stash = Some((vec![answered(DRAFT)], 0));
+                view.table = Some(TablePreview {
+                    schema: "public".into(),
+                    relation: "orders".into(),
+                    columns: state == "console-table-columns",
+                });
+                let sql = lunport_service::desktop_core::sql::table_preview_sql("public", "orders");
+                let mut tab = ResultTab::pending(sql.into(), None);
+                tab.answer(Ok(rows()));
+                view.results = vec![tab];
             }
             "console-running" => {
                 view.results = vec![answered(DRAFT), ResultTab::pending(FAILING.into(), None)];
