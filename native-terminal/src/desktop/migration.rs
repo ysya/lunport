@@ -340,7 +340,17 @@ impl Migration {
             }).detach();
             input
         });
-        ui::field(label, ui::field_size(Input::new(input).disabled(self.busy)).h(rems(4.))).child(ui::hint(hint, cx))
+        let theme = cx.theme();
+        let fill = match (self.busy, theme.mode.is_dark()) {
+            (true, true) => theme.input.opacity(0.8),
+            (true, false) => theme.input.opacity(0.5),
+            (false, true) => theme.input.opacity(0.3),
+            (false, false) => gpui::transparent_black(),
+        };
+        let control = gpui::Styled::h(Input::new(input).disabled(self.busy), rems(4.0))
+            .text_size(rems(0.875))
+            .bg(fill);
+        ui::field(label, control).child(ui::hint(hint, cx))
     }
 
     fn review_fields(&self, review: &Review, cx: &mut Context<Self>) -> Div {
@@ -387,7 +397,8 @@ impl Migration {
                     view.clear_draft();
                     cx.notify();
                 }).outline())
-                .child(button("confirm", "Confirm migration", self.busy || !p.can_confirm || !self.compatible, cx, Self::confirm).primary()), cx))
+                .child(button("confirm", "Confirm migration", self.busy || !p.can_confirm || !self.compatible, cx, Self::confirm).primary()), cx)
+                .px(px(0.)).bg(gpui::transparent_black()))
     }
 
     fn pending_migrations(&self, cx: &mut Context<Self>) -> Div {
@@ -480,9 +491,11 @@ impl Render for Migration {
                     .child(button("preview", if busy { "Preparing preview…" } else { "Preview migration" }, busy, cx, |view, window, cx| {
                         let words = view.take_code(cx);
                         view.start(Job::Preview(words), window, cx);
-                    }).primary()), cx)));
+                    }).primary()), cx).px(px(0.)).bg(gpui::transparent_black())));
         }
-        if self.status.as_ref().is_some_and(|status| !status.pending.is_empty()) {
+        if self.receipt.as_ref().is_some_and(|receipt| !receipt.complete)
+            || self.status.as_ref().is_some_and(|status| !status.pending.is_empty())
+        {
             form = form.child(self.source_code("Migration recovery code (optional)", "Supply the original sync code if this device no longer has the staged account key. It is used only for the selected resume operation.", window, cx))
                 .child(button("clear-recovery", "Clear recovery code", busy || self.code.as_ref().is_none_or(|input| input.read(cx).value().is_empty()), cx,
                     |view, _, cx| { view.code = None; cx.notify(); }).outline());
