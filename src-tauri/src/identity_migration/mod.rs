@@ -42,7 +42,7 @@ use crate::app_profile::{self, AppProfile};
 use crate::{identity, legacy_identity};
 use data_root::{Moved, Occupied, Refusal};
 pub(crate) use credentials::MissingVaultKey;
-pub use journal::Step;
+pub use journal::{McpFailure, Step};
 use journal::{Journal, StepState, Unreadable};
 use locks::Probe;
 use preferences::Preferences;
@@ -633,6 +633,19 @@ pub(crate) fn retry_credentials(roots: &Roots, waits: &Waits) -> Report {
 
 /// After another start of this version handed over to this process (the single-instance plugin): that start ran the migration first
 /// (main.rs) and may have moved what this process's own start left, so the journal is read again for the window. Nothing moves here.
+/// What the AI tools' MCP settings notice says after an upgrade (`identity_migration_mcp_settings`): every client the move updated
+/// and what it could not update, until the user dismisses it; `None` otherwise, and while this start is blocked.
+pub fn mcp_notice() -> Option<mcp_configs::McpNotice> {
+    commands::mcp_settings_with(Roots::current)
+}
+
+/// Remembers that the user dismissed the MCP settings notice having seen `failed` fail, by client (`None`: the whole attempt), as
+/// `identity_migration_dismiss_mcp_settings` does: it comes back only when something else fails.
+pub fn dismiss_mcp_notice(failed: &[Option<crate::mcp_setup::SetupClient>]) -> Result<(), String> {
+    let roots = Roots::current().ok_or("The data folder cannot be found.")?;
+    mcp_configs::dismiss_in(&roots, failed, Duration::from_secs(5)).map_err(|e| e.to_string())
+}
+
 /// `by_user`: the user started it, so this process no longer counts as started hidden for a client. Returns whether this process
 /// restarts: a blocked start once the folders it waited for are in place, any other start as `restarts_after_hand_over` says.
 pub(crate) fn refresh_after_another_start(by_user: bool) -> bool {

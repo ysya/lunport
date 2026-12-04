@@ -8,6 +8,7 @@ mod ssh_actions;
 use super::DesktopCore;
 use crate::error::AppError;
 use crate::sync::{
+    central::payload::KeyStorage,
     record_commands::{self, edit_records},
     record_import::central_local::{self, Invocation},
     record_repository::{self as repo, RecordRevision},
@@ -79,6 +80,11 @@ pub struct KeySummary {
     pub fingerprint: String,
     pub available: bool,
     pub kind: String,
+    /// Whether the key is this device's own or the account's, which syncs to the account's devices.
+    pub authority: KeyAuthority,
+    pub status: KeyState,
+    /// Where an account's central server says the private key lives; `None` outside central sync.
+    pub storage: Option<KeyHolder>,
     expected: KeySlotPayload,
     invocation: Option<Invocation>,
 }
@@ -87,6 +93,29 @@ impl KeySummary {
     pub fn public_key(&self) -> &str {
         &self.expected.public_key
     }
+}
+
+/// Whose a saved key is: this device's library, or the account's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyAuthority {
+    Local,
+    Account,
+}
+
+/// What the library says of a key's private half: here and matching, missing on this device, or not matching the account's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyState {
+    Available,
+    NeedsMaterial,
+    Conflict,
+}
+
+/// Where a centrally managed key's private half lives: in the encrypted vault, on a hardware device or in an SSH agent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyHolder {
+    Managed,
+    Hardware,
+    ExternalAgent,
 }
 
 #[derive(Clone, Debug)]
@@ -105,6 +134,10 @@ pub struct DatabaseSummary {
 #[derive(Clone, Debug)]
 pub struct LibrarySnapshot {
     pub account_locked: bool,
+    /// Whether the library is managed by an account's central server.
+    pub central: bool,
+    /// Whether changes to the account's shared records are paused, as during a migration or an update.
+    pub shared_writes_blocked: bool,
     pub groups: super::groups::Groups,
     pub hosts: Vec<EditableHost>,
     pub keys: Vec<KeySummary>,
@@ -233,12 +266,32 @@ impl DesktopCore {
                     }
                 })
                 .collect();
+            let ledger = state.local.central_projection.as_ref();
+            // A deleted account key has no public half and is not listed, as the web interface leaves it out.
             let keys = records
                 .keys
                 .into_iter()
                 .filter_map(|row| {
                     let key = row.public?;
+                    let status = match row.status {
+                        repo::KeyStatus::Available => KeyState::Available,
+                        repo::KeyStatus::NeedsMaterial => KeyState::NeedsMaterial,
+                        repo::KeyStatus::Conflict => KeyState::Conflict,
+                        repo::KeyStatus::Deleted => return None,
+                    };
                     Some(KeySummary {
+                        storage: ledger.and_then(|ledger| ledger.key_storage(&row.id)).map(
+                            |storage| match storage {
+                                KeyStorage::Managed { .. } => KeyHolder::Managed,
+                                KeyStorage::Hardware => KeyHolder::Hardware,
+                                KeyStorage::ExternalAgent => KeyHolder::ExternalAgent,
+                            },
+                        ),
+                        authority: match row.authority {
+                            repo::KeyAuthority::Local => KeyAuthority::Local,
+                            repo::KeyAuthority::Account => KeyAuthority::Account,
+                        },
+                        status,
                         id: row.id,
                         name: key.name.clone(),
                         fingerprint: key.fingerprint.clone(),
@@ -264,6 +317,12 @@ impl DesktopCore {
                 .collect();
             Ok(LibrarySnapshot {
                 account_locked: Self::account_locked(env)?,
+                central: state
+                    .local
+                    .central
+                    .as_ref()
+                    .is_some_and(|owner| owner.control.cutover),
+                shared_writes_blocked: crate::sync::records_v3::account_writes_blocked(&state),
                 hosts,
                 groups,
                 keys,
@@ -409,6 +468,27 @@ impl DesktopCore {
         .map_err(|e| e.to_string())
     }
 
+    /// Copies a pasted OpenSSH private key into the vault, with the same checks as a chosen file.
+    pub fn import_key_text(
+        &self,
+        name: &str,
+        private: &str,
+        destination: &KeyDestination,
+    ) -> Result<(), String> {
+        let private = zeroize::Zeroizing::new(private.to_owned());
+        self.with_edit_env(|env| {
+            crate::sync::record_keys::import_local_scoped(
+                env,
+                name,
+                private,
+                crate::vault::store::EntryOrigin::Imported,
+                destination.0.as_ref(),
+            )?;
+            Ok(())
+        })
+        .map_err(|e| e.to_string())
+    }
+
     pub fn rename_key(&self, original: &KeySummary, name: &str) -> Result<(), String> {
         self.with_edit_env(|env| {
             if let Some(scope) = original.invocation.as_ref() {
@@ -518,6 +598,45 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    #[test]
+    fn pasted_private_keys_are_imported_as_local_keys_and_unreadable_text_saves_nothing() {
+        use crate::sync::slot_rules::test_keys;
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let (owner, _) = DesktopCore::activate(
+            engine::acquire_engine_lock(root).unwrap(),
+            root.join("sync-state.json"),
+            root.join(".ssh"),
+            Some(root.into()),
+            Arc::new(MemKeychain::default()),
+        )
+        .unwrap();
+        let destination = owner.snapshot().unwrap().key_destination;
+        let pasted = test_keys::armor(test_keys::PLAIN_BODY);
+        owner
+            .import_key_text("pasted", &pasted, &destination)
+            .unwrap();
+        let snapshot = owner.snapshot().unwrap();
+        assert!(!snapshot.central && !snapshot.shared_writes_blocked);
+        let [key] = snapshot.keys.as_slice() else {
+            panic!("one key: {:?}", snapshot.keys)
+        };
+        assert_eq!(key.name, "pasted");
+        assert_eq!(key.authority, KeyAuthority::Local);
+        assert_eq!(key.status, KeyState::Available);
+        assert!(key.available);
+        assert_eq!(key.storage, None);
+        let unreadable = format!("{}\nnot a key\n{}\n", test_keys::BEGIN, test_keys::END);
+        for (name, text) in [
+            ("other", unreadable.as_str()),
+            ("other", key.public_key()),
+            ("other.pub", pasted.as_str()),
+        ] {
+            assert!(owner.import_key_text(name, text, &destination).is_err(), "{name}");
+        }
+        assert_eq!(owner.snapshot().unwrap().keys.len(), 1);
     }
 }
 

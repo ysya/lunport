@@ -39,7 +39,8 @@ pub use records::{
     host_problem, tags_from_text, AuthKind, ConnectionCheck, DatabaseSummary, DeployOutcome,
     DeploymentPreview, DeploymentResult, EditableHost, HostAuthentication, HostDetails, HostDraft,
     HostOperation, HostPasswordTarget, HostPasswordValue, InheritedField, InheritedSettings,
-    KeyAlgorithm, KeyDeletion, KeyDestination, KeySummary, LibrarySnapshot, ReviewedDeployment,
+    KeyAlgorithm, KeyAuthority, KeyDeletion, KeyDestination, KeyHolder, KeyState, KeySummary,
+    LibrarySnapshot, ReviewedDeployment,
 };
 #[doc(hidden)]
 pub use records::{isolated_hosts_smoke, isolated_preview};
