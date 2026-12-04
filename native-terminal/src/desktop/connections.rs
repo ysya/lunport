@@ -633,6 +633,8 @@ struct Entries {
     editable: bool,
     /// What the status bar says of sync, and what its button offers.
     sync: Option<(String, &'static str)>,
+    /// The sync status the summary was read from: its Sync now runs a round against it when a round can run.
+    sync_status: Option<lunport_service::desktop_core::sync_ui::Status>,
     /// The library the cards were read from, which an editor opens on. A library read through another program has none.
     snapshot: Option<lunport_service::desktop_core::LibrarySnapshot>,
 }
@@ -690,11 +692,11 @@ fn sync_summary(s: &lunport_service::desktop_core::sync_ui::Status) -> (String, 
     } else if s.syncing || s.phase == "enrolled" {
         fixed("Syncing encrypted library…", "Open sync")
     } else if s.pending > 0 {
-        (format!("{} changes saved, waiting to sync", s.pending), "Open sync")
+        (format!("{} changes saved, waiting to sync", s.pending), "Sync now")
     } else if s.automatic_sync {
-        fixed("Automatic encrypted sync", "Open sync")
+        fixed("Automatic encrypted sync", "Sync now")
     } else {
-        fixed("Encrypted library connected", "Open sync")
+        fixed("Encrypted library connected", "Sync now")
     }
 }
 
@@ -769,12 +771,14 @@ impl Entries {
                             .count(),
                     })
                     .collect();
+                let sync_status = core.sync_status().ok();
                 Ok(Self {
                     catalog: crate::workspace::owned::catalog(&snapshot),
                     hosts,
                     groups,
                     editable: !snapshot.account_locked,
-                    sync: core.sync_status().ok().as_ref().map(sync_summary),
+                    sync: sync_status.as_ref().map(sync_summary),
+                    sync_status,
                     keys: snapshot
                         .keys
                         .iter()
@@ -831,6 +835,7 @@ impl Entries {
             keys: Vec::new(),
             editable: false,
             sync: None,
+            sync_status: None,
             snapshot: None,
         }
     }
@@ -931,6 +936,8 @@ struct Connections {
     /// The pages that are views of their own, each made when it is first shown and kept while the window is open.
     pages: std::collections::HashMap<Page, LibraryPage>,
     databases: Option<Entity<database_page::DatabasesPage>>,
+    /// Whether the status bar's Sync now is running a round.
+    syncing: bool,
 }
 
 impl Connections {
@@ -1000,9 +1007,51 @@ impl Connections {
             keys: keys::KeysState::new(window, cx),
             pages: Default::default(),
             databases: None,
+            syncing: false,
         };
         view.refresh(cx);
         view
+    }
+
+    /// The status bar's Sync now, as the web interface's: one round against the status the bar shows, then the library is read
+    /// again. A failure is reported as the web interface's "Could not start sync".
+    fn sync_now(
+        &mut self,
+        status: lunport_service::desktop_core::sync_ui::Status,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Source::Owned { core, .. } = &cx.global::<Windows>().source else {
+            return;
+        };
+        let core = core.clone();
+        if self.syncing {
+            return;
+        }
+        self.syncing = true;
+        cx.notify();
+        let work = cx.background_executor().spawn(async move {
+            core.run_sync_action(status, lunport_service::desktop_core::sync_ui::SyncAction::SyncNow)
+                .await
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = work.await;
+            let _ = view.update_in(cx, |view, window, cx| {
+                view.syncing = false;
+                view.refresh(cx);
+                if let Err(error) = result {
+                    let detail = crate::ai_request::reveal(&error);
+                    let _ = window.prompt(
+                        gpui::PromptLevel::Critical,
+                        "Could not start sync",
+                        Some(&detail),
+                        &["OK"],
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -1374,6 +1423,7 @@ mod tests {
             keys: Vec::new(),
             editable: true,
             sync: None,
+            sync_status: None,
             snapshot: None,
         };
         assert_eq!(entries.tags(), [("prod", 2), ("web", 1)]);

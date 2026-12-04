@@ -4,7 +4,7 @@ use super::*;
 use crate::ui;
 use gpui::{Div, FontWeight, Stateful, rems};
 use gpui_component::{
-    ActiveTheme, Selectable, Sizable,
+    ActiveTheme, Disableable, Selectable, Sizable,
     button::{Button, ButtonVariants},
     menu::{DropdownMenu, PopupMenuItem},
 };
@@ -481,12 +481,22 @@ impl Connections {
                     .child(state),
             );
         if let Some(action) = action.filter(|_| owned) {
+            // Sync now runs a round when one can run, as the web interface's does; every other action opens Sync.
+            let status = entries.and_then(|rows| rows.sync_status.clone());
+            let round = status
+                .clone()
+                .filter(|status| action == "Sync now" && status.can_sync);
+            let busy = self.syncing || status.as_ref().is_some_and(|status| status.syncing);
             bar = bar.child(
                 Button::new("status-sync")
                     .ghost()
                     .xsmall()
-                    .label(action)
-                    .on_click(cx.listener(|this, _, window, cx| this.launch(Open::Sync, window, cx))),
+                    .label(if self.syncing { "Syncing…" } else { action })
+                    .disabled(busy)
+                    .on_click(cx.listener(move |this, _, window, cx| match round.clone() {
+                        Some(status) => this.sync_now(status, window, cx),
+                        None => this.launch(Open::Sync, window, cx),
+                    })),
             );
         }
         if entries.is_some_and(|rows| owned && !rows.editable) {
