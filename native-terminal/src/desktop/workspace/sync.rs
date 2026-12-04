@@ -10,7 +10,7 @@ mod smoke;
 use super::library_files::{LibraryFiles, TransferEvent};
 use crate::ui;
 use gpui::{
-    AnyElement, AnyWindowHandle, App, Context, Entity, FocusHandle, FontWeight, PromptLevel,
+    AnimationExt, AnyElement, AnyWindowHandle, App, Context, Entity, FocusHandle, FontWeight, PromptLevel,
     SharedString, Subscription, Window, div, prelude::*, px, rems,
 };
 use gpui_component::{
@@ -981,8 +981,24 @@ impl SyncDocument {
                     .flex_none()
                     .p(rems(0.625))
                     .rounded(rems(0.7))
-                    .bg(ui::mix(primary, gpui::transparent_black(), 0.1))
-                    .child(ui::icon(icon).size(rems(1.25)).text_color(primary)),
+                    .bg(primary.opacity(0.1))
+                    .child({
+                        let glyph = ui::icon(icon).size(rems(1.25)).text_color(primary);
+                        // The loader turns while this device connects or syncs, as the web interface's does.
+                        if icon == "loader-circle" {
+                            glyph
+                                .with_animation(
+                                    "sync-status-spinner",
+                                    gpui::Animation::new(Duration::from_secs(1)).repeat(),
+                                    |glyph, delta| {
+                                        glyph.transform(gpui::Transformation::rotate(gpui::percentage(delta)))
+                                    },
+                                )
+                                .into_any_element()
+                        } else {
+                            glyph.into_any_element()
+                        }
+                    }),
             )
             .child(
                 div()

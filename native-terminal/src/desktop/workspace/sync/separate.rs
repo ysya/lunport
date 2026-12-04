@@ -16,7 +16,8 @@ impl SyncDocument {
         let busy = self.busy() || status.login_pending || status.syncing;
         let login = self.browser.is_some() || status.login_pending;
         let changed = self.server_changed(status, cx);
-        if status.configured && !login && !changed {
+        // Only a library signed out of its account offers another account, as the web interface does.
+        if status.configured && !status.has_session && !login && !changed {
             let expected = status.clone();
             let origin = service.clone();
             area = area.child(
