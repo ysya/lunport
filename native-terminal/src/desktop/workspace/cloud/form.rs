@@ -281,7 +281,7 @@ impl Form {
                     cx.notify();
                 })]
             }
-            Form::Grant { .. } => Vec::new(),
+            Form::Grant { reason, duration, .. } => vec![watch(reason, cx), watch(duration, cx)],
         }
     }
 }

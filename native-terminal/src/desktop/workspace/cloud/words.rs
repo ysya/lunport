@@ -248,6 +248,23 @@ pub(super) fn answer_line(view: &PamStatusView, now: u64) -> String {
 }
 
 /// The most minutes a request on an entitlement may ask for: its own maximum when the search said, within Lunport's 480.
+/// The longest justification Google PAM takes from Lunport, in characters.
+const MAX_JUSTIFICATION: usize = 512;
+
+/// Whether Request may go, as the web interface decides: a justification on one line of at most 512 characters, and whole minutes
+/// from 1 to the entitlement's maximum.
+pub(super) fn grant_ready(row: &PamEntitlementView, justification: &str, minutes: &str) -> bool {
+    let justification = justification.trim();
+    let minutes = minutes.trim();
+    !justification.is_empty()
+        && justification.chars().count() <= MAX_JUSTIFICATION
+        && !justification.chars().any(char::is_control)
+        && minutes.bytes().all(|b| b.is_ascii_digit())
+        && minutes
+            .parse::<u32>()
+            .is_ok_and(|whole| (1..=max_minutes(row)).contains(&whole))
+}
+
 pub(super) fn max_minutes(row: &PamEntitlementView) -> u32 {
     row.max_duration_secs
         .map_or(480, |seconds| (seconds / 60).clamp(1, 480))

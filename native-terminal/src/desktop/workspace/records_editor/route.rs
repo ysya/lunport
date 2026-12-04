@@ -27,8 +27,6 @@ pub(super) struct ConnectVia {
     /// Whether Google Cloud IAP is chosen rather than Address.
     iap: bool,
     fields: Option<IapFields>,
-    /// What the IAP fields began as: the saved route, or a duplicate's copy of its source's.
-    began: Option<TransportKind>,
     /// What the last use of the OS Login username learned, while it still speaks of the route's account, project and OS Login.
     note: Option<(NoteKey, String)>,
     /// Whether gcloud's accounts were asked for.
@@ -109,7 +107,6 @@ impl ConnectVia {
                 _ => false,
             },
             fields: None,
-            began: None,
             note: None,
             accounts: false,
             _watch: Vec::new(),
@@ -202,7 +199,7 @@ impl RecordsEditor {
             Edit::NewKey | Edit::Key(_) => return,
         };
         #[cfg(debug_assertions)]
-        if let (Some(host), Some("host-iap")) = (&id, preview_document().as_deref()) {
+        if let (Some(host), true) = (&id, preview_document().is_some_and(|d| d.starts_with("host-iap"))) {
             let route = preview_route(host);
             return self.route_read(Ok(route), window, cx);
         }
@@ -222,15 +219,15 @@ impl RecordsEditor {
     fn route_read(&mut self, result: Result<HostRoute, String>, window: &mut Window, cx: &mut Context<Self>) {
         match result {
             Ok(begun) => {
+                // The fields begin as the saved route, or as a duplicate's copy of its source's.
                 let began = begun.route.as_ref().map(|route| route.kind.clone());
                 let fields = IapFields::new(began.as_ref(), window, cx);
                 self.route._watch = fields.watch(Self::route_changed, cx);
                 self.route.iap = began.is_some();
                 self.route.fields = Some(fields);
-                self.route.began = began;
                 self.route.begun = Some(begun);
                 #[cfg(debug_assertions)]
-                if preview_document().as_deref() == Some("host-iap") {
+                if preview_document().is_some_and(|d| d.starts_with("host-iap")) {
                     if let Some(fields) = &mut self.route.fields {
                         fields.offer_accounts(Some(&preview_accounts()), window, cx);
                         fields.show_found(vec!["prod-operate".into(), "prod-deploy".into()], cx);
@@ -239,6 +236,10 @@ impl RecordsEditor {
                         self.route._watch = fields.watch(Self::route_changed, cx);
                     }
                     self.route.accounts = true;
+                    if preview_document().as_deref() == Some("host-iap-options") {
+                        // The route's fields at the top of the drawer, with their options unfolded below them.
+                        self.scroll.set_offset(gpui::point(px(0.), px(-430.)));
+                    }
                 }
                 if self.route.iap {
                     self.read_accounts(window, cx);

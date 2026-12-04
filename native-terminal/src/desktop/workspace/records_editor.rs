@@ -217,7 +217,12 @@ impl RecordsEditor {
                         window,
                         cx,
                     ),
-                    hostname: field(original.map_or("", |h| h.hostname.as_str()), window, cx),
+                    hostname: hinted(
+                        original.map_or("", |h| h.hostname.as_str()),
+                        "e.g. server.example.com",
+                        window,
+                        cx,
+                    ),
                     user: hinted(
                         original.map_or("", |h| h.user.as_str()),
                         "OS username",

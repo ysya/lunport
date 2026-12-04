@@ -1070,7 +1070,10 @@ impl CloudDocument {
             buttons = buttons.child(
                 ui::button("cloud-request", None, if busy { "Requesting…" } else { "Request" })
                     .primary()
-                    .disabled(busy || self.access.is_none())
+                    .disabled(
+                        busy || self.access.is_none()
+                            || !words::grant_ready(row, &form::text(reason, cx), &form::text(duration, cx)),
+                    )
                     .on_click(cx.listener(|v, _, w, cx| v.submit(w, cx))),
             );
         }

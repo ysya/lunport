@@ -444,7 +444,7 @@ pub(crate) fn preview(document: &str, cx: &mut App) {
     }
     // An editor opens in the drawer once the library has been read.
     let editor = match document {
-        "host" | "host-end" | "host-iap" => Some(Open::EditHost(HOST.into())),
+        "host" | "host-end" | "host-iap" | "host-iap-options" => Some(Open::EditHost(HOST.into())),
         "host-duplicate" => Some(Open::DuplicateHost(HOST.into())),
         "new-host" => Some(Open::NewHost),
         "new-key" => Some(Open::NewKey),
