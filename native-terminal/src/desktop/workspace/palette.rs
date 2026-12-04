@@ -2,6 +2,8 @@
 //! the hosts connected to last and every other host, the saved databases and a few commands, narrowed by what is typed. Enter
 //! opens the chosen row, Shift Enter opens a host with tmux, Command or Control Enter edits it, and Alt Enter opens SSH below
 //! the database tab in front.
+mod score;
+
 use super::*;
 use crate::ui;
 use gpui::{FontWeight, KeyDownEvent, ScrollHandle, Subscription, rems};
@@ -70,12 +72,6 @@ struct HostRow {
     ready: bool,
     readiness: String,
     text: String,
-}
-
-/// Whether every word of `query` is in `text`, as the palette narrows its rows.
-fn matches(query: &str, text: &str) -> bool {
-    let text = text.to_lowercase();
-    query.split_whitespace().all(|word| text.contains(word))
 }
 
 /// The user a saved host signs in as: its own, or its Group's when it leaves that to the Group.
@@ -179,16 +175,19 @@ impl Workspace {
                             groups.push(*name);
                             next = *parent;
                         }
+                        groups.reverse();
                         let user = effective_user(host);
                         let address = format!("{user}@{}:{}", host.effective_address, host.effective_port);
                         HostRow {
                             text: format!(
-                                "{} {} {} {} {}",
+                                "{} {} {} {user} {} {} {} {}",
                                 host.draft.alias,
-                                address,
                                 host.draft.hostname,
-                                groups.join(" "),
-                                host.details.tags.join(" ")
+                                host.effective_address,
+                                host.effective_port,
+                                host.details.tags.join(" "),
+                                groups.join(" / "),
+                                host.id
                             ),
                             id: host.id.clone(),
                             name: host.draft.alias.clone(),
@@ -310,7 +309,7 @@ impl Workspace {
                 text: format!("{} {}", db.name, db.target),
             })
             .collect();
-        let below: Vec<Row> = if self.database_in_front() && !query.is_empty() {
+        let below: Vec<Row> = if self.database_in_front() && !query.trim().is_empty() {
             hosts
                 .iter()
                 .filter(|host| host.ready)
@@ -339,7 +338,7 @@ impl Workspace {
             command(Choice::Settings, "Settings"),
             command(Choice::AiAccess, "AI access (MCP)"),
         ];
-        [
+        let mut groups = [
             ("Open SSH sessions", sessions),
             ("Open databases", consoles),
             ("Recent", recent),
@@ -349,9 +348,25 @@ impl Workspace {
             ("Workspace", commands),
         ]
         .into_iter()
-        .map(|(heading, rows)| (heading, rows.into_iter().filter(|row| matches(query, &row.text)).collect::<Vec<_>>()))
-        .filter(|(_, rows)| !rows.is_empty())
-        .collect()
+        .filter_map(|(heading, rows)| {
+            let mut ranked: Vec<_> = rows
+                .into_iter()
+                .filter_map(|row| {
+                    let rank = score::command_score(&row.text, query);
+                    (rank > 0.0).then_some((rank, row))
+                })
+                .collect();
+            if !query.is_empty() {
+                ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+            }
+            let best = ranked.first()?.0;
+            Some((best, heading, ranked.into_iter().map(|(_, row)| row).collect()))
+        })
+        .collect::<Vec<_>>();
+        if !query.is_empty() {
+            groups.sort_by(|a, b| b.0.total_cmp(&a.0));
+        }
+        groups.into_iter().map(|(_, heading, rows)| (heading, rows)).collect()
     }
 
     /// The rows in the order the keyboard moves through them.
@@ -359,7 +374,7 @@ impl Workspace {
         let Some(palette) = &self.palette else {
             return Vec::new();
         };
-        let query = palette.input.read(cx).value().trim().to_lowercase();
+        let query = palette.input.read(cx).value();
         self.palette_groups(palette, &query, cx).into_iter().flat_map(|(_, rows)| rows).collect()
     }
 
@@ -410,7 +425,7 @@ impl Workspace {
         let Some(palette) = &self.palette else {
             return 0;
         };
-        let query = palette.input.read(cx).value().trim().to_lowercase();
+        let query = palette.input.read(cx).value();
         let mut place = 0;
         let mut left = chosen;
         for (_, rows) in self.palette_groups(palette, &query, cx) {
@@ -516,7 +531,7 @@ impl Workspace {
     pub(super) fn palette_layer(&self, window: &Window, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let palette = self.palette.as_ref()?;
         let theme = cx.theme().clone();
-        let query = palette.input.read(cx).value().trim().to_lowercase();
+        let query = palette.input.read(cx).value();
         let groups = self.palette_groups(palette, &query, cx);
         let count: usize = groups.iter().map(|(_, rows)| rows.len()).sum();
         let chosen = palette.chosen.min(count.saturating_sub(1));
@@ -679,18 +694,5 @@ impl Workspace {
             )
             .into_any_element(),
         )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::matches;
-
-    #[test]
-    fn every_word_typed_narrows_the_rows() {
-        assert!(matches("", "web-1 frank@web-1:22"));
-        assert!(matches("web frank", "web-1 frank@web-1:22 Operations prod"));
-        assert!(matches("oper", "web-1 frank@web-1:22 Operations prod"));
-        assert!(!matches("staging", "web-1 frank@web-1:22 Operations prod"));
     }
 }
