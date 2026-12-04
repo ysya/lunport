@@ -54,6 +54,7 @@ impl Instances {
             cx.subscribe_in(&input, window, |editor, _, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     editor.list_instances(LOOKUP_DELAY, cx);
+                    editor.suggest_entitlements(LOOKUP_DELAY, cx);
                 }
             })
         });

@@ -17,6 +17,7 @@ use tokio::runtime::Handle;
 
 mod form;
 mod instances;
+mod suggestions;
 mod testing;
 mod url;
 pub(super) use form::smoke::smoke;
@@ -88,6 +89,9 @@ pub(crate) struct DatabaseEditor {
     url: Option<url::UrlField>,
     test: testing::Test,
     instances: Option<instances::Instances>,
+    suggestions: suggestions::Suggestions,
+    /// Where the form is scrolled to.
+    scroll: gpui::ScrollHandle,
     /// Leaving a server field checks what it holds.
     _checks: Vec<Subscription>,
 }
@@ -139,6 +143,8 @@ impl DatabaseEditor {
             url: None,
             test: Default::default(),
             instances: None,
+            suggestions: Default::default(),
+            scroll: gpui::ScrollHandle::new(),
             _checks: Vec::new(),
         };
         if let Some(form) = form {
@@ -178,6 +184,8 @@ impl DatabaseEditor {
             .collect();
         self.opened = Some(form.read_for_test(cx));
         self.form = Some(form);
+        self.suggestions = Default::default();
+        self.suggest_entitlements(std::time::Duration::ZERO, cx);
     }
 
     pub(crate) fn saving(&self) -> bool {
@@ -529,7 +537,7 @@ impl DatabaseEditor {
     }
 
     /// The editor in the state the interface preview names: `postgres` or `cloud` for a new database's form, `error` for a
-    /// save the form refused, `tested` for a connection test that passed.
+    /// save the form refused, `tested` for a connection test that passed, `grant` for a grant check with entitlements to add.
     #[cfg(debug_assertions)]
     pub(crate) fn preview(&mut self, state: &str, window: &mut Window, cx: &mut Context<Self>) {
         match state {
@@ -567,6 +575,14 @@ impl DatabaseEditor {
                 );
             }
             "tested" => self.preview_test(cx),
+            "grant" => {
+                if let Some(form) = &mut self.form {
+                    form.preview_grant_check("read-orders", window, cx);
+                }
+                self.preview_suggestions(&["read-orders", "write-orders", "admin-orders"]);
+                // The grant check is at the end of the form.
+                self.scroll.scroll_to_bottom();
+            }
             _ => {}
         }
         cx.notify();
@@ -658,6 +674,7 @@ impl Render for DatabaseEditor {
             mode: self.instance_mode(cx),
             instances: self.instances_element(cx),
             listing,
+            suggestions: self.suggestions_element(cx),
         };
         let ready = form.ready(cx);
         let busy = self.busy;
@@ -668,6 +685,7 @@ impl Render for DatabaseEditor {
             .render(busy, self.free_port(), extras, cx);
         let (test, questions) = self.test_controls(cx).unzip();
         let body = ui::dialog_body("database-editor-body")
+            .track_scroll(&self.scroll)
             .child(fields)
             .children(questions.flatten());
         let danger = cx.theme().danger;

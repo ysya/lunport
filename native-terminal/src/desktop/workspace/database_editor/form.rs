@@ -257,8 +257,6 @@ enum Target {
         account: Text,
         port: Text,
         entitlements: Text,
-        location: Text,
-        minutes: Text,
     },
     File(Text),
 }
@@ -298,6 +296,8 @@ pub(super) struct Extras {
     pub(super) instances: Option<AnyElement>,
     /// Whether the instances are picked from rather than typed.
     pub(super) listing: bool,
+    /// The entitlements the account may request, under a grant check's entitlements.
+    pub(super) suggestions: Option<AnyElement>,
 }
 
 /// A row of choices drawn as one control, as the web interface draws a radio group: the chosen one raised on the muted ground.
@@ -517,17 +517,7 @@ impl Form {
                 entitlements: field(
                     "Entitlements",
                     &pam.map(|p| p.entitlements.join(", ")).unwrap_or_default(),
-                    "read-orders, write-orders",
-                ),
-                location: field(
-                    "PAM location",
-                    pam.map_or("global", |p| p.location.as_str()),
-                    "global",
-                ),
-                minutes: field(
-                    "Grant duration (minutes)",
-                    &pam.map_or(30, |p| p.duration_secs / 60).to_string(),
-                    "",
+                    "prod-operate, prod-admin",
                 ),
             }
         };
@@ -666,8 +656,6 @@ impl Form {
                 account,
                 port,
                 entitlements,
-                location,
-                minutes,
                 ..
             } => {
                 draft.project = project.value(cx)?;
@@ -688,17 +676,17 @@ impl Form {
                 if !self.pam || ids.trim().is_empty() {
                     draft.pam = None;
                 } else {
-                    let minutes = minutes
-                        .value(cx)?
-                        .parse::<u32>()
-                        .ok()
-                        .filter(|m| (1..=480).contains(m))
-                        .ok_or("Enter a grant duration from 1 to 480 minutes.")?;
+                    // The location and length a grant check opened with are kept; a new one starts as the web interface's does.
+                    let kept = self.draft.pam.clone();
                     draft.pam = Some(PamCheck {
-                        entitlements: ids.split(',').map(|id| id.trim().to_owned()).collect(),
-                        location: location.value(cx)?,
-                        duration_secs: minutes * 60,
-                        justification: None,
+                        entitlements: ids
+                            .split(',')
+                            .map(|id| id.trim().to_owned())
+                            .filter(|id| !id.is_empty())
+                            .collect(),
+                        location: kept.as_ref().map_or_else(|| "global".into(), |pam| pam.location.clone()),
+                        duration_secs: kept.as_ref().map_or(30 * 60, |pam| pam.duration_secs),
+                        justification: kept.and_then(|pam| pam.justification),
                     });
                 }
             }
@@ -730,6 +718,59 @@ impl Form {
             tls.set_selected_value(&url.server.tls, window, cx)
         });
         self.database.fill(&url.database, window, cx);
+    }
+
+    /// The project, account and PAM location a turned-on grant check's suggestions are read for; none otherwise.
+    pub(super) fn grant_lookup(&self, cx: &App) -> Option<(String, Option<String>, String)> {
+        let Target::Cloud { project, account, .. } = &self.target else {
+            return None;
+        };
+        if !self.pam {
+            return None;
+        }
+        let account = account.current(cx).trim().to_owned();
+        let location = self.draft.pam.as_ref().map_or("global", |pam| pam.location.as_str());
+        Some((
+            project.current(cx).trim().to_owned(),
+            (!account.is_empty()).then_some(account),
+            location.to_owned(),
+        ))
+    }
+
+    /// The entitlements a turned-on grant check lists; none otherwise.
+    pub(super) fn entitlements(&self, cx: &App) -> Option<Vec<String>> {
+        let Target::Cloud { entitlements, .. } = &self.target else {
+            return None;
+        };
+        self.pam.then(|| {
+            entitlements
+                .current(cx)
+                .split(',')
+                .map(|id| id.trim().to_owned())
+                .filter(|id| !id.is_empty())
+                .collect()
+        })
+    }
+
+    /// Adds `id` to the entitlements the grant check lists.
+    pub(super) fn add_entitlement(&mut self, id: &str, window: &mut Window, cx: &mut App) {
+        let Some(mut listed) = self.entitlements(cx) else {
+            return;
+        };
+        listed.push(id.to_owned());
+        if let Target::Cloud { entitlements, .. } = &mut self.target {
+            entitlements.set(&listed.join(", "), window, cx);
+        }
+    }
+
+    /// Turns the grant check on with `entitlements`, for the preview.
+    #[cfg(debug_assertions)]
+    pub(super) fn preview_grant_check(&mut self, ids: &str, window: &mut Window, cx: &mut App) {
+        self.pam = true;
+        self.access_open = true;
+        if let Target::Cloud { entitlements, .. } = &mut self.target {
+            entitlements.set(ids, window, cx);
+        }
     }
 
     /// Empty the CA certificate of a server whose encryption mode does not use it.
@@ -1293,8 +1334,6 @@ impl Form {
                 account,
                 port,
                 entitlements,
-                location,
-                minutes,
                 connection,
                 ..
             } => {
@@ -1355,25 +1394,16 @@ impl Form {
                     busy,
                     "Requires a PAM grant",
                     "When no grant is active, connecting asks for one first.",
-                    |editor, on, _, _| {
+                    |editor, on, _, cx| {
                         if let Some(form) = &mut editor.form {
                             form.pam = on;
                         }
+                        editor.suggest_entitlements(std::time::Duration::ZERO, cx);
                     },
                     cx,
                 ));
                 if self.pam {
-                    access = access
-                        .child(
-                            entitlements
-                                .field(busy, true, cx)
-                                .child(ui::hint("Separate entitlement ids with commas.", cx)),
-                        )
-                        .child(
-                            ui::field_row()
-                                .child(location.field(busy, false, cx))
-                                .child(minutes.field(busy, false, cx)),
-                        );
+                    access = access.child(entitlements.field(busy, true, cx).children(extras.suggestions));
                 }
                 form.child(Self::part(
                     "Connection",

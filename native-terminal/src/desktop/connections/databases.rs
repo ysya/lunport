@@ -22,6 +22,7 @@ use gpui_component::{
 use lunport_service::desktop_core::{
     DesktopCore,
     ai::AccessRows,
+    earlier_connections::{EarlierConnectionsStatus, earlier_connections_notice},
     database_editor::{
         DatabaseKind, DatabaseNetwork, EditableDatabase, LoginChange, PasswordState,
         SavedDatabase, ServerTarget, TlsMode,
@@ -90,6 +91,8 @@ struct Preview {
     unsupported: bool,
     /// Synthetic grant states in place of what Google would answer.
     grants: bool,
+    /// Connections of an earlier version waiting for this device to sync.
+    earlier: bool,
 }
 
 /// The id of the MySQL server the preview lists beside the library's databases.
@@ -563,7 +566,7 @@ impl DatabasesPage {
     }
 
     /// The editor in the state the interface preview names: `new`, `postgres`, `cloud` or `error` for a new database, `edit`,
-    /// `edit-cloud` or `tested` for a saved one.
+    /// `edit-cloud`, `edit-grant` or `tested` for a saved one.
     #[cfg(debug_assertions)]
     fn preview(&mut self, state: &str, hosts: Vec<(String, String)>, window: &mut Window, cx: &mut Context<Self>) {
         const ORDERS: &str = "00000000000000d1";
@@ -571,6 +574,7 @@ impl DatabasesPage {
         const WAREHOUSE: &str = "00000000000000d3";
         match state {
             "databases-empty" => self.preview.empty = true,
+            "databases-earlier" => self.preview.earlier = true,
             "database-unsupported" => {
                 self.preview.unsupported = true;
                 self.select(Some(PREVIEW_MYSQL.into()), cx);
@@ -618,6 +622,10 @@ impl DatabasesPage {
             }
             "database-edit" => self.edit(Some(STAGING.into()), hosts, window, cx),
             "database-edit-cloud" => self.edit(Some(ORDERS.into()), hosts, window, cx),
+            "database-edit-grant" => {
+                self.preview.editor = Some("grant");
+                self.edit(Some(ORDERS.into()), hosts, window, cx);
+            }
             "database-edit-tested" => {
                 self.preview.editor = Some("tested");
                 self.edit(Some(STAGING.into()), hosts, window, cx);
@@ -676,9 +684,10 @@ impl Connections {
 /// The Databases page in the state `document` names, once the library has been read; false for a document of another page.
 #[cfg(debug_assertions)]
 pub(super) fn preview(document: &str, cx: &mut App) -> bool {
-    const DOCUMENTS: [&str; 16] = [
+    const DOCUMENTS: [&str; 18] = [
         "databases",
         "databases-empty",
+        "databases-earlier",
         "database-unsupported",
         "database",
         "database-server",
@@ -693,6 +702,7 @@ pub(super) fn preview(document: &str, cx: &mut App) -> bool {
         "database-edit",
         "database-edit-cloud",
         "database-edit-tested",
+        "database-edit-grant",
     ];
     if !DOCUMENTS.contains(&document) {
         return false;
@@ -1096,6 +1106,16 @@ impl DatabasesPage {
             actions,
             cx,
         )
+    }
+
+    /// What the page says while PostgreSQL connections an earlier version kept on this device wait to be imported.
+    fn earlier_notice(&self) -> Option<&'static str> {
+        #[cfg(debug_assertions)]
+        if self.preview.earlier {
+            return earlier_connections_notice(EarlierConnectionsStatus::WaitingForSync);
+        }
+        let (core, _) = self.core.as_ref()?;
+        earlier_connections_notice(core.earlier_connections())
     }
 
     fn search_row(&self, cx: &App) -> Div {
@@ -2027,7 +2047,14 @@ impl Render for DatabasesPage {
         };
         let mut page = ui::page("databases-page")
             .child(self.header(count, &library, cx))
-            .child(self.search_row(cx));
+            .child(self.search_row(cx))
+            .children(self.earlier_notice().map(|notice| {
+                details_box(cx)
+                    .p(rems(0.75))
+                    .text_size(rems(0.875))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(notice)
+            }));
         let problem = self
             .error
             .clone()
