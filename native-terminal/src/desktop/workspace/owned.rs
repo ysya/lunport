@@ -256,6 +256,7 @@ pub(crate) fn catalog(snapshot: &LibrarySnapshot) -> backend::Catalog {
                 name: db.name.clone(),
                 kind: db.kind.clone(),
                 supports_console: db.supports_console,
+                environment: Some(db.environment),
                 target: db.target.clone(),
                 route: db.route.clone(),
             })

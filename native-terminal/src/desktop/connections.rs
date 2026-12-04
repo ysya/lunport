@@ -21,6 +21,7 @@ mod keys;
 // Named apart from the `databases` module of the catalog, which this file uses.
 #[path = "connections/databases.rs"]
 mod database_page;
+pub(crate) use database_page::environment_badge;
 mod render;
 mod smoke;
 pub(crate) use smoke::run as smoke;

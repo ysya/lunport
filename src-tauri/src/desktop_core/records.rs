@@ -124,6 +124,7 @@ pub struct KeyDestination(Option<Invocation>);
 
 #[derive(Clone, Debug)]
 pub struct DatabaseSummary {
+    pub environment: crate::sync::databases::DatabaseEnvironment,
     pub id: String,
     pub supports_console: bool,
     pub name: String,
@@ -316,6 +317,7 @@ impl DesktopCore {
                     route: row.route,
                     kind: row.kind.into(),
                     supports_console: row.supports_console,
+                    environment: row.environment,
                 })
                 .collect();
             Ok(LibrarySnapshot {

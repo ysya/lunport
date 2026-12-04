@@ -21,9 +21,9 @@ Active: \x1b[32mactive (running)\x1b[0m since Mon 2026-11-24 05:33:10 UTC\r\nfra
 impl Workspace {
     /// Shows the state named after `workspace-`. Returns whether the name is one of the terminals' states.
     pub(super) fn preview_terminals(&mut self, state: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        const STATES: [&str; 16] = [
+        const STATES: [&str; 17] = [
             "tabs", "connecting", "reconnecting", "reconnect-attempt", "disconnected", "failed", "missing-key", "hostkey", "split", "tmux", "files",
-            "palette", "palette-search", "palette-fuzzy", "palette-database", "palette-empty",
+            "palette", "palette-search", "palette-fuzzy", "palette-environments", "palette-database", "palette-empty",
         ];
         if !STATES.contains(&state) {
             return false;
@@ -144,6 +144,7 @@ impl Workspace {
                 };
                 self.preview_palette(query, &[(WEB_2, 2_000)], window, cx);
             }
+            "palette-environments" => self.preview_palette("orders", &[], window, cx),
             // With a database in front, a host can open below it.
             "palette-database" => {
                 let database = self.next_id;

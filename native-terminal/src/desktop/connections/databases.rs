@@ -984,7 +984,7 @@ fn route_parts(database: &SavedDatabase, live: &DatabaseLive, alias: Option<&str
 
 /// What a database is used for, as a badge next to its name: PROD stands out as a solid badge, STAGING in a warning tint, DEV
 /// stays quiet.
-fn environment_badge(environment: DatabaseEnvironment, cx: &App) -> Div {
+pub(crate) fn environment_badge(environment: DatabaseEnvironment, cx: &App) -> Div {
     let theme = cx.theme();
     let (label, ground, text, line) = match environment {
         DatabaseEnvironment::Prod => ("PROD", theme.danger, theme.background, gpui::transparent_black()),

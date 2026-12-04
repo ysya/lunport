@@ -4,6 +4,8 @@
 use super::*;
 use crate::{tmux_view::spinner, ui};
 use gpui::{FontWeight, Hsla, rems};
+#[cfg(feature = "owned-core")]
+use lunport_service::desktop_core::sql::ports::DatabaseEnvironment;
 use gpui_component::{
     ActiveTheme, Disableable, Sizable,
     button::{Button, ButtonVariants},
@@ -179,6 +181,20 @@ impl Workspace {
             .unwrap_or_default()
     }
 
+    #[cfg(feature = "owned-core")]
+    pub(super) fn database_environment(&self, content: &Content, cx: &App) -> Option<DatabaseEnvironment> {
+        match content {
+            Content::Database(id) => self.library.databases().iter().find(|db| db.id == *id)?.environment,
+            Content::Console(view) | Content::ConsoleTable { view, .. } => {
+                let console = view.read(cx);
+                console.environment().or_else(|| {
+                    self.library.databases().iter().find(|db| db.id == console.database_id())?.environment
+                })
+            }
+            _ => None,
+        }
+    }
+
     /// A tab's state and the icon of its kind.
     fn tab_state(&self, content: &Content, cx: &App) -> (Option<Phase>, &'static str) {
         match content {
@@ -243,11 +259,26 @@ impl Workspace {
             };
             #[cfg(not(feature = "owned-core"))]
             let source: Option<String> = None;
+            #[cfg(feature = "owned-core")]
+            let environment = self.database_environment(&tab.content, cx).map(|environment| {
+                let color = match (environment, theme.mode.is_dark()) {
+                    (DatabaseEnvironment::Prod, false) => 0xbf303b,
+                    (DatabaseEnvironment::Prod, true) => 0xff7b84,
+                    (DatabaseEnvironment::Staging, false) => 0xc08a00,
+                    (DatabaseEnvironment::Staging, true) => 0xe5b53a,
+                    (DatabaseEnvironment::Dev, false) => 0x8a8f98,
+                    (DatabaseEnvironment::Dev, true) => 0xa3a8b1,
+                };
+                (rgb(color), environment == DatabaseEnvironment::Prod)
+            });
+            #[cfg(not(feature = "owned-core"))]
+            let environment: Option<(gpui::Rgba, bool)> = None;
             let group = SharedString::from(format!("session-tab-{id}"));
             let close_colour = if chosen { theme.muted_foreground } else { gpui::transparent_black() };
             strip = strip.child(
                 div()
                     .group(group.clone())
+                    .relative()
                     .h_full()
                     .flex()
                     .flex_none()
@@ -261,6 +292,9 @@ impl Workspace {
                     .border_color(if chosen { theme.primary } else { gpui::transparent_black() })
                     .text_color(if chosen { theme.foreground } else { theme.muted_foreground })
                     .when(chosen, |tab| tab.bg(theme.background))
+                    .children(environment.map(|(color, _)| {
+                        div().absolute().top_0().left_0().right_0().h(rems(0.1875)).bg(color)
+                    }))
                     .child(
                         div()
                             .id(("tab", id))
@@ -277,6 +311,12 @@ impl Workspace {
                             .child(div().min_w_0().flex().flex_col()
                                 .child(div().truncate().child(Self::tab_label(tab, cx)))
                                 .children(source.map(|name| div().truncate().text_size(rems(0.7)).text_color(theme.muted_foreground).child(name))))
+                            .children(environment.filter(|(_, prod)| *prod).map(|(color, _)| {
+                                div().flex_none().px(rems(0.25)).border_1().border_color(color)
+                                    .rounded(rems(0.1875)).text_size(rems(0.625))
+                                    .line_height(rems(0.875)).font_weight(FontWeight::BOLD)
+                                    .text_color(color).child("PROD")
+                            }))
                             .on_click(cx.listener(move |this, _, window, cx| this.select(id, window, cx))),
                     )
                     .child(

@@ -11,7 +11,8 @@ use gpui_component::{
     ActiveTheme,
     input::{Input, InputEvent, InputState},
 };
-use std::collections::HashMap;
+use lunport_service::desktop_core::sql::ports::DatabaseEnvironment;
+use std::collections::{HashMap, HashSet};
 
 /// How many hosts Recent lists before All hosts lists the rest.
 const RECENT: usize = 5;
@@ -51,6 +52,7 @@ enum Trailing {
     None,
     Text(String),
     Arrow,
+    Environment(DatabaseEnvironment),
 }
 
 struct Row {
@@ -72,6 +74,15 @@ struct HostRow {
     ready: bool,
     readiness: String,
     text: String,
+}
+
+fn environment_word(environment: Option<DatabaseEnvironment>) -> &'static str {
+    match environment {
+        Some(DatabaseEnvironment::Prod) => "prod",
+        Some(DatabaseEnvironment::Staging) => "staging",
+        Some(DatabaseEnvironment::Dev) => "dev",
+        None => "",
+    }
 }
 
 /// The user a saved host signs in as: its own, or its Group's when it leaves that to the Group.
@@ -237,6 +248,7 @@ impl Workspace {
         };
         let mut sessions = Vec::new();
         let mut consoles = Vec::new();
+        let mut console_ids = HashSet::new();
         for tab in &self.tabs {
             match &tab.content {
                 Content::Shell(shell) if !shell.ended => {
@@ -270,14 +282,25 @@ impl Workspace {
                         trailing: Trailing::Text(if read.connecting() { "Connecting…" } else { "Connected" }.into()),
                     });
                 }
-                Content::Database(_) | Content::Console(_) => consoles.push(Row {
-                    choice: Choice::Database(tab.id),
-                    icon: Some("database"),
-                    title: tab.name.clone(),
-                    detail: None,
-                    trailing: Trailing::None,
-                    text: tab.name.clone(),
-                }),
+                Content::Database(_) | Content::Console(_) => {
+                    let database_id = match &tab.content {
+                        Content::Database(id) => id.as_str(),
+                        Content::Console(view) if !view.read(cx).is_closed() => view.read(cx).database_id(),
+                        _ => continue,
+                    };
+                    console_ids.insert(database_id);
+                    let environment = self.database_environment(&tab.content, cx);
+                    let target = self.library.databases().iter().find(|db| db.id == database_id)
+                        .map(|db| db.target.as_str()).unwrap_or_default();
+                    consoles.push(Row {
+                        choice: Choice::Database(tab.id),
+                        icon: Some("database"),
+                        title: tab.name.clone(),
+                        detail: None,
+                        trailing: environment.map_or(Trailing::None, Trailing::Environment),
+                        text: format!("{} {target} {} {database_id}", tab.name, environment_word(environment)),
+                    });
+                }
                 _ => {}
             }
         }
@@ -293,20 +316,18 @@ impl Workspace {
             .collect();
         let shown: Vec<&str> = recent_ids.iter().take(RECENT).copied().collect();
         let others: Vec<Row> = hosts.iter().filter(|host| !shown.contains(&host.id.as_str())).map(host_row).collect();
-        let open_consoles: Vec<&str> = self.tabs.iter().filter(|tab| matches!(tab.content, Content::Console(_))).map(|tab| tab.name.as_str()).collect();
         let saved: Vec<Row> = self
             .library
             .databases()
             .iter()
-            .filter(|db| db.supports_console && !open_consoles.contains(&format!("{} · SQL", db.name).as_str()))
+            .filter(|db| db.supports_console && !console_ids.contains(db.id.as_str()))
             .map(|db| Row {
                 choice: Choice::SavedDatabase(db.id.clone()),
                 icon: Some("database"),
                 title: db.name.clone(),
                 detail: None,
-                trailing: Trailing::None,
-                // The web interface searches a database by its name and where it is, not by the host it is reached through.
-                text: format!("{} {}", db.name, db.target),
+                trailing: db.environment.map_or(Trailing::None, Trailing::Environment),
+                text: format!("{} {} {} {}", db.name, db.target, environment_word(db.environment), db.id),
             })
             .collect();
         let below: Vec<Row> = if self.database_in_front() && !query.trim().is_empty() {
@@ -566,6 +587,9 @@ impl Workspace {
                     Trailing::None => None,
                     Trailing::Text(text) => Some(
                         div().flex_none().text_size(rems(0.75)).text_color(theme.muted_foreground).child(text).into_any_element(),
+                    ),
+                    Trailing::Environment(environment) => Some(
+                        crate::connections::environment_badge(environment, cx).flex_none().into_any_element(),
                     ),
                     Trailing::Arrow => Some(
                         ui::icon("arrow-up-right").size(rems(0.875)).text_color(theme.muted_foreground).into_any_element(),

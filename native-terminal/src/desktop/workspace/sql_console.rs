@@ -140,6 +140,18 @@ impl SqlConsole {
         )
     }
 
+    pub(super) fn environment(&self) -> Option<DatabaseEnvironment> {
+        self.record.as_ref().map(|record| record.environment)
+    }
+
+    pub(super) fn database_id(&self) -> &str {
+        &self.database
+    }
+
+    pub(super) fn is_closed(&self) -> bool {
+        self.phase == Phase::Closed
+    }
+
     pub(super) fn new(
         core: Arc<DesktopCore>,
         runtime: Handle,
