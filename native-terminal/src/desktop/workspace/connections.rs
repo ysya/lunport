@@ -43,8 +43,11 @@ impl Workspace {
             Open::NewHost if editable => self.edit(Edit::NewHost, window, cx),
             Open::NewGroup(parent) if editable => self.edit_group(None, parent.as_deref(), window, cx),
             Open::EditGroup(id) if editable => self.edit_group(Some(&id), None, window, cx),
-            Open::LibraryFiles | Open::ExportLibrary | Open::SavedWorkspaces => {
-                self.open_library_files(window, cx)
+            Open::LibraryFiles => self.open_library_files(window, cx),
+            Open::ExportLibrary | Open::SavedWorkspaces
+                if matches!(self.source, super::Source::Owned { .. }) =>
+            {
+                crate::connections::open_in_library(action, cx);
             }
             Open::HostFiles(id) if self.library.hosts().iter().any(|h| h.id == id) => {
                 self.open_host_files(&id, window, cx)
