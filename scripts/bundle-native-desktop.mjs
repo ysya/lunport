@@ -3,6 +3,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { nativeAppImageExclusions, nativeLinuxPackages } from "./native-linux-bundle.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 let args = process.argv.slice(2);
@@ -75,7 +76,9 @@ if (process.platform === "linux") {
   writeFileSync(entry, ["[Desktop Entry]", "Type=Application", `Name=${name}`,
     `Exec=${bin}`, `Icon=${bin}`, "NoDisplay=true", ""].join("\n"));
   const files = { [`/usr/share/applications/${id}.desktop`]: entry };
-  bundleArgs.push("--config", JSON.stringify({bundle:{linux:{deb:{files},rpm:{files},appimage:{files}}}}));
+  const architecture = target?.split("-")[0] ?? process.arch;
+  bundleArgs.push("--config", JSON.stringify({ bundle: { linux: nativeLinuxPackages(files, architecture) } }));
+  env.LINUXDEPLOY_EXCLUDED_LIBRARIES = nativeAppImageExclusions(env.LINUXDEPLOY_EXCLUDED_LIBRARIES);
 }
 if (process.platform === "win32") {
   const identity = JSON.parse(execFileSync(process.execPath, ["scripts/identity.mjs"], { cwd: root, encoding: "utf8" }));
