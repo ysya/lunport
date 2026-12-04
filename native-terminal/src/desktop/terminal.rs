@@ -1,4 +1,6 @@
 mod search;
+#[cfg(feature = "owned-core")]
+pub(crate) mod question;
 use crate::paint::{Grid, GridBounds, cell_advance, terminal_font};
 use gpui::{
     App, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, FocusHandle,

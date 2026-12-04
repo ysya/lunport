@@ -164,10 +164,17 @@ fn state_icon(id: impl Into<gpui::ElementId>, state: Option<Phase>, kind: &'stat
 }
 
 impl Workspace {
-    /// The address the saved host is reached at, as the status bar shows it.
-    fn address(&self, host_id: Option<&str>) -> String {
-        host_id
-            .and_then(|id| self.library.hosts().iter().find(|host| host.id == id))
+    /// Where the saved host is reached, as the status bar shows it: the user, the address and the port.
+    pub(super) fn address(&self, host_id: Option<&str>) -> String {
+        let id = host_id.unwrap_or_default();
+        #[cfg(feature = "owned-core")]
+        if let Some(host) = self.records.as_ref().and_then(|s| s.hosts.iter().find(|host| host.id == id)) {
+            return format!("{}@{}:{}", super::palette::effective_user(host), host.effective_address, host.effective_port);
+        }
+        self.library
+            .hosts()
+            .iter()
+            .find(|host| host.id == id)
             .map(|host| host.address.clone())
             .unwrap_or_default()
     }
@@ -198,7 +205,7 @@ impl Workspace {
     }
 
     /// The name a tab shows: a tmux tab names its host and, once attached, the session.
-    fn tab_label(tab: &Tab, cx: &App) -> String {
+    pub(super) fn tab_label(tab: &Tab, cx: &App) -> String {
         match &tab.content {
             Content::Tmux(view) => {
                 let host = tab.name.trim_end_matches(" · tmux");
@@ -319,9 +326,9 @@ impl Workspace {
         #[cfg(feature = "owned-core")]
         if words.needs_key {
             actions = actions.child(
-                small(("open-keys", id), Some("library"), "Connections", 0.8)
+                small(("open-keys", id), Some("key-round"), "Open Keys", 0.8)
                     .primary()
-                    .on_click(|_, window, cx| crate::connections::open(window.display(cx).map(|d| d.id()), cx)),
+                    .on_click(|_, _, cx| crate::connections::open_in_library(crate::connections::Open::Keys, cx)),
             );
         }
         let reconnect = small(("reconnect", id), Some("rotate-cw"), again, 0.8)

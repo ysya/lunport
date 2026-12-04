@@ -181,8 +181,9 @@ pub(crate) fn init(core: Arc<DesktopCore>, cx: &mut App) {
 
 fn route_event(event: Event, cx: &mut App) {
     match event {
+        // The shortcut opens Quick connect over the Workspace window, as the web interface's does.
         Event::QuickConnect if cx.global::<System>().hotkey.is_some() => {
-            connections::open(None, cx)
+            connections::quick_connect(None, cx)
         }
         #[cfg(target_os = "linux")]
         Event::PortalActivated(generation, token) => {

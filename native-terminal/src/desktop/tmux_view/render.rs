@@ -328,7 +328,7 @@ impl TmuxView {
                 div()
                     .font_weight(FontWeight::BOLD)
                     .text_center()
-                    .child(self.status.clone()),
+                    .child(if self.asking() { "Authentication required".into() } else { self.status.clone() }),
             );
         if self.ended
             && let Some((source, host)) = self.host.clone()
@@ -453,10 +453,6 @@ impl TmuxView {
 
 impl Render for TmuxView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        #[cfg(feature = "owned-core")]
-        if let Some(approval) = &self.approval {
-            return div().size_full().child(approval.clone());
-        }
         if !self.ended
             && let Some(active) = self.active()
         {

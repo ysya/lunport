@@ -204,7 +204,44 @@ impl Workspace {
             );
         #[cfg(feature = "owned-core")]
         {
+            // The web interface's shortcut is Control K until a session is open, whose terminal keeps it.
+            let shortcut = if cfg!(target_os = "macos") {
+                "⌘ K"
+            } else if self.tabs.is_empty() {
+                "Ctrl K"
+            } else {
+                "Ctrl Shift K"
+            };
             header = header
+                .child(
+                    div()
+                        .id("quick-connect-button")
+                        .mx_auto()
+                        .w(gpui::rems(22.))
+                        .max_w(gpui::relative(0.45))
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(gpui::rems(0.65))
+                        .px(gpui::rems(0.65))
+                        .py(gpui::rems(0.4))
+                        .border_1()
+                        .border_color(theme.border)
+                        .rounded(gpui::rems(0.45))
+                        .bg(theme.background)
+                        .text_size(gpui::rems(0.85))
+                        .text_color(theme.muted_foreground)
+                        .cursor_pointer()
+                        .child(
+                            div()
+                                .flex_none()
+                                .size(gpui::rems(0.875))
+                                .child(crate::ui::icon("search").size(gpui::rems(0.875))),
+                        )
+                        .child(div().flex_1().min_w_0().truncate().child("Quick connect"))
+                        .child(div().flex_none().text_size(gpui::rems(0.75)).child(shortcut))
+                        .on_click(cx.listener(|this, _, window, cx| this.open_palette(window, cx))),
+                )
                 .child(
                     Button::new("show-connections")
                         .outline()
@@ -277,11 +314,9 @@ impl Workspace {
         {
             use gpui_component::button::ButtonVariants;
             empty = empty.child(
-                crate::ui::button("open-connections", Some("library"), "Connections")
+                crate::ui::button("open-quick-connect", Some("search"), "Quick connect")
                     .primary()
-                    .on_click(|_, window, cx| {
-                        crate::connections::open(window.display(cx).map(|d| d.id()), cx);
-                    }),
+                    .on_click(cx.listener(|this, _, window, cx| this.open_palette(window, cx))),
             );
             if let Library::Unavailable(error) = &self.library {
                 empty = empty.child(
@@ -300,26 +335,6 @@ impl Workspace {
     fn terminal_pane(&self, id: usize, content: &Content, docked: bool, cx: &mut Context<Self>) -> gpui::Div {
         use gpui_component::ActiveTheme;
         let body = match content {
-            #[cfg(feature = "owned-core")]
-            // The question stands in a card over the terminal, as the web interface's own window for it does.
-            Content::Shell(shell) if shell.approval.is_some() => div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .p(gpui::rems(1.5))
-                .child(
-                    div()
-                        .w_full()
-                        .max_w(gpui::rems(34.))
-                        .max_h_full()
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .rounded(gpui::rems(0.5))
-                        .overflow_hidden()
-                        .child(shell.approval.as_ref().unwrap().clone()),
-                ),
             // The terminal stands back from the pane's edges as the web interface's does.
             Content::Shell(shell) => div()
                 .flex_1()
@@ -508,6 +523,10 @@ impl Render for Workspace {
                 }
             }))
             .on_action(cx.listener(|this, _: &NextTab, window, cx| this.cycle(false, window, cx)))
+            .on_action(cx.listener(|_this, _: &QuickConnect, _window, _cx| {
+                #[cfg(feature = "owned-core")]
+                _this.open_palette(_window, _cx);
+            }))
             .on_action(
                 cx.listener(|this, _: &PreviousTab, window, cx| this.cycle(true, window, cx)),
             )
@@ -534,6 +553,13 @@ impl Render for Workspace {
                 #[cfg(not(feature = "owned-core"))]
                 let row = row.child(self.sidebar(cx));
                 row.child(content)
+            })
+            .children({
+                #[cfg(feature = "owned-core")]
+                let palette = self.palette_layer(window, cx);
+                #[cfg(not(feature = "owned-core"))]
+                let palette: Option<gpui::AnyElement> = None;
+                palette
             })
     }
 }

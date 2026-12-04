@@ -65,8 +65,9 @@ pub struct TmuxView {
     host: Option<(Source, String)>,
     /// The saved host this view shows, also when it has no connection of its own to reopen.
     host_id: Option<String>,
+    /// The window of the question the connection is waiting on, open while this is held.
     #[cfg(feature = "owned-core")]
-    approval: Option<Entity<crate::approval::ApprovalView>>,
+    approval: Option<Entity<crate::terminal::question::Asked>>,
     focus: FocusHandle,
     status: String,
     sessions: Option<Vec<TmuxSession>>,
@@ -74,6 +75,8 @@ pub struct TmuxView {
     panes: HashMap<String, PaneView>,
     pending_captures: HashMap<String, usize>,
     opened: bool,
+    /// Whether the attached session was added to the recent connections.
+    recorded: bool,
     focus_on_attach: bool,
     focus_window: Option<String>,
     layout_from_pane: Option<String>,
@@ -106,6 +109,7 @@ impl TmuxView {
             panes: HashMap::new(),
             pending_captures: HashMap::new(),
             opened: false,
+            recorded: false,
             focus_on_attach: false,
             focus_window: None,
             layout_from_pane: None,
@@ -215,6 +219,14 @@ impl TmuxView {
         self.ended
     }
 
+    /// Whether the connection waits on the person's answer to a question in its own window.
+    pub(crate) fn asking(&self) -> bool {
+        #[cfg(feature = "owned-core")]
+        return self.approval.is_some();
+        #[cfg(not(feature = "owned-core"))]
+        false
+    }
+
     fn active(&self) -> Option<&TmuxWindow> {
         let snapshot = self.snapshot.as_ref()?;
         snapshot
@@ -252,18 +264,21 @@ impl TmuxView {
             #[cfg(feature = "owned-core")]
             Event::Prompt(prompt) => {
                 self.port.borrow_mut().awaiting_approval = prompt.is_some();
+                self.approval = None;
                 self.approval = prompt.map(|prompt| {
                     let port = Rc::downgrade(&self.port);
-                    cx.new(|_| {
-                        crate::approval::ApprovalView::new(*prompt, move |p, value| {
+                    crate::terminal::question::ask(
+                        *prompt,
+                        move |p, value| {
                             let port = port.upgrade().ok_or("Terminal ended")?;
                             port.borrow()
                                 .session
                                 .as_ref()
                                 .ok_or("Terminal ended")?
                                 .answer_prompt(p, value)
-                        })
-                    })
+                        },
+                        cx,
+                    )
                 });
             }
             Event::Opened => {
@@ -290,6 +305,22 @@ impl TmuxView {
         cx.notify();
     }
 
+    /// Adds the host to the recent connections once its first session is attached. The record is optional, and a view without
+    /// a connection of its own, as a preview's, records nothing.
+    fn remember_connection(&self, cx: &mut Context<Self>) {
+        #[cfg(feature = "owned-core")]
+        if let Some((Source::Owned(core), host)) = &self.host {
+            let (core, host) = (core.clone(), host.clone());
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = core.record_connection(&host);
+                })
+                .detach();
+        }
+        #[cfg(not(feature = "owned-core"))]
+        let _ = cx;
+    }
+
     fn command(&self, f: impl FnOnce(&mut Control) -> Result<Vec<u8>, String>) {
         let _ = self.port.borrow_mut().command(f);
     }
@@ -299,6 +330,9 @@ impl TmuxView {
             match change {
                 Update::Topology => self.command(Control::snapshot),
                 Update::Snapshot(model) => {
+                    if !std::mem::replace(&mut self.recorded, true) {
+                        self.remember_connection(cx);
+                    }
                     self.status = model.session_name.clone();
                     self.detach_warning = model.destroy_unattached;
                     self.snapshot = Some(model);

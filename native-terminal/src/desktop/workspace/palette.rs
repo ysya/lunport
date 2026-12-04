@@ -1,0 +1,696 @@
+//! Quick connect, as the web interface's Workspace window offers it: a list over the window of the open sessions and databases,
+//! the hosts connected to last and every other host, the saved databases and a few commands, narrowed by what is typed. Enter
+//! opens the chosen row, Shift Enter opens a host with tmux, Command or Control Enter edits it, and Alt Enter opens SSH below
+//! the database tab in front.
+use super::*;
+use crate::ui;
+use gpui::{FontWeight, KeyDownEvent, ScrollHandle, Subscription, rems};
+use gpui_component::{
+    ActiveTheme,
+    input::{Input, InputEvent, InputState},
+};
+use std::collections::HashMap;
+
+/// How many hosts Recent lists before All hosts lists the rest.
+const RECENT: usize = 5;
+/// The palette's width and its list's greatest height, as the web interface's command dialog has them.
+const WIDTH: f32 = 24.;
+const LIST_HEIGHT: f32 = 18.;
+
+/// The open palette: what is typed, the row chosen, and when the recent connections were last connected to.
+pub(super) struct Palette {
+    input: Entity<InputState>,
+    chosen: usize,
+    recent: HashMap<String, u64>,
+    scroll: ScrollHandle,
+    _events: Subscription,
+}
+
+/// What a row of the palette opens.
+#[derive(Clone)]
+enum Choice {
+    /// An open terminal or tmux tab, with the saved host it is on.
+    Session(usize, Option<String>),
+    /// An open database tab.
+    Database(usize),
+    /// A saved host, and whether it has what a connection needs.
+    Host(String, bool),
+    /// A saved database whose console opens.
+    SavedDatabase(String),
+    /// A host opened in a terminal below the database tab in front.
+    Below(String),
+    NewHost,
+    Settings,
+    AiAccess,
+}
+
+/// What a row shows at its end.
+enum Trailing {
+    None,
+    Text(String),
+    Arrow,
+}
+
+struct Row {
+    choice: Choice,
+    icon: Option<&'static str>,
+    title: String,
+    /// The address under the title, in the terminal's font.
+    detail: Option<String>,
+    trailing: Trailing,
+    /// The words a search matches.
+    text: String,
+}
+
+/// A saved host as the palette lists it.
+struct HostRow {
+    id: String,
+    name: String,
+    address: String,
+    ready: bool,
+    readiness: String,
+    text: String,
+}
+
+/// Whether every word of `query` is in `text`, as the palette narrows its rows.
+fn matches(query: &str, text: &str) -> bool {
+    let text = text.to_lowercase();
+    query.split_whitespace().all(|word| text.contains(word))
+}
+
+/// The user a saved host signs in as: its own, or its Group's when it leaves that to the Group.
+pub(super) fn effective_user(host: &lunport_service::desktop_core::EditableHost) -> &str {
+    match &host.inherited {
+        Some(inherited) if host.inherits_user => &inherited.user,
+        _ => &host.draft.user,
+    }
+}
+
+impl Workspace {
+    /// Opens the palette over the window, or puts the keyboard back in it when it is open.
+    pub(crate) fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(palette) = &self.palette {
+            palette.input.update(cx, |input, cx| input.focus(window, cx));
+            return;
+        }
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search hosts, databases, or open sessions…"));
+        input.update(cx, |input, cx| input.focus(window, cx));
+        let events = cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change)
+                && let Some(palette) = this.palette.as_mut()
+            {
+                palette.chosen = 0;
+                palette.scroll.scroll_to_item(0);
+                cx.notify();
+            }
+        });
+        self.palette = Some(Palette {
+            input,
+            chosen: 0,
+            recent: HashMap::new(),
+            scroll: ScrollHandle::new(),
+            _events: events,
+        });
+        #[cfg(debug_assertions)]
+        let previewing = self.previewing;
+        #[cfg(not(debug_assertions))]
+        let previewing = false;
+        // A preview makes its recent connections up in memory.
+        if let Source::Owned { core, .. } = &self.source
+            && !previewing
+        {
+            let core = core.clone();
+            let read = cx.background_executor().spawn(async move { core.recent_connections() });
+            cx.spawn(async move |this, cx| {
+                // Without the record, nothing is listed as recent.
+                let recent = read.await.unwrap_or_default();
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(palette) = this.palette.as_mut() {
+                        palette.recent = recent;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    /// Opens the palette with `query` typed and `recent` as the recent connections, as a preview shows it.
+    #[cfg(debug_assertions)]
+    pub(super) fn preview_palette(&mut self, query: &str, recent: &[(&str, u64)], window: &mut Window, cx: &mut Context<Self>) {
+        self.open_palette(window, cx);
+        if let Some(palette) = self.palette.as_mut() {
+            palette.recent = recent.iter().map(|(id, at)| ((*id).to_owned(), *at)).collect();
+            let input = palette.input.clone();
+            let query = query.to_owned();
+            input.update(cx, |input, cx| input.set_value(query, window, cx));
+        }
+    }
+
+    pub(super) fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.take().is_some() {
+            self.focus_tab(self.layout.active, window, cx);
+            cx.notify();
+        }
+    }
+
+    /// The saved hosts as the palette lists them, by name.
+    fn palette_hosts(&self) -> Vec<HostRow> {
+        let mut hosts: Vec<HostRow> = match &self.records {
+            Some(snapshot) => {
+                let names: HashMap<&str, (&str, Option<&str>)> = snapshot
+                    .groups
+                    .entries
+                    .iter()
+                    .map(|g| (g.group.id.as_str(), (g.group.payload.name.as_str(), g.group.payload.parent_id.as_deref())))
+                    .collect();
+                snapshot
+                    .hosts
+                    .iter()
+                    .map(|host| {
+                        // The Groups it is in, which a search finds it by too.
+                        let mut groups = Vec::new();
+                        let mut next = host.group_id.as_deref();
+                        while let Some((name, parent)) = next.and_then(|id| names.get(id)) {
+                            if groups.len() > names.len() {
+                                break;
+                            }
+                            groups.push(*name);
+                            next = *parent;
+                        }
+                        let user = effective_user(host);
+                        let address = format!("{user}@{}:{}", host.effective_address, host.effective_port);
+                        HostRow {
+                            text: format!(
+                                "{} {} {} {} {}",
+                                host.draft.alias,
+                                address,
+                                host.draft.hostname,
+                                groups.join(" "),
+                                host.details.tags.join(" ")
+                            ),
+                            id: host.id.clone(),
+                            name: host.draft.alias.clone(),
+                            address,
+                            ready: host.ready,
+                            readiness: host.readiness.to_owned(),
+                        }
+                    })
+                    .collect()
+            }
+            None => self
+                .library
+                .hosts()
+                .iter()
+                .map(|host| HostRow {
+                    id: host.id.clone(),
+                    name: host.name.clone(),
+                    address: host.address.clone(),
+                    ready: true,
+                    readiness: "Ready".into(),
+                    text: format!("{} {}", host.name, host.address),
+                })
+                .collect(),
+        };
+        hosts.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+        hosts
+    }
+
+    /// Whether the tab in front is a database, which a terminal can open below.
+    fn database_in_front(&self) -> bool {
+        matches!(
+            self.tab(self.layout.active).map(|tab| &tab.content),
+            Some(Content::Database(_) | Content::Console(_))
+        )
+    }
+
+    /// The palette's groups in their order, each with the rows that match `query`.
+    fn palette_groups(&self, palette: &Palette, query: &str, cx: &App) -> Vec<(&'static str, Vec<Row>)> {
+        let hosts = self.palette_hosts();
+        let host_row = |host: &HostRow| Row {
+            choice: Choice::Host(host.id.clone(), host.ready),
+            icon: Some("server"),
+            title: host.name.clone(),
+            detail: Some(host.address.clone()),
+            trailing: if host.ready { Trailing::Arrow } else { Trailing::Text(host.readiness.clone()) },
+            text: host.text.clone(),
+        };
+        let mut sessions = Vec::new();
+        let mut consoles = Vec::new();
+        for tab in &self.tabs {
+            match &tab.content {
+                Content::Shell(shell) if !shell.ended => {
+                    let address = self.address(Some(&shell.host_id));
+                    let host_text = hosts.iter().find(|h| h.id == shell.host_id).map(|h| h.text.clone()).unwrap_or_default();
+                    sessions.push(Row {
+                        choice: Choice::Session(tab.id, Some(shell.host_id.clone())),
+                        icon: Some("terminal"),
+                        title: tab.name.clone(),
+                        text: format!("{} {address} SSH {host_text}", tab.name),
+                        detail: Some(address),
+                        trailing: Trailing::Text(if shell.port.ready.get() { "Connected" } else { "Connecting…" }.into()),
+                    });
+                }
+                Content::Tmux(view) if !view.read(cx).ended() => {
+                    let read = view.read(cx);
+                    let host = read.host_id().map(str::to_owned);
+                    let address = self.address(host.as_deref());
+                    let label = Self::tab_label(tab, cx);
+                    let host_text = host
+                        .as_ref()
+                        .and_then(|id| hosts.iter().find(|h| &h.id == id))
+                        .map(|h| h.text.clone())
+                        .unwrap_or_default();
+                    sessions.push(Row {
+                        choice: Choice::Session(tab.id, host),
+                        icon: Some("square-terminal"),
+                        title: label.clone(),
+                        text: format!("{label} {address} SSH tmux {host_text}"),
+                        detail: Some(address),
+                        trailing: Trailing::Text(if read.connecting() { "Connecting…" } else { "Connected" }.into()),
+                    });
+                }
+                Content::Database(_) | Content::Console(_) => consoles.push(Row {
+                    choice: Choice::Database(tab.id),
+                    icon: Some("database"),
+                    title: tab.name.clone(),
+                    detail: None,
+                    trailing: Trailing::None,
+                    text: tab.name.clone(),
+                }),
+                _ => {}
+            }
+        }
+        let recent_ids = lunport_service::desktop_core::recent::ordered(
+            &palette.recent,
+            hosts.iter().map(|host| host.id.as_str()),
+        );
+        let recent: Vec<Row> = recent_ids
+            .iter()
+            .take(RECENT)
+            .filter_map(|id| hosts.iter().find(|host| host.id == *id))
+            .map(host_row)
+            .collect();
+        let shown: Vec<&str> = recent_ids.iter().take(RECENT).copied().collect();
+        let others: Vec<Row> = hosts.iter().filter(|host| !shown.contains(&host.id.as_str())).map(host_row).collect();
+        let open_consoles: Vec<&str> = self.tabs.iter().filter(|tab| matches!(tab.content, Content::Console(_))).map(|tab| tab.name.as_str()).collect();
+        let saved: Vec<Row> = self
+            .library
+            .databases()
+            .iter()
+            .filter(|db| db.supports_console && !open_consoles.contains(&format!("{} · SQL", db.name).as_str()))
+            .map(|db| Row {
+                choice: Choice::SavedDatabase(db.id.clone()),
+                icon: Some("database"),
+                title: db.name.clone(),
+                detail: None,
+                trailing: Trailing::None,
+                // The web interface searches a database by its name and where it is, not by the host it is reached through.
+                text: format!("{} {}", db.name, db.target),
+            })
+            .collect();
+        let below: Vec<Row> = if self.database_in_front() && !query.is_empty() {
+            hosts
+                .iter()
+                .filter(|host| host.ready)
+                .map(|host| Row {
+                    choice: Choice::Below(host.id.clone()),
+                    icon: Some("panel-bottom"),
+                    title: format!("Open {} below", host.name),
+                    detail: None,
+                    trailing: Trailing::None,
+                    text: format!("Open {} below · {}", host.name, host.text),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let command = |choice: Choice, title: &str| Row {
+            choice,
+            icon: None,
+            title: title.into(),
+            detail: None,
+            trailing: Trailing::None,
+            text: title.into(),
+        };
+        let commands = vec![
+            command(Choice::NewHost, "New host"),
+            command(Choice::Settings, "Settings"),
+            command(Choice::AiAccess, "AI access (MCP)"),
+        ];
+        [
+            ("Open SSH sessions", sessions),
+            ("Open databases", consoles),
+            ("Recent", recent),
+            ("All hosts", others),
+            ("Saved databases", saved),
+            ("Open below the database", below),
+            ("Workspace", commands),
+        ]
+        .into_iter()
+        .map(|(heading, rows)| (heading, rows.into_iter().filter(|row| matches(query, &row.text)).collect::<Vec<_>>()))
+        .filter(|(_, rows)| !rows.is_empty())
+        .collect()
+    }
+
+    /// The rows in the order the keyboard moves through them.
+    fn palette_rows(&self, cx: &App) -> Vec<Row> {
+        let Some(palette) = &self.palette else {
+            return Vec::new();
+        };
+        let query = palette.input.read(cx).value().trim().to_lowercase();
+        self.palette_groups(palette, &query, cx).into_iter().flat_map(|(_, rows)| rows).collect()
+    }
+
+    /// The keys the palette answers before its search field sees them.
+    fn palette_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = &event.keystroke;
+        let count = self.palette_rows(cx).len();
+        let Some(palette) = self.palette.as_mut() else {
+            return;
+        };
+        match key.key.as_str() {
+            "escape" => {
+                cx.stop_propagation();
+                self.close_palette(window, cx);
+            }
+            "up" | "down" if count > 0 => {
+                cx.stop_propagation();
+                palette.chosen = if key.key == "up" {
+                    (palette.chosen + count - 1) % count
+                } else {
+                    (palette.chosen + 1) % count
+                };
+                // The list's children are the groups' headings and rows: the row's place counts the headings before it.
+                let chosen = palette.chosen;
+                let place = self.palette_place(chosen, cx);
+                if let Some(palette) = self.palette.as_ref() {
+                    palette.scroll.scroll_to_item(place);
+                }
+                cx.notify();
+            }
+            "enter" => {
+                cx.stop_propagation();
+                let chosen = palette.chosen;
+                let mods = key.modifiers;
+                let edit = mods.platform || mods.control;
+                let tmux = mods.shift && !mods.alt && !edit;
+                let below = mods.alt && !mods.shift && !edit;
+                if let Some(row) = self.palette_rows(cx).into_iter().nth(chosen) {
+                    self.palette_choose(row.choice, edit, tmux, below, window, cx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The place among the list's children of the row at `chosen`.
+    fn palette_place(&self, chosen: usize, cx: &App) -> usize {
+        let Some(palette) = &self.palette else {
+            return 0;
+        };
+        let query = palette.input.read(cx).value().trim().to_lowercase();
+        let mut place = 0;
+        let mut left = chosen;
+        for (_, rows) in self.palette_groups(palette, &query, cx) {
+            place += 1;
+            if left < rows.len() {
+                return place + left;
+            }
+            left -= rows.len();
+            place += rows.len();
+        }
+        place
+    }
+
+    /// Opens what `choice` names, the way the keys held asked for it.
+    fn palette_choose(&mut self, choice: Choice, edit: bool, tmux: bool, below: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let can_dock = self.database_in_front();
+        let ready = |this: &Self, id: &str| this.palette_hosts().iter().any(|host| host.id == id && host.ready);
+        match choice {
+            // Command or Control Enter edits the host of a host or session row in the library window's drawer.
+            Choice::Host(id, _) | Choice::Session(_, Some(id)) if edit => {
+                self.close_palette(window, cx);
+                crate::connections::open_in_library(crate::connections::Open::EditHost(id), cx);
+            }
+            Choice::Session(tab, _) if below && can_dock => {
+                self.close_palette(window, cx);
+                self.dock(tab, window, cx);
+            }
+            Choice::Host(id, true) if below && can_dock => {
+                self.close_palette(window, cx);
+                self.open_below(&id, window, cx);
+            }
+            Choice::Host(id, true) if tmux => {
+                self.close_palette(window, cx);
+                self.open_tmux(&id, window, cx);
+            }
+            // Shift Enter on a terminal's row opens tmux on its host; a tmux tab is only chosen.
+            Choice::Session(tab, Some(id))
+                if tmux && ready(self, &id) && !matches!(self.tab(tab).map(|t| &t.content), Some(Content::Tmux(_))) =>
+            {
+                self.close_palette(window, cx);
+                self.open_tmux(&id, window, cx);
+            }
+            Choice::Session(tab, _) | Choice::Database(tab) => {
+                self.close_palette(window, cx);
+                self.select(tab, window, cx);
+            }
+            Choice::Host(id, true) => {
+                self.close_palette(window, cx);
+                self.connect_host(&id, window, cx);
+            }
+            // A host that cannot connect yet opens in its editor.
+            Choice::Host(id, false) => {
+                self.close_palette(window, cx);
+                crate::connections::open_in_library(crate::connections::Open::EditHost(id), cx);
+            }
+            Choice::SavedDatabase(id) => {
+                self.close_palette(window, cx);
+                self.open_console(&id, window, cx);
+            }
+            Choice::Below(id) => {
+                self.close_palette(window, cx);
+                self.open_below(&id, window, cx);
+            }
+            Choice::NewHost => {
+                self.close_palette(window, cx);
+                crate::connections::open_in_library(crate::connections::Open::NewHost, cx);
+            }
+            Choice::Settings => {
+                self.close_palette(window, cx);
+                crate::settings::open(cx);
+            }
+            Choice::AiAccess => {
+                self.close_palette(window, cx);
+                crate::settings::open_ai_access(cx);
+            }
+        }
+    }
+
+    /// A shell on the host: the one already open on it, or a new one.
+    fn connect_host(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let open = self.tabs.iter().find_map(|tab| match &tab.content {
+            Content::Shell(shell) if shell.host_id == id && !shell.ended => Some(tab.id),
+            _ => None,
+        });
+        match open {
+            Some(tab) => self.select(tab, window, cx),
+            None => self.open_shell(id, window, cx),
+        }
+    }
+
+    /// A shell on the host, docked below the database tab in front: the one already open on it, or a new one.
+    fn open_below(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let database = self.layout.active;
+        self.connect_host(id, window, cx);
+        let shell = self.layout.active;
+        if shell != database && matches!(self.tab(shell).map(|t| &t.content), Some(Content::Shell(_))) {
+            self.select(database, window, cx);
+            self.dock(shell, window, cx);
+        }
+    }
+
+    /// The palette over the window, while it is open.
+    pub(super) fn palette_layer(&self, window: &Window, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let palette = self.palette.as_ref()?;
+        let theme = cx.theme().clone();
+        let query = palette.input.read(cx).value().trim().to_lowercase();
+        let groups = self.palette_groups(palette, &query, cx);
+        let count: usize = groups.iter().map(|(_, rows)| rows.len()).sum();
+        let chosen = palette.chosen.min(count.saturating_sub(1));
+        let mut list = div()
+            .id("palette-list")
+            .track_scroll(&palette.scroll)
+            .max_h(rems(LIST_HEIGHT))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col();
+        let mut index = 0;
+        for (heading, rows) in groups {
+            // A group's padding and the next one's stand between two groups.
+            let first = index == 0;
+            list = list.child(
+                div()
+                    .flex_none()
+                    .px(rems(0.75))
+                    .pt(rems(if first { 0.625 } else { 0.875 }))
+                    .pb(rems(0.375))
+                    .text_size(rems(0.75))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.muted_foreground)
+                    .child(heading),
+            );
+            for row in rows {
+                let at = index;
+                index += 1;
+                let selected = at == chosen;
+                let choice = row.choice.clone();
+                let trailing = match row.trailing {
+                    Trailing::None => None,
+                    Trailing::Text(text) => Some(
+                        div().flex_none().text_size(rems(0.75)).text_color(theme.muted_foreground).child(text).into_any_element(),
+                    ),
+                    Trailing::Arrow => Some(
+                        ui::icon("arrow-up-right").size(rems(0.875)).text_color(theme.muted_foreground).into_any_element(),
+                    ),
+                };
+                let title = div().truncate().font_weight(FontWeight::MEDIUM).child(row.title);
+                list = list.child(
+                    div()
+                        .id(("palette-row", at))
+                        .flex_none()
+                        .mx(rems(0.25))
+                        .flex()
+                        .items_center()
+                        .gap(rems(0.5))
+                        .px(rems(0.5))
+                        .py(rems(0.375))
+                        .rounded(rems(0.5))
+                        .text_size(rems(0.875))
+                        .when(selected, |row| row.bg(theme.muted))
+                        .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                            if let Some(palette) = this.palette.as_mut().filter(|p| p.chosen != at) {
+                                palette.chosen = at;
+                                cx.notify();
+                            }
+                        }))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.palette_choose(choice.clone(), false, false, false, window, cx)
+                        }))
+                        .children(row.icon.map(|name| {
+                            ui::icon(name)
+                                .size(rems(1.))
+                                .flex_none()
+                                .text_color(if selected { theme.foreground } else { theme.muted_foreground })
+                        }))
+                        .child(match row.detail {
+                            Some(detail) => div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(title)
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .font_family(ui::mono(cx))
+                                        .text_size(rems(0.75))
+                                        .text_color(theme.muted_foreground)
+                                        .child(detail),
+                                ),
+                            None => div().flex_1().min_w_0().child(title.font_weight(FontWeight::NORMAL)),
+                        })
+                        .children(trailing)
+                        // The space the web interface keeps at a row's end for its check mark.
+                        .child(div().flex_none().w(rems(1.))),
+                );
+            }
+        }
+        list = list.child(div().flex_none().h(rems(0.25)));
+        if count == 0 {
+            list = list.child(
+                div()
+                    .py(rems(1.5))
+                    .text_center()
+                    .text_size(rems(0.875))
+                    .child("No matching connections or commands."),
+            );
+        }
+        let kbd = |key: &'static str| div().font_family(ui::mono(cx)).child(key);
+        let hint = |keys: [&'static str; 2], words: &'static str| {
+            div().flex().items_center().gap(rems(0.25)).child(kbd(keys[0])).child("+").child(kbd(keys[1])).child(words)
+        };
+        let mut footer = div()
+            .flex()
+            .flex_wrap()
+            .gap_x(rems(1.))
+            .px(rems(0.75))
+            .py(rems(0.5))
+            .border_t_1()
+            .border_color(theme.border)
+            .text_size(rems(0.75))
+            .text_color(theme.muted_foreground)
+            .child(hint(["Shift", "Enter"], "to connect with tmux"));
+        if self.database_in_front() {
+            footer = footer.child(hint(["Alt", "Enter"], "to open SSH below"));
+        }
+        let box_ = div()
+            .id("quick-connect")
+            .w(rems(WIDTH))
+            .max_w_full()
+            .flex()
+            .flex_col()
+            .p(rems(0.25))
+            .overflow_hidden()
+            .border_1()
+            .border_color(ui::mix(theme.foreground, gpui::transparent_black(), 0.1))
+            .rounded(rems(0.7))
+            .bg(theme.popover)
+            .text_color(theme.popover_foreground)
+            .shadow_lg()
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| this.palette_key(event, window, cx)))
+            .child(
+                div().p(rems(0.25)).pb_0().child(
+                    Input::new(&palette.input)
+                        .h(rems(2.))
+                        .text_size(rems(0.875))
+                        .rounded(rems(0.5))
+                        .border_color(ui::mix(theme.input, gpui::transparent_black(), 0.3))
+                        .bg(ui::mix(theme.input, gpui::transparent_black(), 0.3))
+                        .prefix(ui::icon("search").size(rems(1.)).text_color(ui::mix(theme.foreground, gpui::transparent_black(), 0.5))),
+                ),
+            )
+            .child(div().pt(rems(0.25)).child(list))
+            .child(footer);
+        let view = cx.entity().downgrade();
+        // The web interface's command dialog stands a third of the way down the window, not in its middle.
+        let top = window.viewport_size().height / 3.;
+        Some(
+            ui::layer(
+                "palette-layer",
+                window,
+                move |window, cx| {
+                    let _ = view.update(cx, |this, cx| this.close_palette(window, cx));
+                },
+                div().size_full().pt(top).px(rems(1.)).flex().flex_col().items_center().child(box_),
+            )
+            .into_any_element(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::matches;
+
+    #[test]
+    fn every_word_typed_narrows_the_rows() {
+        assert!(matches("", "web-1 frank@web-1:22"));
+        assert!(matches("web frank", "web-1 frank@web-1:22 Operations prod"));
+        assert!(matches("oper", "web-1 frank@web-1:22 Operations prod"));
+        assert!(!matches("staging", "web-1 frank@web-1:22 Operations prod"));
+    }
+}

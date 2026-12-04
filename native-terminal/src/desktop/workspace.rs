@@ -20,6 +20,8 @@ mod library_files;
 pub(crate) mod owned;
 #[cfg(feature = "owned-core")]
 pub(crate) mod pages;
+#[cfg(feature = "owned-core")]
+mod palette;
 #[cfg(all(debug_assertions, feature = "owned-core"))]
 mod preview;
 mod reconnect;
@@ -69,7 +71,7 @@ use std::{
 
 const MAX_SHELLS: usize = 8;
 
-actions!(native_workspace, [CloseTab, NextTab, PreviousTab]);
+actions!(native_workspace, [CloseTab, NextTab, PreviousTab, QuickConnect]);
 
 pub fn bind_keys(cx: &mut App) {
     let close = if cfg!(target_os = "macos") {
@@ -153,8 +155,9 @@ struct Shell {
     recovery: reconnect::Recovery,
     // The wait before the next automatic attempt. Dropping it cancels the attempt.
     retry: Option<Task<()>>,
+    /// The window of the question the connection is waiting on, open while this is held.
     #[cfg(feature = "owned-core")]
-    approval: Option<Entity<crate::approval::ApprovalView>>,
+    approval: Option<Entity<crate::terminal::question::Asked>>,
     _events: Option<Task<()>>,
     _errors: Task<()>,
 }
@@ -245,6 +248,9 @@ pub struct Workspace {
     next_id: usize,
     layout: Layout,
     confirming: bool,
+    /// Quick connect, while it is open over the window.
+    #[cfg(feature = "owned-core")]
+    palette: Option<palette::Palette>,
 }
 
 impl Workspace {
@@ -284,6 +290,8 @@ impl Workspace {
             next_id: 1,
             layout: Layout::default(),
             confirming: false,
+            #[cfg(feature = "owned-core")]
+            palette: None,
         };
         #[cfg(feature = "owned-core")]
         if let Source::Owned { core, .. } = &workspace.source {
@@ -536,9 +544,13 @@ impl Workspace {
             let core = core.clone();
             let host = record_id.to_owned();
             let launch = cx.background_executor().spawn(async move { core.open_external_terminal(&host, terminal.as_deref(), new_tab) });
+            let opened = record_id.to_owned();
             cx.spawn(async move |view, cx| {
                 let result = launch.await;
                 let _ = view.update(cx, |this, cx| {
+                    if result.is_ok() {
+                        this.remember_connection(&opened, cx);
+                    }
                     this.notice = Some(result.err().unwrap_or_else(|| "Opened the external terminal.".into()));
                     cx.notify();
                 });
@@ -712,6 +724,8 @@ impl Workspace {
             return;
         }
         let lost = matches!(event, Event::Lost(_));
+        #[cfg(feature = "owned-core")]
+        let opened = matches!(event, Event::Opened).then(|| shell.host_id.clone());
         match event {
             Event::Output(bytes) => {
                 shell.view.update(cx, |view, cx| view.output(&bytes, cx));
@@ -720,18 +734,22 @@ impl Workspace {
             #[cfg(feature = "owned-core")]
             Event::Prompt(prompt) => {
                 shell.port.awaiting_approval.set(prompt.is_some());
+                // An earlier question's window closes before the next one opens.
+                shell.approval = None;
                 shell.approval = prompt.map(|prompt| {
                     let port = Rc::downgrade(&shell.port);
-                    cx.new(|_| {
-                        crate::approval::ApprovalView::new(*prompt, move |p, value| {
+                    crate::terminal::question::ask(
+                        *prompt,
+                        move |p, value| {
                             let port = port.upgrade().ok_or("Terminal closed")?;
                             let session = port.session.borrow();
                             let Some(ShellLink::Broker(session)) = session.as_ref() else {
                                 return Err("Terminal closed".into());
                             };
                             session.answer_prompt(p, value)
-                        })
-                    })
+                        },
+                        cx,
+                    )
                 });
             }
             Event::Opened => {
@@ -760,7 +778,29 @@ impl Workspace {
                 shell.after_end(id, lost, self.window_handle, cx);
             }
         }
+        #[cfg(feature = "owned-core")]
+        if let Some(host) = opened {
+            self.remember_connection(&host, cx);
+        }
         cx.notify();
+    }
+
+    /// Adds `host` to the recent connections once a connection to it opened. The record is optional: a failure to write it
+    /// leaves the connection as it is. A preview's made-up connections are never recorded.
+    #[cfg(feature = "owned-core")]
+    fn remember_connection(&self, host: &str, cx: &mut Context<Self>) {
+        #[cfg(debug_assertions)]
+        if self.previewing {
+            return;
+        }
+        if let Source::Owned { core, .. } = &self.source {
+            let (core, host) = (core.clone(), host.to_owned());
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = core.record_connection(&host);
+                })
+                .detach();
+        }
     }
 
     fn dock(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {

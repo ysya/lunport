@@ -60,6 +60,10 @@ impl Connections {
                     .on_click(cx.listener(|this, _, _, cx| this.browse(Scope::All, cx))),
             )
             .child(
+                uncounted_item("scope-recent", "clock-3", "Recent", self.scope == Scope::Recent, cx)
+                    .on_click(cx.listener(|this, _, _, cx| this.browse(Scope::Recent, cx))),
+            )
+            .child(
                 ui::collection_item(
                     "scope-attention",
                     "circle-alert",
@@ -399,6 +403,7 @@ impl Connections {
     fn scope_title(&self, entries: &Entries) -> String {
         match &self.scope {
             Scope::All => "All hosts".into(),
+            Scope::Recent => "Recent".into(),
             Scope::NeedsAttention => "Needs attention".into(),
             Scope::Ungrouped => "Ungrouped".into(),
             Scope::Tag(tag) => format!("# {tag}"),
@@ -752,12 +757,16 @@ impl Connections {
     }
 
     pub(super) fn hosts_page(&self, entries: &Entries, query: &str, width: gpui::Pixels, window: &Window, cx: &mut Context<Self>) -> Div {
-        let shown: Vec<(usize, &HostCard)> = entries
+        let mut shown: Vec<(usize, &HostCard)> = entries
             .hosts
             .iter()
             .enumerate()
             .filter(|(_, host)| self.scope.holds(host, &entries.groups) && host.matches(query))
             .collect();
+        // Recent lists the newest connection first, and hosts connected at the same moment by name.
+        if self.scope == Scope::Recent {
+            shown.sort_by(|(_, a), (_, b)| b.recent.cmp(&a.recent).then_with(|| a.name.cmp(&b.name)));
+        }
         let visible: Vec<String> = shown.iter().map(|(_, host)| host.id.clone()).collect();
         let description = match &self.scope {
             Scope::NeedsAttention => Some("Review connection settings and keys before connecting.".into()),
@@ -814,6 +823,10 @@ impl Connections {
             ("No matching hosts", "Try another name, address, username or tag.")
         } else {
             match self.scope {
+                Scope::Recent => (
+                    "Your next connection starts here",
+                    "Open a connection and it will appear here for quick access.",
+                ),
                 Scope::NeedsAttention => ("All hosts are ready", "There are no connection settings or keys to review."),
                 Scope::Group(_) => (
                     "No hosts directly in this group",
@@ -830,7 +843,7 @@ impl Connections {
                         this.search.update(cx, |input, cx| input.set_value("", window, cx));
                     })),
             )
-        } else if self.scope == Scope::NeedsAttention {
+        } else if matches!(self.scope, Scope::Recent | Scope::NeedsAttention) {
             div().child(
                 ui::button("empty-browse", None, "Browse all hosts")
                     .outline()
@@ -1386,6 +1399,29 @@ fn heading_button(id: &'static str, icon: &str, tooltip: &'static str) -> Button
 }
 
 /// What a section of the browse column says when it has nothing to list.
+/// A row of the browse column without a count, as the web interface's Recent is: an icon and a name. It is
+/// [`ui::collection_item`] without the count.
+fn uncounted_item(id: &'static str, icon_name: &str, label: &'static str, chosen: bool, cx: &App) -> gpui::Stateful<Div> {
+    let theme = cx.theme();
+    let hover = theme.accent;
+    let foreground = if chosen { theme.primary } else { theme.foreground };
+    div()
+        .id(id)
+        .px(rems(0.55))
+        .py(rems(0.45))
+        .flex()
+        .items_center()
+        .gap(rems(0.55))
+        .rounded(rems(0.4))
+        .cursor_pointer()
+        .text_size(rems(0.8))
+        .text_color(foreground)
+        .when(chosen, |row| row.bg(ui::selected(cx)))
+        .when(!chosen, |row| row.hover(move |row| row.bg(hover)))
+        .child(ui::icon(icon_name).text_color(foreground))
+        .child(div().flex_1().min_w_0().truncate().child(label))
+}
+
 fn collection_empty(text: &'static str, cx: &App) -> Div {
     div()
         .px(rems(0.6))

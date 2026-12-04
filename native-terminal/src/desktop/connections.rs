@@ -4,6 +4,7 @@ use crate::{
     backend::{self, Catalog, Host},
     databases, settings,
     workspace::{
+        QuickConnect,
         Closed, Connect, Edit, GroupEditor, ManageIap, RecordsEditor, Saved, Source, Workspace,
         pages::{self, LibraryPage},
     },
@@ -27,6 +28,10 @@ pub(crate) use smoke::run as smoke;
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum Open {
     Workspace,
+    /// Quick connect, over the Workspace window.
+    QuickConnect,
+    /// The Keys page of the library window.
+    Keys,
     Host(String, bool),
     Database(String),
     EditHost(String),
@@ -80,26 +85,25 @@ pub(crate) fn init(source: Source, cx: &mut App) {
         workspace: None,
         connections: None,
     });
-    let shortcut = if cfg!(target_os = "macos") {
-        "cmd-k"
-    } else {
-        "ctrl-shift-k"
-    };
     let close = if cfg!(target_os = "macos") {
         "cmd-w"
     } else {
         "ctrl-w"
     };
+    // Quick connect answers the web interface's shortcut in both windows. Elsewhere than macOS, a terminal keeps Control K for
+    // its shell, so there it is Control Shift K.
+    let quick = if cfg!(target_os = "macos") { "cmd-k" } else { "ctrl-k" };
     cx.bind_keys([
-        KeyBinding::new(shortcut, ShowConnections, Some("Workspace")),
+        KeyBinding::new(quick, QuickConnect, Some("Workspace && !Terminal")),
+        KeyBinding::new(quick, QuickConnect, Some("Connections")),
         KeyBinding::new(
             if cfg!(target_os = "macos") {
                 "cmd-k"
             } else {
-                "ctrl-k"
+                "ctrl-shift-k"
             },
-            ShowConnections,
-            Some("Connections"),
+            QuickConnect,
+            Some("Workspace"),
         ),
         // The page's search also answers the web interface's shortcut for it.
         KeyBinding::new(
@@ -115,6 +119,7 @@ pub(crate) fn init(source: Source, cx: &mut App) {
         KeyBinding::new("escape", DismissEditor, Some("Connections")),
     ]);
     cx.on_action(|_: &ShowConnections, cx| open(None, cx));
+    cx.on_action(|_: &QuickConnect, cx| quick_connect(None, cx));
     cx.on_window_closed(|cx| sync_focus(cx)).detach();
 }
 
@@ -430,6 +435,22 @@ pub(crate) fn preview(document: &str, cx: &mut App) {
             }))
         }
         "hosts-attention" => return cx.defer(library(|view| view.scope = Scope::NeedsAttention)),
+        // Recent, with connections made up in memory once the library is read: a preview records none.
+        "hosts-recent" | "hosts-recent-empty" => {
+            let made_up = document == "hosts-recent";
+            return when_read(
+                move |view, _, cx| {
+                    view.scope = Scope::Recent;
+                    if let Some(entries) = view.entries.as_mut().filter(|_| made_up) {
+                        for (host, at) in entries.hosts.iter_mut().zip([2_000, 1_000]) {
+                            host.recent = Some(at);
+                        }
+                    }
+                    cx.notify();
+                },
+                cx,
+            );
+        }
         // The page reads its own state from the rest of the name.
         activity if activity.starts_with("activity") => return shown(Open::Activity, cx),
         "collapsed" => return cx.defer(library(|view| view.navigation_collapsed = true)),
@@ -483,7 +504,7 @@ pub(crate) fn preview(document: &str, cx: &mut App) {
     let action = match document {
         name if name.starts_with("workspace") => Open::Workspace,
         _ => {
-            eprintln!("Preview documents: details, keys, databases, activity, tunnels, new-tunnel, cloud…, sync…, import…, settings…, ask-…, hosts-group, hosts-selecting, hosts-attention, collapsed, host, host-end, host-duplicate, new-host, new-key, group, new-group, workspace…, databases-empty, database, database-server, new-database, new-database-postgres, new-database-cloud, new-database-error, database-edit, database-edit-cloud, database-edit-tested, ports.");
+            eprintln!("Preview documents: details, keys, databases, activity, tunnels, new-tunnel, cloud…, sync…, import…, settings…, ask-…, hosts-group, hosts-selecting, hosts-attention, hosts-recent, hosts-recent-empty, collapsed, host, host-end, host-duplicate, new-host, new-key, group, new-group, workspace…, databases-empty, database, database-server, new-database, new-database-postgres, new-database-cloud, new-database-error, database-edit, database-edit-cloud, database-edit-tested, ports.");
             return;
         }
     };
@@ -501,6 +522,15 @@ pub(crate) fn preview(document: &str, cx: &mut App) {
             });
         }
     });
+}
+
+/// Shows the Workspace window with Quick connect open over it, as the web interface's shortcut does from either window.
+pub(crate) fn quick_connect(display: Option<DisplayId>, cx: &mut App) {
+    let display = display.or_else(|| active_display(cx));
+    if let Err(error) = show_workspace(Open::QuickConnect, display, cx) {
+        eprintln!("{error}");
+        open(display, cx);
+    }
 }
 
 pub(crate) fn open_tray_host(id: String, cx: &mut App) {
@@ -563,6 +593,8 @@ struct HostCard {
     port: u16,
     authentication: String,
     notes: String,
+    /// When the last connection to it opened, in milliseconds since the Unix epoch, when it is one of the recent ones.
+    recent: Option<u64>,
 }
 
 /// A Group as the browse column lists it.
@@ -667,6 +699,8 @@ impl Entries {
         match source {
             Source::Owned { core, .. } => {
                 let snapshot = core.snapshot()?;
+                // The record of recent connections is optional: without it, Recent is empty.
+                let recent = core.recent_connections().unwrap_or_default();
                 let names: std::collections::HashMap<&str, (&str, Option<&str>)> = snapshot
                     .groups
                     .entries
@@ -712,6 +746,7 @@ impl Entries {
                         port: host.effective_port,
                         authentication: host.auth_label.clone(),
                         notes: host.details.notes.clone(),
+                        recent: recent.get(&host.id).copied(),
                     })
                     .collect();
                 let groups = snapshot
@@ -784,6 +819,7 @@ impl Entries {
                     port: 22,
                     authentication: String::new(),
                     notes: String::new(),
+                    recent: None,
                 })
                 .collect(),
             catalog,
@@ -833,6 +869,8 @@ enum Page {
 #[derive(Clone, PartialEq, Eq)]
 enum Scope {
     All,
+    /// The hosts connected to most recently, newest first.
+    Recent,
     NeedsAttention,
     Group(String),
     Ungrouped,
@@ -843,6 +881,7 @@ impl Scope {
     fn holds(&self, host: &HostCard, groups: &[GroupRow]) -> bool {
         match self {
             Self::All => true,
+            Self::Recent => host.recent.is_some(),
             Self::NeedsAttention => !host.ready,
             Self::Ungrouped => host.group.is_none(),
             Self::Tag(tag) => host.tags.contains(tag),
@@ -1192,6 +1231,7 @@ impl Connections {
             Open::Sync if owned => Page::Sync,
             Open::LibraryFiles if owned => Page::LibraryFiles,
             Open::Activity if owned => Page::Activity,
+            Open::Keys => Page::Keys,
             _ => return Some(action),
         };
         // A host's route opens the page on that route, unless the page is in the middle of a change.
@@ -1281,6 +1321,7 @@ mod tests {
             port: 22,
             authentication: "SSH key".into(),
             notes: String::new(),
+            recent: None,
         }
     }
 
@@ -1311,6 +1352,9 @@ mod tests {
         assert!(Scope::Ungrouped.holds(&loose, &groups) && !Scope::Ungrouped.holds(&inner, &groups));
         assert!(Scope::Tag("web".into()).holds(&loose, &groups) && !Scope::Tag("web".into()).holds(&inner, &groups));
         assert!(Scope::NeedsAttention.holds(&outer, &groups) && !Scope::NeedsAttention.holds(&inner, &groups));
+        let mut recent = host("web-4", None, &[], true);
+        recent.recent = Some(1);
+        assert!(Scope::Recent.holds(&recent, &groups) && !Scope::Recent.holds(&loose, &groups));
         assert!(inner.matches("frank example") && !inner.matches("staging"));
         let entries = Entries {
             catalog: Catalog { hosts: vec![], databases: vec![] },

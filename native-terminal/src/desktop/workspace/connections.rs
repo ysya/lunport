@@ -14,6 +14,11 @@ impl Workspace {
             self.focus_tab(self.layout.active, window, cx);
             return;
         }
+        // Quick connect lists what is open as well as the library, so it needs no fresh catalog.
+        if matches!(action, Open::QuickConnect) {
+            self.open_palette(window, cx);
+            return;
+        }
         if matches!(self.library, Library::Loading) {
             if self.pending_connections.len() < 32 {
                 self.pending_connections.push_back(action);
