@@ -21,7 +21,7 @@ mod testing;
 mod url;
 pub(super) use form::smoke::smoke;
 pub(crate) use form::{kind_label, tls_description, tls_label};
-use form::{Extras, Form, TYPES, segmented};
+use form::{Extras, Form, NEW_KINDS, segmented};
 
 /// The editor saved the database `id`. `lost` says why the password typed for it was not kept, when it was not: the record is
 /// saved either way.
@@ -433,7 +433,7 @@ impl DatabaseEditor {
         );
         let chosen_ground = ui::mix(primary, gpui::transparent_black(), 0.05);
         let mut body = ui::dialog_body("database-kind").gap(rems(0.5));
-        for (index, (kind, description)) in TYPES.into_iter().enumerate() {
+        for (index, (kind, description)) in NEW_KINDS.into_iter().enumerate() {
             let on = self.kind == Some(kind);
             body = body.child(
                 div()
@@ -638,7 +638,7 @@ impl Render for DatabaseEditor {
             instances: self.instances_element(cx),
             listing,
         };
-        let ready = form.has_environment(cx);
+        let ready = form.ready(cx);
         let busy = self.busy;
         let fields = self
             .form

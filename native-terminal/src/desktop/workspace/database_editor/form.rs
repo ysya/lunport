@@ -79,6 +79,16 @@ impl Text {
         ui::field(self.label, self.control(busy, mono, cx))
     }
 
+    /// Replace what the field holds, keeping its placeholder for when it is empty.
+    fn set(&mut self, value: &str, window: &mut Window, cx: &mut App) {
+        // A hidden saved value's placeholder says so, which no longer holds once the field is replaced.
+        if self.hidden.is_some() {
+            return self.fill(value, window, cx);
+        }
+        self.input
+            .update(cx, |input, cx| input.set_value(value.to_owned(), window, cx));
+    }
+
     /// Replace the field with a value read for the person, including a hidden saved one.
     fn fill(&mut self, value: &str, window: &mut Window, cx: &mut App) {
         self.hidden = None;
@@ -89,7 +99,17 @@ impl Text {
     }
 }
 
-/// The kinds a new database can be, in the order the kind step lists them, with what each is.
+/// The kinds New database can add, in the order its kind step lists them, with what each is. Lunport cannot open the other kinds
+/// yet: a MySQL server or a SQLite file a later version saved is listed, and can only be deleted.
+pub(super) const NEW_KINDS: [(DatabaseKind, &str); 2] = [
+    (
+        DatabaseKind::CloudSql,
+        "Google Cloud SQL for PostgreSQL, signed in with your Google account",
+    ),
+    (DatabaseKind::Postgres, "Any PostgreSQL server, by connection URL or address"),
+];
+
+/// Every kind a saved database's form can hold, with what each is.
 pub(super) const TYPES: [(DatabaseKind, &str); 4] = [
     (
         DatabaseKind::CloudSql,
@@ -161,6 +181,8 @@ enum Target {
         project: Text,
         region: Text,
         instance: Text,
+        /// Where the instance is, typed as Cloud SQL names it, while it is not picked from the list.
+        connection: Text,
         account: Text,
         port: Text,
         entitlements: Text,
@@ -397,6 +419,18 @@ impl Form {
                 project: field("Project", &draft.project, "my-project-123456"),
                 region: field("Region", &draft.region, "asia-east1"),
                 instance: field("Instance", &draft.instance, "my-instance"),
+                connection: field(
+                    "Connection name",
+                    &if [&draft.project, &draft.region, &draft.instance]
+                        .iter()
+                        .all(|part| !part.is_empty())
+                    {
+                        draft.connection_name()
+                    } else {
+                        String::new()
+                    },
+                    "my-project-123456:asia-east1:my-instance",
+                ),
                 account: field(
                     "Google account",
                     draft.account.as_deref().unwrap_or_default(),
@@ -509,6 +543,7 @@ impl Form {
                 entitlements,
                 location,
                 minutes,
+                ..
             } => {
                 draft.project = project.value(cx)?;
                 draft.region = region.value(cx)?;
@@ -634,6 +669,20 @@ impl Form {
         if follows {
             self.name.fill(&picked.name, window, cx);
         }
+        if let Target::Cloud {
+            project,
+            connection,
+            ..
+        } = &mut self.target
+        {
+            let named = format!(
+                "{}:{}:{}",
+                project.input.read(cx).value(),
+                picked.region,
+                picked.name
+            );
+            connection.set(&named, window, cx);
+        }
         self.database.fill("postgres", window, cx);
         let host = match jump_hosts {
             _ if picked.public_ip => Some(None),
@@ -644,6 +693,87 @@ impl Form {
             Some(host) => route.set_selected_value(&host, window, cx),
             None => route.set_selected_index(None::<IndexPath>, window, cx),
         });
+    }
+
+    /// Whether the form names where the database is: a Cloud SQL instance needs a project, a region and an instance, which saving
+    /// and the rest of its form wait for. A server or a file is always somewhere.
+    pub(super) fn located(&self, cx: &App) -> bool {
+        match &self.target {
+            Target::Cloud {
+                project,
+                region,
+                instance,
+                ..
+            } => !project.is_empty(cx) && !region.is_empty(cx) && !instance.is_empty(cx),
+            _ => true,
+        }
+    }
+
+    /// Whether the form can be saved: it names where the database is and what it is used for.
+    pub(super) fn ready(&self, cx: &App) -> bool {
+        self.located(cx) && self.has_environment(cx)
+    }
+
+    /// The field a Cloud SQL instance's connection name is typed in.
+    pub(super) fn connection_input(&self) -> Option<Entity<InputState>> {
+        match &self.target {
+            Target::Cloud { connection, .. } => Some(connection.input.clone()),
+            _ => None,
+        }
+    }
+
+    /// Moves the form to the connection name as typed, or to nowhere while the text is not a project, a region and an instance.
+    /// The name follows the instance as it does when one is picked from the list.
+    pub(super) fn type_connection(&mut self, window: &mut Window, cx: &mut App) {
+        let Target::Cloud {
+            project,
+            region,
+            instance,
+            connection,
+            ..
+        } = &mut self.target
+        else {
+            return;
+        };
+        let text = connection.input.read(cx).value().to_string();
+        let (at_project, at_region, at_instance) =
+            parse_connection_name(&text).unwrap_or_default();
+        let name = self.name.input.read(cx).value();
+        let follows = self.name.hidden.is_none()
+            && (name.trim().is_empty() || name == instance.input.read(cx).value());
+        project.set(&at_project, window, cx);
+        region.set(&at_region, window, cx);
+        instance.set(&at_instance, window, cx);
+        if follows {
+            self.name.fill(&at_instance, window, cx);
+        }
+    }
+
+    /// Puts the connection name of the instance the form is at in its field, or nothing: never a name typed before that place was
+    /// taken back.
+    pub(super) fn show_connection(&mut self, window: &mut Window, cx: &mut App) {
+        let located = self.located(cx);
+        let Target::Cloud {
+            project,
+            region,
+            instance,
+            connection,
+            ..
+        } = &mut self.target
+        else {
+            return;
+        };
+        let named = if located {
+            format!(
+                "{}:{}:{}",
+                project.input.read(cx).value(),
+                region.input.read(cx).value(),
+                instance.input.read(cx).value()
+            )
+        } else {
+            String::new()
+        };
+        connection.set(&named, window, cx);
     }
 
     /// Offer the instance to other apps on a local port, on `port` when the field is empty, or stop offering it.
@@ -986,13 +1116,13 @@ impl Form {
                 .child(self.environment_group(busy, cx)),
             Target::Cloud {
                 project,
-                region,
-                instance,
                 account,
                 port,
                 entitlements,
                 location,
                 minutes,
+                connection,
+                ..
             } => {
                 let mut form = form
                     .child(
@@ -1007,20 +1137,23 @@ impl Form {
                         "Accounts come from gcloud on this computer; each computer signs in on its own.",
                         cx,
                     )));
-                let located = if extras.listing {
+                if extras.listing {
                     form = form
                         .child(project.field(busy, false, cx))
                         .children(extras.instances);
-                    !region.is_empty(cx) && !instance.is_empty(cx)
                 } else {
-                    form = form.child(project.field(busy, false, cx)).child(
-                        ui::field_row()
-                            .child(region.field(busy, false, cx))
-                            .child(instance.field(busy, false, cx)),
-                    );
-                    true
-                };
-                if !located {
+                    let typed = connection.input.read(cx).value();
+                    let unreadable =
+                        !typed.trim().is_empty() && parse_connection_name(&typed).is_none();
+                    let note = if unreadable {
+                        ui::hint("Enter the project, region and instance, separated by colons.", cx)
+                            .text_color(cx.theme().danger)
+                    } else {
+                        ui::hint("As the Google Cloud console shows it: project:region:instance.", cx)
+                    };
+                    form = form.child(connection.field(busy, true, cx).child(note));
+                }
+                if !self.located(cx) {
                     return form;
                 }
                 let mut sharing = div().flex().flex_col().gap(rems(0.75)).child(switch_row(
@@ -1101,6 +1234,18 @@ impl Form {
     }
 }
 
+/// The project, region and instance of a typed connection name, each without the spaces around it, or none when the text is not
+/// exactly three parts with something in each. Their values are judged when the database is saved.
+pub(super) fn parse_connection_name(text: &str) -> Option<(String, String, String)> {
+    let parts: Vec<&str> = text.split(':').map(str::trim).collect();
+    match parts.as_slice() {
+        [project, region, instance] if parts.iter().all(|part| !part.is_empty()) => {
+            Some(((*project).into(), (*region).into(), (*instance).into()))
+        }
+        _ => None,
+    }
+}
+
 /// A host's alias as the form shows it: one that holds a connection string is not shown.
 fn shown_alias(alias: &str) -> String {
     if sensitive_field(alias) {
@@ -1112,3 +1257,32 @@ fn shown_alias(alias: &str) -> String {
 
 #[path = "smoke.rs"]
 pub(super) mod smoke;
+
+#[cfg(test)]
+mod tests {
+    use super::parse_connection_name;
+
+    #[test]
+    fn a_connection_name_is_three_trimmed_parts_with_something_in_each() {
+        let place = |project: &str, region: &str, instance: &str| {
+            Some((project.to_owned(), region.to_owned(), instance.to_owned()))
+        };
+        assert_eq!(
+            parse_connection_name("acme-prod-123456:asia-east1:orders-pg"),
+            place("acme-prod-123456", "asia-east1", "orders-pg")
+        );
+        assert_eq!(
+            parse_connection_name(" acme-dev-654321 : asia-east1 : orders "),
+            place("acme-dev-654321", "asia-east1", "orders")
+        );
+        for unreadable in [
+            "",
+            "acme-dev-654321",
+            "acme-dev-654321:asia-east1",
+            "acme-dev-654321::orders",
+            "example.com:acme-dev-654321:asia-east1:orders",
+        ] {
+            assert_eq!(parse_connection_name(unreadable), None, "{unreadable}");
+        }
+    }
+}

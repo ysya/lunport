@@ -6,7 +6,8 @@ use super::{
 };
 use crate::ui;
 use gpui::{
-    AnyElement, Context, ElementId, FontWeight, Subscription, Window, div, prelude::*, px, rems,
+    AnyElement, Context, ElementId, Focusable, FontWeight, Subscription, Window, div, prelude::*, px,
+    rems,
 };
 use gpui_component::{ActiveTheme, input::InputEvent};
 use lunport_service::desktop_core::database_editor::{
@@ -37,7 +38,7 @@ pub(super) struct Instances {
     generation: u64,
     /// The smoke run lists synthetic instances and never asks Google.
     fixture: bool,
-    _events: [Subscription; 2],
+    _events: [Subscription; 3],
 }
 
 impl Instances {
@@ -49,19 +50,34 @@ impl Instances {
         cx: &mut Context<DatabaseEditor>,
     ) -> Option<Self> {
         let inputs = form.cloud_lookup_inputs()?;
-        let _events = inputs.map(|input| {
+        let [project, account] = inputs.map(|input| {
             cx.subscribe_in(&input, window, |editor, _, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     editor.list_instances(LOOKUP_DELAY, cx);
                 }
             })
         });
+        let connection = form.connection_input()?;
+        // Only what the person types moves the form: the field is also filled when an instance is picked or the mode changes.
+        let typed = cx.subscribe_in(
+            &connection,
+            window,
+            |editor, input, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change)
+                    && input.read(cx).focus_handle(cx).is_focused(window)
+                    && let Some(form) = &mut editor.form
+                {
+                    form.type_connection(window, cx);
+                    cx.notify();
+                }
+            },
+        );
         Some(Self {
             listing,
             read: Read::Waiting,
             generation: 0,
             fixture: false,
-            _events,
+            _events: [project, account, typed],
         })
     }
 }
@@ -190,7 +206,7 @@ impl DatabaseEditor {
                 &["Pick from Google Cloud", "Enter a connection name"],
                 Some(if list.listing { 0 } else { 1 }),
                 self.busy,
-                |editor, index, _, cx| {
+                |editor, index, window, cx| {
                     let listing = index == 0;
                     let Some(list) = &mut editor.instances else {
                         return;
@@ -199,6 +215,8 @@ impl DatabaseEditor {
                         list.listing = listing;
                         if listing {
                             editor.list_instances(Duration::ZERO, cx);
+                        } else if let Some(form) = &mut editor.form {
+                            form.show_connection(window, cx);
                         }
                     }
                 },

@@ -42,6 +42,14 @@ const DETAILS_WIDTH: f32 = 400.;
 /// Under a minute left, the write lock says when writes lock again.
 const LOCKING_SOON_SECONDS: u64 = 60;
 const HOST_UNAVAILABLE: &str = "Host unavailable";
+/// What the page says of a database whose kind Lunport cannot open: a MySQL server or a SQLite file a later version saved.
+const UNSUPPORTED_KIND: &str = "Lunport cannot open this kind of database yet.";
+
+/// Whether the page can open the database: a Cloud SQL instance or a PostgreSQL server. Any other kind is listed, and can only be
+/// deleted.
+fn supported(kind: DatabaseKind) -> bool {
+    matches!(kind, DatabaseKind::CloudSql | DatabaseKind::Postgres)
+}
 
 pub(super) struct DatabasesPage {
     connections: WeakEntity<Connections>,
@@ -71,6 +79,35 @@ struct Preview {
     empty: bool,
     /// The state the editor shows once it has opened.
     editor: Option<&'static str>,
+    /// A MySQL server a later version saved, listed after the library's databases.
+    unsupported: bool,
+}
+
+/// The id of the MySQL server the preview lists beside the library's databases.
+#[cfg(debug_assertions)]
+const PREVIEW_MYSQL: &str = "00000000000000d4";
+
+/// A MySQL server a later version saved, which the preview lists to show a kind Lunport cannot open.
+#[cfg(debug_assertions)]
+fn preview_mysql() -> DatabaseView {
+    use lunport_service::desktop_core::database_editor::new_database;
+    let mut database = new_database(DatabaseKind::Mysql);
+    database.id = PREVIEW_MYSQL.into();
+    database.name = "Inventory".into();
+    database.default_database = "inventory".into();
+    if let Some(server) = &mut database.server {
+        server.host = "mysql.example.com".into();
+        server.user = "app".into();
+    }
+    DatabaseView {
+        environment: DatabaseEnvironment::Dev,
+        database,
+        live: DatabaseLive::default(),
+        synced: false,
+        blocked: false,
+        removed: false,
+        changed: false,
+    }
 }
 
 /// The editor in the drawer, and what follows its saving and closing.
@@ -522,6 +559,10 @@ impl DatabasesPage {
         const WAREHOUSE: &str = "00000000000000d3";
         match state {
             "databases-empty" => self.preview.empty = true,
+            "database-unsupported" => {
+                self.preview.unsupported = true;
+                self.select(Some(PREVIEW_MYSQL.into()), cx);
+            }
             "database" => self.select(Some(ORDERS.into()), cx),
             "database-server" => self.select(Some(WAREHOUSE.into()), cx),
             "new-database" => self.edit(None, hosts, window, cx),
@@ -585,9 +626,10 @@ impl Connections {
 /// The Databases page in the state `document` names, once the library has been read; false for a document of another page.
 #[cfg(debug_assertions)]
 pub(super) fn preview(document: &str, cx: &mut App) -> bool {
-    const DOCUMENTS: [&str; 12] = [
+    const DOCUMENTS: [&str; 13] = [
         "databases",
         "databases-empty",
+        "database-unsupported",
         "database",
         "database-server",
         "ports",
@@ -604,7 +646,8 @@ pub(super) fn preview(document: &str, cx: &mut App) -> bool {
     }
     let state = document.to_owned();
     cx.spawn(async move |cx| {
-        for _ in 0..400 {
+        // The library can take a while to read on a busy computer; the preview waits for it up to half a minute.
+        for _ in 0..1200 {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(25))
                 .await;
@@ -947,6 +990,13 @@ impl DatabasesPage {
         if self.preview.empty {
             return Some(views.map(|_| Vec::new()));
         }
+        #[cfg(debug_assertions)]
+        if self.preview.unsupported {
+            return Some(views.map(|mut views| {
+                views.push(preview_mysql());
+                views
+            }));
+        }
         Some(views)
     }
 
@@ -1044,15 +1094,21 @@ impl DatabasesPage {
                 .child(environment_badge(view.environment, cx))
                 .child(kind_badge(kind, cx));
         }
+        let unsupported = !view.removed && !supported(kind);
         let mut first = ui::cell().w(relative(DATABASE)).child(heading);
-        if view.removed {
+        if unsupported {
+            first = first.child(line(UNSUPPORTED_KIND, muted));
+        } else if view.removed {
             first = first.child(line(
                 "Deleted on another device. Stop this running database to remove it here.",
                 warning,
             ));
         } else {
             first = first.child(ui::detail(shown(&route_line(database, alias)), cx));
-            if unavailable {
+            // A server's row marks the missing host with the warning sign, a Cloud SQL row in words alone.
+            if unavailable && kind == DatabaseKind::CloudSql {
+                first = first.child(line(HOST_UNAVAILABLE, warning));
+            } else if unavailable {
                 first = first.child(
                     div()
                         .mt(rems(0.25))
@@ -1154,7 +1210,7 @@ impl DatabasesPage {
                 );
             }
         } else {
-            if let Some(server) = &database.server {
+            if let Some(server) = database.server.as_ref().filter(|_| !unsupported) {
                 second = second.child(format!("Encryption: {}", tls_label(server.tls)));
             }
             if view.blocked {
@@ -1169,7 +1225,8 @@ impl DatabasesPage {
             .items_center()
             .justify_end()
             .gap(rems(0.25));
-        if !view.removed && library.console(&id) {
+        let console = !view.removed && !unsupported && library.console(&id);
+        if console {
             let target = id.clone();
             actions = actions.child(
                 ui::small_button(element("database-open"), Some("square-terminal"), "Open")
@@ -1204,7 +1261,6 @@ impl DatabasesPage {
             );
         }
         let selectable = !view.removed;
-        let console = !view.removed && library.console(&id);
         ui::table_row(element("database"), last, cx)
             .relative()
             .items_start()
@@ -1427,6 +1483,32 @@ impl DatabasesPage {
             )
     }
 
+    /// The details of a database whose kind Lunport cannot open: that it cannot be opened yet, and Delete.
+    fn unsupported_details(&self, view: &DatabaseView, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let read = self.editable(&view.database.id).is_some();
+        let delete = view.clone();
+        vec![
+            details_box(cx)
+                .text_size(rems(0.875))
+                .text_color(cx.theme().muted_foreground)
+                .child(UNSUPPORTED_KIND)
+                .into_any_element(),
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(rems(0.5))
+                .child(
+                    ui::small_button("database-delete", Some("trash-2"), "Delete")
+                        .outline()
+                        .disabled(self.busy || view.blocked || !read)
+                        .on_click(cx.listener(move |page, _, window, cx| {
+                            page.confirm_delete(&delete, window, cx)
+                        })),
+                )
+                .into_any_element(),
+        ]
+    }
+
     /// The details of a server: where it is and how it is reached, its encryption, its connection URL and the password this device
     /// holds for it.
     fn server_details(&self, view: &DatabaseView, library: &Library, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -1491,16 +1573,6 @@ impl DatabasesPage {
                     })),
             );
         }
-        if let Some(file) = &database.file {
-            connection = connection.child(
-                group("File", cx).child(
-                    div()
-                        .font_family(ui::mono(cx))
-                        .text_size(rems(0.75))
-                        .child(shown(&file.path)),
-                ),
-            );
-        }
         if database.server.is_some() {
             let read = self
                 .read
@@ -1532,9 +1604,7 @@ impl DatabasesPage {
             );
         }
         let mut parts = vec![connection.into_any_element()];
-        if matches!(database.kind(), DatabaseKind::Postgres) {
-            parts.push(self.ai_access(view, library, cx).into_any_element());
-        }
+        parts.push(self.ai_access(view, library, cx).into_any_element());
         parts.push(self.record_buttons(view, library, cx).into_any_element());
         parts
     }
@@ -1763,11 +1833,16 @@ impl DatabasesPage {
                 div()
                     .text_size(rems(0.75))
                     .text_color(muted)
-                    .child(shown(&route_line(database, alias))),
+                    .child(if supported(database.kind()) {
+                        shown(&route_line(database, alias))
+                    } else {
+                        kind_label(database.kind()).to_owned()
+                    }),
             );
         let parts = match database.kind() {
             DatabaseKind::CloudSql => self.cloud_details(view, library, cx),
-            _ => self.server_details(view, library, cx),
+            DatabaseKind::Postgres => self.server_details(view, library, cx),
+            _ => self.unsupported_details(view, cx),
         };
         div()
             .id("database-details")
