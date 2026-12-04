@@ -1,10 +1,11 @@
 use crate::{
-    backend::{Event, Session, TmuxSession},
+    backend::{Event, Session, TmuxSession, validate_tmux_session_name},
     terminal::TerminalView,
     tmux_control::{Control, Pane, Snapshot, Split, Update, Window as TmuxWindow},
     workspace::reconnect::{self, Next, Recovery},
 };
 use gpui::{prelude::*, *};
+use gpui_component::input::{InputEvent, InputState};
 #[cfg(feature = "owned-core")]
 use lunport_service::desktop_core::recent::{TmuxIdentity, TmuxWorkspace};
 use std::{
@@ -76,6 +77,8 @@ pub struct TmuxView {
     focus: FocusHandle,
     status: String,
     sessions: Option<Vec<TmuxSession>>,
+    name_input: Option<Entity<InputState>>,
+    name_error: Option<&'static str>,
     snapshot: Option<Snapshot>,
     location: Location,
     #[cfg(feature = "owned-core")]
@@ -119,6 +122,8 @@ impl TmuxView {
             focus: cx.focus_handle(),
             status: "Looking up remote tmux sessions…".into(),
             sessions: None,
+            name_input: None,
+            name_error: None,
             snapshot: None,
             location: Location::default(),
             #[cfg(feature = "owned-core")]
@@ -769,15 +774,49 @@ impl TmuxView {
         this
     }
 
+    fn name_input(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
+        self.name_input.get_or_insert_with(|| {
+            let input = cx.new(|cx| InputState::new(window, cx).validate(|value, _| value.encode_utf16().count() <= 128));
+            cx.subscribe_in(&input, window, |view, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    view.name_error = None;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { secondary: false } if view.sessions.is_some() => view.choose(None, window, cx),
+                _ => {}
+            }).detach();
+            input
+        }).clone()
+    }
+
     fn choose(&mut self, row: Option<TmuxSession>, window: &mut Window, cx: &mut Context<Self>) {
+        let name = if row.is_none() {
+            let input = self.name_input(window, cx);
+            let name = input.read(cx).value();
+            if name.is_empty() {
+                input.update(cx, |input, cx| input.focus(window, cx));
+                return;
+            }
+            if let Err(error) = validate_tmux_session_name(&name) {
+                self.name_error = Some(error);
+                input.update(cx, |input, cx| input.focus(window, cx));
+                cx.notify();
+                return;
+            }
+            Some(name)
+        } else {
+            None
+        };
         let result = {
             let port = self.port.borrow();
+            // Preview fixtures have no transport, even when submitting a valid name.
             let Some(session) = &port.session else { return };
             if let Some(row) = &row {
                 session.attach(row)
-            } else {
-                let name = fresh_name(self.sessions.as_deref().unwrap_or_default());
+            } else if let Some(name) = name {
                 session.create(&name)
+            } else {
+                return;
             }
         };
         match result {
@@ -787,6 +826,8 @@ impl TmuxView {
                 self.focus.focus(window);
                 self.focus_on_attach = true;
                 self.sessions = None;
+                self.name_input = None;
+                self.name_error = None;
                 self.status = "Attaching to tmux…".into();
             }
             Err(error) => self.status = error,
@@ -853,16 +894,9 @@ fn should_focus_pane(
     (requested && owns_focus) || previous.is_some_and(|(id, focused)| id != current && focused)
 }
 
-fn fresh_name(sessions: &[TmuxSession]) -> String {
-    (1..)
-        .map(|i| format!("lunport-{i}"))
-        .find(|name| sessions.iter().all(|s| &s.name != name))
-        .unwrap()
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{TmuxSession, finish_capture, fresh_name, same_session, should_focus_pane};
+    use super::{TmuxSession, finish_capture, same_session, should_focus_pane};
 
     #[test]
     fn reconnect_uses_the_session_instance_even_when_renamed() {
@@ -900,16 +934,5 @@ mod tests {
         assert!(finish_capture(&mut pending, "%0"));
         assert!(!finish_capture(&mut pending, "%0"));
         assert!(pending.is_empty());
-    }
-    #[test]
-    fn generated_name_skips_existing_sessions() {
-        let session = TmuxSession {
-            id: "$0".into(),
-            name: "lunport-1".into(),
-            created: "1".into(),
-            server: "1:1".into(),
-            destroy_unattached: false,
-        };
-        assert_eq!(fresh_name(&[session]), "lunport-2");
     }
 }

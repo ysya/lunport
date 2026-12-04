@@ -1,11 +1,12 @@
 //! A tmux tab laid out as the web interface's tmux workspace: the windows and pane actions over the panes, the session picker,
 //! and the connection's progress or failure in the middle of the tab.
-use super::{DetachRequested, Split, TmuxView, fresh_name};
+use super::{DetachRequested, Split, TmuxView};
 use crate::ui;
 use gpui::{prelude::*, *};
 use gpui_component::{
     ActiveTheme, Disableable, Sizable,
     button::{Button, ButtonVariants},
+    input::{Input, InputState},
 };
 
 /// A small button of the web interface (`size="sm"`): an optional icon before its label.
@@ -210,7 +211,7 @@ impl TmuxView {
     }
 
     /// The sessions on the host to attach to, and a new one to create.
-    fn picker(&self, sessions: &[crate::backend::TmuxSession], cx: &mut Context<Self>) -> Stateful<Div> {
+    fn picker(&self, sessions: &[crate::backend::TmuxSession], name_input: &Entity<InputState>, cx: &mut Context<Self>) -> Stateful<Div> {
         let theme = cx.theme();
         let mut list = div().flex().flex_col().my(rems(0.8));
         for (i, row) in sessions.iter().enumerate() {
@@ -250,7 +251,6 @@ impl TmuxView {
                     ),
             );
         }
-        let name = fresh_name(sessions);
         #[cfg(feature = "owned-core")]
         let resume = self.remembered.as_ref().map(|saved| {
             if let Some(previous) = sessions.iter().find(|row| saved.session.matches(&row.id, &row.created, &row.server)) {
@@ -312,26 +312,15 @@ impl TmuxView {
                             .flex()
                             .gap(rems(0.4))
                             .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .h(rems(2.))
-                                    .px(rems(0.625))
-                                    .flex()
-                                    .items_center()
-                                    .rounded(rems(0.4))
-                                    .border_1()
-                                    .border_color(theme.input)
-                                    .text_size(rems(0.875))
-                                    .text_color(theme.foreground)
-                                    .child(div().truncate().child(name)),
+                                div().flex_1().min_w_0().child(ui::field_size(Input::new(name_input))),
                             )
                             .child(
                                 ui::button("new-tmux", Some("plus"), "Create session")
                                     .primary()
                                     .on_click(cx.listener(|this, _, window, cx| this.choose(None, window, cx))),
                             ),
-                    ),
+                    )
+                    .children(self.name_error.map(|error| div().text_color(theme.danger).child(error))),
             )
     }
 
@@ -547,7 +536,8 @@ impl Render for TmuxView {
             return root.child(self.connection_message(cx));
         }
         if let Some(sessions) = self.sessions.clone() {
-            return root.child(self.picker(&sessions, cx));
+            let name_input = self.name_input(window, cx);
+            return root.child(self.picker(&sessions, &name_input, cx));
         }
         if self.snapshot.is_none() {
             return root.child(self.connection_message(cx));
