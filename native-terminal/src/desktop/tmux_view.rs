@@ -23,6 +23,8 @@ pub(crate) use render::spinner;
 pub use terminate::SessionTerminated;
 use location::Location;
 
+const MISSING_RESUME: &str = "The tmux session you were using is no longer available.";
+
 /// The person asked to leave the session from the status bar: the tab closes the way its own close does.
 pub struct DetachRequested;
 impl EventEmitter<DetachRequested> for TmuxView {}
@@ -79,6 +81,7 @@ pub struct TmuxView {
     sessions: Option<Vec<TmuxSession>>,
     name_input: Option<Entity<InputState>>,
     name_error: Option<&'static str>,
+    resume_unavailable: bool,
     snapshot: Option<Snapshot>,
     location: Location,
     #[cfg(feature = "owned-core")]
@@ -124,6 +127,7 @@ impl TmuxView {
             sessions: None,
             name_input: None,
             name_error: None,
+            resume_unavailable: false,
             snapshot: None,
             location: Location::default(),
             #[cfg(feature = "owned-core")]
@@ -412,6 +416,7 @@ impl TmuxView {
     }
 
     fn discover_sessions(&mut self, sessions: Vec<TmuxSession>, cx: &mut Context<Self>) {
+        self.resume_unavailable = false;
         let mut unavailable = None;
         self.status = if sessions.is_empty() { "No remote sessions." } else { "Choose a remote session." }.into();
         if let Some(target) = self.target.take() {
@@ -433,7 +438,7 @@ impl TmuxView {
                     Err(error) => self.status = error,
                 }
             } else {
-                self.status = "The tmux session you were using is no longer available.".into();
+                self.resume_unavailable = true;
                 unavailable = Some(target);
             }
             self.location = Location::default();
@@ -451,10 +456,15 @@ impl TmuxView {
         let Some((Source::Owned(core), host)) = &self.host else { return };
         let (core, host) = (core.clone(), host.clone());
         let read = cx.background_executor().spawn(async move {
-            if let Some(session) = unavailable {
-                let _ = core.forget_tmux_workspace(&host, &tmux_identity(&session));
+            let unavailable = unavailable.as_ref().map(tmux_identity);
+            if let Some(session) = &unavailable {
+                let _ = core.forget_tmux_workspace(&host, session);
             }
-            core.recent_tmux_workspace(&host).ok().flatten()
+            core.recent_tmux_workspace(&host).ok().flatten().filter(|saved| {
+                unavailable.as_ref().is_none_or(|session| {
+                    !saved.session.matches(&session.id, &session.created, &session.server)
+                })
+            })
         });
         self.tasks.push(cx.spawn(async move |view, cx| {
             let remembered = read.await;
@@ -828,6 +838,7 @@ impl TmuxView {
                 self.sessions = None;
                 self.name_input = None;
                 self.name_error = None;
+                self.resume_unavailable = false;
                 self.status = "Attaching to tmux…".into();
             }
             Err(error) => self.status = error,
@@ -845,12 +856,13 @@ impl TmuxView {
     }
 
     #[cfg(all(debug_assertions, feature = "owned-core"))]
-    pub(crate) fn preview_picker(&mut self, stale: bool) {
+    pub(crate) fn preview_picker(&mut self, state: &str) {
         let Some(mut session) = self.target.take() else { return };
-        self.remembered = Some(TmuxWorkspace {
+        self.resume_unavailable = state == "tmux-resume-stale";
+        self.remembered = (!self.resume_unavailable).then(|| TmuxWorkspace {
             session: tmux_identity(&session), window_id: "@0".into(), pane_id: "%1".into(), updated_at: 1,
         });
-        if stale {
+        if state != "tmux-picker" {
             session.created = "2".into();
         }
         self.snapshot = None;

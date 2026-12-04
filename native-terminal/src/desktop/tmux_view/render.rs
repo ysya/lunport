@@ -1,11 +1,11 @@
 //! A tmux tab laid out as the web interface's tmux workspace: the windows and pane actions over the panes, the session picker,
 //! and the connection's progress or failure in the middle of the tab.
-use super::{DetachRequested, Split, TmuxView};
+use super::{DetachRequested, MISSING_RESUME, Split, TmuxView};
 use crate::ui;
 use gpui::{prelude::*, *};
 use gpui_component::{
     ActiveTheme, Disableable, Sizable,
-    button::{Button, ButtonVariants},
+    button::{Button, ButtonVariant, ButtonVariants},
     input::{Input, InputState},
 };
 
@@ -255,10 +255,12 @@ impl TmuxView {
         let resume = self.remembered.as_ref().map(|saved| {
             if let Some(previous) = sessions.iter().find(|row| saved.session.matches(&row.id, &row.created, &row.server)) {
                 let (session, saved) = (previous.clone(), saved.clone());
-                small("resume-tmux", Some("rotate-cw"), format!("Resume {}", session.name.escape_debug()))
-                    .outline()
-                    .on_click(cx.listener(move |view, _, window, cx| view.choose_remembered(session.clone(), &saved, window, cx)))
-                    .into_any_element()
+                div().flex().child(
+                    small("resume-tmux", Some("rotate-cw"), format!("Resume {}", session.name.escape_debug()))
+                        .h(rems(1.87))
+                        .with_variant(ButtonVariant::Secondary)
+                        .on_click(cx.listener(move |view, _, window, cx| view.choose_remembered(session.clone(), &saved, window, cx))),
+                ).into_any_element()
             } else {
                 div().child("Your last tmux session is no longer available.").into_any_element()
             }
@@ -310,17 +312,54 @@ impl TmuxView {
                     .child(
                         div()
                             .flex()
+                            .items_center()
                             .gap(rems(0.4))
                             .child(
-                                div().flex_1().min_w_0().child(ui::field_size(Input::new(name_input))),
+                                div().flex_1().min_w_0().child(
+                                    gpui::Styled::h(ui::field_size(Input::new(name_input)), rems(2.)),
+                                ),
                             )
                             .child(
                                 ui::button("new-tmux", Some("plus"), "Create session")
+                                    .h(rems(1.87))
+                                    .flex_none()
                                     .primary()
                                     .on_click(cx.listener(|this, _, window, cx| this.choose(None, window, cx))),
                             ),
                     )
                     .children(self.name_error.map(|error| div().text_color(theme.danger).child(error))),
+            )
+    }
+
+    fn error_bar(error: impl Into<SharedString>, cx: &mut Context<Self>) -> Div {
+        let theme = cx.theme();
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .gap(rems(0.53))
+            .px(rems(0.8))
+            .py(rems(0.33))
+            .border_t_1()
+            .border_color(theme.border)
+            .text_size(rems(0.8))
+            .text_color(theme.danger)
+            .child(div().min_w_0().child(error.into()))
+            .child(
+                Button::new("dismiss-tmux-error")
+                    .ghost()
+                    .xsmall()
+                    .size(rems(1.5))
+                    .icon(ui::icon("close").size(rems(0.75)))
+                    .tooltip("Dismiss error")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.resume_unavailable = false;
+                        if let Some(name) = this.session_name().map(str::to_owned) {
+                            this.status = name;
+                        }
+                        cx.notify();
+                    })),
             )
     }
 
@@ -537,45 +576,16 @@ impl Render for TmuxView {
         }
         if let Some(sessions) = self.sessions.clone() {
             let name_input = self.name_input(window, cx);
-            return root.child(self.picker(&sessions, &name_input, cx));
+            return root.child(self.picker(&sessions, &name_input, cx)).when(self.resume_unavailable, |root| {
+                root.child(Self::error_bar(MISSING_RESUME, cx))
+            });
         }
         if self.snapshot.is_none() {
             return root.child(self.connection_message(cx));
         }
         let error = self.error().map(str::to_owned);
-        let theme = cx.theme().clone();
         root.children(self.toolbar(cx))
             .children(self.viewport(cx))
-            .when_some(error, |root, error| {
-                root.child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .justify_between()
-                        .gap(rems(0.53))
-                        .px(rems(0.8))
-                        .py(rems(0.33))
-                        .border_t_1()
-                        .border_color(theme.border)
-                        .text_size(rems(0.8))
-                        .text_color(theme.danger)
-                        .child(div().min_w_0().child(error))
-                        .child(
-                            Button::new("dismiss-tmux-error")
-                                .ghost()
-                                .xsmall()
-                                .size(rems(1.5))
-                                .icon(ui::icon("close").size(rems(0.75)))
-                                .tooltip("Dismiss error")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(name) = this.session_name().map(str::to_owned) {
-                                        this.status = name;
-                                    }
-                                    cx.notify();
-                                })),
-                        ),
-                )
-            })
+            .when_some(error, |root, error| root.child(Self::error_bar(error, cx)))
     }
 }
