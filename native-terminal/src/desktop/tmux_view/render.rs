@@ -263,6 +263,9 @@ impl TmuxView {
                     .text_color(theme.foreground)
                     .child("Choose a tmux session"),
             )
+            .when(!matches!(self.status.as_str(), "Choose a remote session." | "No remote sessions."), |picker| {
+                picker.child(div().text_color(theme.danger).child(self.status.clone()))
+            })
             .map(|picker| {
                 if sessions.is_empty() {
                     picker.child(div().my(rems(0.8)).child("No running tmux sessions on this host."))
@@ -323,26 +326,44 @@ impl TmuxView {
             .min_h_0()
             .p(rems(1.))
             .text_color(theme.muted_foreground)
-            .when(!self.ended, |m| m.child(spinner("tmux-connecting", 1.25)))
+            .when(!self.ended || self.retry.is_some(), |m| m.child(spinner("tmux-connecting", 1.25)))
             .child(
                 div()
                     .font_weight(FontWeight::BOLD)
                     .text_center()
                     .child(if self.asking() { "Authentication required".into() } else { self.status.clone() }),
             );
-        if self.ended
-            && let Some((source, host)) = self.host.clone()
-        {
-            message = message.child(
-                div().flex().flex_wrap().gap(rems(0.4)).child(
-                    small("tmux-retry", Some("rotate-cw"), "Reconnect")
-                        .primary()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            *this = Self::connect(source.clone(), &host, cx);
-                            cx.notify();
-                        })),
-                ),
-            );
+        let waiting = self.retry.is_some();
+        let retrying = self.recovery.retrying();
+        if (self.host.is_some() && self.ended) || retrying {
+            message = message.child(div().flex().flex_wrap().gap(rems(0.4))
+                .when(self.ended, |actions| {
+                    actions.child(
+                        small("tmux-retry", Some("rotate-cw"), if waiting { "Retry now" } else { "Reconnect" })
+                            .primary()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.focus.focus(window);
+                                this.restart(false, false, cx);
+                            })),
+                    )
+                })
+                .when(self.ended && !waiting, |actions| {
+                    actions.child(
+                        small("tmux-choose-again", None, "Choose a session")
+                            .outline()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.focus.focus(window);
+                                this.restart(false, true, cx);
+                            })),
+                    )
+                })
+                .when(retrying, |actions| {
+                    actions.child(
+                        small("tmux-stop-retry", None, "Stop retrying")
+                            .outline()
+                            .on_click(cx.listener(|this, _, _, cx| this.stop_retrying(cx))),
+                    )
+                }));
         }
         message
     }
@@ -453,6 +474,9 @@ impl TmuxView {
 
 impl Render for TmuxView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.ended && self.pane_focused(window, cx) {
+            self.focus.focus(window);
+        }
         if !self.ended
             && let Some(active) = self.active()
         {

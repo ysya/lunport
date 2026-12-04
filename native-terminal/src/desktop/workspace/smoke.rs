@@ -119,6 +119,7 @@ impl Workspace {
             unreachable!()
         };
         let terminal = tmux.read(cx).active_terminal().unwrap().clone();
+        let tmux = tmux.clone();
         let workspace = cx.weak_entity();
         window.spawn(cx, async move |cx| {
             next_frame(cx).await;
@@ -133,7 +134,9 @@ impl Workspace {
             press("escape", cx).await;
             cx.update(|window, cx| {
                 assert!(terminal.read(cx).is_focused(window));
+                tmux.update(cx, |view, cx| view.smoke_reconnect(cx));
                 println!("Verified docked SSH reconnect, stale callbacks, terminal and tmux search, focus and tab identity.");
+                println!("Verified the tmux retry waits and can be stopped after a transport loss.");
                 #[cfg(feature = "owned-core")]
                 super::sql_console::smoke(workspace, window, cx);
                 #[cfg(not(feature = "owned-core"))]

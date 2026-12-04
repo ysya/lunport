@@ -24,7 +24,7 @@ pub(crate) mod pages;
 mod palette;
 #[cfg(all(debug_assertions, feature = "owned-core"))]
 mod preview;
-mod reconnect;
+pub(crate) mod reconnect;
 #[cfg(feature = "owned-core")]
 mod records_editor;
 mod render;

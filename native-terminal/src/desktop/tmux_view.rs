@@ -2,6 +2,7 @@ use crate::{
     backend::{Event, Session, TmuxSession},
     terminal::TerminalView,
     tmux_control::{Control, Pane, Snapshot, Split, Update, Window as TmuxWindow},
+    workspace::reconnect::{self, Next, Recovery},
 };
 use gpui::{prelude::*, *};
 use std::{
@@ -9,7 +10,7 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     rc::Rc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 mod render;
@@ -82,6 +83,10 @@ pub struct TmuxView {
     layout_from_pane: Option<String>,
     rendered_pane: Option<(String, Entity<TerminalView>)>,
     ended: bool,
+    /// The session last identified by tmux, for reconnecting to that exact instance.
+    target: Option<TmuxSession>,
+    recovery: Recovery,
+    retry: Option<Task<()>>,
     // A question about ending a window or the session is waiting for its answer.
     ending: bool,
     detach_warning: bool,
@@ -115,6 +120,9 @@ impl TmuxView {
             layout_from_pane: None,
             rendered_pane: None,
             ended: false,
+            target: None,
+            recovery: Recovery::default(),
+            retry: None,
             ending: false,
             detach_warning: false,
             tasks: Vec::new(),
@@ -148,9 +156,13 @@ impl TmuxView {
             Err(error) => this.finish(error),
             Ok((session, events)) => {
                 this.port.borrow_mut().session = Some(session);
+                let port = Rc::downgrade(&this.port);
                 this.tasks.push(cx.spawn(async move |view, cx| {
                     while let Ok(first) = events.recv().await {
                         let result = view.update(cx, |this, cx| {
+                            if this.ended || port.as_ptr() != Rc::as_ptr(&this.port) {
+                                return true;
+                            }
                             for event in std::iter::once(first)
                                 .chain(std::iter::from_fn(|| events.try_recv().ok()).take(15))
                             {
@@ -171,10 +183,12 @@ impl TmuxView {
                         }
                     }
                     let _ = view.update(cx, |this, cx| {
-                        this.finish("Remote tmux transport closed.".into());
-                        cx.notify();
+                        if !this.ended && port.as_ptr() == Rc::as_ptr(&this.port) {
+                            this.after_end("Remote tmux transport closed.".into(), true, cx);
+                        }
                     });
                 }));
+                let port = Rc::downgrade(&this.port);
                 this.tasks.push(cx.spawn(async move |view, cx| {
                     loop {
                         cx.background_executor()
@@ -182,8 +196,11 @@ impl TmuxView {
                             .await;
                         if view
                             .update(cx, |this, cx| {
+                                if this.ended || port.as_ptr() != Rc::as_ptr(&this.port) {
+                                    return true;
+                                }
                                 if !this.opened {
-                                    return this.ended;
+                                    return false;
                                 }
                                 let changes = this.port.borrow_mut().control.tick();
                                 this.apply(changes, cx);
@@ -211,6 +228,58 @@ impl TmuxView {
         self.port.borrow_mut().session = None;
     }
 
+    fn after_end(&mut self, reason: String, retryable: bool, cx: &mut Context<Self>) {
+        self.finish(reason);
+        match self.recovery.ended(retryable, crate::settings::auto_reconnect(cx), Instant::now()) {
+            Next::Stay => {}
+            Next::Paused => self.status = reconnect::PAUSED.into(),
+            Next::Retry(number, delay) => {
+                self.status = reconnect::waiting(number);
+                let port = Rc::downgrade(&self.port);
+                self.retry = Some(cx.spawn(async move |view, cx| {
+                    cx.background_executor().timer(delay).await;
+                    let _ = view.update(cx, |this, cx| {
+                        if !this.ended || port.as_ptr() != Rc::as_ptr(&this.port) {
+                            return;
+                        }
+                        if let Some(retry) = this.retry.take() {
+                            retry.detach();
+                            if crate::settings::auto_reconnect(cx) {
+                                this.restart(true, false, cx);
+                            } else {
+                                this.stop_retrying(cx);
+                            }
+                        }
+                    });
+                }));
+            }
+        }
+        cx.notify();
+    }
+
+    fn restart(&mut self, automatic: bool, choose_again: bool, cx: &mut Context<Self>) {
+        let Some((source, host)) = self.host.clone() else { return };
+        let mut next = Self::connect(source, &host, cx);
+        next.focus = self.focus.clone();
+        next.focus_on_attach = true;
+        if !choose_again {
+            next.target = self.target.take();
+        }
+        if automatic && !next.ended {
+            next.recovery = self.recovery;
+            next.status = next.recovery.reconnecting();
+        }
+        *self = next;
+        cx.notify();
+    }
+
+    fn stop_retrying(&mut self, cx: &mut Context<Self>) {
+        self.retry = None;
+        self.recovery.stop();
+        self.finish("Disconnected".into());
+        cx.notify();
+    }
+
     pub fn may_end_on_detach(&self) -> bool {
         self.detach_warning && !self.ended
     }
@@ -236,6 +305,9 @@ impl TmuxView {
     }
 
     pub fn active_terminal(&self) -> Option<&Entity<TerminalView>> {
+        if self.ended {
+            return None;
+        }
         self.panes
             .get(&self.active()?.active_pane_id)
             .map(|pane| &pane.terminal)
@@ -283,26 +355,48 @@ impl TmuxView {
             }
             Event::Opened => {
                 self.opened = true;
+                self.recovery.opened(Instant::now());
                 self.port.borrow_mut().control = Control::new();
-                self.status = "Waiting for tmux…".into();
+                self.status = "Loading tmux workspace…".into();
             }
             Event::Status(message) => self.status = message,
-            Event::Ended(message) | Event::Lost(message) => self.finish(message),
-            Event::TmuxSessions(sessions) => {
-                self.status = if sessions.is_empty() {
-                    "No remote sessions."
-                } else {
-                    "Choose a remote session."
-                }
-                .into();
-                self.sessions = Some(sessions);
-            }
+            Event::Ended(message) => self.after_end(message, false, cx),
+            Event::Lost(message) => self.after_end(message, true, cx),
+            Event::TmuxSessions(sessions) => self.discover_sessions(sessions),
             Event::Output(bytes) => {
                 let changes = self.port.borrow_mut().control.feed(&bytes);
                 self.apply(changes, cx);
             }
         }
         cx.notify();
+    }
+
+    fn discover_sessions(&mut self, sessions: Vec<TmuxSession>) {
+        self.status = if sessions.is_empty() { "No remote sessions." } else { "Choose a remote session." }.into();
+        if let Some(target) = self.target.take() {
+            if let Some(row) = sessions.iter().find(|row| same_session(&target, row)) {
+                let attached = self
+                    .port
+                    .borrow()
+                    .session
+                    .as_ref()
+                    .ok_or_else(|| "The tmux connection has ended.".to_owned())
+                    .and_then(|session| session.attach(row));
+                match attached {
+                    Ok(()) => {
+                        self.detach_warning = row.destroy_unattached;
+                        self.target = Some(target);
+                        self.status = "Attaching to tmux…".into();
+                        return;
+                    }
+                    Err(error) => self.status = error,
+                }
+            } else {
+                self.status = "The tmux session you were using is no longer available.".into();
+            }
+            self.recovery.stop();
+        }
+        self.sessions = Some(sessions);
     }
 
     /// Adds the host to the recent connections once its first session is attached. The record is optional, and a view without
@@ -330,6 +424,18 @@ impl TmuxView {
             match change {
                 Update::Topology => self.command(Control::snapshot),
                 Update::Snapshot(model) => {
+                    let attached = TmuxSession {
+                        id: model.session_id.clone(),
+                        name: model.session_name.clone(),
+                        created: model.session_created.clone(),
+                        server: model.server.clone(),
+                        destroy_unattached: model.destroy_unattached,
+                    };
+                    if self.target.as_ref().is_some_and(|target| !same_session(target, &attached)) {
+                        self.after_end("The selected tmux session changed before it could be opened.".into(), false, cx);
+                        break;
+                    }
+                    self.target = Some(attached);
                     if !std::mem::replace(&mut self.recorded, true) {
                         self.remember_connection(cx);
                     }
@@ -360,8 +466,7 @@ impl TmuxView {
                     }
                 }
                 Update::SnapshotError(reason) => {
-                    self.finish(format!("Unable to read the remote tmux layout: {reason}"));
-                    cx.notify();
+                    self.after_end(format!("Unable to read the remote tmux layout: {reason}"), false, cx);
                     break;
                 }
                 Update::Error(reason) => {
@@ -370,8 +475,7 @@ impl TmuxView {
                 }
                 Update::SessionEnded => cx.emit(SessionTerminated),
                 Update::Exit(reason) => {
-                    self.finish(reason);
-                    cx.notify();
+                    self.after_end(reason, false, cx);
                     break;
                 }
             }
@@ -441,7 +545,10 @@ impl TmuxView {
         this.apply(
             vec![
                 Update::Snapshot(Snapshot {
+                    session_id: "$0".into(),
                     session_name: "Preview".into(),
+                    session_created: "1".into(),
+                    server: "1:1".into(),
                     destroy_unattached: false,
                     active_window_id: "@0".into(),
                     windows: vec![TmuxWindow {
@@ -472,6 +579,29 @@ impl TmuxView {
         this
     }
 
+    /// Exercises the connection-loss and cancellation paths on the synthetic tmux session.
+    pub(crate) fn smoke_reconnect(&mut self, cx: &mut Context<Self>) {
+        self.receive(Event::Opened, cx);
+        self.receive(Event::Lost("Connection lost".into()), cx);
+        assert!(self.ended && self.retry.is_some());
+        assert_eq!(self.status, "Waiting to reconnect (1/5)");
+        self.stop_retrying(cx);
+        assert!(self.ended && self.retry.is_none() && !self.recovery.retrying());
+        assert_eq!(self.status, "Disconnected");
+    }
+
+    /// The synthetic session after a transport loss, with a retry that stays waiting.
+    #[cfg(all(debug_assertions, feature = "owned-core"))]
+    pub(crate) fn preview_waiting(&mut self, cx: &mut Context<Self>) {
+        self.ended = true;
+        let now = Instant::now();
+        self.recovery.opened(now);
+        if let Next::Retry(number, _) = self.recovery.ended(true, true, now) {
+            self.status = reconnect::waiting(number);
+            self.retry = Some(cx.spawn(async |_, _| std::future::pending::<()>().await));
+        }
+    }
+
     /// A session on `host_id` with two windows, the first split side by side, as the preview shows it without a connection.
     #[cfg(all(debug_assertions, feature = "owned-core"))]
     pub fn preview(host_id: &str, cx: &mut Context<Self>) -> Self {
@@ -489,7 +619,10 @@ impl TmuxView {
         this.apply(
             vec![
                 Update::Snapshot(Snapshot {
+                    session_id: "$0".into(),
                     session_name: "main".into(),
+                    session_created: "1".into(),
+                    server: "1:1".into(),
                     destroy_unattached: false,
                     active_window_id: "@0".into(),
                     windows: vec![
@@ -531,9 +664,8 @@ impl TmuxView {
         let result = {
             let port = self.port.borrow();
             let Some(session) = &port.session else { return };
-            if let Some(row) = row {
-                self.detach_warning = row.destroy_unattached;
-                session.attach(&row)
+            if let Some(row) = &row {
+                session.attach(row)
             } else {
                 let name = fresh_name(self.sessions.as_deref().unwrap_or_default());
                 session.create(&name)
@@ -541,15 +673,21 @@ impl TmuxView {
         };
         match result {
             Ok(()) => {
+                self.detach_warning = row.as_ref().is_some_and(|row| row.destroy_unattached);
+                self.target = row;
                 self.focus.focus(window);
                 self.focus_on_attach = true;
                 self.sessions = None;
-                self.status = "Opening remote session…".into();
+                self.status = "Attaching to tmux…".into();
             }
             Err(error) => self.status = error,
         }
         cx.notify();
     }
+}
+
+fn same_session(first: &TmuxSession, second: &TmuxSession) -> bool {
+    first.id == second.id && first.created == second.created && first.server == second.server
 }
 
 // Earlier output already belongs to the capture. A later capture supersedes
@@ -584,7 +722,26 @@ fn fresh_name(sessions: &[TmuxSession]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{TmuxSession, finish_capture, fresh_name, should_focus_pane};
+    use super::{TmuxSession, finish_capture, fresh_name, same_session, should_focus_pane};
+
+    #[test]
+    fn reconnect_uses_the_session_instance_even_when_renamed() {
+        let current = TmuxSession {
+            id: "$3".into(),
+            name: "main".into(),
+            created: "4".into(),
+            server: "5:6".into(),
+            destroy_unattached: false,
+        };
+        let mut discovered = current.clone();
+        discovered.name = "logs".into();
+        assert!(same_session(&current, &discovered));
+        discovered.created = "7".into();
+        assert!(!same_session(&current, &discovered));
+        discovered.created = current.created.clone();
+        discovered.server = "8:9".into();
+        assert!(!same_session(&current, &discovered));
+    }
     #[test]
     fn focus_follows_active_pane_only_from_the_requesting_control_or_previous_terminal() {
         assert!(should_focus_pane("%2", None, true, true));

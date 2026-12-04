@@ -12,13 +12,13 @@ const RETRY_DELAYS: [Duration; 5] = [
 ];
 /// A connection that stayed open this long has earned a full set of attempts again.
 const STABLE_CONNECTION: Duration = Duration::from_secs(10);
-const PAUSED: &str =
+pub(crate) const PAUSED: &str =
     "Automatic reconnect paused after 5 attempts. Try again when the connection is available.";
 const STOPPED: &str = "Disconnected";
 
 /// What a shell tab remembers from one connection to the next.
 #[derive(Clone, Copy, Debug, Default)]
-pub(super) struct Recovery {
+pub(crate) struct Recovery {
     retries: usize,
     /// An automatic attempt is waiting or under way and has not opened a shell yet.
     recovering: bool,
@@ -26,7 +26,7 @@ pub(super) struct Recovery {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum Next {
+pub(crate) enum Next {
     /// Wait, then make the attempt with this number.
     Retry(usize, Duration),
     /// Every automatic attempt failed.
@@ -36,14 +36,14 @@ pub(super) enum Next {
 }
 
 impl Recovery {
-    pub(super) fn opened(&mut self, now: Instant) {
+    pub(crate) fn opened(&mut self, now: Instant) {
         self.opened = Some(now);
         self.recovering = false;
     }
 
     /// The connection ended at `now`. Only a connection that had opened, or an automatic attempt to
     /// replace one, is retried: a first connection that fails waits for the person.
-    pub(super) fn ended(&mut self, retryable: bool, automatic: bool, now: Instant) -> Next {
+    pub(crate) fn ended(&mut self, retryable: bool, automatic: bool, now: Instant) -> Next {
         let opened = self.opened.take();
         if opened.is_some_and(|at| now.duration_since(at) >= STABLE_CONNECTION) {
             self.retries = 0;
@@ -60,18 +60,26 @@ impl Recovery {
         Next::Retry(self.retries, *delay)
     }
 
+    pub(crate) fn retrying(&self) -> bool {
+        self.recovering
+    }
+
+    pub(crate) fn reconnecting(&self) -> String {
+        format!("Reconnecting… ({}/{})", self.retries, RETRY_DELAYS.len())
+    }
+
     /// The person asked for a connection, so the attempts start over.
     fn manual(&mut self) {
         *self = Self::default();
     }
 
     /// The person stopped the pending attempt. A later drop continues the count.
-    fn stop(&mut self) {
+    pub(crate) fn stop(&mut self) {
         self.recovering = false;
     }
 }
 
-fn waiting(attempt: usize) -> String {
+pub(crate) fn waiting(attempt: usize) -> String {
     format!(
         "Waiting to reconnect ({attempt}/{})",
         RETRY_DELAYS.len()

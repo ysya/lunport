@@ -39,7 +39,10 @@ pub struct Window {
 }
 #[derive(Debug, Clone)]
 pub struct Snapshot {
+    pub session_id: String,
     pub session_name: String,
+    pub session_created: String,
+    pub server: String,
     pub destroy_unattached: bool,
     pub active_window_id: String,
     pub windows: Vec<Window>,
@@ -121,6 +124,7 @@ fn snapshot(lines: &[Vec<u8>], session: &(String, String)) -> Result<Snapshot, S
     let mut windows = BTreeMap::new();
     let mut membership = HashMap::new();
     let mut current = None;
+    let mut identity = None;
     let mut destroy_unattached = false;
     for bytes in lines {
         let row = String::from_utf8_lossy(bytes);
@@ -132,6 +136,13 @@ fn snapshot(lines: &[Vec<u8>], session: &(String, String)) -> Result<Snapshot, S
                 .split_once(':')
                 .is_some_and(|(a, b)| number::<u64>(a).is_ok() && number::<u64>(b).is_ok())
         {
+            return Err("Invalid tmux snapshot.".into());
+        }
+        let row_identity = (f[1], f[2]);
+        let (created, server) = identity.get_or_insert_with(|| {
+            (row_identity.0.to_owned(), row_identity.1.to_owned())
+        });
+        if (created.as_str(), server.as_str()) != row_identity {
             return Err("Invalid tmux snapshot.".into());
         }
         destroy_unattached |= !matches!(f[15], "" | "off" | "0" | "false");
@@ -206,8 +217,12 @@ fn snapshot(lines: &[Vec<u8>], session: &(String, String)) -> Result<Snapshot, S
     if windows.iter().any(|w| w.active_pane_id.is_empty()) {
         return Err("Missing active tmux pane.".into());
     }
+    let (session_created, server) = identity.ok_or("Missing active tmux window.")?;
     Ok(Snapshot {
+        session_id: session.0.clone(),
         session_name: session.1.clone(),
+        session_created,
+        server,
         destroy_unattached,
         active_window_id: current.ok_or("Missing active tmux window.")?,
         windows,
@@ -736,6 +751,19 @@ mod tests {
         data.extend(format!("%end 2 {seq} 1\n").bytes());
         data
     }
+    #[test]
+    fn rejects_rows_from_different_tmux_session_instances() {
+        let session = ("$3".to_owned(), "main".to_owned());
+        let first = b"$3|2|4:5|@12|0|1|80|24|0|%0|0|0|80|24|1|off|shell".to_vec();
+        let other = |created, server| {
+            format!("$3|{created}|{server}|@13|1|0|80|24|0|%1|0|0|80|24|1|off|logs")
+                .into_bytes()
+        };
+        assert!(snapshot(&[first.clone(), other("2", "4:5")], &session).is_ok());
+        assert!(snapshot(&[first.clone(), other("3", "4:5")], &session).is_err());
+        assert!(snapshot(&[first, other("2", "6:5")], &session).is_err());
+    }
+
     #[test]
     fn bounds_visible_layouts_before_constructing_terminals() {
         let session = ("$1".to_string(), "test".to_string());
