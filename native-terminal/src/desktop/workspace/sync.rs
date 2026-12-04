@@ -27,7 +27,10 @@ use lunport_service::desktop_core::{
     },
 };
 pub(super) use smoke::smoke;
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 pub(super) struct SyncDocument {
     core: Arc<DesktopCore>,
@@ -42,7 +45,25 @@ pub(super) struct SyncDocument {
     membership: Option<MembershipDevices>,
     reviews: reviews::Reviews,
     review_generation: u64,
-    cooldown: Option<gpui::Task<()>>,
+    /// The next read of the status when no event arrives first, as the web interface polls: often while something changes,
+    /// once a minute otherwise, and no later than the end of a server cooldown.
+    poll: Option<gpui::Task<()>>,
+    /// When the server's cooldown ends, and the timer that counts its seconds down on the page.
+    cooldown_deadline: Option<Instant>,
+    cooldown_ticker: Option<gpui::Task<()>>,
+    /// Whether the last read of the status failed while an earlier one is still shown.
+    refresh_failed: bool,
+    /// What each device list last said on its own: why it could not be read, or how a revocation went.
+    account_error: Option<String>,
+    account_notice: Option<(String, bool)>,
+    member_error: Option<String>,
+    member_notice: Option<(String, bool)>,
+    /// When each device list was read, so that one older than the web interface keeps it is read again when it is opened.
+    accounts_read: Option<Instant>,
+    membership_read: Option<Instant>,
+    /// The server address typed for a new account whose sign-in methods were asked for, and whether that failed.
+    discovery: Option<(String, bool)>,
+    discovery_task: Option<gpui::Task<()>>,
     notice: Option<String>,
     error: Option<String>,
     /// Whether the error is the page's own check of what was typed, shown as it is rather than as a sync problem.
@@ -85,8 +106,9 @@ impl SyncDocument {
         .detach();
         let service =
             cx.new(|cx| InputState::new(window, cx).placeholder("https://sync.example.com"));
-        cx.subscribe(&service, |_, _, event: &InputEvent, cx| {
+        cx.subscribe(&service, |view, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
+                view.discover_later(cx);
                 cx.notify();
             }
         })
@@ -103,7 +125,18 @@ impl SyncDocument {
             membership: None,
             reviews: Default::default(),
             review_generation: 0,
-            cooldown: None,
+            poll: None,
+            cooldown_deadline: None,
+            cooldown_ticker: None,
+            refresh_failed: false,
+            account_error: None,
+            account_notice: None,
+            member_error: None,
+            member_notice: None,
+            accounts_read: None,
+            membership_read: None,
+            discovery: None,
+            discovery_task: None,
             notice: None,
             error: None,
             local_error: false,
@@ -191,25 +224,31 @@ impl SyncDocument {
         }
         let status = match result {
             Ok(status) => status,
+            // As the web interface does, a failed read keeps showing the status read before it, with a way to read again.
+            Err(_) if self.status.is_some() => {
+                self.refresh_failed = true;
+                self.schedule_poll(cx);
+                return;
+            }
             Err(error) => {
                 self.status = None;
                 self.clear_secrets(cx);
-                self.accounts = None;
-                self.membership = None;
+                self.forget_devices();
                 self.methods = None;
                 self.change_origin = None;
                 self.set_error(error, false);
+                self.schedule_poll(cx);
                 return;
             }
         };
+        self.refresh_failed = false;
         if self
             .status
             .as_ref()
             .is_none_or(|last| !same_scope(last, &status))
         {
             self.clear_secrets(cx);
-            self.accounts = None;
-            self.membership = None;
+            self.forget_devices();
             self.methods = None;
         }
         if self
@@ -219,32 +258,168 @@ impl SyncDocument {
         {
             self.change_origin = None;
         }
-        self.cooldown = None;
-        if status.cooldown_seconds > 0 {
-            let observation = status.observation.clone();
-            let timer = cx
-                .background_executor()
-                .timer(Duration::from_secs(status.cooldown_seconds));
-            self.cooldown = Some(cx.spawn(async move |view, cx| {
-                timer.await;
-                let _ = view.update(cx, |view, cx| {
-                    if view
-                        .status
-                        .as_ref()
-                        .is_some_and(|s| s.observation == observation)
-                    {
-                        view.refresh(cx);
-                    }
-                });
-            }));
+        if status.configured {
+            self.discovery = None;
+            self.discovery_task = None;
         }
         self.status = Some(status);
+        self.start_cooldown(cx);
+        self.schedule_poll(cx);
     }
 
-    /// Loads what the web interface shows as soon as the state calls for it: the conflicts to review and the library setup's
-    /// progress. Each is asked for once for the observed account; their own buttons ask again.
+    /// Forgets both device lists and what they said, so that they are read again for the account now observed.
+    fn forget_devices(&mut self) {
+        self.accounts = None;
+        self.membership = None;
+        self.accounts_read = None;
+        self.membership_read = None;
+        self.account_error = None;
+        self.account_notice = None;
+        self.member_error = None;
+        self.member_notice = None;
+    }
+
+    /// Counts the server's cooldown down each second, from the moment it ends rather than from the seconds it had left when it
+    /// was read, so the page shows what is left as the web interface does.
+    fn start_cooldown(&mut self, cx: &mut Context<Self>) {
+        self.cooldown_ticker = None;
+        self.cooldown_deadline = None;
+        let Some(s) = self.status.as_ref() else { return };
+        let left = match s.cooldown_until_ms {
+            Some(until) => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis() as u64);
+                Duration::from_millis(until.saturating_sub(now))
+            }
+            None => Duration::from_secs(s.cooldown_seconds),
+        };
+        if left.is_zero() {
+            return;
+        }
+        self.cooldown_deadline = Some(Instant::now() + left);
+        self.cooldown_ticker = Some(cx.spawn(async move |view, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let running = view.update(cx, |view, cx| {
+                    let left = view.cooldown_left();
+                    if let Some(status) = view.status.as_mut() {
+                        status.cooldown_seconds = left;
+                    }
+                    cx.notify();
+                    left > 0
+                });
+                if !matches!(running, Ok(true)) {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// The whole seconds left in the server's cooldown, rounded up as the web interface rounds them.
+    fn cooldown_left(&self) -> u64 {
+        self.cooldown_deadline.map_or(0, |deadline| {
+            let left = deadline.saturating_duration_since(Instant::now());
+            left.as_millis().div_ceil(1000) as u64
+        })
+    }
+
+    /// Reads the status again after the web interface's fallback interval, in case no event tells the page it changed. Events
+    /// always reach this page, so a library without an account that is not in the middle of anything is not read again.
+    fn schedule_poll(&mut self, cx: &mut Context<Self>) {
+        self.poll = None;
+        #[cfg(debug_assertions)]
+        if self.preview.is_some() {
+            return;
+        }
+        let wait = match self.status.as_ref() {
+            Some(s) if !s.available => return,
+            Some(s) => {
+                let changing = s.login_pending
+                    || s.connecting
+                    || s.syncing
+                    || s.automatic_phase == "syncing";
+                if !s.configured && !changing {
+                    return;
+                }
+                let fallback = Duration::from_secs(if changing { 5 } else { 60 });
+                let cooldown = self
+                    .cooldown_deadline
+                    .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+                    .unwrap_or_default();
+                if cooldown.is_zero() { fallback } else { fallback.min(cooldown) }
+            }
+            None => Duration::from_secs(60),
+        };
+        let observation = self.status.as_ref().map(|s| s.observation.clone());
+        let timer = cx.background_executor().timer(wait);
+        self.poll = Some(cx.spawn(async move |view, cx| {
+            timer.await;
+            let _ = view.update(cx, |view, cx| {
+                if view.status.as_ref().map(|s| &s.observation) == observation.as_ref() {
+                    view.refresh(cx);
+                }
+            });
+        }));
+    }
+
+    /// Asks the server typed for a new account which sign-in methods it offers, half a second after the typing stops and only
+    /// for a complete HTTPS origin, as the web interface does. It runs beside the page's own work, which it does not block.
+    fn discover_later(&mut self, cx: &mut Context<Self>) {
+        #[cfg(debug_assertions)]
+        if self.preview.is_some() {
+            return;
+        }
+        self.discovery = None;
+        self.discovery_task = None;
+        let Some(status) = self.status.clone().filter(|s| !s.configured) else {
+            return;
+        };
+        let origin = self.origin(&status, cx);
+        if !lunport_service::desktop_core::sync_ui::service_origin(&origin) {
+            return;
+        }
+        let core = self.core.clone();
+        self.discovery_task = Some(cx.spawn(async move |view, cx| {
+            cx.background_executor().timer(Duration::from_millis(500)).await;
+            let asked = origin.clone();
+            let Ok(work) = view.update(cx, |view, cx| {
+                view.discovery = Some((asked.clone(), false));
+                cx.notify();
+                cx.background_executor().spawn(async move {
+                    core.run_sync_action(status, SyncAction::Discover(asked)).await
+                })
+            }) else {
+                return;
+            };
+            let result = work.await;
+            let _ = view.update(cx, |view, cx| {
+                let current = view.status.clone().is_some_and(|s| view.origin(&s, cx) == origin);
+                if !current {
+                    return;
+                }
+                match result {
+                    Ok(SyncResult::Methods { service, passkey, oidc }) => {
+                        view.methods = Some((service, passkey, oidc));
+                        view.discovery = Some((origin, false));
+                    }
+                    _ => view.discovery = Some((origin, true)),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Loads what the web interface shows as soon as the state calls for it: the conflicts to review, the library setup's
+    /// progress, and the device lists whose disclosures are open. Each is asked for once for the observed account, and again
+    /// when the account changes or an action makes it stale; their own buttons ask again.
     fn follow_up(&mut self, cx: &mut Context<Self>) {
         let Some(s) = self.status.clone() else { return };
+        // The web interface drops its list of conflicts when none is left, and reads it afresh when one appears again.
+        if s.conflicts == 0 {
+            self.reviews.conflicts_asked = false;
+            self.reviews.conflicts_failed = false;
+        }
         if self.busy() || s.cooldown_seconds > 0 || s.login_pending {
             return;
         }
@@ -256,6 +431,20 @@ impl SyncDocument {
         {
             self.reviews.progress_asked = true;
             self.run(s, SyncAction::MigrationStatus, cx);
+        } else if self.settings_open
+            && s.account_authenticated
+            && self.accounts.is_none()
+            && self.account_error.is_none()
+        {
+            self.run(s, SyncAction::AccountDevices, cx);
+        } else if self.settings_open
+            && self.membership_open
+            && s.has_session
+            && s.root_fingerprint.is_some()
+            && self.membership.is_none()
+            && self.member_error.is_none()
+        {
+            self.run(s, SyncAction::MembershipDevices, cx);
         }
     }
 
@@ -271,8 +460,21 @@ impl SyncDocument {
         self.working = true;
         self.dirty = self.loading;
         let generation = self.review_generation;
+        let kind = Kind::of(&action);
         self.notice = None;
         self.error = None;
+        match kind {
+            Kind::Accounts | Kind::RevokeAccount => {
+                self.account_error = None;
+                self.account_notice = None;
+            }
+            Kind::Members | Kind::RevokeMember => {
+                self.member_error = None;
+                self.member_notice = None;
+            }
+            Kind::Conflicts => self.reviews.conflicts_failed = false,
+            Kind::Other => {}
+        }
         let core = self.core.clone();
         let work = cx.background_executor().spawn(async move {
             let result = core.clone().run_sync_action(expected.clone(), action).await;
@@ -289,9 +491,21 @@ impl SyncDocument {
                 let mut sign_in = None;
                 view.apply_status(status, cx);
                 match result {
+                    // A revocation is reported in its own list, in the web interface's words, and the list is read again.
+                    Ok(SyncResult::Notice(message))
+                        if matches!(kind, Kind::RevokeAccount | Kind::RevokeMember) =>
+                    {
+                        let account = kind == Kind::RevokeAccount;
+                        let shown = revoke_notice(message, account).to_owned();
+                        view.forget_devices();
+                        if account {
+                            view.account_notice = Some((shown, false));
+                        } else {
+                            view.member_notice = Some((shown, false));
+                        }
+                    }
                     Ok(SyncResult::Notice(message)) => {
-                        view.accounts = None;
-                        view.membership = None;
+                        view.forget_devices();
                         view.reviews = Default::default();
                         view.notice = Some(message.into());
                     }
@@ -314,9 +528,13 @@ impl SyncDocument {
                         }
                         view.methods = Some((service, passkey, oidc));
                     }
-                    Ok(SyncResult::Account(list)) if still_current => view.accounts = Some(list),
+                    Ok(SyncResult::Account(list)) if still_current => {
+                        view.accounts = Some(list);
+                        view.accounts_read = Some(Instant::now());
+                    }
                     Ok(SyncResult::Membership(list)) if still_current => {
-                        view.membership = Some(list)
+                        view.membership = Some(list);
+                        view.membership_read = Some(Instant::now());
                     }
                     Ok(SyncResult::Conflicts(rows))
                         if still_current && view.review_generation == generation =>
@@ -328,12 +546,28 @@ impl SyncDocument {
                     {
                         view.reviews.migration = Some(review)
                     }
+                    // A list that cannot be read says so in its own place, in the web interface's words, and the page goes on.
+                    Err(_) if kind == Kind::Accounts => {
+                        view.account_error = Some("Could not verify account device access. Sign in again or refresh the device list.".into());
+                    }
+                    Err(_) if kind == Kind::Members => {
+                        view.member_error = Some("Could not verify the current device list. Refresh your account and try again.".into());
+                    }
+                    Err(_) if kind == Kind::Conflicts => {
+                        view.reviews.conflicts.clear();
+                        view.reviews.conflicts_failed = true;
+                    }
+                    Err(error) if kind == Kind::RevokeAccount => {
+                        view.account_notice = Some((error.escape_debug().to_string(), true));
+                    }
+                    Err(error) if kind == Kind::RevokeMember => {
+                        view.member_notice = Some((error.escape_debug().to_string(), true));
+                    }
                     Err(error) => {
                         view.reviews = Default::default();
                         view.reviews.conflicts_asked = true;
                         view.reviews.progress_asked = true;
-                        view.accounts = None;
-                        view.membership = None;
+                        view.forget_devices();
                         view.set_error(error, false);
                     }
                     _ => {}
@@ -488,6 +722,45 @@ impl Drop for SyncDocument {
     }
 }
 
+/// What an action reads or changes, for the part of the page that reports how it went.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Conflicts,
+    Accounts,
+    Members,
+    RevokeAccount,
+    RevokeMember,
+    Other,
+}
+
+impl Kind {
+    fn of(action: &SyncAction) -> Self {
+        match action {
+            SyncAction::Conflicts => Self::Conflicts,
+            SyncAction::AccountDevices => Self::Accounts,
+            SyncAction::MembershipDevices => Self::Members,
+            SyncAction::RevokeAccount(..) => Self::RevokeAccount,
+            SyncAction::RevokeMembership(_) => Self::RevokeMember,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// How a revocation went, in the words each of the web interface's device lists uses.
+fn revoke_notice(message: &str, account: bool) -> &'static str {
+    if message.starts_with("Revocation is pending") {
+        if account {
+            "Revocation is pending. Retry to finish blocking cloud access."
+        } else {
+            "Revocation is pending. Keep this device signed in and retry to finish blocking cloud access."
+        }
+    } else if message.contains("rotation") {
+        "Cloud access revoked. Encryption key rotation is still pending."
+    } else {
+        "Cloud access revoked."
+    }
+}
+
 /// The one-line summary of sync, in the web interface's words.
 fn summary(s: &Status) -> String {
     let fixed = |text: &str| text.to_owned();
@@ -582,6 +855,11 @@ fn attention(s: &Status) -> bool {
         || s.phase == "rekey"
 }
 
+/// Whether a device list read at `read` is older than the web interface keeps one before reading it again.
+fn stale(read: Option<Instant>) -> bool {
+    read.is_some_and(|read| read.elapsed() > Duration::from_secs(30))
+}
+
 /// A heading inside the account card.
 fn subheading(label: impl Into<SharedString>) -> gpui::Div {
     div().font_weight(FontWeight::MEDIUM).child(label.into())
@@ -627,8 +905,28 @@ impl Render for SyncDocument {
             .into_any_element(),
             Some(s) => self.account_card(&s, window, cx).into_any_element(),
         };
+        // A failed read over a status already shown says so above the card, which keeps showing what was read before.
+        let stale = self.refresh_failed.then(|| {
+            ui::notice(cx)
+                .flex_none()
+                .w(rems(48.))
+                .max_w_full()
+                .items_start()
+                .gap(rems(0.5))
+                .child("Could not refresh sync status. Showing the last known status.")
+                .child(
+                    ui::button("sync-reload", None, "Retry loading sync status")
+                        .outline()
+                        .disabled(self.loading)
+                        .on_click(cx.listener(|view, _, _, cx| view.refresh(cx))),
+                )
+                .into_any_element()
+        });
         let transfer = self.transfer.as_ref().map(|(files, _)| files.clone());
-        let page = workflow_page("sync-document", [header.into_any_element(), body]);
+        let page = workflow_page(
+            "sync-document",
+            std::iter::once(header.into_any_element()).chain(stale).chain([body]),
+        );
         #[cfg(debug_assertions)]
         let page = match &self.preview {
             Some(preview) => page.track_scroll(&preview.scroll),
@@ -713,6 +1011,14 @@ impl SyncDocument {
                 "Account service",
                 ui::field_size(Input::new(&self.service)).disabled(self.busy() || s.login_pending),
             ));
+            let origin = self.origin(s, cx);
+            if self
+                .discovery
+                .as_ref()
+                .is_some_and(|(asked, failed)| *failed && *asked == origin)
+            {
+                card = card.child(text("Could not read this server’s sign-in methods. Check the HTTPS address and server version, or retry sign-in.", true, cx));
+            }
         }
         if let Some(account) = &s.account_id {
             let short: String = account.chars().take(12).collect();
@@ -838,11 +1144,26 @@ impl SyncDocument {
         let busy = self.busy();
         let net = busy || s.cooldown_seconds > 0 || s.login_pending;
         let mut row = div().flex().flex_wrap().gap(rems(0.5));
-        if let Some(operation) = self.browser.clone() {
+        // A sign-in waiting in the browser can be cancelled here, whether this page or another one started it.
+        if self.browser.is_some() || s.login_pending {
+            let operation = self.browser.clone();
             return row.child(
                 ui::button("cancel-login", None, "Cancel sign-in")
                     .outline()
-                    .on_click(move |_, _, _| operation.cancel()),
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        let cancelled = match &operation {
+                            Some(operation) => {
+                                operation.cancel();
+                                Ok(())
+                            }
+                            None => view.core.cancel_sign_in(),
+                        };
+                        if cancelled.is_err() {
+                            view.set_error("Could not cancel sign-in.", true);
+                        }
+                        view.refresh(cx);
+                        cx.notify();
+                    })),
             );
         }
         let phase = s.automatic_phase;
@@ -905,7 +1226,7 @@ impl SyncDocument {
                     })),
             );
         }
-        if s.configured && s.phase != "signed_out" {
+        if s.configured {
             let expected = s.clone();
             row = row.child(
                 ui::button("sign-out", None, "Sign out")
@@ -991,17 +1312,15 @@ impl SyncDocument {
         )
     }
 
-    fn toggle_settings(&mut self, s: Status, cx: &mut Context<Self>) {
+    fn toggle_settings(&mut self, _: Status, cx: &mut Context<Self>) {
         self.settings_open = !self.settings_open;
-        // The account's devices are read when the settings open, as the web interface reads them.
-        if self.settings_open
-            && s.account_authenticated
-            && self.accounts.is_none()
-            && s.cooldown_seconds == 0
-            && !s.login_pending
-        {
-            self.run(s, SyncAction::AccountDevices, cx);
+        // The account's devices are read when the settings open, as the web interface reads them, and read again when the list
+        // shown is older than the half minute the web interface keeps it.
+        if self.settings_open && (self.accounts.is_none() || stale(self.accounts_read)) {
+            self.accounts = None;
+            self.account_error = None;
         }
+        self.follow_up(cx);
         cx.notify();
     }
 }

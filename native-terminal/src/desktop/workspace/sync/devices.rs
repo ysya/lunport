@@ -143,6 +143,7 @@ impl SyncDocument {
                 .child(subheading("Account access"))
                 .child(text("You can block a device's cloud access by authenticating again in your browser. A new device still needs your sync password to unlock the encrypted library.", true, cx))
                 .children(rows.map(|rows| self.device_list("account-device", rows, s, net, cx)))
+                .children(self.account_error.clone().map(|error| list_error(error, cx)))
                 .child(
                     ui::small_button("account-devices", None, "Refresh account devices")
                         .outline()
@@ -151,22 +152,24 @@ impl SyncDocument {
                             view.accounts = None;
                             view.run(expected.clone(), SyncAction::AccountDevices, cx);
                         })),
-                );
+                )
+                .children(self.account_notice.clone().map(|outcome| revocation(outcome, cx)));
         }
         if !(s.has_session && s.root_fingerprint.is_some()) {
             return area;
         }
         let open = self.membership_open;
         let view = cx.weak_entity();
-        let expected = s.clone();
         area = area.child(disclosure("sync-membership", "Encryption membership details", open, 0.875, move |_, cx| {
-            let expected = expected.clone();
             let _ = view.update(cx, |view, cx| {
                 view.membership_open = !view.membership_open;
-                // The membership is read when its details open, as the web interface reads it.
-                if view.membership_open && view.membership.is_none() && expected.cooldown_seconds == 0 && !expected.login_pending {
-                    view.run(expected, SyncAction::MembershipDevices, cx);
+                // The membership is read when its details open, as the web interface reads it, and again when the list shown is
+                // older than the web interface keeps it.
+                if view.membership_open && (view.membership.is_none() || super::stale(view.membership_read)) {
+                    view.membership = None;
+                    view.member_error = None;
                 }
+                view.follow_up(cx);
                 cx.notify();
             });
         }, cx));
@@ -176,8 +179,17 @@ impl SyncDocument {
         let expected = s.clone();
         let revocable = matches!(s.phase.as_str(), "enrolled" | "active" | "rekey");
         let rows = self.member_rows();
+        // The web interface's order: the list, how a revocation went, why the list could not be read, the refresh button, the
+        // note on connecting a device, and a failed revocation.
+        let (notice, failure) = match self.member_notice.clone() {
+            Some((message, false)) => (Some(message), None),
+            Some((message, true)) => (None, Some(message)),
+            None => (None, None),
+        };
         area.child(subheading("Devices"))
             .children(rows.map(|rows| self.device_list("member-device", rows, s, net || !revocable, cx)))
+            .children(notice.map(|notice| text(notice, false, cx)))
+            .children(self.member_error.clone().map(|error| list_error(error, cx)))
             .child(
                 ui::small_button("trusted-devices", None, "Refresh devices")
                     .outline()
@@ -188,5 +200,16 @@ impl SyncDocument {
                     })),
             )
             .child(text("To connect another device, sign in to the same account and enter your sync unlock password on that device.", true, cx))
+            .children(failure.map(|error| list_error(error, cx)))
     }
+}
+
+/// A device list's own problem, in the destructive colour the web interface gives it.
+fn list_error(message: String, cx: &App) -> gpui::Div {
+    div().w_full().text_size(rems(0.875)).text_color(cx.theme().danger).child(message)
+}
+
+/// How a revocation went: a plain line when it went through or is pending, the list's problem colour when it failed.
+fn revocation((message, failed): (String, bool), cx: &App) -> gpui::Div {
+    if failed { list_error(message, cx) } else { text(message, false, cx) }
 }

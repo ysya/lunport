@@ -14,6 +14,8 @@ pub(super) struct Reviews {
     /// Whether the conflicts and the library setup's progress were asked for since the account was observed.
     pub(super) conflicts_asked: bool,
     pub(super) progress_asked: bool,
+    /// Whether the conflicts could not be read, which their box says in place of the list.
+    pub(super) conflicts_failed: bool,
     /// Whether the person agreed to sync the complete library the review shows.
     pub(super) acknowledged: bool,
 }
@@ -225,7 +227,9 @@ impl SyncDocument {
             .gap(rems(0.75))
             .child(subheading("Review sync conflicts"))
             .child(text("Choose the version to use, or keep a host copy. Before applying your choice, Lunport keeps an encrypted local recovery snapshot. Unrelated records continue syncing.", true, cx));
-        if self.reviews.conflicts.is_empty() && self.working {
+        if self.reviews.conflicts_failed {
+            area = area.child(text("Could not load conflict review. Refresh the account or retry loading.", false, cx));
+        } else if self.reviews.conflicts.is_empty() && (self.working || !self.reviews.conflicts_asked) {
             area = area.child("Loading verified versions…");
         }
         for index in 0..self.reviews.conflicts.len() {

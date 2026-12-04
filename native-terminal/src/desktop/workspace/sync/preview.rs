@@ -44,15 +44,54 @@ fn ready() -> Status {
 }
 
 impl SyncDocument {
-    /// The page in the state the preview names after `sync`: `-ready`, `-failure`, `-conflicts`, `-devices` (scrolled to its lists), `-cooldown`,
-    /// `-setup`, `-revoked` or `-reconnecting`. `sync` alone is the preview library's own state: sync not set up.
-    pub(in super::super) fn preview(&mut self, state: &str, _: &mut Window, cx: &mut Context<Self>) {
+    /// The page in the state the preview names after `sync`: `-ready`, `-failure`, `-conflicts`, `-devices` (scrolled to its lists), `-cooldown`
+    /// (counting down), `-setup`, `-unlock`, `-revoked`, `-reconnecting`, `-signing-in` (a new account waiting for the browser),
+    /// `-settings` (the settings open before their lists arrive), `-stale` (the last read failed over a status already shown) or
+    /// `-unreadable` (a new server whose sign-in methods could not be read). `sync` alone is the preview library's own state:
+    /// sync not set up.
+    pub(in super::super) fn preview(&mut self, state: &str, window: &mut Window, cx: &mut Context<Self>) {
         let mut status = ready();
         let mut preview = Preview::default();
+        // A library with no account yet, whose server address has been typed.
+        let service = self.service.clone();
+        let new_account = |status: &mut Status, window: &mut Window, cx: &mut Context<Self>| {
+            status.configured = false;
+            status.phase = "signed_out".into();
+            status.automatic_phase = "signed_out";
+            status.service = None;
+            status.account_id = None;
+            status.device_id = None;
+            status.has_session = false;
+            status.account_authenticated = false;
+            status.root_fingerprint = None;
+            status.membership_head = None;
+            status.authorization_epoch = None;
+            status.can_sync = false;
+            status.automatic_sync = false;
+            service.update(cx, |field, cx| field.set_value("https://sync.example.com", window, cx));
+        };
         match state.trim_start_matches("sync").trim_start_matches('-') {
             "ready" => {}
             "failure" => status.error = Some("Invalid central sync protocol data.".into()),
             "cooldown" => status.cooldown_seconds = 25,
+            "stale" => self.refresh_failed = true,
+            "settings" => self.settings_open = true,
+            "signing-in" => {
+                new_account(&mut status, window, cx);
+                status.login_pending = true;
+            }
+            "unreadable" => {
+                new_account(&mut status, window, cx);
+                self.discovery_task = None;
+                self.discovery = Some(("https://sync.example.com".into(), true));
+            }
+            "unlock" => {
+                status.phase = "awaiting_approval".into();
+                status.automatic_phase = "password_unlock";
+                status.root_fingerprint = None;
+                status.membership_head = None;
+                status.can_sync = false;
+            }
             "setup" => {
                 status.phase = "setup".into();
                 status.automatic_phase = "password_setup";
@@ -130,6 +169,8 @@ impl SyncDocument {
         self.reviews.progress_asked = true;
         self.status = Some(status);
         self.preview = Some(preview);
+        self.poll = None;
+        self.start_cooldown(cx);
         cx.notify();
     }
 }
