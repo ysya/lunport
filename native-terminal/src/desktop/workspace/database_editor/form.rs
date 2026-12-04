@@ -69,6 +69,15 @@ impl Text {
         self.hidden.is_none() && self.input.read(cx).value().trim().is_empty()
     }
 
+    /// What the field stands for: what it holds, or the hidden saved value it keeps while it is blank.
+    fn current(&self, cx: &App) -> String {
+        let value = self.input.read(cx).value().to_string();
+        match &self.hidden {
+            Some(hidden) if value.is_empty() => hidden.clone(),
+            _ => value,
+        }
+    }
+
     fn control(&self, busy: bool, mono: bool, cx: &App) -> impl IntoElement {
         let input = Input::new(&self.input).disabled(busy);
         let input = if mono { input.font_family(ui::mono(cx)) } else { input };
@@ -168,6 +177,68 @@ const TLS_MODES: [TlsMode; 5] = [
 /// What a route through a host that is not chosen yet says.
 pub(super) const NO_HOST: &str = "Choose a host to connect through.";
 
+/// A server field that is checked as it is left, and says what is wrong with it under itself.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Field {
+    Name,
+    Host,
+    Port,
+    User,
+    Database,
+    Ca,
+}
+
+pub(super) const FIELDS: [Field; 6] = [
+    Field::Name,
+    Field::Host,
+    Field::Port,
+    Field::User,
+    Field::Database,
+    Field::Ca,
+];
+
+const PORT_PROBLEM: &str = "Enter the server's port, from 1 to 65535.";
+
+/// A port as typed: a whole number from 1 to 65535, else none.
+pub(super) fn port_of(text: &str) -> Option<u16> {
+    let text = text.trim();
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse::<u16>().ok().filter(|port| *port >= 1)
+}
+
+/// What is wrong with what a server field holds, in the web interface's words, or none.
+pub(super) fn field_problem(field: Field, value: &str) -> Option<&'static str> {
+    let trimmed = value.trim();
+    let longer = |limit: usize| value.chars().count() > limit;
+    match field {
+        Field::Name => (trimmed.is_empty() || longer(128))
+            .then_some("Enter a database name (up to 128 characters)."),
+        Field::Host => (trimmed.is_empty() || trimmed.chars().any(char::is_whitespace))
+            .then_some("Enter the server's host name or address."),
+        Field::Port => port_of(value).is_none().then_some(PORT_PROBLEM),
+        Field::User => (trimmed.is_empty() || longer(128))
+            .then_some("Enter the database user (up to 128 characters)."),
+        Field::Database => (trimmed.is_empty() || longer(63))
+            .then_some("Enter the database to open, such as postgres."),
+        Field::Ca => (!trimmed.is_empty() && !pem_block(trimmed))
+            .then_some("Paste the CA certificate as PEM (8 KiB at most)."),
+    }
+}
+
+/// Whether the text holds a certificate between its BEGIN and END lines.
+fn pem_block(text: &str) -> bool {
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+    text.find(BEGIN)
+        .and_then(|start| {
+            let body = &text[start + BEGIN.len()..];
+            body.find(END).map(|end| end > 0)
+        })
+        .unwrap_or(false)
+}
+
 enum Target {
     Server {
         host: Text,
@@ -210,6 +281,8 @@ pub(super) struct Form {
     /// Whether a Cloud SQL instance asks for a PAM grant, and whether the box that says so is open.
     pam: bool,
     access_open: bool,
+    /// The server fields the person has left, or every one once Save was pressed: each says under itself what is wrong with it.
+    touched: Vec<Field>,
 }
 
 /// Editor-owned controls shown among the form's own fields.
@@ -473,7 +546,61 @@ impl Form {
             route,
             hosts: hosts.to_vec(),
             advanced,
+            touched: Vec::new(),
         }
+    }
+
+    /// The text a checked server field holds; none for a field this form does not have.
+    fn checked_text(&self, field: Field) -> Option<&Text> {
+        let Target::Server { host, port, user, ca, .. } = &self.target else {
+            return None;
+        };
+        Some(match field {
+            Field::Name => &self.name,
+            Field::Host => host,
+            Field::Port => port,
+            Field::User => user,
+            Field::Database => &self.database,
+            Field::Ca => ca,
+        })
+    }
+
+    /// The inputs whose leaving checks what they hold: a server's, and none for another kind.
+    pub(super) fn checked_inputs(&self) -> Vec<(Field, Entity<InputState>)> {
+        FIELDS
+            .iter()
+            .filter_map(|field| Some((*field, self.checked_text(*field)?.input.clone())))
+            .collect()
+    }
+
+    /// What is wrong with a field now, whether or not it says so yet.
+    fn problem(&self, field: Field, cx: &App) -> Option<&'static str> {
+        field_problem(field, &self.checked_text(field)?.current(cx))
+    }
+
+    /// The person left `field`, so it says from now on what is wrong with it.
+    pub(super) fn touch(&mut self, field: Field) {
+        if !self.touched.contains(&field) {
+            self.touched.push(field);
+        }
+    }
+
+    /// Whether every checked field holds something that can be saved. When one does not, every field says what is wrong with it.
+    pub(super) fn check(&mut self, cx: &App) -> bool {
+        if FIELDS.iter().any(|field| self.problem(*field, cx).is_some()) {
+            self.touched = FIELDS.to_vec();
+            return false;
+        }
+        true
+    }
+
+    /// The sentence under a field the person has left that holds something that cannot be saved.
+    fn note(&self, field: Field, cx: &App) -> Option<Div> {
+        self.touched
+            .contains(&field)
+            .then(|| self.problem(field, cx))
+            .flatten()
+            .map(|sentence| ui::hint(sentence, cx).text_color(cx.theme().danger))
     }
 
     pub(super) fn read(&self, cx: &App) -> Result<SavedDatabase, String> {
@@ -522,10 +649,8 @@ impl Form {
             } => {
                 let server = draft.server.as_mut().expect("server form");
                 server.host = host.value(cx)?;
-                server.port = port
-                    .value(cx)?
-                    .parse()
-                    .map_err(|_| "Enter a server port between 1 and 65535.")?;
+                server.port = port_of(&port.value(cx)?)
+                    .ok_or(PORT_PROBLEM)?;
                 server.user = user.value(cx)?;
                 server.tls = *tls.read(cx).selected_value().ok_or("Choose an encryption mode.")?;
                 server.ca_pem = optional(ca.value(cx)?);
@@ -605,6 +730,13 @@ impl Form {
             tls.set_selected_value(&url.server.tls, window, cx)
         });
         self.database.fill(&url.database, window, cx);
+    }
+
+    /// Empty the CA certificate of a server whose encryption mode does not use it.
+    fn remove_ca(&mut self, window: &mut Window, cx: &mut App) {
+        if let Target::Server { ca, .. } = &mut self.target {
+            ca.fill("", window, cx);
+        }
     }
 
     /// The project and account fields a Cloud SQL instance list follows.
@@ -1060,21 +1192,41 @@ impl Form {
                         .child(ui::hint(tls_description(mode), cx)),
                     );
                 if verifies || !ca.is_empty(cx) {
+                    let ca_note = self.note(Field::Ca, cx);
                     let ca_field = ui::field(
                         ca.label,
                         Input::new(&ca.input)
                             .disabled(busy)
                             .font_family(ui::mono(cx))
                             .text_size(rems(0.75)),
-                    )
-                    .child(ui::hint(
-                        if verifies {
-                            "Leave it empty to check the certificate against the system's trusted certificates."
-                        } else {
-                            "This mode does not check the server's certificate, so the CA is not used."
-                        },
-                        cx,
-                    ));
+                    );
+                    let ca_field = if verifies {
+                        let unwrong = ca_note.is_none();
+                        ca_field.children(ca_note).when(unwrong, |field| {
+                            field.child(ui::hint(
+                                "Leave it empty to check the certificate against the system's trusted certificates.",
+                                cx,
+                            ))
+                        })
+                    } else {
+                        ca_field
+                            .children(ca_note)
+                            .child(ui::hint(
+                                "This mode does not check the server's certificate, so the CA is not used.",
+                                cx,
+                            ))
+                            .child(div().child(
+                                ui::small_button("database-remove-ca", None, "Remove certificate")
+                                    .outline()
+                                    .disabled(busy)
+                                    .on_click(cx.listener(|editor, _, window, cx| {
+                                        if let Some(form) = &mut editor.form {
+                                            form.remove_ca(window, cx);
+                                        }
+                                        cx.notify();
+                                    })),
+                            ))
+                    };
                     advanced = advanced.child(ca_field);
                 }
                 if let Some(options) = options {
@@ -1085,18 +1237,40 @@ impl Form {
                     );
                 }
                 form.children(extras.url)
-                    .child(self.name.field(busy, false, cx))
+                    .child(
+                        self.name
+                            .field(busy, false, cx)
+                            .children(self.note(Field::Name, cx)),
+                    )
                     .child(
                         div()
                             .flex()
+                            .items_start()
                             .gap(rems(1.))
-                            .child(host.field(busy, true, cx).flex_1())
-                            .child(port.field(busy, true, cx).w(rems(7.)).flex_none()),
+                            .child(
+                                host.field(busy, true, cx)
+                                    .flex_1()
+                                    .children(self.note(Field::Host, cx)),
+                            )
+                            .child(
+                                port.field(busy, true, cx)
+                                    .w(rems(7.))
+                                    .flex_none()
+                                    .children(self.note(Field::Port, cx)),
+                            ),
                     )
                     .child(
                         ui::field_row()
-                            .child(self.database.field(busy, false, cx))
-                            .child(user.field(busy, false, cx)),
+                            .items_start()
+                            .child(
+                                self.database
+                                    .field(busy, false, cx)
+                                    .children(self.note(Field::Database, cx)),
+                            )
+                            .child(
+                                user.field(busy, false, cx)
+                                    .children(self.note(Field::User, cx)),
+                            ),
                     )
                     .children(extras.password)
                     .child(self.environment_group(busy, cx))
@@ -1260,7 +1434,48 @@ pub(super) mod smoke;
 
 #[cfg(test)]
 mod tests {
-    use super::parse_connection_name;
+    use super::{Field, field_problem, parse_connection_name, port_of};
+
+    #[test]
+    fn a_server_field_says_what_is_wrong_in_the_web_interfaces_words() {
+        assert_eq!(port_of(" 5432 "), Some(5432));
+        for port in ["", "0", "65536", "-1", "54x", "+5432"] {
+            assert_eq!(port_of(port), None, "{port}");
+        }
+        assert_eq!(
+            field_problem(Field::Port, "0"),
+            Some("Enter the server's port, from 1 to 65535.")
+        );
+        assert_eq!(
+            field_problem(Field::Host, "db example.com"),
+            Some("Enter the server's host name or address.")
+        );
+        assert_eq!(field_problem(Field::Host, " db.example.com "), None);
+        assert_eq!(
+            field_problem(Field::Name, " "),
+            Some("Enter a database name (up to 128 characters).")
+        );
+        assert_eq!(
+            field_problem(Field::Database, &"d".repeat(64)),
+            Some("Enter the database to open, such as postgres.")
+        );
+        assert_eq!(
+            field_problem(Field::User, ""),
+            Some("Enter the database user (up to 128 characters).")
+        );
+        assert_eq!(field_problem(Field::Ca, ""), None);
+        assert_eq!(
+            field_problem(Field::Ca, "not a certificate"),
+            Some("Paste the CA certificate as PEM (8 KiB at most).")
+        );
+        assert_eq!(
+            field_problem(
+                Field::Ca,
+                "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----"
+            ),
+            None
+        );
+    }
 
     #[test]
     fn a_connection_name_is_three_trimmed_parts_with_something_in_each() {

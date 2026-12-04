@@ -4,12 +4,12 @@ use super::{Content, Source, Tab, Workspace};
 use crate::ui;
 use gpui::{
     AnyElement, App, Context, ElementId, Entity, EventEmitter, FocusHandle, Focusable,
-    FontWeight, PromptLevel, SharedString, Window, div, prelude::*, px, rems,
+    FontWeight, PromptLevel, SharedString, Subscription, Window, div, prelude::*, px, rems,
 };
 use gpui_component::{
     ActiveTheme, Disableable,
     button::ButtonVariants,
-    input::{Input, InputState},
+    input::{Input, InputEvent, InputState},
 };
 use lunport_service::desktop_core::{DesktopCore, database_editor::*};
 use std::sync::Arc;
@@ -88,6 +88,8 @@ pub(crate) struct DatabaseEditor {
     url: Option<url::UrlField>,
     test: testing::Test,
     instances: Option<instances::Instances>,
+    /// Leaving a server field checks what it holds.
+    _checks: Vec<Subscription>,
 }
 
 impl Focusable for DatabaseEditor {
@@ -137,6 +139,7 @@ impl DatabaseEditor {
             url: None,
             test: Default::default(),
             instances: None,
+            _checks: Vec::new(),
         };
         if let Some(form) = form {
             editor.open_form(form, window, cx);
@@ -159,6 +162,20 @@ impl DatabaseEditor {
         self.url = (form.draft.kind() == DatabaseKind::Postgres)
             .then(|| url::UrlField::new(0, window, cx));
         self.instances = instances::Instances::new(&form, self.original.is_none(), window, cx);
+        self._checks = form
+            .checked_inputs()
+            .into_iter()
+            .map(|(field, input)| {
+                cx.subscribe_in(&input, window, move |editor, _, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::Blur)
+                        && let Some(form) = &mut editor.form
+                    {
+                        form.touch(field);
+                        cx.notify();
+                    }
+                })
+            })
+            .collect();
         self.opened = Some(form.read_for_test(cx));
         self.form = Some(form);
     }
@@ -205,9 +222,13 @@ impl DatabaseEditor {
         if self.busy {
             return;
         }
-        let Some(form) = &self.form else {
+        let Some(form) = &mut self.form else {
             return;
         };
+        if !form.check(cx) {
+            cx.notify();
+            return;
+        }
         let draft = match form.read(cx) {
             Ok(draft) => draft,
             Err(error) => {
