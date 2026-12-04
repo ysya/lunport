@@ -17,9 +17,11 @@ mod form;
 #[cfg(debug_assertions)]
 mod preview;
 mod render;
+mod route_fields;
 mod smoke;
 mod words;
 use form::{Form, RouteForm};
+pub(super) use route_fields::{IapFields, blank_route};
 pub(super) use smoke::smoke;
 
 /// The page's tabs.
@@ -41,8 +43,6 @@ enum Outcome {
     Granted(PamStatusView),
     /// What a check through IAP found, for the route's form.
     Checked(String),
-    /// The entitlements the route's account may request, for the route's form.
-    Suggestions(Vec<String>),
     Username(OsLoginProfileView),
 }
 struct Pending {
@@ -143,6 +143,21 @@ impl CloudDocument {
         let mut form = RouteForm::new(host, w, cx);
         form.offer_accounts(self.accounts.as_ref().map(|a| &a.accounts), w, cx);
         self.open_form(Form::Route(form), w, cx);
+        self.route_changed(cx);
+    }
+    /// The open route's own fields.
+    fn route_fields(&mut self) -> Option<&mut IapFields> {
+        match &mut self.form {
+            Some(Form::Route(form)) => Some(&mut form.iap),
+            _ => None,
+        }
+    }
+    /// Looks up the entitlements the open route's account may request, once its fields name a lookup not made yet.
+    fn route_changed(&mut self, cx: &mut Context<Self>) {
+        let core = self.core.clone();
+        if let Some(fields) = self.route_fields() {
+            fields.look_up(&core, Self::route_fields, cx);
+        }
     }
     fn switch(&mut self, page: Page, w: &mut Window, cx: &mut Context<Self>) {
         if self.busy() || self.form.is_some() || self.page == page {
@@ -279,11 +294,6 @@ impl CloudDocument {
             Ok(Outcome::Checked(message)) => {
                 if let Some(Form::Route(f)) = &mut self.form {
                     f.checked = Some(message);
-                }
-            }
-            Ok(Outcome::Suggestions(ids)) => {
-                if let Some(Form::Route(f)) = &mut self.form {
-                    f.suggestions = Some(ids);
                 }
             }
             Ok(Outcome::Username(profile)) => {
@@ -492,23 +502,17 @@ impl CloudDocument {
             Some(Form::Grant { .. }) | None => {}
         }
     }
-    /// Looks up the route's OS Login username, or the entitlements its account may request.
-    fn route_tools(&mut self, username: bool, w: &mut Window, cx: &mut Context<Self>) {
+    /// Looks up the route's OS Login username.
+    fn os_login_username(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(Form::Route(f)) = &self.form else {
             return;
         };
-        let project = form::text(&f.project, cx);
-        let account = f.account.value(cx);
-        let loc = form::text(&f.location, cx);
+        let project = f.iap.project(cx);
+        let account = f.iap.account(cx);
         let host = f.original.clone();
         self.run(false, w, cx, move |core, _, _, _| {
-            if username {
-                core.cloud_os_login(&project, account.as_deref(), host.as_ref())
-                    .map(Outcome::Username)
-            } else {
-                core.cloud_pam_suggestions(&project, &loc, account.as_deref())
-                    .map(Outcome::Suggestions)
-            }
+            core.cloud_os_login(&project, account.as_deref(), host.as_ref())
+                .map(Outcome::Username)
         });
     }
     /// Checks whether this computer reaches the route's instance through IAP.

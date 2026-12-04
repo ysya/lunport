@@ -10,7 +10,6 @@ use gpui_component::{
     button::{Button, ButtonVariants},
     input::Input,
     select::Select,
-    switch::Switch,
 };
 
 /// Where the Google Cloud CLI is installed from.
@@ -697,14 +696,7 @@ impl CloudDocument {
     /// The route of a host in the editor's drawer, laid out as the host editor's Connect via lays out Google Cloud IAP.
     fn route_editor(&self, f: &RouteForm, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        let (border, muted, danger, ground, background, quiet_text) = (
-            theme.border,
-            theme.muted,
-            theme.danger,
-            theme.popover,
-            theme.background,
-            theme.muted_foreground,
-        );
+        let (border, muted, danger, ground) = (theme.border, theme.muted, theme.danger, theme.popover);
         let busy = self.busy();
         let writable = self.library.as_ref().is_some_and(|library| library.writable);
         let locked = busy || !writable;
@@ -737,15 +729,15 @@ impl CloudDocument {
 
         // The username, with OS Login's own while the route uses OS Login.
         let mut username = ui::field("Username", field(&f.username, inherits_user));
-        if f.os_login {
-            let project = form::text(&f.project, cx);
+        if f.iap.os_login() {
+            let project = f.iap.project(cx);
             let off = busy || project.is_empty() || inherits_user;
             username = username.child(
                 link("cloud-os-login-username", "Use OS Login username", off, cx)
                     .text_size(rems(0.75))
                     .when(!off, |link| {
                         link.hover(|link| link.underline())
-                            .on_click(cx.listener(|v, _, w, cx| v.route_tools(true, w, cx)))
+                            .on_click(cx.listener(|v, _, w, cx| v.os_login_username(w, cx)))
                     }),
             );
             if inherits_user {
@@ -766,176 +758,8 @@ impl CloudDocument {
         } else {
             self.library.as_ref().is_some_and(|library| library.central)
         };
-
-        // The Google Cloud options, folded under a summary of them.
-        let account = f.account.value(cx);
-        let entitlements = f.entitlement_list(cx);
-        let summary = [
-            Some(account.clone().unwrap_or_else(|| ACTIVE_ACCOUNT.into())),
-            f.os_login.then(|| "OS Login".to_owned()),
-            f.pam.then(|| {
-                format!(
-                    "PAM: {}",
-                    if entitlements.is_empty() {
-                        "no entitlement yet".to_owned()
-                    } else {
-                        entitlements.join(", ")
-                    }
-                )
-            }),
-        ]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(" · ");
-        let fold = div()
-            .id("cloud-route-options")
-            .flex()
-            .items_baseline()
-            .gap(rems(0.5))
-            .cursor_pointer()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(rems(0.3))
-                    .text_size(rems(0.875))
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(ui::icon(if f.options { "chevron-down" } else { "chevron-right" }).size(rems(0.75)))
-                    .child("Google Cloud options"),
-            )
-            .child(small(summary, cx).min_w_0().truncate())
-            .on_click(cx.listener(|v, _, _, cx| {
-                if let Some(Form::Route(f)) = &mut v.form {
-                    f.options = !f.options;
-                }
-                cx.notify();
-            }));
-        let mut options = div()
-            .flex()
-            .flex_col()
-            .px(rems(0.75))
-            .py(rems(0.625))
-            .border_1()
-            .border_color(border)
-            .rounded(rems(0.4))
-            .bg(background)
-            .child(fold);
-        if f.options {
-            let account_control: AnyElement = match &f.account {
-                AccountPick::Choose(choice) => ui::field_size(Select::new(choice)).disabled(locked).into_any_element(),
-                AccountPick::Type(input) => field(input, false).into_any_element(),
-            };
-            let switch = |id: &'static str, on: bool, title: &'static str, about: &'static str, toggle: fn(&mut RouteForm, bool), cx: &mut Context<Self>| {
-                div()
-                    .flex()
-                    .items_start()
-                    .gap(rems(0.75))
-                    .text_size(rems(0.875))
-                    .child(
-                        Switch::new(id)
-                            .checked(on)
-                            .disabled(locked)
-                            .mt(rems(0.125))
-                            .on_click(cx.listener(move |v, checked: &bool, _, cx| {
-                                if let Some(Form::Route(f)) = &mut v.form {
-                                    toggle(f, *checked);
-                                }
-                                cx.notify();
-                            })),
-                    )
-                    .child(div().min_w_0().child(title).child(small(about, cx)))
-            };
-            let mut inner = div()
-                .mt(rems(1.))
-                .pb(rems(0.25))
-                .flex()
-                .flex_col()
-                .gap(rems(1.))
-                .child(
-                    ui::field("Google account", account_control)
-                        .child(ui::hint("Accounts come from gcloud on this computer; each computer signs in on its own.", cx)),
-                )
-                .child(switch(
-                    "cloud-route-os-login",
-                    f.os_login,
-                    "OS Login",
-                    "Register this host's key with OS Login and check the username before connecting.",
-                    |f, on| f.os_login = on,
-                    cx,
-                ))
-                .child(switch(
-                    "cloud-route-pam",
-                    f.pam,
-                    "Require a Privileged Access Manager grant",
-                    "When no grant is active, connecting asks for one first.",
-                    |f, on| f.pam = on,
-                    cx,
-                ));
-            if f.pam {
-                // The entitlements the account may request, offered once looked for: one press adds one.
-                let offered: Vec<String> = f
-                    .suggestions
-                    .iter()
-                    .flatten()
-                    .filter(|id| !entitlements.contains(id))
-                    .cloned()
-                    .collect();
-                let mut entitlement_field = ui::field("Entitlements", field(&f.entitlements, false));
-                if !offered.is_empty() && entitlements.len() < 8 {
-                    entitlement_field = entitlement_field.child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(rems(0.375))
-                            .pt(rems(0.25))
-                            .text_size(rems(0.75))
-                            .text_color(quiet_text)
-                            .child("You may request:")
-                            .children(offered.into_iter().enumerate().map(|(index, entitlement)| {
-                                Button::new(ElementId::NamedInteger("cloud-suggestion".into(), index as u64))
-                                    .outline()
-                                    .xsmall()
-                                    .h(rems(1.5))
-                                    .px(rems(0.5))
-                                    .child(div().text_size(rems(0.75)).child(entitlement.clone()))
-                                    .disabled(locked)
-                                    .on_click(cx.listener(move |v, _, w, cx| {
-                                        if let Some(Form::Route(f)) = &v.form {
-                                            f.add_entitlement(&entitlement, w, cx);
-                                        }
-                                    }))
-                            })),
-                    );
-                } else {
-                    let off = busy || form::text(&f.project, cx).is_empty();
-                    entitlement_field = entitlement_field.child(
-                        link("cloud-find-entitlements", "Find entitlements you may request", off, cx)
-                            .text_size(rems(0.75))
-                            .when(!off, |link| {
-                                link.hover(|link| link.underline())
-                                    .on_click(cx.listener(|v, _, w, cx| v.route_tools(false, w, cx)))
-                            }),
-                    );
-                    if f.suggestions.as_ref().is_some_and(Vec::is_empty) {
-                        entitlement_field = entitlement_field.child(ui::hint("No entitlement suggestions found.", cx));
-                    }
-                }
-                inner = inner.child(entitlement_field).child(
-                    ui::field_row()
-                        .child(ui::field("Location", field(&f.location, false)))
-                        .child(ui::field("Default grant (minutes)", field(&f.duration, false))),
-                );
-            }
-            inner = inner
-                .child(ui::field(
-                    "Network interface",
-                    div().max_w(rems(8.)).child(field(&f.interface, false)),
-                ))
-                .child(ui::hint("The instance's firewall must allow 35.235.240.0/20 to this port.", cx));
-            options = options.child(inner);
-        }
+        let port = ui::field("Port", field(&f.port, inherits_port)).into_any_element();
+        let rows = f.iap.render("cloud-route", port, locked, Self::route_fields, Self::route_changed, cx);
         let via = div()
             .flex()
             .flex_col()
@@ -957,20 +781,7 @@ impl CloudDocument {
                         cx,
                     )),
             )
-            .child(
-                div()
-                    .grid()
-                    .grid_cols(3)
-                    .gap(rems(1.))
-                    .child(ui::field("Instance", field(&f.instance, false)).col_span(2))
-                    .child(ui::field("Port", field(&f.port, inherits_port))),
-            )
-            .child(
-                ui::field_row()
-                    .child(ui::field("Project", field(&f.project, false)))
-                    .child(ui::field("Zone", field(&f.zone, false))),
-            )
-            .child(options);
+            .children(rows);
         let connection = ui::form_section("Connection", "Name this host and choose how to reach it.", cx)
             .child(
                 ui::field_row()

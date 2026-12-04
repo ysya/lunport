@@ -240,8 +240,7 @@ pub(super) fn show(doc: &mut CloudDocument, state: &str, w: &mut Window, cx: &mu
             doc.entry_host = host.as_ref().map(|host| host.host.id.clone());
             doc.open_route(host, w, cx);
             if let Some(Form::Route(form)) = &mut doc.form {
-                form.options = true;
-                form.suggestions = Some(vec!["prod-operate".into(), "prod-deploy".into()]);
+                form.iap.show_found(vec!["prod-operate".into(), "prod-deploy".into()], cx);
                 form.os_note = Some("OS Login username: frank_example_com.".into());
                 form.checked = Some("IAP reachable (182 ms).".into());
             }

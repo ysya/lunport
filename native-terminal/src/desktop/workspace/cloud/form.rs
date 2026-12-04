@@ -1,6 +1,7 @@
 //! The page's forms: a host's IAP route, a search scope, and a request for a grant. What they hold, and how what they hold is read.
 use super::super::choices::{Choices, choices};
 use super::words::ACTIVE_ACCOUNT;
+use super::route_fields::IapFields;
 use super::*;
 
 pub(super) fn input(
@@ -10,7 +11,7 @@ pub(super) fn input(
 ) -> Entity<InputState> {
     cx.new(|cx| InputState::new(w, cx).default_value(value))
 }
-fn placeholder(
+pub(super) fn placeholder(
     value: impl Into<SharedString>,
     hint: &'static str,
     w: &mut Window,
@@ -92,13 +93,6 @@ impl AccountPick {
             Self::Type(input) => optional(input, cx),
         }
     }
-
-    pub(super) fn watch(&self, cx: &mut Context<CloudDocument>) -> gpui::Subscription {
-        match self {
-            Self::Choose(choice) => cx.observe(choice, |_, _, cx| cx.notify()),
-            Self::Type(input) => watch(input, cx),
-        }
-    }
 }
 
 /// Draws the page again whenever `input` changes, for what is worked out from it.
@@ -115,23 +109,10 @@ pub(super) struct RouteForm {
     pub(super) alias: Entity<InputState>,
     pub username: Entity<InputState>,
     pub(super) port: Entity<InputState>,
-    pub project: Entity<InputState>,
-    pub(super) zone: Entity<InputState>,
-    pub(super) instance: Entity<InputState>,
-    pub(super) interface: Entity<InputState>,
-    pub account: AccountPick,
-    pub(super) os_login: bool,
-    /// Whether connecting requires a Privileged Access Manager grant.
-    pub(super) pam: bool,
-    pub(super) entitlements: Entity<InputState>,
-    pub location: Entity<InputState>,
-    pub(super) duration: Entity<InputState>,
-    /// Whether the Google Cloud options are unfolded.
-    pub(super) options: bool,
+    /// The route's own fields.
+    pub iap: IapFields,
     /// What the last use of the OS Login username learned.
     pub(super) os_note: Option<String>,
-    /// The entitlements the account may request in the project, once looked for.
-    pub(super) suggestions: Option<Vec<String>>,
     /// What the last check through IAP found.
     pub(super) checked: Option<String>,
     /// What the fields held when the form opened.
@@ -148,64 +129,18 @@ impl RouteForm {
                 user: String::new(),
                 port: 22,
             });
-        let kind = original
-            .as_ref()
-            .and_then(|v| v.route.as_ref())
-            .map(|r| r.kind.clone())
-            .unwrap_or(TransportKind::GcpIap {
-                project: String::new(),
-                zone: String::new(),
-                instance: String::new(),
-                interface: "nic0".into(),
-                account: None,
-                os_login: true,
-                pam: None,
-            });
-        let TransportKind::GcpIap {
-            project,
-            zone,
-            instance,
-            interface,
-            account,
-            os_login,
-            pam,
-        } = kind;
+        let iap = IapFields::new(
+            original.as_ref().and_then(|v| v.route.as_ref()).map(|r| &r.kind),
+            w,
+            cx,
+        );
         let mut form = Self {
             original,
-            os_login,
-            pam: pam.is_some(),
             alias: placeholder(draft.alias, "production-web", w, cx),
             username: placeholder(draft.user, "deploy", w, cx),
             port: input(draft.port.to_string(), w, cx),
-            project: placeholder(project, "my-project-123456", w, cx),
-            zone: placeholder(zone, "asia-east1-b", w, cx),
-            instance: placeholder(instance, "jumpbox", w, cx),
-            interface: placeholder(interface, "nic0", w, cx),
-            account: AccountPick::typed(account, w, cx),
-            entitlements: placeholder(
-                pam.as_ref()
-                    .map(|p| p.entitlements.join(", "))
-                    .unwrap_or_default(),
-                "prod-operate, prod-admin",
-                w,
-                cx,
-            ),
-            location: placeholder(
-                pam.as_ref()
-                    .map(|p| p.location.clone())
-                    .unwrap_or_else(|| "global".into()),
-                "global",
-                w,
-                cx,
-            ),
-            duration: input(
-                (pam.map_or(1800, |p| p.duration_secs) / 60).to_string(),
-                w,
-                cx,
-            ),
-            options: false,
+            iap,
             os_note: None,
-            suggestions: None,
             checked: None,
             baseline: None,
         };
@@ -219,29 +154,16 @@ impl RouteForm {
         w: &mut Window,
         cx: &mut App,
     ) {
-        if accounts.is_some_and(|accounts| accounts.config_found) {
-            let account = self.account.value(cx);
-            self.account = AccountPick::new(accounts, account, true, w, cx);
-        }
+        self.iap.offer_accounts(accounts, w, cx);
     }
-    /// Draws the page again as the fields change, for the summary and the state of what is saved.
+    /// Draws the page again as the fields change, for the summary and the state of what is saved, and looks up the entitlements
+    /// the route's account may request as the route's fields name them.
     pub(super) fn watch(&self, cx: &mut Context<CloudDocument>) -> Vec<gpui::Subscription> {
-        let mut watched: Vec<_> = [
-            &self.alias,
-            &self.username,
-            &self.port,
-            &self.project,
-            &self.zone,
-            &self.instance,
-            &self.interface,
-            &self.entitlements,
-            &self.location,
-            &self.duration,
-        ]
-        .into_iter()
-        .map(|input| watch(input, cx))
-        .collect();
-        watched.push(self.account.watch(cx));
+        let mut watched: Vec<_> = [&self.alias, &self.username, &self.port]
+            .into_iter()
+            .map(|input| watch(input, cx))
+            .collect();
+        watched.extend(self.iap.watch(CloudDocument::route_changed, cx));
         watched
     }
     /// Whether the fields still hold what the form opened with.
@@ -257,41 +179,7 @@ impl RouteForm {
                 .as_ref()
                 .is_some_and(|(_, kind)| self.read(cx).ok().is_some_and(|(_, now)| &now == kind))
     }
-    pub(super) fn entitlement_list(&self, cx: &App) -> Vec<String> {
-        text(&self.entitlements, cx)
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect()
-    }
-    /// Adds an entitlement the account may request to the list.
-    pub(super) fn add_entitlement(&self, id: &str, w: &mut Window, cx: &mut App) {
-        let mut list = self.entitlement_list(cx);
-        list.push(id.to_owned());
-        let joined = list.join(", ");
-        self.entitlements
-            .update(cx, |input, cx| input.set_value(joined, w, cx));
-    }
     pub fn read(&self, cx: &App) -> Result<(HostDraft, TransportKind), String> {
-        let old = self
-            .original
-            .as_ref()
-            .and_then(|v| v.route.as_ref())
-            .and_then(|r| {
-                let TransportKind::GcpIap { pam, .. } = &r.kind;
-                pam.as_ref()
-            });
-        let pam = if self.pam {
-            Some(PamCheck {
-                entitlements: self.entitlement_list(cx),
-                location: text(&self.location, cx),
-                duration_secs: minutes(&self.duration, cx)?,
-                justification: old.and_then(|p| p.justification.clone()),
-            })
-        } else {
-            None
-        };
         let host = HostDraft {
             alias: text(&self.alias, cx),
             hostname: self
@@ -304,18 +192,7 @@ impl RouteForm {
                 .parse()
                 .map_err(|_| "Enter an SSH port from 1 to 65535.")?,
         };
-        Ok((
-            host,
-            TransportKind::GcpIap {
-                project: text(&self.project, cx),
-                zone: text(&self.zone, cx),
-                instance: text(&self.instance, cx),
-                interface: text(&self.interface, cx),
-                account: self.account.value(cx),
-                os_login: self.os_login,
-                pam,
-            },
-        ))
+        Ok((host, self.iap.kind(cx)?))
     }
 }
 pub(super) fn minutes(input: &Entity<InputState>, cx: &App) -> Result<u32, String> {

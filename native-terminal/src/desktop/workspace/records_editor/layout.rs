@@ -29,8 +29,6 @@ impl RecordsEditor {
         else {
             return body;
         };
-        let theme = cx.theme();
-        let (border, muted) = (theme.border, theme.muted);
         let saved = match &self.edit {
             Edit::Host(host) => Some(host),
             _ => None,
@@ -40,68 +38,17 @@ impl RecordsEditor {
             "Name this host and choose how to reach it. Inherited values follow the selected group.",
             cx,
         );
+        let username = self.inheritable(InheritedField::User, "Username", self.input(user, 1), cx);
         let connection = self.group_control(connection, cx).child(
             ui::field_row()
                 .child(ui::field("Alias", self.input(alias, 0)))
-                .child(self.inheritable(
-                    InheritedField::User,
-                    "Username",
-                    self.input(user, 1),
-                    cx,
-                )),
+                .child(self.os_login_username(username, cx)),
         );
-        let mut route = div()
-            .flex()
-            .items_start()
-            .justify_between()
-            .gap(rems(0.75))
-            .child(
-                div()
-                    .min_w_0()
-                    .child(ui::field_label("Connect via"))
-                    .child(
-                        ui::hint(
-                            if saved.is_some_and(|host| host.iap_route) {
-                                "This host is reached through its Google Cloud IAP route."
-                            } else {
-                                "The hostname or IP address this host is dialed at."
-                            },
-                            cx,
-                        )
-                        .mt(rems(0.25)),
-                    ),
-            );
-        if let Some(host) = saved {
-            let id = host.id.clone();
-            route = route.child(
-                action("manage-host-iap", "Manage IAP route")
-                    .disabled(self.saving)
-                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(ManageIap(id.clone())))),
-            );
-        }
-        let reach = div()
-            .flex()
-            .flex_col()
-            .gap(rems(1.))
-            .p(rems(1.))
-            .border_1()
-            .border_color(border)
-            .rounded(rems(0.5))
-            .bg(ui::mix(muted, gpui::transparent_black(), 0.2))
-            .child(route)
-            .child(
-                div()
-                    .grid()
-                    .grid_cols(3)
-                    .gap(rems(1.))
-                    .child(ui::field("Hostname or IP", self.input(hostname, 2)).col_span(2))
-                    .child(self.inheritable(
-                        InheritedField::Port,
-                        "Port",
-                        self.input(port, 3),
-                        cx,
-                    )),
-            );
+        let reach = self.connect_via(
+            ui::field("Hostname or IP", self.input(hostname, 2)),
+            self.inheritable(InheritedField::Port, "Port", self.input(port, 3), cx),
+            cx,
+        );
         let mut authentication = ui::form_section(
             "Authentication",
             "Choose how this device signs in to the server.",
@@ -133,6 +80,7 @@ impl RecordsEditor {
         };
         let mut body = body
             .children(copied)
+            .children(self.route_status(cx))
             .child(connection.child(reach))
             .child(authentication)
             .child(self.jump_controls(ui::form_box("Advanced SSH settings", cx), cx))
@@ -276,7 +224,12 @@ impl Render for RecordsEditor {
                         Button::new("save-record")
                             .primary()
                             .child(ui::button_label(save))
-                            .disabled(self.saving || saved == Some(true))
+                            .disabled(
+                                self.saving
+                                    || saved == Some(true)
+                                    || (matches!(self.fields, Fields::Host { .. })
+                                        && self.route_blocks_save(cx)),
+                            )
                             .on_click(cx.listener(|this, _, _, cx| this.submit(cx))),
                     );
         // A terminal opens on the host as it is saved.
