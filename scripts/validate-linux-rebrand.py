@@ -1,6 +1,6 @@
 """Upgrade the published 1.14.4 DEB and RPM to this build's packages on an ephemeral Linux CI runner, without a GUI.
 
-The current names come from scripts/identity.mjs (the Tauri configuration), the names 1.14.4 used from scripts/legacy-identity.json.
+The current names come from scripts/identity.mjs (the application configuration), the names 1.14.4 used from scripts/legacy-identity.json.
 The DEB is installed for real and then started once through the command line, which moves the application data; the RPM transaction
 runs in a scratch root.
 """
@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import subprocess
+import sys
 
 if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_OS") != "Linux":
     raise SystemExit("This package upgrade check runs only on a disposable Linux CI runner.")
@@ -34,9 +35,9 @@ for path in [baseline_deb, baseline_rpm]:
     asset = next(a for a in release["assets"] if a["name"] == path.name)
     assert asset["digest"] == "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest(), f"{path.name} differs from the release"
 
-bundles = repository / "src-tauri/target/release/bundle"
-debs = list((bundles / "deb").glob("*.deb"))
-rpms = list((bundles / "rpm").glob("*.rpm"))
+bundles = Path(sys.argv[1] if len(sys.argv) > 1 else "release-assets")
+debs = list(bundles.glob("*.deb"))
+rpms = list(bundles.glob("*.rpm"))
 assert len(debs) == len(rpms) == 1
 candidate_deb, candidate_rpm = debs[0].resolve(), rpms[0].resolve()
 
@@ -46,7 +47,7 @@ def deb_field(package_file, name):
 
 
 # The candidate takes the place of the 1.14.4 package under the same name. Its relations to the package names from before 1.1 are the
-# ones the Tauri configuration declares.
+# ones the application configuration declares.
 package = deb_field(candidate_deb, "Package")
 assert package == deb_field(baseline_deb, "Package"), f"{package} does not replace the 1.14.4 package in place"
 for relation in ["provides", "conflicts", "replaces"]:
@@ -90,7 +91,7 @@ assert new_sentinel.read_bytes() == before, "the first start did not move the ap
 assert not old_sentinel.exists(), "the first start left the application data in the folder of 1.14.4"
 
 # RPM replacement checks package ownership without claiming runtime coverage for an RPM distribution. No dependency scripts are run by
-# these Tauri packages.
+# the installers.
 rpm_root = scratch / "rpm-root"
 rpm_root.mkdir()
 

@@ -1,10 +1,7 @@
 //! The password a PostgreSQL or MySQL server is signed in to with: kept in memory until Lunport quits and, when the person chose to save
 //! it, in a store of saved passwords (`SavedLogins`), such as the system keychain (`KeychainLogins`).
 use super::databases::saved;
-use super::tunnels::snapshot;
-use crate::desktop_windows::management_window;
 use crate::{
-    state::AppState,
     sync::{
         central::passwords::DatabaseBinding,
         databases::{SavedDatabase, TlsMode},
@@ -20,7 +17,6 @@ use std::{
     fmt,
     sync::{Arc, Mutex},
 };
-use tauri::Manager;
 use zeroize::Zeroizing;
 
 /// Whether this device has a password to sign in to a database with.
@@ -101,23 +97,7 @@ pub(crate) trait SavedLogins: Send + Sync {
 /// Makes the store of a database's saved password (`logins_for`), at each use.
 pub(crate) type LoginsFor = Arc<dyn Fn(&SavedDatabase) -> Box<dyn SavedLogins> + Send + Sync>;
 
-/// The store of the database's saved password: the library's when the library holds the database, else the keychain.
-pub(crate) fn logins_for(app: &tauri::AppHandle, state: &SyncStateV3, db: &SavedDatabase) -> Box<dyn SavedLogins> {
-    if crate::sync::databases::library_database(state, &db.id).is_some() {
-        Box::new(LibraryLogins::for_app(app))
-    } else {
-        Box::new(KeychainLogins(&OsKeychain))
-    }
-}
 
-/// `logins_for` the library as this device holds it now; a store that is locked and keeps nothing (`UnreadLibrary`) when the library
-/// cannot be read at all, so that no keychain copy is taken away meanwhile.
-pub(crate) fn logins_now(app: &tauri::AppHandle, db: &SavedDatabase) -> Box<dyn SavedLogins> {
-    match snapshot(app) {
-        Ok(state) => logins_for(app, &state, db),
-        Err(_) => Box::new(UnreadLibrary),
-    }
-}
 
 /// A device password store that owns its keychain handle.
 pub(crate) struct OwnedKeychainLogins(pub Arc<dyn Keychain>);
@@ -510,47 +490,9 @@ fn under_edit_lock<T>(
     run(secrets, &db)
 }
 
-/// The saved database `id` as the library holds it now, with this device's sign-in passwords; with `lock`, under the edit lock
-/// (`under_edit_lock`). Blocks on the keychain, so it runs on a blocking thread.
-fn with_login<T: Send + 'static>(
-    app: tauri::AppHandle,
-    id: String,
-    lock: bool,
-    run: impl FnOnce(&DatabaseSecrets, &SavedDatabase, &dyn SavedLogins) -> Result<T, String> + Send + 'static,
-) -> tauri::async_runtime::JoinHandle<Result<T, String>> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let session = &app.state::<AppState>().session;
-        let run = |secrets: &DatabaseSecrets, db: &SavedDatabase| run(secrets, db, logins_now(&app, db).as_ref());
-        if lock {
-            under_edit_lock(&session.databases, &session.database_secrets, &id, || snapshot(&app), run)
-        } else {
-            run(&session.database_secrets, &saved(&snapshot(&app)?, &id)?)
-        }
-    })
-}
 
-/// Whether this device has a password to sign in to the saved server with, and whether it still belongs to the server the record names.
-#[tauri::command]
-pub async fn databases_login_state(app: tauri::AppHandle, window: tauri::WebviewWindow, id: String) -> Result<PasswordState, String> {
-    management_window(window.label(), "Database management")?;
-    with_login(app, id, false, |secrets, db, logins| Ok(secrets.state(logins, db))).await.map_err(|e| e.to_string())?
-}
 
-/// Keeps the password the saved server is signed in to with: in its store with `save`, else in memory until Lunport quits.
-#[tauri::command]
-pub async fn databases_set_login(app: tauri::AppHandle, window: tauri::WebviewWindow, id: String, password: String, save: bool) -> Result<(), String> {
-    let password = Zeroizing::new(password);
-    management_window(window.label(), "Database management")?;
-    let password = checked_password(password)?;
-    with_login(app, id, true, move |secrets, db, logins| secrets.store(logins, db, password, save)).await.map_err(|e| e.to_string())?
-}
 
-/// Lets go of the password the saved server is signed in to with: the remembered one and the saved one.
-#[tauri::command]
-pub async fn databases_forget_login(app: tauri::AppHandle, window: tauri::WebviewWindow, id: String) -> Result<(), String> {
-    management_window(window.label(), "Database management")?;
-    with_login(app, id, true, |secrets, db, logins| secrets.forget(logins, &db.id, true)).await.map_err(|e| e.to_string())?
-}
 
 #[cfg(test)]
 #[path = "database_secrets_tests.rs"]

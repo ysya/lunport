@@ -40,31 +40,6 @@ impl LibraryLogins {
         Self { read, read_background, change, keychain }
     }
 
-    /// The library of the app, opened as the app opens it, and the system keychain.
-    pub(crate) fn for_app(app: &tauri::AppHandle) -> LibraryLogins {
-        let (for_read, for_background, for_change) = (app.clone(), app.clone(), app.clone());
-        LibraryLogins {
-            read: Box::new(move |id| crate::sync::engine::with_env(&for_read, |env| passwords::read_database(env, id))?),
-            read_background: Box::new(move |id| {
-                crate::sync::engine::with_env(&for_background, |env| {
-                    let background = crate::sync::central::credentials::Background(env.keychain);
-                    let safe = SyncEnv {
-                        runtime: env.runtime,
-                        ssh_dir: env.ssh_dir.clone(),
-                        state_path: env.state_path.clone(),
-                        home: env.home.clone(),
-                        keychain: &background,
-                        events: env.events,
-                        clock: env.clock,
-                        platform: env.platform,
-                    };
-                    passwords::read_database(&safe, id)
-                })?
-            }),
-            change: Box::new(move |id, value| crate::sync::engine::with_env(&for_change, |env| passwords::change_database(env, id, value))?),
-            keychain: Arc::new(OsKeychain),
-        }
-    }
 
     /// `read` of the database `id`, made once more when a sync round changed the library between the read and its confirmation: the
     /// person can do nothing about that, so it is not answered as a locked library.

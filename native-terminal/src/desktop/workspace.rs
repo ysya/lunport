@@ -9,6 +9,8 @@ mod database_editor;
 #[cfg(feature = "owned-core")]
 mod database_ports;
 #[cfg(feature = "owned-core")]
+mod group_editor;
+#[cfg(feature = "owned-core")]
 mod groups;
 #[cfg(feature = "owned-core")]
 mod host_files;
@@ -16,11 +18,18 @@ mod host_files;
 mod library_files;
 #[cfg(feature = "owned-core")]
 pub(crate) mod owned;
-mod reconnect;
+#[cfg(feature = "owned-core")]
+pub(crate) mod pages;
+#[cfg(feature = "owned-core")]
+mod palette;
+#[cfg(all(debug_assertions, feature = "owned-core"))]
+mod preview;
+pub(crate) mod reconnect;
 #[cfg(feature = "owned-core")]
 mod records_editor;
 mod render;
 mod smoke;
+mod terminal_chrome;
 #[cfg(feature = "owned-core")]
 mod sql_console;
 #[cfg(feature = "owned-core")]
@@ -30,6 +39,19 @@ mod sync;
 
 #[cfg(feature = "owned-core")]
 use gpui::Focusable;
+#[cfg(feature = "owned-core")]
+pub(crate) use group_editor::GroupEditor;
+#[cfg(feature = "owned-core")]
+pub(crate) use records_editor::{Closed, Connect, Edit, RecordsEditor, Saved};
+#[cfg(feature = "owned-core")]
+pub(crate) use {
+    database_editor::{
+        DatabaseClosed, DatabaseEditor, DatabaseSaved, RouteHost, has_password, kind_label, shown,
+        tls_description, tls_label,
+    },
+    database_ports::{Action as PortAction, PortsDocument},
+    tunnels::create_tunnel,
+};
 
 use super::{
     backend::{self, Event, Host, Session},
@@ -50,7 +72,7 @@ use std::{
 
 const MAX_SHELLS: usize = 8;
 
-actions!(native_workspace, [CloseTab, NextTab, PreviousTab]);
+actions!(native_workspace, [CloseTab, NextTab, PreviousTab, QuickConnect]);
 
 pub fn bind_keys(cx: &mut App) {
     let close = if cfg!(target_os = "macos") {
@@ -129,11 +151,16 @@ struct Shell {
     port: Rc<TerminalPort>,
     status: String,
     ended: bool,
+    /// The connection dropped or failed rather than the shell ending on its own.
+    failed: bool,
     recovery: reconnect::Recovery,
     // The wait before the next automatic attempt. Dropping it cancels the attempt.
     retry: Option<Task<()>>,
+    /// Automatically reconnect as the person set it for this terminal, over the setting, until the tab closes.
+    reconnects: Option<bool>,
+    /// The window of the question the connection is waiting on, open while this is held.
     #[cfg(feature = "owned-core")]
-    approval: Option<Entity<crate::approval::ApprovalView>>,
+    approval: Option<Entity<crate::terminal::question::Asked>>,
     _events: Option<Task<()>>,
     _errors: Task<()>,
 }
@@ -147,11 +174,11 @@ enum Content {
     #[cfg(feature = "owned-core")]
     Console(Entity<sql_console::SqlConsole>),
     #[cfg(feature = "owned-core")]
+    ConsoleTable { owner: usize, view: Entity<sql_console::SqlConsole> },
+    #[cfg(feature = "owned-core")]
     DatabaseEditor(Entity<database_editor::DatabaseEditor>),
     #[cfg(feature = "owned-core")]
     DatabasePorts(Entity<database_ports::PortsDocument>),
-    #[cfg(feature = "owned-core")]
-    Group(Entity<groups::GroupEditor>),
     #[cfg(feature = "owned-core")]
     Sync(Entity<sync::SyncDocument>),
     #[cfg(feature = "owned-core")]
@@ -174,7 +201,6 @@ impl Content {
             Self::Files(view) => view.read(cx).busy,
             Self::HostFiles(view) => view.read(cx).transferring(),
             Self::Editor(view) => view.read(cx).saving(),
-            Self::Group(view) => view.read(cx).busy,
             Self::DatabaseEditor(view) => view.read(cx).saving(),
             _ => false,
         }
@@ -211,6 +237,11 @@ impl Library {
 
 pub struct Workspace {
     source: Source,
+    /// A preview shows synthetic sessions: no terminal it starts ever connects.
+    #[cfg(all(debug_assertions, feature = "owned-core"))]
+    previewing: bool,
+    #[cfg(all(debug_assertions, feature = "owned-core"))]
+    preview_terminal_options: bool,
     #[cfg(feature = "owned-core")]
     pending_connections: std::collections::VecDeque<crate::connections::Open>,
     window_handle: gpui::AnyWindowHandle,
@@ -219,16 +250,34 @@ pub struct Workspace {
     #[cfg(feature = "owned-core")]
     records: Option<lunport_service::desktop_core::LibrarySnapshot>,
     refresh_pending: bool,
-    #[cfg(feature = "owned-core")]
-    resuming: bool,
     notice: Option<String>,
     tabs: Vec<Tab>,
     next_id: usize,
     layout: Layout,
     confirming: bool,
+    /// Quick connect, while it is open over the window.
+    #[cfg(feature = "owned-core")]
+    palette: Option<palette::Palette>,
 }
 
 impl Workspace {
+    /// The Workspace in the state the preview names after `workspace-`.
+    #[cfg(all(debug_assertions, feature = "owned-core"))]
+    pub(crate) fn preview(&mut self, state: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if state == "toast-stack" {
+            use gpui_component::WindowExt;
+            crate::identity::mcp_notice::preview(cx);
+            for (hosts, groups) in [(21, 4), (2, 2)] {
+                window.push_notification(library_files::saved_workspace_exported(hosts, groups).autohide(false), cx);
+            }
+        } else if state.starts_with("console") {
+            sql_console::preview(self, state, window, cx);
+        } else {
+            // Terminal states answer whether they were one of theirs.
+            let _ = self.preview_terminals(state, window, cx);
+        }
+    }
+
     pub fn new(source: Source, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window);
@@ -239,6 +288,10 @@ impl Workspace {
         });
         let mut workspace = Self {
             source,
+            #[cfg(all(debug_assertions, feature = "owned-core"))]
+            previewing: false,
+            #[cfg(all(debug_assertions, feature = "owned-core"))]
+            preview_terminal_options: false,
             #[cfg(feature = "owned-core")]
             pending_connections: Default::default(),
             window_handle: window.window_handle(),
@@ -247,13 +300,13 @@ impl Workspace {
             #[cfg(feature = "owned-core")]
             records: None,
             refresh_pending: false,
-            #[cfg(feature = "owned-core")]
-            resuming: false,
             notice: None,
             tabs: Vec::new(),
             next_id: 1,
             layout: Layout::default(),
             confirming: false,
+            #[cfg(feature = "owned-core")]
+            palette: None,
         };
         #[cfg(feature = "owned-core")]
         if let Source::Owned { core, .. } = &workspace.source {
@@ -270,6 +323,7 @@ impl Workspace {
             cx.observe_window_activation(window, move |workspace, window, cx| {
                 crate::connections::sync_focus(cx);
                 if window.is_window_active() {
+                    crate::updates::activated(cx);
                     workspace.refresh(cx);
                 }
             })
@@ -356,13 +410,15 @@ impl Workspace {
             #[cfg(feature = "owned-core")]
             Some(Content::Sync(view)) => view.read(cx).focus_handle(cx).focus(window),
             #[cfg(feature = "owned-core")]
+            Some(Content::Console(view)) => view.read(cx).focus_document(false, window, cx),
+            #[cfg(feature = "owned-core")]
+            Some(Content::ConsoleTable { view, .. }) => view.read(cx).focus_document(true, window, cx),
+            #[cfg(feature = "owned-core")]
             Some(Content::Files(view)) => view.read(cx).focus.focus(window),
             #[cfg(feature = "owned-core")]
             Some(Content::Editor(view)) => view.read(cx).focus_handle(cx).focus(window),
             #[cfg(feature = "owned-core")]
             Some(Content::DatabaseEditor(view)) => view.focus_handle(cx).focus(window),
-            #[cfg(feature = "owned-core")]
-            Some(Content::Group(view)) => view.focus_handle(cx).focus(window),
             #[cfg(feature = "owned-core")]
             Some(Content::Shell(shell)) if shell.approval.is_some() => self.focus.focus(window),
             Some(Content::Shell(shell)) => shell.view.read(cx).focus(window),
@@ -392,10 +448,16 @@ impl Workspace {
     }
 
     fn cycle(&mut self, backward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let ids: Vec<_> = std::iter::once(LIBRARY)
-            .chain(self.tabs.iter().map(|t| t.id))
+        // The window lists only its sessions; "nothing chosen" is a place of its own only when nothing is open.
+        let ids: Vec<_> = self
+            .tabs
+            .iter()
+            .map(|t| t.id)
             .filter(|id| Some(*id) != self.layout.docked)
             .collect();
+        if ids.is_empty() {
+            return;
+        }
         let current = ids
             .iter()
             .position(|id| *id == self.layout.active)
@@ -447,6 +509,38 @@ impl Workspace {
     }
 
     fn open_tmux(&mut self, record_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_tmux(record_id, window, cx, |source, host, cx| match source {
+            #[cfg(feature = "owned-core")]
+            Source::Owned { core, .. } => TmuxView::open_owned(core.clone(), host, None, cx),
+            Source::Backend(path) => TmuxView::open(path, host, cx),
+            Source::Smoke => TmuxView::smoke(cx),
+        });
+    }
+
+    #[cfg(feature = "owned-core")]
+    fn resume_tmux(
+        &mut self, host: &str, saved: lunport_service::desktop_core::recent::TmuxWorkspace,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        #[cfg(debug_assertions)]
+        if self.previewing {
+            return;
+        }
+        if let Some(tab) = self.tabs.iter().find(|tab| {
+            matches!(&tab.content, Content::Tmux(view) if view.read(cx).matches_workspace(host, &saved))
+        }) {
+            self.select(tab.id, window, cx);
+            return;
+        }
+        let Source::Owned { core, .. } = &self.source else { return };
+        let core = core.clone();
+        self.start_tmux(host, window, cx, |_, host, cx| TmuxView::open_owned(core, host, Some(saved), cx));
+    }
+
+    fn start_tmux(
+        &mut self, record_id: &str, window: &mut Window, cx: &mut Context<Self>,
+        open: impl FnOnce(&Source, &str, &mut Context<TmuxView>) -> TmuxView,
+    ) {
         if !self.has_terminal_space(cx) {
             return;
         }
@@ -458,14 +552,7 @@ impl Workspace {
         else {
             return;
         };
-        let view = match &self.source {
-            #[cfg(feature = "owned-core")]
-            Source::Owned { core, .. } => {
-                cx.new(|cx| TmuxView::open_owned(core.clone(), &host.id, cx))
-            }
-            Source::Backend(path) => cx.new(|cx| TmuxView::open(path, &host.id, cx)),
-            Source::Smoke => cx.new(TmuxView::smoke),
-        };
+        let view = cx.new(|cx| open(&self.source, &host.id, cx));
         let id = self.next_id;
         self.next_id += 1;
         self.notice = None;
@@ -475,6 +562,14 @@ impl Workspace {
             window,
             move |this, _, _: &crate::tmux_view::SessionTerminated, window, cx| {
                 this.close(id, window, cx);
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &view,
+            window,
+            move |this, _, _: &crate::tmux_view::DetachRequested, window, cx| {
+                this.request_close(id, window, cx);
             },
         )
         .detach();
@@ -494,9 +589,13 @@ impl Workspace {
             let core = core.clone();
             let host = record_id.to_owned();
             let launch = cx.background_executor().spawn(async move { core.open_external_terminal(&host, terminal.as_deref(), new_tab) });
+            let opened = record_id.to_owned();
             cx.spawn(async move |view, cx| {
                 let result = launch.await;
                 let _ = view.update(cx, |this, cx| {
+                    if result.is_ok() {
+                        this.remember_connection(&opened, cx);
+                    }
                     this.notice = Some(result.err().unwrap_or_else(|| "Opened the external terminal.".into()));
                     cx.notify();
                 });
@@ -545,6 +644,8 @@ impl Workspace {
             .shell(id)
             .map_or((80, 24), |shell| shell.port.dimensions.get());
         let opened = match &self.source {
+            #[cfg(all(debug_assertions, feature = "owned-core"))]
+            Source::Owned { .. } if self.previewing => None,
             #[cfg(feature = "owned-core")]
             Source::Owned { core, .. } => {
                 Some(Session::open_owned(core.clone(), host_id, cols, rows))
@@ -646,8 +747,10 @@ impl Workspace {
             port,
             status: "Connecting…".into(),
             ended: false,
+            failed: false,
             recovery: Default::default(),
             retry: None,
+            reconnects: None,
             #[cfg(feature = "owned-core")]
             approval: None,
             _events: events,
@@ -667,6 +770,8 @@ impl Workspace {
             return;
         }
         let lost = matches!(event, Event::Lost(_));
+        #[cfg(feature = "owned-core")]
+        let opened = matches!(event, Event::Opened).then(|| shell.host_id.clone());
         match event {
             Event::Output(bytes) => {
                 shell.view.update(cx, |view, cx| view.output(&bytes, cx));
@@ -675,18 +780,22 @@ impl Workspace {
             #[cfg(feature = "owned-core")]
             Event::Prompt(prompt) => {
                 shell.port.awaiting_approval.set(prompt.is_some());
+                // An earlier question's window closes before the next one opens.
+                shell.approval = None;
                 shell.approval = prompt.map(|prompt| {
                     let port = Rc::downgrade(&shell.port);
-                    cx.new(|_| {
-                        crate::approval::ApprovalView::new(*prompt, move |p, value| {
+                    crate::terminal::question::ask(
+                        *prompt,
+                        move |p, value| {
                             let port = port.upgrade().ok_or("Terminal closed")?;
                             let session = port.session.borrow();
                             let Some(ShellLink::Broker(session)) = session.as_ref() else {
                                 return Err("Terminal closed".into());
                             };
                             session.answer_prompt(p, value)
-                        })
-                    })
+                        },
+                        cx,
+                    )
                 });
             }
             Event::Opened => {
@@ -706,6 +815,8 @@ impl Workspace {
                     shell.approval = None;
                 }
                 shell.ended = true;
+                // A connection that never opened failed, as one that dropped did.
+                shell.failed = lost || !shell.port.ready.get();
                 shell.view.update(cx, |view, cx| view.offer_reconnect(cx));
                 shell.port.ready.set(false);
                 shell.port.session.take();
@@ -713,7 +824,29 @@ impl Workspace {
                 shell.after_end(id, lost, self.window_handle, cx);
             }
         }
+        #[cfg(feature = "owned-core")]
+        if let Some(host) = opened {
+            self.remember_connection(&host, cx);
+        }
         cx.notify();
+    }
+
+    /// Adds `host` to the recent connections once a connection to it opened. The record is optional: a failure to write it
+    /// leaves the connection as it is. A preview's made-up connections are never recorded.
+    #[cfg(feature = "owned-core")]
+    fn remember_connection(&self, host: &str, cx: &mut Context<Self>) {
+        #[cfg(debug_assertions)]
+        if self.previewing {
+            return;
+        }
+        if let Source::Owned { core, .. } = &self.source {
+            let (core, host) = (core.clone(), host.to_owned());
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = core.record_connection(&host);
+                })
+                .detach();
+        }
     }
 
     fn dock(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -743,8 +876,31 @@ impl Workspace {
     }
 
     fn close(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(feature = "owned-core")]
+        let owner = match self.tab(id).map(|tab| &tab.content) {
+            Some(Content::ConsoleTable { owner, view }) => {
+                view.update(cx, |console, cx| console.close_table(id, cx));
+                (self.layout.active == id).then_some(*owner)
+            }
+            Some(Content::Console(_)) => {
+                self.tabs.retain(|tab| {
+                    if matches!(&tab.content, Content::ConsoleTable { owner, .. } if *owner == id) {
+                        self.layout.close(tab.id);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                None
+            }
+            _ => None,
+        };
         self.tabs.retain(|tab| tab.id != id);
         self.layout.close(id);
+        #[cfg(feature = "owned-core")]
+        if let Some(owner) = owner {
+            self.layout.select(owner);
+        }
         self.focus_tab(self.layout.active, window, cx);
         cx.notify();
     }
@@ -833,24 +989,38 @@ impl Workspace {
 
     fn confirm(&mut self, id: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         self.confirming = true;
-        let message = match id.and_then(|id| self.tab(id)) {
-            Some(Tab {
-                content: Content::Tmux(_),
-                ..
-            }) => "Detach this tmux client and close its tab?".to_string(),
-            Some(tab) => format!("Disconnect {} and close its terminal?", tab.name),
-            None => "Disconnect all terminals and close this window?".into(),
+        let tmux = |tab: &Tab| match &tab.content {
+            Content::Tmux(view) => Some(view.read(cx).session_name().map(str::to_owned)),
+            _ => None,
         };
-        let remote_may_end = self.tabs.iter().filter(|tab| id.is_none_or(|id| tab.id == id))
-            .any(|t| matches!(&t.content, Content::Tmux(v) if !v.read(cx).ended() && v.read(cx).may_end_on_detach()));
-        let detail = remote_may_end.then_some("The remote tmux server is configured to end the session when its last client detaches.");
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            &message,
-            detail,
-            &["Cancel", "Disconnect"],
-            cx,
-        );
+        let (message, detail, agree) = match id.and_then(|id| self.tab(id)) {
+            Some(tab) if tmux(tab).is_some() => (
+                match tmux(tab).flatten() {
+                    Some(session) => format!("Detach from {session}?"),
+                    None => "Detach from tmux?".into(),
+                },
+                Some("The remote tmux configuration may end this session when its last client detaches."),
+                "Detach",
+            ),
+            Some(_) => (
+                "Close terminal?".into(),
+                Some("This ends this SSH session. Running commands may stop. Reconnecting opens a new shell."),
+                "Close terminal",
+            ),
+            None => {
+                let remote_may_end = self.tabs.iter().any(|t| {
+                    matches!(&t.content, Content::Tmux(v) if !v.read(cx).ended() && v.read(cx).may_end_on_detach())
+                });
+                (
+                    "Disconnect all terminals and close this window?".into(),
+                    remote_may_end.then_some(
+                        "The remote tmux server is configured to end the session when its last client detaches.",
+                    ),
+                    "Disconnect",
+                )
+            }
+        };
+        let answer = window.prompt(PromptLevel::Warning, &message, detail, &["Cancel", agree], cx);
         cx.spawn_in(window, async move |view, cx| {
             let disconnect = answer.await.ok() == Some(1);
             let _ = view.update_in(cx, |this, window, cx| {

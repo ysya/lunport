@@ -24,7 +24,15 @@ pub(super) async fn execute<F, R, C, A>(
     A: Future<Output = Result<(), String>>,
 {
     for (index, statement) in statements.into_iter().enumerate() {
-        if *requests.borrow() != 0 || events.is_closed() {
+        if events.is_closed() {
+            break;
+        }
+        let canceled = *requests.borrow() != 0;
+        if canceled {
+            // The first result describes the canceled run even if no statement reached the server.
+            if index == 0 {
+                let _ = events.send(Event::Answer(0, Ok(ConsoleRun::Canceled { elapsed_ms: 0 }))).await;
+            }
             break;
         }
         let query = run(statement, index == 0);
@@ -141,7 +149,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancellation_before_dispatch_runs_nothing() {
+    async fn cancellation_before_dispatch_reports_canceled_without_running() {
         let (request, requests) = watch::channel(0);
         request.send_replace(1);
         let (events, output) = async_channel::unbounded();
@@ -153,6 +161,10 @@ mod tests {
             events,
         )
         .await;
+        assert!(matches!(
+            output.recv().await,
+            Ok(Event::Answer(0, Ok(ConsoleRun::Canceled { elapsed_ms: 0 })))
+        ));
         assert!(output.recv().await.is_err());
     }
 }

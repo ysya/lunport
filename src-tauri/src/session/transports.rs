@@ -13,7 +13,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
-use tauri::Manager;
 
 use super::grants::{ACTIVE_WITHIN, POLL_EVERY};
 use crate::connection_probe::{BUSY, CHECKS};
@@ -22,7 +21,6 @@ use crate::gcp::iap::{self, IapError};
 use crate::gcp::pam;
 use crate::gcp::rest::GcpClient;
 use crate::ssh::IapTarget;
-use crate::state::AppState;
 use crate::sync::record_repository as repo;
 use crate::sync::records_v3::{self, SyncStateV3};
 use crate::sync::transports::{self, HostTransport, PamCheck, TransportKind};
@@ -48,6 +46,7 @@ pub fn os_login_profile(gcp: &dyn GcpClient, label: &str, account: Option<&str>,
         key_registered: public_key.map(|line| profile.has_key(line)),
     })
 }
+
 
 /// What the Google Cloud panel shows of a transport's Privileged Access Manager grant: `active` (which entitlement, until when),
 /// `activating` (which entitlement), `none`, or `error` (the API's sentence).
@@ -391,6 +390,7 @@ pub async fn probe_iap(target: &IapTarget, port: u16, tokens: Arc<dyn auth::Toke
     }
 }
 
+
 /// What a check of one host's route is made of.
 pub(crate) struct Probe {
     target: IapTarget,
@@ -442,32 +442,9 @@ fn checked_host_id(host_id: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The saved transport of `host_id` (Records workspace only).
-fn transport_of(app: &tauri::AppHandle, host_id: &str) -> Result<HostTransport, String> {
-    let state = app.state::<AppState>();
-    let core = state.sync.core.lock().unwrap();
-    let records = core.records.as_ref().ok_or("The saved records are unavailable.")?;
-    transports::get(records, host_id).ok_or_else(|| "This host has no Google Cloud IAP route.".to_string())
-}
 
-/// What a check of `host_id`'s route needs, from the saved records (Records workspace only).
-fn probe_target_of(app: &tauri::AppHandle, host_id: &str) -> Result<Probe, String> {
-    let state = app.state::<AppState>();
-    let core = state.sync.core.lock().unwrap();
-    probe_target(core.records.as_ref().ok_or("The saved records are unavailable.")?, host_id)
-}
 
-pub(crate) fn management_only(window: &tauri::WebviewWindow) -> Result<(), String> {
-    crate::desktop_windows::management_window(window.label(), "Host transport management")
-}
 
-/// The vault key's OpenSSH public line, as the broker's key store reads it (Records workspace only).
-fn vault_public_line(app: &tauri::AppHandle, key_id: &str) -> Option<String> {
-    let state = app.state::<AppState>();
-    let core = state.sync.core.lock().unwrap();
-    let key = crate::sync::record_repository::resolve_key(core.records.as_ref()?, key_id).ok()?;
-    key.public.map(|public| public.public_key)
-}
 
 /// gcloud's config directory on this computer, where the token source looks too (`CLOUDSDK_CONFIG`, `~/.config/gcloud`,
 /// `%APPDATA%\gcloud`).
@@ -480,94 +457,10 @@ fn active_account_label() -> String {
     auth::active_account(&gcloud_config_dir()).unwrap_or_else(|| "the active gcloud account".to_string())
 }
 
-#[tauri::command]
-pub async fn transports_oslogin_profile(
-    app: tauri::AppHandle,
-    window: tauri::WebviewWindow,
-    account: Option<String>,
-    project: String,
-    key_id: Option<String>,
-) -> Result<OsLoginProfileView, String> {
-    management_only(&window)?;
-    if project.is_empty() || !project.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
-        return Err("Enter the Google Cloud project id.".into());
-    }
-    let account = account.filter(|account| !account.trim().is_empty());
-    // The account names a directory under gcloud's config: the same rule as a saved transport, before it reaches a path.
-    if account.as_deref().is_some_and(|account| !crate::sync::transports::is_email(account)) {
-        return Err("Enter the Google account as an email address.".into());
-    }
-    tauri::async_runtime::spawn_blocking(move || {
-        let public_key = key_id.as_deref().and_then(|id| vault_public_line(&app, id));
-        let label = account.clone().unwrap_or_else(active_account_label);
-        let gcp = app.state::<AppState>().gcp.clone();
-        os_login_profile(&*gcp, &label, account.as_deref(), &project, public_key.as_deref())
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
 
-#[tauri::command]
-pub async fn transports_pam_status(app: tauri::AppHandle, window: tauri::WebviewWindow, host_id: String) -> Result<PamStatusView, String> {
-    management_only(&window)?;
-    checked_host_id(&host_id)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let transport = transport_of(&app, &host_id)?;
-        let gcp = app.state::<AppState>().gcp.clone();
-        Ok(pam_status(&*gcp, &transport))
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
 
-/// Requests a grant for `host_id`'s route and waits for it: on `entitlement`, which the route must list, or on the first it lists when
-/// none is named. The justification and length are remembered on this computer, never in the route.
-#[tauri::command]
-pub async fn transports_pam_request(app: tauri::AppHandle, window: tauri::WebviewWindow, host_id: String, justification: String, duration_secs: u32, entitlement: Option<String>) -> Result<PamStatusView, String> {
-    management_only(&window)?;
-    checked_host_id(&host_id)?;
-    let justification = checked_request(&justification, duration_secs)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let transport = transport_of(&app, &host_id)?;
-        let gcp = app.state::<AppState>().gcp.clone();
-        let remember = |name: &str, justification: &str, duration_secs: u32| -> Result<(), String> {
-            crate::sync::engine::with_env(&app, |env| {
-                crate::sync::record_commands::edit_records(env, |state, now| {
-                    Ok(crate::sync::pam_records::remember(state, name, justification, duration_secs, Some(&host_id), now).unwrap_or_else(|| state.clone()))
-                })
-            })
-            .map_err(|error| error.to_string())?
-            .map(|_| ())
-            .map_err(|error| error.to_string())
-        };
-        pam_request(&*gcp, &remember, &transport, &justification, duration_secs, entitlement.as_deref())
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
 
-/// The Google accounts gcloud holds credentials for on this computer and whether each sign-in works, for the Google Cloud page and the
-/// host editor's account picker. Checked through the client's own token source, so a check warms the
-/// calls that follow; bounded to `ACCOUNTS_BOUND` overall.
-#[tauri::command]
-pub async fn gcp_accounts(app: tauri::AppHandle, window: tauri::WebviewWindow) -> Result<GcloudAccountsView, String> {
-    management_only(&window)?;
-    let tokens = app.state::<AppState>().gcp.tokens();
-    gcloud_accounts(gcloud_config_dir(), tokens, ACCOUNTS_BOUND).await
-}
 
-/// Checks whether this computer reaches the instance `host_id`'s route names, on the host's port, through IAP with its Google sign-in:
-/// a tunnel is opened as the route's account and closed at once (`probe_iap`), for 20 s at most
-/// and among the four connection checks at once the port check shares. It never requests a grant or asks for a sign-in, and attempts
-/// no SSH. A refusal by IAP on a route that requires a grant says to request one.
-#[tauri::command]
-pub async fn transports_iap_probe(app: tauri::AppHandle, window: tauri::WebviewWindow, host_id: String) -> Result<IapProbeView, String> {
-    management_only(&window)?;
-    checked_host_id(&host_id)?;
-    let tokens = app.state::<AppState>().gcp.tokens();
-    let probe = tauri::async_runtime::spawn_blocking(move || probe_target_of(&app, &host_id)).await.map_err(|error| error.to_string())??;
-    probe_saved(probe, tokens).await
-}
 
 pub(crate) async fn probe_saved(probe: Probe, tokens: Arc<dyn auth::TokenSource>) -> Result<IapProbeView, String> {
     let _place = check_place()?;

@@ -43,12 +43,10 @@ use std::sync::mpsc::{self, SyncSender};
 use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
-use tauri::Manager;
 use zeroize::Zeroizing;
 
 use crate::error::AppError;
 use crate::fsutil;
-use crate::state::AppState;
 use super::database_secrets::PasswordState;
 use crate::sync::databases::{
     self, DatabaseEngine, DatabaseEnvironment, DatabaseKind, DatabaseNetwork, SavedDatabase, ServerTarget, TlsMode,
@@ -378,54 +376,8 @@ pub(crate) fn import(
     }
 }
 
-/// Saves `database` in the app's library under a new id, unless the library holds its record already (`find_or_set`).
-fn save_in_app(app: &tauri::AppHandle, mut database: SavedDatabase) -> Result<SavedDatabase, String> {
-    database.id = crate::sync::record_commands::new_host_id().map_err(|_| "Could not create a database identity.".to_string())?;
-    let id = database.id.clone();
-    let stored = RefCell::new(None);
-    app.state::<AppState>().session.databases.edit(&id, || {
-        crate::sync::engine::with_env(app, |env| {
-            crate::sync::record_commands::edit_records(env, |state, now| {
-                let (next, saved) = find_or_set(state, database.clone(), now).map_err(|error| AppError::Other(crate::sync::transports::refusal(error)))?;
-                *stored.borrow_mut() = Some(saved);
-                Ok(next)
-            })
-        })
-        .map_err(|error| error.to_string())?
-        .map_err(|error| error.to_string())
-    })?;
-    stored.into_inner().ok_or_else(|| "The saved database could not be read back.".to_string())
-}
 
-/// Stores the password of the saved database `database` in its store, as the person saving it would, under the edit lock, unless the
-/// record has a password of its own: one the person saved is never replaced. A store that cannot be read, such as a locked library, is
-/// not taken as one without a password: the profile waits for a later run.
-fn store_in_app(app: &tauri::AppHandle, database: &SavedDatabase, password: Zeroizing<String>) -> Result<Password, String> {
-    let session = &app.state::<AppState>().session;
-    let _editing = session.databases.editing();
-    let state = super::tunnels::snapshot(app)?;
-    let db = super::databases::saved(&state, &database.id)?;
-    let logins = super::database_secrets::logins_for(app, &state, &db);
-    // `state` answers a keychain it could not read as holding nothing, so the store is read first.
-    logins.get(&db).map_err(|error| error.to_string())?;
-    match session.database_secrets.state(logins.as_ref(), &db) {
-        PasswordState::None => session.database_secrets.store(logins.as_ref(), &db, password, true).map(|()| Password::Stored),
-        PasswordState::Locked => Err("The library is locked.".to_string()),
-        PasswordState::Saved | PasswordState::Remembered | PasswordState::Stale | PasswordState::Refused | PasswordState::Conflict => {
-            Ok(Password::KeptOwn)
-        }
-    }
-}
 
-/// One run of the import in the running app, against the folder `dir`. A hidden start reads nothing from the keychain and stores no
-/// password, since either could ask the person first: a profile that has a password waits until the window is first shown, and a
-/// keychain entry it could not delete without asking is deleted then.
-fn import_in_app(app: &tauri::AppHandle, dir: &Path) -> Imported {
-    let hidden = app.state::<AppState>().background_credentials_only.load(Ordering::SeqCst);
-    let noninteractive = NonInteractiveKeychain(&OsKeychain);
-    let (keychain, start): (&dyn Keychain, Start) = if hidden { (&noninteractive, Start::Hidden) } else { (&OsKeychain, Start::Normal) };
-    import(dir, keychain, start, &|database| save_in_app(app, database), &|database, password| store_in_app(app, database, password))
-}
 
 /// Whether the import may save now: at once where the library does not use central sync, else once this device has completed a sync
 /// round in this run of the app, so that its rows hold what the other devices saved and `find_or_set` finds a connection one of them
@@ -503,17 +455,6 @@ pub(crate) fn window_shown() {
     RUNS.request();
 }
 
-/// Starts the import's thread, once, after the sync engine is initialised. It runs once now and again on each request (the first completed
-/// round, the window first shown after a hidden start), one run at a time (the earlier build's lock keeps other processes out), and ends
-/// once a run finds no file. It neither holds up nor fails the start.
-pub(crate) fn start(app: &tauri::AppHandle) {
-    let (library, importing) = (app.clone(), app.clone());
-    start_in(
-        || fsutil::app_data_root().ok().map(|root| folder(&root)),
-        move || super::tunnels::snapshot(&library),
-        move |dir| import_in_app(&importing, dir),
-    );
-}
 
 /// The earlier build's folder in the app's data folder `root`.
 pub(crate) fn folder(root: &Path) -> std::path::PathBuf {
@@ -583,13 +524,6 @@ fn start_in(
     }
 }
 
-/// What the Databases page says of the earlier build's connections in this run of the app: that they wait for this device to sync, or
-/// that a run left some in their file.
-#[tauri::command]
-pub fn databases_earlier_connections(window: tauri::WebviewWindow) -> Result<EarlierConnectionsStatus, String> {
-    crate::desktop_windows::management_window(window.label(), "Database management")?;
-    Ok(status())
-}
 
 #[cfg(test)]
 #[path = "legacy_postgres_profiles_tests.rs"]

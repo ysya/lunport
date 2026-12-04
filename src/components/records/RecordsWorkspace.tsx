@@ -375,7 +375,7 @@ export function RecordsWorkspace({
       data-sidebar-collapsed={librarySidebarCollapsed} data-database-workspace={databaseActive}>
       {/* A database tab gives the room to its explorer; the tab strip's Library tab and the Hosts button lead back. */}
       <div className="library-sidebar" hidden={databaseActive} inert={settingsOpen} aria-hidden={settingsOpen || undefined}>
-        <header className="library-sidebar-header" data-tauri-drag-region>
+        <header className="library-sidebar-header">
           <span className="library-app-name">
             <BrandMark className="size-5" />
             <span>{connectionsWindow ? "Connections" : "Lunport"}</span>
@@ -396,7 +396,6 @@ export function RecordsWorkspace({
           requestAnimationFrame(() => document.getElementById(KEYS_SEARCH_INPUT_ID)?.focus());
         }} renderHeader={(tabs) => (
         <header
-          data-tauri-drag-region
           className="library-titlebar"
           data-has-sessions={!!tabs}
         >
@@ -404,7 +403,7 @@ export function RecordsWorkspace({
             aria-expanded={!librarySidebarCollapsed} aria-controls={LIBRARY_NAVIGATION_ID} onClick={toggleLibrarySidebar}>
             {librarySidebarCollapsed ? <PanelLeftOpen className="size-4" /> : <PanelLeftClose className="size-4" />}
           </Button>}
-          {connectionsWindow ? <span className="mr-auto" data-tauri-drag-region /> : tabs ?? <button
+          {connectionsWindow ? <span className="mr-auto" /> : tabs ?? <button
             type="button"
             className="library-quick-connect"
             onClick={() => setPaletteOpen(true)}

@@ -4,6 +4,11 @@ use super::*;
 pub(in super::super) fn smoke(window: &mut Window, cx: &mut App) {
     let (core, directory) = lunport_service::desktop_core::sync_ui::isolated_sync_smoke().unwrap();
     let document = cx.new(|cx| SyncDocument::new(core.clone(), window, cx));
+    document.update(cx, |view, cx| {
+        view.apply_status(Err("Example sync status read failure".into()), cx);
+        assert!(view.refresh_failed);
+        assert!(view.error.is_none());
+    });
     window.replace_root(cx, |window, cx| {
         gpui_component::Root::new(document.clone(), window, cx)
     });
@@ -16,6 +21,7 @@ pub(in super::super) fn smoke(window: &mut Window, cx: &mut App) {
                 let done = document.update(cx, |view, cx| {
                     let Some(status) = view.status.clone() else { return false };
                     assert!(!status.configured && !status.login_pending);
+                    assert!(!view.refresh_failed);
                     if !submitted {
                         view.run(status, SyncAction::Discover("invalid origin".into()), cx);
                         submitted = true;

@@ -3,7 +3,7 @@ import { toast } from "sonner";
 
 import type { KnownHostEntry } from "@/bindings/KnownHostEntry";
 import type { TerminalInfo } from "@/bindings/TerminalInfo";
-import { tauriInvoke } from "@/lib/ipc";
+import { referenceInvoke } from "@/lib/ipc";
 import { errorMessage } from "@/lib/utils";
 
 export const queryKeys = {
@@ -13,7 +13,7 @@ export const queryKeys = {
 export function useIsDevelopment() {
   return useQuery<boolean>({
     queryKey: ["app", "isDevelopment"],
-    queryFn: () => tauriInvoke<boolean>("app_is_development"),
+    queryFn: () => referenceInvoke<boolean>("app_is_development"),
     staleTime: Infinity,
     gcTime: Infinity,
     retry: false,
@@ -23,7 +23,7 @@ export function useIsDevelopment() {
 export function usePlatform() {
   return useQuery<string>({
     queryKey: ["app", "platform"],
-    queryFn: () => tauriInvoke<string>("app_platform"),
+    queryFn: () => referenceInvoke<string>("app_platform"),
     staleTime: Infinity,
     gcTime: Infinity,
   });
@@ -37,7 +37,7 @@ export function usePlatform() {
 export function useHomeDir() {
   return useQuery<string>({
     queryKey: ["app", "homeDir"],
-    queryFn: () => tauriInvoke<string>("app_home_dir"),
+    queryFn: () => referenceInvoke<string>("app_home_dir"),
     staleTime: Infinity,
     gcTime: Infinity,
   });
@@ -47,7 +47,7 @@ export function useHomeDir() {
 export function useTerminals() {
   return useQuery<TerminalInfo[]>({
     queryKey: ["terminals"],
-    queryFn: () => tauriInvoke<TerminalInfo[]>("connect_list_terminals"),
+    queryFn: () => referenceInvoke<TerminalInfo[]>("connect_list_terminals"),
     staleTime: Infinity,
   });
 }
@@ -55,7 +55,7 @@ export function useTerminals() {
 export function useKnownHosts(options?: Omit<UseQueryOptions<KnownHostEntry[]>, "queryKey" | "queryFn">) {
   return useQuery<KnownHostEntry[]>({
     queryKey: queryKeys.knownHosts,
-    queryFn: () => tauriInvoke<KnownHostEntry[]>("known_hosts_list"),
+    queryFn: () => referenceInvoke<KnownHostEntry[]>("known_hosts_list"),
     enabled: false,
     ...options,
   });
@@ -70,7 +70,7 @@ export function useRemoveKnownHosts() {
   const queryClient = useQueryClient();
   return useMutation<number, unknown, { lineIndices: number[]; expectedHosts: string[]; expectedLineHashes: string[] }>({
     mutationFn: ({ lineIndices, expectedHosts, expectedLineHashes }) =>
-      tauriInvoke<number>("known_hosts_remove", { lineIndices, expectedHosts, expectedLineHashes }),
+      referenceInvoke<number>("known_hosts_remove", { lineIndices, expectedHosts, expectedLineHashes }),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: queryKeys.knownHosts });
     },

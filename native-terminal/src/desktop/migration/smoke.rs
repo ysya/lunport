@@ -2,6 +2,19 @@
 use super::*;
 use std::time::{Duration, Instant};
 
+pub(super) fn pending_fixture() -> Status {
+    Status {
+        legacy: true,
+        reason: None,
+        pending: vec![PendingMigration {
+            migration_id: "1".repeat(32),
+            phase: "preparing".into(),
+            host_count: 2,
+            key_count: 1,
+        }],
+    }
+}
+
 pub(crate) fn smoke(window: &mut Window, cx: &mut App) {
     let (gate, directory, confined) =
         lunport_service::desktop_core::startup::isolated_migration_smoke().unwrap();
@@ -10,7 +23,7 @@ pub(crate) fn smoke(window: &mut Window, cx: &mut App) {
         .unwrap();
     let source = directory.path().join("sync-state.json");
     let original = std::fs::read(&source).unwrap();
-    let view = cx.new(|cx| Migration::new(gate, runtime.handle().clone(), false, window, cx));
+    let view = cx.new(|cx| Migration::new(gate, runtime.handle().clone(), false, None, window, cx));
     window.replace_root(cx, |window, cx| {
         gpui_component::Root::new(view.clone(), window, cx)
     });
@@ -39,6 +52,41 @@ pub(crate) fn smoke(window: &mut Window, cx: &mut App) {
                 if ready {break;}
                 cx.background_executor().timer(Duration::from_millis(12)).await;
             }
+            let (journal, input) = view.update_in(cx, |view, window, cx| {
+                let status = pending_fixture();
+                assert!(!status.can_preview());
+                let journal = status.pending[0].clone();
+                view.status = Some(status);
+                view.panel = true;
+                view.preview = true;
+                let input = view.code_input(window, cx);
+                input.update(cx, |input, cx| {
+                    input.focus(window, cx);
+                    input.insert("example recovery text", window, cx);
+                });
+                cx.notify();
+                (journal, input)
+            }).unwrap();
+            for _ in 0..2 {
+                let (send, receive) = async_channel::bounded(1);
+                cx.on_next_frame(move |window, _| {
+                    window.refresh();
+                    let _ = send.try_send(());
+                });
+                receive.recv().await.unwrap();
+            }
+            cx.update(|window, cx| {
+                assert!(window.dispatch_keystroke(gpui::Keystroke::parse("enter").unwrap(), cx));
+                input.update(cx, |input, cx| input.insert("another line", window, cx));
+            }).unwrap();
+            view.update_in(cx, |view, window, cx| {
+                view.resume(journal, window, cx);
+                assert!(!view.busy && view.receipt.is_none());
+                assert_eq!(view.take_code(cx).unwrap().as_str(), "example recovery text\nanother line");
+                assert!(view.code.is_none());
+                cx.notify();
+            }).unwrap();
+            println!("Verified that Enter inserts a new line in the recovery field, preview Resume leaves the draft alone, and taking the code clears the field.");
             assert_eq!(std::fs::read(&source).unwrap(),original);
             println!("Rendered and refreshed the Legacy workspace review without changing its saved state.");
             drop(runtime);

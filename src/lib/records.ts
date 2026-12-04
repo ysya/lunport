@@ -1,4 +1,4 @@
-import { tauriInvoke } from "@/lib/ipc";
+import { referenceInvoke } from "@/lib/ipc";
 import {
   useQuery,
   useQueryClient,
@@ -100,14 +100,14 @@ export type RemoteFileEntry = { name: string; kind: "directory" | "file" | "syml
 export type RemoteListing = { path: string; entries: RemoteFileEntry[] };
 
 export const recordsFilesList = (hostId: string, path: string) =>
-  tauriInvoke<RemoteListing>("records_files_list", { hostId, path });
+  referenceInvoke<RemoteListing>("records_files_list", { hostId, path });
 
 export const recordsFilesTransfer = (input: {
   id: string; hostId: string; direction: "upload" | "download"; localPath: string; remotePath: string; overwrite: boolean;
-}) => tauriInvoke<number>("records_files_transfer", input);
+}) => referenceInvoke<number>("records_files_transfer", input);
 
 export const recordsFilesCancel = (id: string) =>
-  tauriInvoke<void>("records_files_cancel", { id });
+  referenceInvoke<void>("records_files_cancel", { id });
 export type KeySlotPayload = {
   schema: number;
   name: string;
@@ -235,7 +235,7 @@ export type ImportResult = {
 };
 export const recordsStatusKey = ["records", "status"] as const;
 export async function fetchRecordsStatus(): Promise<RecordsStatus> {
-  return tauriInvoke<RecordsStatus>("records_status");
+  return referenceInvoke<RecordsStatus>("records_status");
 }
 export function useRecordsStatus() {
   const client = useQueryClient();
@@ -279,7 +279,7 @@ export async function createRecordHost(
   upgradeConfirmed?: boolean,
   route?: RouteChange,
 ): Promise<RecordOverview> {
-  return tauriInvoke("records_host_create", {
+  return referenceInvoke("records_host_create", {
     scope,
     payload,
     ...(upgradeConfirmed === undefined ? {} : { upgradeConfirmed }),
@@ -293,7 +293,7 @@ export async function updateRecordHost(
   upgradeConfirmed?: boolean,
   route?: RouteChange,
 ): Promise<RecordOverview> {
-  return tauriInvoke("records_host_update", {
+  return referenceInvoke("records_host_update", {
     id,
     revision,
     payload,
@@ -305,57 +305,57 @@ export async function deleteRecordHost(
   id: string,
   revision: RecordRevision,
 ): Promise<RecordOverview> {
-  return tauriInvoke("records_host_delete", { id, revision });
+  return referenceInvoke("records_host_delete", { id, revision });
 }
 export async function moveRecordHost(
   id: string,
   revision: RecordRevision,
   destination: HostScope,
 ): Promise<RecordOverview> {
-  return tauriInvoke("records_host_move", { id, revision, destination });
+  return referenceInvoke("records_host_move", { id, revision, destination });
 }
 export async function connectRecordHost(
   hostId: string,
   terminalId: string | null,
   newTab = false,
 ): Promise<void> {
-  return tauriInvoke("records_connect", { hostId, terminalId, newTab });
+  return referenceInvoke("records_connect", { hostId, terminalId, newTab });
 }
 export async function previewRecordImport(
   source: string,
 ): Promise<ImportPreviewResult> {
-  return tauriInvoke("records_import_preview", { source });
+  return referenceInvoke("records_import_preview", { source });
 }
 export async function confirmRecordImport(
   token: string,
   copyKeyIds: string[],
 ): Promise<ImportResult> {
-  return tauriInvoke("records_import_confirm", { token, copyKeyIds });
+  return referenceInvoke("records_import_confirm", { token, copyKeyIds });
 }
 export async function resumeRecordImport(
   importId: string,
 ): Promise<ImportResult> {
-  return tauriInvoke("records_import_resume", { importId });
+  return referenceInvoke("records_import_resume", { importId });
 }
 export async function importRecordKey(
   name: string,
   privateText: string,
   invocation?: RecordKeyInvocation,
 ): Promise<RecordOverview> {
-  return tauriInvoke("records_key_import", { name, privateText, ...(invocation ? { invocation } : {}) });
+  return referenceInvoke("records_key_import", { name, privateText, ...(invocation ? { invocation } : {}) });
 }
 /** Only the selected path crosses IPC; native code copies the key and preserves the source file. */
 export async function importRecordKeyFile(name: string, path: string, invocation?: RecordKeyInvocation): Promise<RecordOverview> {
-  return tauriInvoke("records_key_import_file", { name, path, ...(invocation ? { invocation } : {}) });
+  return referenceInvoke("records_key_import_file", { name, path, ...(invocation ? { invocation } : {}) });
 }
 export async function generateRecordKey(name: string, invocation?: RecordKeyInvocation): Promise<RecordOverview> {
-  return tauriInvoke("records_key_generate", { name, ...(invocation ? { invocation } : {}) });
+  return referenceInvoke("records_key_generate", { name, ...(invocation ? { invocation } : {}) });
 }
 export async function renameRecordKey(keyId: string, expected: KeySlotPayload, name: string, invocation?: RecordKeyInvocation): Promise<RecordOverview> {
-  return tauriInvoke("records_key_rename", { keyId, expected, name, ...(invocation ? { invocation } : {}) });
+  return referenceInvoke("records_key_rename", { keyId, expected, name, ...(invocation ? { invocation } : {}) });
 }
 export async function deleteRecordKey(keyId: string, expected: KeySlotPayload, snapshotToken: string, force: boolean, generation: string, invocation?: RecordKeyInvocation): Promise<RecordOverview> {
-  return tauriInvoke("records_key_delete", { keyId, expected, snapshotToken, force, generation, ...(invocation ? { invocation } : {}) });
+  return referenceInvoke("records_key_delete", { keyId, expected, snapshotToken, force, generation, ...(invocation ? { invocation } : {}) });
 }
 export type VerifiedServerIdentity = {
   host_id: string;
@@ -367,14 +367,14 @@ export type VerifiedServerIdentity = {
   trusted: boolean;
 };
 export function verifyRecordHostKey(id: string): Promise<{ identity: VerifiedServerIdentity; overview: RecordOverview }> {
-  return tauriInvoke("records_host_verify_key", { id });
+  return referenceInvoke("records_host_verify_key", { id });
 }
 export function setRecordHostGroup(
   id: string,
   revision: RecordRevision,
   groupId: string | null,
 ): Promise<RecordOverview> {
-  return tauriInvoke("records_host_group", { id, revision, groupId });
+  return referenceInvoke("records_host_group", { id, revision, groupId });
 }
 export type PendingRecordImport = {
   import_id: string;
@@ -389,10 +389,10 @@ export const recordsPendingImportsKey = [
   "pending",
 ] as const;
 export async function cancelRecordImport(token: string): Promise<void> {
-  return tauriInvoke("records_import_cancel", { token });
+  return referenceInvoke("records_import_cancel", { token });
 }
 export async function pendingRecordImports(): Promise<PendingRecordImport[]> {
-  return tauriInvoke("records_import_pending");
+  return referenceInvoke("records_import_pending");
 }
 export function usePendingRecordImports() {
   return useQuery({
@@ -442,13 +442,13 @@ export const recordsPendingMigrationsKey = [
 export async function previewRecordMigration(
   words?: string,
 ): Promise<MigrationPreviewResult> {
-  return tauriInvoke("records_migration_preview", { words: words ?? null });
+  return referenceInvoke("records_migration_preview", { words: words ?? null });
 }
 export async function confirmRecordMigration(
   token: string,
   oldClientsStoppedOrCompatible: boolean,
 ): Promise<MigrationResult> {
-  return tauriInvoke("records_migration_confirm", {
+  return referenceInvoke("records_migration_confirm", {
     token,
     oldClientsStoppedOrCompatible,
   });
@@ -457,7 +457,7 @@ export async function resumeRecordMigration(
   migrationId: string,
   words?: string,
 ): Promise<MigrationResult> {
-  return tauriInvoke("records_migration_resume", {
+  return referenceInvoke("records_migration_resume", {
     migrationId,
     words: words ?? null,
   });
@@ -465,10 +465,10 @@ export async function resumeRecordMigration(
 export async function pendingRecordMigrations(): Promise<
   PendingRecordMigration[]
 > {
-  return tauriInvoke("records_migration_pending");
+  return referenceInvoke("records_migration_pending");
 }
 export async function cancelRecordMigration(token: string): Promise<void> {
-  return tauriInvoke("records_migration_cancel", { token });
+  return referenceInvoke("records_migration_cancel", { token });
 }
 
 export function usePendingRecordMigrations() {
@@ -485,7 +485,7 @@ export async function createRecordGroup(
   payload: GroupPayload,
   upgradeConfirmed: boolean,
 ): Promise<RecordOverview> {
-  return tauriInvoke("records_group_create", {
+  return referenceInvoke("records_group_create", {
     scope,
     payload,
     upgradeConfirmed,
@@ -495,10 +495,10 @@ export function setRecordGroupOrder(
   order: NonNullable<RecordOverview["group_order"]>,
   ids: string[],
 ): Promise<RecordOverview> {
-  return tauriInvoke("records_group_order", { expectedIds: order.ids, revision: order.revision, ids });
+  return referenceInvoke("records_group_order", { expectedIds: order.ids, revision: order.revision, ids });
 }
 export function forgetRecordHostKey(host: RecordHostView): Promise<RecordOverview> {
-  return tauriInvoke("records_host_forget_key", {
+  return referenceInvoke("records_host_forget_key", {
     id: host.id, revision: host.revision, hostname: host.effective_payload.hostname,
     port: host.effective_payload.port, expectedPin: host.payload.host_key,
   });
@@ -509,21 +509,21 @@ export type ConnectionProbe = {
   latency_ms: number | null; elapsed_ms: number; checked_at_ms: number;
 };
 export function probeRecordHost(hostId: string): Promise<ConnectionProbe> {
-  return tauriInvoke("records_host_probe", {hostId});
+  return referenceInvoke("records_host_probe", {hostId});
 }
 export async function updateRecordGroup(
   id: string,
   revision: RecordRevision,
   payload: GroupPayload,
 ): Promise<RecordOverview> {
-  return tauriInvoke("records_group_update", { id, revision, payload });
+  return referenceInvoke("records_group_update", { id, revision, payload });
 }
 export async function deleteRecordGroup(
   id: string,
   revision: RecordRevision,
   snapshotToken: string,
 ): Promise<RecordOverview> {
-  return tauriInvoke("records_group_delete", { id, revision, snapshotToken });
+  return referenceInvoke("records_group_delete", { id, revision, snapshotToken });
 }
 
 export type RecordDeployPreview = {
@@ -556,18 +556,18 @@ export type RecordDeployResult = {
   audit_error: string | null;
 };
 export const previewRecordDeploy = (hostId: string, keyId: string) =>
-  tauriInvoke<RecordDeployPreview>("records_deploy_preview", { hostId, keyId });
+  referenceInvoke<RecordDeployPreview>("records_deploy_preview", { hostId, keyId });
 export const confirmRecordDeploy = (previewId: string, authorized: boolean) =>
-  tauriInvoke<RecordDeployResult>("records_deploy_confirm", {
+  referenceInvoke<RecordDeployResult>("records_deploy_confirm", {
     previewId,
     authorized,
   });
 export const cancelRecordDeploy = (previewId: string) =>
-  tauriInvoke<void>("records_deploy_cancel", { previewId });
+  referenceInvoke<void>("records_deploy_cancel", { previewId });
 
 export function exportRecordHosts(previousWorkspace = false, workspace?: string): Promise<{ path: string; hosts: number; groups: number } | null> {
-  return tauriInvoke("records_hosts_export", { previousWorkspace, workspace: workspace ?? null });
+  return referenceInvoke("records_hosts_export", { previousWorkspace, workspace: workspace ?? null });
 }
 
 export type SavedWorkspace = { id: string; active: boolean; service: string | null; hosts: number; groups: number; modified_ms: number | null; error: string | null };
-export const savedWorkspaces = () => tauriInvoke<SavedWorkspace[]>("records_saved_workspaces");
+export const savedWorkspaces = () => referenceInvoke<SavedWorkspace[]>("records_saved_workspaces");

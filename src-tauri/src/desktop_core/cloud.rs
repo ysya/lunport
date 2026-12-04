@@ -16,12 +16,12 @@ use std::{
 
 pub use crate::session::{
     gcloud::AccountAction,
-    pam::{PamEntitlementView, PamOverview},
+    pam::{PamEntitlementView, PamOverview, PamRoleView, PamScopeView},
     transports::{GcloudAccountView, GcloudAccountsView, OsLoginProfileView, PamStatusView},
 };
 pub use crate::sync::{
     pam_records::PamScope,
-    transports::{HostTransport, PamCheck, TransportKind},
+    transports::{HostTransport, PamCheck, RouteChange, TransportKind},
 };
 
 #[derive(Clone)]
@@ -35,6 +35,37 @@ pub struct CloudLibrary {
     pub hosts: Vec<CloudHost>,
     pub scopes: Vec<PamScope>,
     pub writable: bool,
+    /// Whether the library uses central sync, so that a new or changed route is saved into it.
+    pub central: bool,
+}
+
+/// What the host editor's Connect via begins from: the host's saved route, where it is kept, and whether a route can be written now.
+pub struct HostRoute {
+    /// Whether the saved host still exists. A new host has no record to read.
+    pub available: bool,
+    /// The route as the library has it, the `expected` of the save that changes it; none for a host without one.
+    pub route: Option<HostTransport>,
+    /// Whether the saved route is the library's, so that it syncs wherever the host does.
+    pub synced: bool,
+    /// Whether the library uses central sync, so that a new or changed route is saved into it.
+    pub central: bool,
+    /// Whether a route can be written: in a library that uses central sync, not while its writes are blocked.
+    pub writable: bool,
+}
+
+/// The sentence for the first field of `kind` the save would refuse, else `None`: the rules of `HostTransport::validate`.
+pub fn route_problem(kind: &TransportKind) -> Option<String> {
+    HostTransport {
+        host_id: "0000000000000001".into(),
+        kind: kind.clone(),
+    }
+    .validate()
+    .err()
+}
+
+/// Whether the entitlements an account may request can be looked up in `project`'s PAM `location`: both read as ids.
+pub fn pam_lookup_ready(project: &str, location: &str) -> bool {
+    crate::gcp::pam::is_project_id(project) && crate::gcp::pam::is_resource_id(location)
 }
 
 pub struct CloudAccounts {
@@ -47,6 +78,14 @@ pub struct PamCatalog {
     library: Option<String>,
 }
 
+/// `ms` after the epoch as a clock time of this computer's day, `HH:MM`, for the line that says until when a grant is active.
+pub fn clock_time(ms: u64) -> String {
+    let time = std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms);
+    chrono::DateTime::<chrono::Local>::from(time)
+        .format("%H:%M")
+        .to_string()
+}
+
 impl DesktopCore {
     pub fn cloud_library(&self) -> Result<CloudLibrary, String> {
         let snapshot = self.snapshot()?;
@@ -54,6 +93,7 @@ impl DesktopCore {
         let no_room = transports::local_routes(&state)
             .map(|v| v.no_room)
             .unwrap_or_default();
+        let central = transports::central_library(&state);
         let hosts = snapshot
             .hosts
             .into_iter()
@@ -79,8 +119,22 @@ impl DesktopCore {
             hosts,
             scopes: pam_records::scopes(&state),
             writable: !snapshot.account_locked
-                && !(transports::central_library(&state)
-                    && crate::sync::records_v3::account_writes_blocked(&state)),
+                && !(central && crate::sync::records_v3::account_writes_blocked(&state)),
+            central,
+        })
+    }
+
+    /// The saved route of the host `host_id` (none for a new host) as the host editor begins from it.
+    pub fn host_route(&self, host_id: Option<&str>) -> Result<HostRoute, String> {
+        let state = self.cloud_state()?;
+        let central = transports::central_library(&state);
+        let route = host_id.and_then(|id| transports::get(&state, id));
+        Ok(HostRoute {
+            available: host_id.is_none_or(|id| record_repository::get_host(&state, id).is_ok()),
+            synced: route.is_some() && host_id.is_some_and(|id| transports::synced(&state, id)),
+            route,
+            central,
+            writable: !(central && crate::sync::records_v3::account_writes_blocked(&state)),
         })
     }
 

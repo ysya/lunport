@@ -47,8 +47,8 @@ export function WorkspaceWindow({ overview }: { overview: RecordOverview }) {
     <div className="flex min-h-0 flex-1 flex-col">
       <TerminalWorkspace overview={overview} sessionWindow openKeys={() => showConnections({ kind: "page", page: "keys" })}
         renderHeader={(tabs) => <>
-          <header className="library-titlebar session-window-header" data-tauri-drag-region>
-            <div className="library-app-name mr-auto" data-tauri-drag-region><BrandMark className="size-5" /><span data-tauri-drag-region>Workspace</span></div>
+          <header className="library-titlebar session-window-header">
+            <div className="library-app-name mr-auto"><BrandMark className="size-5" /><span>Workspace</span></div>
             <button type="button" className="library-quick-connect" onClick={() => setPaletteOpen(true)}>
               <Search className="size-3.5" /><span>Quick connect</span><kbd>{shortcut}</kbd>
             </button>

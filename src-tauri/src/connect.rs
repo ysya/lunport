@@ -371,7 +371,6 @@ pub fn launch(spec: &LaunchSpec) -> Result<(), AppError> {
 
 // ─── Tauri commands ─────────────────────────────────────────────────────────
 
-#[tauri::command]
 pub fn connect_list_terminals() -> Vec<TerminalInfo> {
     detect_terminals()
 }

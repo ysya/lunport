@@ -8,18 +8,15 @@ use super::database_secrets::{DatabaseSecrets, KeychainLogins};
 use super::database_url::{self, CaFiles, ParsedUrl};
 use super::database_upstream::CloudSqlUpstream;
 use super::auth::label;
-use super::auth_window::{NativeOwner, TauriAuthSurface};
+use super::auth_window::{NativeOwner};
 use super::pam::checked_account;
 use super::protocol::{AiAsker, HostQuery};
 use super::transports::{pam_status_for, PamStatusView};
-use super::tunnels::snapshot;
-use crate::desktop_windows::management_window;
 use crate::gcp::cloudsql::{InstanceSummary, SqlAdmin};
 use crate::gcp::rest::GcpClient;
 use crate::os_auth::{self, UnlockMethod};
 use crate::{
     error::AppError,
-    state::AppState,
     sync::{
         databases::{self, DatabaseEngine, DatabaseEnvironment, DatabaseKind, SavedDatabase, ServerTarget},
         env::{Keychain, OsKeychain, SyncEnv},
@@ -29,7 +26,6 @@ use crate::{
 };
 use serde::Serialize;
 use std::{cell::RefCell, collections::BTreeSet, sync::Arc};
-use tauri::Manager;
 use zeroize::Zeroizing;
 
 /// What a command is refused with when the database it names is not there.
@@ -62,24 +58,12 @@ impl DatabasePhase {
     }
 }
 
-/// What a database's start is doing: Start opens the whole way to the instance before the port runs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[cfg_attr(test, ts(export, export_to = "../../src/bindings/"))]
-#[serde(rename_all = "snake_case")]
-pub enum DatabaseStep {
-    /// The Privileged Access Manager grant the database asks for, or the one its host asks for while the person is asked for it.
-    Grant,
-    /// The SSH session to the host the database is reached through, and the forward on it to the instance.
-    Connect,
-    /// The instance's connect settings, and the client certificate Cloud SQL signs.
-    Certificate,
-}
 
 /// What this device runs for a database. It never syncs: another device runs, or does not run, its own.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(test, ts(export, export_to = "../../src/bindings/"))]
+
 pub struct DatabaseLive {
     pub phase: DatabasePhase,
     /// The port on 127.0.0.1 the database is offered on while it runs.
@@ -192,15 +176,7 @@ fn delete(env: &SyncEnv, expected: SavedDatabase) -> Result<(), String> {
     edit(env, &id, Some(&expected), None).map(|_| ())
 }
 
-/// Runs `change` on the library as this device holds it now.
-fn in_library<T>(app: &tauri::AppHandle, change: impl FnOnce(&SyncEnv) -> Result<T, String>) -> Result<T, String> {
-    crate::sync::engine::with_env(app, change).map_err(|e| e.to_string())?
-}
 
-/// Runs `change` on the library, unless the database `id` runs here: a running database is not changed.
-fn unless_running<T>(app: &tauri::AppHandle, id: &str, change: impl FnOnce(&SyncEnv) -> Result<T, String>) -> Result<T, String> {
-    app.state::<AppState>().session.databases.edit(id, || in_library(app, change))
-}
 
 /// Deletes a database through `delete_record`, unless it runs here, and then lets go of what this device had for it: its certificate, the
 /// password of its port and the password it is signed in to with, remembered or saved (a database that never had one is deleted just the
@@ -347,13 +323,6 @@ pub(crate) fn unlock_checked(ports: &DatabasePorts, checked: &super::database_po
     ports.unlock(checked, ports.now())
 }
 
-/// The app's session broker, started when it is not yet: its gates are the ones hosts ask for a grant through, and a database's grant
-/// goes through them as well. A database reached through a host connects to that host with its connector.
-pub(super) fn started_broker(app: &tauri::AppHandle) -> Result<Arc<Broker>, String> {
-    super::app::start(app);
-    let broker = app.state::<AppState>().session.broker.lock().unwrap().clone();
-    broker.ok_or_else(|| "Lunport's connection service is unavailable. Restart Lunport and try again.".to_string())
-}
 
 /// Refuses `saved`, the database as the library holds it now, when it is not `expected`, the database the request that starts it read
 /// (an AI client's); the page's request reads none, and starts the database as it is saved.
@@ -388,218 +357,36 @@ fn cloud_sql_only(state: &SyncStateV3, id: &str) -> Result<(), String> {
     }
 }
 
-/// Starts the saved database `id` on its local port, with the password this device keeps for it, provided it is still saved as `expected`
-/// when the request read one. The port is registered with the broker, so that quitting the app stops it, and its grant questions go
-/// through the broker's gates, which hosts use as well. The port starts until the whole way to the instance is open (the grant, the
-/// session to its host, the certificate), each step on its row, and the questions on the way name `ai`, the AI client whose request starts
-/// it (`None`: the person's). It answers once the port listens, before the way is open.
-pub(crate) fn start(app: &tauri::AppHandle, id: &str, expected: Option<&SavedDatabase>, ai: Option<AiAsker>) -> Result<(), String> {
-    // A server or a file is refused before the connection service or Google is touched.
-    cloud_sql_only(&snapshot(app)?, id)?;
-    let broker = started_broker(app)?;
-    let state = app.state::<AppState>();
-    let ports = &state.session.databases;
-    ports.use_upstream(|| Arc::new(CloudSqlUpstream::for_app(app, &broker)));
-    // A port reads the database as the library holds it now for each new connection, so that one saved as prod elsewhere is locked.
-    let library = app.clone();
-    ports.use_library(|| Arc::new(move |id: &str| snapshot(&library).map(|state| saved(&state, id).ok())));
-    // The database is read and started under the edit lock, so that no save comes in between.
-    let _editing = ports.editing();
-    let database = startable(&snapshot(app)?, id, expected)?;
-    let password = ensure_password(&OsKeychain, id)?;
-    let quit = CancelToken::default();
-    let registration = broker.register_tunnel(quit.clone())?;
-    ports.start(&database, password, quit, Box::new(registration), ai)
-}
 
-#[tauri::command]
-pub async fn databases_list(app: tauri::AppHandle, window: tauri::WebviewWindow) -> Result<Vec<DatabaseView>, String> {
-    if window.label() != crate::desktop_windows::SETTINGS {
-        management_window(window.label(), "Database management")?;
-    }
-    tauri::async_runtime::spawn_blocking(move || Ok(views(&snapshot(&app)?, &app.state::<AppState>().session.databases)))
-        .await
-        .map_err(|e| e.to_string())?
-}
 
-#[tauri::command]
-pub async fn databases_save(
-    app: tauri::AppHandle,
-    window: tauri::WebviewWindow,
-    database: SavedDatabase,
-    expected: Option<SavedDatabase>,
-) -> Result<SavedDatabase, String> {
-    management_window(window.label(), "Database management")?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let id = database.id.clone();
-        unless_running(&app, &id, |env| save(env, database, expected))
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
 
-#[tauri::command]
-pub async fn databases_delete(app: tauri::AppHandle, window: tauri::WebviewWindow, expected: SavedDatabase) -> Result<(), String> {
-    management_window(window.label(), "Database management")?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let id = expected.id.clone();
-        // Nothing that was had for a deleted database stays: its certificate and its passwords go with it.
-        let session = &app.state::<AppState>().session;
-        delete_database(&session.databases, &OsKeychain, &session.database_secrets, &id, || in_library(&app, |env| delete(env, expected)))
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
 
-#[tauri::command]
-pub async fn databases_start(app: tauri::AppHandle, window: tauri::WebviewWindow, id: String) -> Result<(), String> {
-    management_window(window.label(), "Database management")?;
-    tauri::async_runtime::spawn_blocking(move || start(&app, &id, None, None)).await.map_err(|e| e.to_string())?
-}
 
-#[tauri::command]
-pub fn databases_stop(app: tauri::AppHandle, window: tauri::WebviewWindow, id: String) -> Result<(), String> {
-    management_window(window.label(), "Database management")?;
-    app.state::<AppState>().session.databases.stop(&id);
-    Ok(())
-}
 
-/// The password of the database's local port, which the Databases page shows so that it can be copied into an app. The first ask makes it,
-/// so that it is there before the database has ever started.
-#[tauri::command]
-pub async fn databases_port_password(app: tauri::AppHandle, window: tauri::WebviewWindow, id: String) -> Result<String, String> {
-    management_window(window.label(), "Database management")?;
-    tauri::async_runtime::spawn_blocking(move || port_password(&app.state::<AppState>().session.databases, &OsKeychain, &id, || snapshot(&app)))
-        .await
-        .map_err(|e| e.to_string())?
-}
 
-/// Replaces the password of the database's local port and answers the new one. Connections that are open go on; new ones need it.
-#[tauri::command]
-pub async fn databases_rotate_port_password(app: tauri::AppHandle, window: tauri::WebviewWindow, id: String) -> Result<String, String> {
-    management_window(window.label(), "Database management")?;
-    tauri::async_runtime::spawn_blocking(move || rotate_port_password(&app.state::<AppState>().session.databases, &OsKeychain, &id, || snapshot(&app)))
-        .await
-        .map_err(|e| e.to_string())?
-}
 
-/// Unlocks writes on a running prod database's local port for fifteen minutes, and answers when they lock again, in milliseconds since
-/// the Unix epoch. Where the system can ask, the person confirms with Touch ID or the Mac's password; elsewhere the page confirms first,
-/// in a dialog of its own, and says so with `confirmed_in_app`.
-#[tauri::command]
-pub async fn databases_unlock_writes(app: tauri::AppHandle, window: tauri::WebviewWindow, id: String, confirmed_in_app: bool) -> Result<u64, String> {
-    management_window(window.label(), "Database management")?;
-    // The system's question waits for the person for up to two minutes: on a blocking thread, never on the main thread or the async
-    // runtime.
-    tauri::async_runtime::spawn_blocking(move || {
-        cloud_sql_only(&snapshot(&app)?, &id)?;
-        unlock_writes(&app.state::<AppState>().session.databases, &id, os_auth::unlock_method(), confirmed_in_app, os_auth::confirm)
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
 
-/// Locks writes on the database's local port again before its fifteen minutes are up.
-#[tauri::command]
-pub fn databases_lock_writes(app: tauri::AppHandle, window: tauri::WebviewWindow, id: String) -> Result<(), String> {
-    management_window(window.label(), "Database management")?;
-    // Locking never waits for the library: one that cannot be read leaves the lock to the port, which only a Cloud SQL database has.
-    if let Ok(library) = snapshot(&app) {
-        cloud_sql_only(&library, &id)?;
-    }
-    app.state::<AppState>().session.databases.lock(&id);
-    Ok(())
-}
 
-/// Closes the database's idle connections that carry the read-only lock, so that their apps connect again, and answers how many.
-#[tauri::command]
-pub fn databases_reconnect_locked(app: tauri::AppHandle, window: tauri::WebviewWindow, id: String) -> Result<u32, String> {
-    management_window(window.label(), "Database management")?;
-    if let Ok(library) = snapshot(&app) {
-        cloud_sql_only(&library, &id)?;
-    }
-    Ok(app.state::<AppState>().session.databases.reconnect_locked(&id))
-}
 
-/// The Privileged Access Manager grant the saved database needs, as the grant line of its row shows it: the entitlement that holds a grant
-/// and until when, one that is activating, none, or the API's sentence. Read the way a host's route is.
-#[tauri::command]
-pub async fn databases_pam_status(app: tauri::AppHandle, window: tauri::WebviewWindow, id: String) -> Result<PamStatusView, String> {
-    management_window(window.label(), "Database management")?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let gcp = app.state::<AppState>().gcp.clone();
-        grant_status(&*gcp, &snapshot(&app)?, &id)
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
 
-/// Asks for the grant the saved database needs, as a connection to it does when none is held (the Request-a-grant window, through the
-/// gates hosts use), and answers when the grant is active, or with the sentence of why not. It blocks for as long as the person takes to
-/// answer, and then for the request, on a blocking thread.
-#[tauri::command]
-pub async fn databases_request_grant(app: tauri::AppHandle, window: tauri::WebviewWindow, id: String) -> Result<(), String> {
-    management_window(window.label(), "Database management")?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let library = snapshot(&app)?;
-        cloud_sql_only(&library, &id)?;
-        let database = saved(&library, &id)?;
-        let broker = started_broker(&app)?;
-        CloudSqlUpstream::for_app(&app, &broker).request_grant(&database, &CancelToken::default())
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
 
-/// Asks for the grant the host the saved database is reached through needs, ahead of Start: as a connection to that host does when none
-/// is held (the Request-a-grant window, through the gates hosts use), and answers when the grant is active or when none is needed, or with
-/// the sentence of why not. The grant is the host's, so a server reached through a host asks for it as a Cloud SQL database does; a
-/// database that connects through no host is refused. It blocks for as long as the person takes to answer, and
-/// then for the request, on a blocking thread.
-#[tauri::command]
-pub async fn databases_request_route_grant(app: tauri::AppHandle, window: tauri::WebviewWindow, id: String) -> Result<(), String> {
-    management_window(window.label(), "Database management")?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let host = route_host(&snapshot(&app)?, &id)?;
-        let broker = started_broker(&app)?;
-        let cancel = CancelToken::default();
-        let owner = NativeOwner {
-            ai: None,
-            hub: Arc::clone(&app.state::<AppState>().session.auth_questions),
-            surface: Arc::new(TauriAuthSurface { app: app.clone() }),
-            request_id: format!("database-route-grant-{id}"),
-            cancel: cancel.clone(),
-        };
-        broker.connector().request_route_grant(&HostQuery::Id(host), &owner, &cancel).map_err(|failure| failure.text)
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
 
-/// The PostgreSQL instances `account` can list in `project`, for the New database dialog's picker: what the Cloud SQL Admin API lists, none
-/// for text that is not a project id, or the sentence of why the list could not be had.
-#[tauri::command]
-pub async fn databases_list_instances(app: tauri::AppHandle, window: tauri::WebviewWindow, account: Option<String>, project: String) -> Result<Vec<InstanceSummary>, String> {
-    management_window(window.label(), "Database management")?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let sql = app.state::<AppState>().sqladmin.clone();
-        list_instances(&*sql, account.as_deref(), &project)
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
 
-/// Reads a pasted PostgreSQL connection URL into the editor's fields. A CA certificate file the URL names is read from this computer, as
-/// the person's own editor may; nothing is saved and nothing connects.
-#[tauri::command]
-pub async fn databases_parse_url(window: tauri::WebviewWindow, text: String) -> Result<ParsedDatabaseUrl, String> {
-    let text = Zeroizing::new(text);
-    management_window(window.label(), "Database management")?;
-    tauri::async_runtime::spawn_blocking(move || database_url::parse(&text, CaFiles::Read).map(for_page))
-        .await
-        .map_err(|e| e.to_string())?
-}
 
 #[cfg(test)]
 #[path = "databases_tests.rs"]
 mod tests;
+
+/// What a database's start is doing: Start opens the whole way to the instance before the port runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../../src/bindings/"))]
+#[serde(rename_all = "snake_case")]
+pub enum DatabaseStep {
+    /// The Privileged Access Manager grant the database asks for, or the one its host asks for while the person is asked for it.
+    Grant,
+    /// The SSH session to the host the database is reached through, and the forward on it to the instance.
+    Connect,
+    /// The instance's connect settings, and the client certificate Cloud SQL signs.
+    Certificate,
+}

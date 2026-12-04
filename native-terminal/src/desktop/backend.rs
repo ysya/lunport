@@ -96,6 +96,19 @@ pub enum Event {
     Lost(String),
 }
 
+pub(crate) fn validate_tmux_session_name(name: &str) -> Result<(), &'static str> {
+    if name.is_empty()
+        || name.len() > 128
+        || name.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}') != name
+        || name.chars().any(char::is_control)
+        || name.contains('\\')
+        || name.ends_with(';')
+    {
+        return Err("Use up to 128 UTF-8 bytes with no leading or trailing spaces, backslashes, control characters or trailing semicolon.");
+    }
+    Ok(())
+}
+
 pub struct Session {
     pub(super) child: Arc<Mutex<Option<Child>>>,
     #[cfg(feature = "owned-core")]
@@ -131,15 +144,7 @@ impl Session {
     }
 
     pub fn create(&self, name: &str) -> Result<(), String> {
-        if name.is_empty()
-            || name.len() > 128
-            || name.trim() != name
-            || name.chars().any(char::is_control)
-            || name.contains('\\')
-            || name.ends_with(';')
-        {
-            return Err("Use a tmux session name of 1–128 UTF-8 bytes without outer whitespace, control characters, backslashes or a trailing semicolon.".into());
-        }
+        validate_tmux_session_name(name)?;
         self.select(json!({"kind":"create","name":name}))
     }
 
@@ -338,6 +343,17 @@ pub(super) fn relay(mut stdout: impl Read, send: &Sender<Event>) -> Result<Event
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tmux_names_require_text_and_limit_utf8_bytes() {
+        for name in ["", " main", "main ", "main\nlogs", "main\\logs", "main;", "main\u{feff}"] {
+            assert!(validate_tmux_session_name(name).is_err(), "{name:?}");
+        }
+        assert!(validate_tmux_session_name("main logs").is_ok());
+        assert!(validate_tmux_session_name(&"a".repeat(128)).is_ok());
+        assert!(validate_tmux_session_name(&"é".repeat(64)).is_ok());
+        assert!(validate_tmux_session_name(&"é".repeat(65)).is_err());
+    }
 
     fn frame(kind: u8, bytes: &[u8]) -> Vec<u8> {
         let mut frame = ((bytes.len() + 1) as u32).to_be_bytes().to_vec();

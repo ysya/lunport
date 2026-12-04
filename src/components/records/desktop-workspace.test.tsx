@@ -37,8 +37,7 @@ describe("desktop workspace", () => {
     const calls = stubBackend(async (command) => command === "records_status"
       ? { format: "records", blocked_reason: null, overview }
       : undefined);
-    const internals = Reflect.get(window, "__TAURI_INTERNALS__");
-    internals.metadata = { currentWindow: { label } };
+    window.lunportReference!.windowLabel = label;
     renderHook(new QueryClient(), () => WorkspaceWindow({ overview }));
     const [, handle] = vi.mocked(useDesktopActions).mock.lastCall!;
 

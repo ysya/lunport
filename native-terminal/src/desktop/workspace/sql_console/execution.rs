@@ -1,9 +1,34 @@
 use super::*;
-use gpui::{App, EntityInputHandler, Focusable, Global, KeyBinding, actions};
-use gpui_component::{RopeExt, input};
+use gpui::{App, EntityInputHandler, Focusable, Global, KeyBinding, KeyDownEvent, Pixels, actions, px};
+use gpui_component::{
+    ActiveTheme, RopeExt,
+    input::{self, Input},
+};
 use lunport_service::desktop_core::sql::Truncation;
 
 actions!(native_sql, [RunCurrent, RunAll, CancelQuery]);
+
+/// The editor's text size and line height in rems: the web console's 12.5 and 20 pixels.
+const EDITOR_TEXT: f32 = 0.833333;
+const EDITOR_LINE: f32 = 1.333333;
+
+pub(super) fn line_number_digits(lines: usize) -> usize {
+    lines.max(1).ilog10() as usize + 1
+}
+
+fn reserved_gutter_digits(lines: usize) -> usize {
+    // gpui-component reserves one extra digit, within its five-to-eight digit range.
+    (line_number_digits(lines) + 1).clamp(5, 8)
+}
+
+fn gutter_pull(lines: usize, digit: Pixels, rem: Pixels) -> Pixels {
+    let reserved_width = digit * reserved_gutter_digits(lines) as f32 + px(16.);
+    // CodeMirror's line-number box is at least 20 px, or the number plus 8 px of padding. Its other gutter and code padding
+    // use another 15 px at the default text size.
+    let shown_width = (digit * line_number_digits(lines) as f32 + px(8.)).max(px(20.)) + rem;
+    (reserved_width - shown_width).max(px(0.))
+}
+
 struct SqlKeys;
 impl Global for SqlKeys {}
 
@@ -11,16 +36,6 @@ impl Global for SqlKeys {}
 const KEYS: (&str, &str) = ("cmd-enter", "cmd-shift-enter");
 #[cfg(not(target_os = "macos"))]
 const KEYS: (&str, &str) = ("ctrl-enter", "ctrl-shift-enter");
-pub(super) const RUN_HINT: &str = if cfg!(target_os = "macos") {
-    "⌘ Enter"
-} else {
-    "Ctrl Enter"
-};
-pub(super) const ALL_HINT: &str = if cfg!(target_os = "macos") {
-    "⇧ ⌘ Enter"
-} else {
-    "Ctrl Shift Enter"
-};
 
 pub(super) fn bind_keys(cx: &mut App) {
     if cx.has_global::<SqlKeys>() {
@@ -30,11 +45,10 @@ pub(super) fn bind_keys(cx: &mut App) {
     cx.bind_keys(bindings());
 }
 
-fn bindings() -> [KeyBinding; 4] {
+fn bindings() -> [KeyBinding; 3] {
     [
         KeyBinding::new(KEYS.0, RunCurrent, Some("SqlEditor > Input")),
         KeyBinding::new(KEYS.1, RunAll, Some("SqlEditor > Input")),
-        KeyBinding::new("escape", CancelQuery, Some("RunningSqlConsole")),
         KeyBinding::new(
             "escape",
             CancelQuery,
@@ -47,16 +61,71 @@ pub(super) struct ResultTab {
     pub(super) sql: Arc<str>,
     start: Option<usize>,
     pub(super) message: Option<String>,
+    /// What the statement came to, as its tab and its body say it; none until it is answered.
+    pub(super) outcome: Option<Outcome>,
     error_at: Option<u32>,
     pub(super) grid: Option<Grid>,
 }
 
+/// What one statement of a run came to.
+pub(super) enum Outcome {
+    Rows {
+        truncated: Option<Truncation>,
+        elapsed_ms: u32,
+    },
+    Done {
+        command_tag: String,
+        elapsed_ms: u32,
+    },
+    /// The server's refusal with its SQLSTATE before it, or why the statement could not be sent.
+    Failed(String),
+    Canceled,
+}
+
 impl ResultTab {
-    fn answer(&mut self, answer: Result<ConsoleRun, String>) -> bool {
+    /// The tab of a statement not yet answered; `start` is where it begins in the editor, if it came from there.
+    pub(super) fn pending(sql: Arc<str>, start: Option<usize>) -> Self {
+        Self {
+            sql,
+            start,
+            message: None,
+            outcome: None,
+            error_at: None,
+            grid: None,
+        }
+    }
+
+    /// Takes the statement's answer; whether it stops the run.
+    pub(super) fn answer(&mut self, answer: Result<ConsoleRun, String>) -> bool {
         let stopped = !matches!(
             &answer,
             Ok(ConsoleRun::Rows { .. } | ConsoleRun::Done { .. })
         );
+        self.outcome = Some(match &answer {
+            Ok(ConsoleRun::Rows {
+                truncated,
+                elapsed_ms,
+                ..
+            }) => Outcome::Rows {
+                truncated: *truncated,
+                elapsed_ms: *elapsed_ms,
+            },
+            Ok(ConsoleRun::Done {
+                command_tag,
+                elapsed_ms,
+            }) => Outcome::Done {
+                command_tag: command_tag.clone(),
+                elapsed_ms: *elapsed_ms,
+            },
+            Ok(ConsoleRun::Failed {
+                message, sqlstate, ..
+            }) => Outcome::Failed(match sqlstate {
+                Some(code) => format!("{code} {message}"),
+                None => message.clone(),
+            }),
+            Ok(ConsoleRun::Canceled { .. }) => Outcome::Canceled,
+            Err(message) => Outcome::Failed(message.clone()),
+        });
         self.message = Some(match answer {
             Ok(ConsoleRun::Rows {
                 columns,
@@ -71,6 +140,8 @@ impl ResultTab {
                     page_size: first_page.len() as u32,
                     first_column: 0,
                     selected_row: None,
+                    details: false,
+                    expanded: None,
                     rows: first_page,
                     result_id,
                     count: row_count,
@@ -118,15 +189,14 @@ impl SqlConsole {
 
     pub(super) fn console_element(&self, cx: &mut Context<Self>) -> gpui::Div {
         div()
-            .key_context(if self.phase == Phase::Running {
+            .key_context(if self.running_here() && self.table_id.is_none() {
                 "RunningSqlConsole"
             } else {
                 "SqlConsole"
             })
             .on_action(cx.listener(|this, _: &CancelQuery, window, cx| {
-                if this
-                    .editor
-                    .update(cx, |e, cx| e.marked_text_range(window, cx).is_some())
+                if !this.running_here()
+                    || this.editor.update(cx, |e, cx| e.marked_text_range(window, cx).is_some())
                 {
                     cx.propagate();
                 } else if !this.completion_key(&input::Escape, window, cx) {
@@ -136,7 +206,49 @@ impl SqlConsole {
             }))
     }
 
-    pub(super) fn editor_element(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn running_here(&self) -> bool {
+        self.phase == Phase::Running && self.run_table == self.table_id
+    }
+
+    /// The table pane can cancel a load it owns. Menus consume Escape before this bubbling key handler.
+    pub(super) fn table_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.key == "escape"
+            && !event.is_held
+            && !window.default_prevented()
+            && self.running_here()
+        {
+            window.prevent_default();
+            cx.stop_propagation();
+            self.cancel(cx);
+        }
+    }
+
+    /// The editor in the key context its run keys are bound in, laid out as the web console's: 12.5-pixel monospace text on lines
+    /// of 20, 4 pixels above the first, on the card colour. The caller gives it its place in the console.
+    pub(super) fn editor_element(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
+        let ground = cx.theme().group_box;
+        let mono = crate::ui::mono(cx);
+        let rem = window.rem_size();
+        // Pull only the unused part of the gutter out of sight.
+        let line_count = self.editor.read(cx).text().lines_len();
+        let size = rems(EDITOR_TEXT).to_pixels(rem);
+        let digit = window
+            .text_system()
+            .shape_line(
+                "+".into(),
+                size,
+                &[gpui::TextRun {
+                    len: 1,
+                    font: gpui::font(mono.clone()),
+                    color: gpui::black(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                }],
+                None,
+            )
+            .width;
+        let pull = gutter_pull(line_count, digit, rem);
         div()
             .key_context("SqlEditor")
             .capture_action(cx.listener(|this, action: &input::Enter, window, cx| {
@@ -149,7 +261,26 @@ impl SqlConsole {
             }))
             .on_action(cx.listener(|this, _: &RunCurrent, window, cx| this.run(false, window, cx)))
             .on_action(cx.listener(|this, _: &RunAll, window, cx| this.run(true, window, cx)))
-            .child(Input::new(&self.editor))
+            .flex()
+            .overflow_hidden()
+            .bg(ground)
+            .child(
+                Input::new(&self.editor)
+                    .w_auto()
+                    .flex_1()
+                    .h_full()
+                    .ml(-pull)
+                    .pl(px(0.))
+                    .pr(px(2.))
+                    .pt(px(4.))
+                    .pb(px(4.))
+                    .bordered(false)
+                    .rounded(px(0.))
+                    .bg(ground)
+                    .font_family(mono)
+                    .text_size(rems(EDITOR_TEXT))
+                    .line_height(rems(EDITOR_LINE)),
+            )
     }
 
     /// Give `action` to the editor's completion list; whether one was open and took it. The key then ends there, so
@@ -212,23 +343,22 @@ impl SqlConsole {
         }
         self.phase = Phase::Running;
         self.selected = 0;
-        self.status = format!("Running 1 of {}…", statements.len());
+        self.reset_grid_scroll();
+        // A run says how it goes in its result tabs and the spinner; the notice of the last Run goes, as the web console's does.
+        self.status.clear();
         self.results = statements
             .iter()
-            .map(|(start, sql)| ResultTab {
-                sql: sql.clone(),
-                start: *start,
-                message: None,
-                error_at: None,
-                grid: None,
-            })
+            .map(|(start, sql)| ResultTab::pending(sql.clone(), *start))
             .collect();
         let (request, requests) = watch::channel(0);
         self.cancel_request = Some(request);
         let (send, events) = async_channel::bounded(1);
         let core = self.core.clone();
         let id = self.id.clone();
-        let document = self.tab_id.clone();
+        // A table's rows are kept apart from the SQL editor's, so reading a table again discards only that table's results.
+        let run_table = self.table_id;
+        self.run_table = run_table;
+        let document = self.document_key(run_table);
         let generation = self.generation;
         let fixture = self.fixture.clone();
         let job = self.runtime.spawn(async move {
@@ -253,25 +383,32 @@ impl SqlConsole {
             .await;
         });
         cx.spawn_in(window, async move |view, cx| {
-            let mut completed = 0;
             while let Ok(event) = events.recv().await {
                 let current = view.update_in(cx, |this, window, cx| {
                     if this.generation != generation || this.phase != Phase::Running {
                         return false;
                     }
+                    if run_table.is_some_and(|id| !this.tables.contains_key(&id)) {
+                        return true;
+                    }
                     match event {
                         batch::Event::CancelError(error) => this.status = error,
                         batch::Event::Answer(index, answer) => {
-                            completed = index + 1;
-                            let stopped = this.results[index].answer(answer);
+                            let shown = this.table_id == run_table;
+                            let (tabs, selected) = if shown {
+                                (&mut this.results, &mut this.selected)
+                            } else if let Some((tabs, selected)) = this.stash.get_mut(&run_table) {
+                                (tabs, selected)
+                            } else {
+                                return true;
+                            };
+                            let Some(tab) = tabs.get_mut(index) else { return true };
+                            let stopped = tab.answer(answer);
                             if stopped {
-                                this.selected = index;
-                                if this.editor.read(cx).focus_handle(cx).is_focused(window) {
+                                *selected = index;
+                                if shown && this.editor.read(cx).focus_handle(cx).is_focused(window) {
                                     this.place_error(index, window, cx);
                                 }
-                            } else if completed < this.results.len() {
-                                this.status =
-                                    format!("Running {} of {}…", completed + 1, this.results.len());
                             }
                         }
                     }
@@ -289,15 +426,11 @@ impl SqlConsole {
                 }
                 this.phase = Phase::Ready;
                 this.cancel_request = None;
-                this.status = match outcome {
-                    Err(e) => e.to_string(),
-                    Ok(()) if completed < this.results.len() => format!(
-                        "Stopped · {} of {} statements ran",
-                        completed,
-                        this.results.len()
-                    ),
-                    Ok(()) => String::new(),
-                };
+                if let Some(id) = run_table.filter(|id| !this.tables.contains_key(id)) {
+                    this.release_table_results(id);
+                } else if let Err(e) = outcome {
+                    this.status = e.to_string();
+                }
                 cx.notify();
             });
         })
@@ -331,50 +464,8 @@ impl SqlConsole {
     pub(super) fn cancel(&mut self, cx: &mut Context<Self>) {
         if let Some(request) = &self.cancel_request {
             request.send_modify(|count| *count = count.saturating_add(1));
-            self.status = "Canceling…".into();
             cx.notify();
         }
-    }
-
-    pub(super) fn result_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut view = div().flex().flex_col().gap_1();
-        if self.results.len() > 1 {
-            let mut tabs = div()
-                .id("sql-result-tabs")
-                .flex()
-                .flex_wrap()
-                .gap_1()
-                .max_h(px(90.))
-                .overflow_y_scroll();
-            for index in 0..self.results.len() {
-                tabs = tabs.child(
-                    Button::new(ElementId::NamedInteger("sql-result".into(), index as u64))
-                        .compact()
-                        .label(format!("Result {}", index + 1))
-                        .selected(index == self.selected)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.selected = index;
-                            cx.notify();
-                        })),
-                );
-            }
-            view = view.child(tabs);
-        }
-        if let Some(tab) = self.results.get(self.selected) {
-            let excerpt: String = tab.sql.chars().take(100).collect();
-            let message = tab
-                .message
-                .as_deref()
-                .unwrap_or(if self.phase == Phase::Running {
-                    "Pending"
-                } else {
-                    "Not run"
-                });
-            view = view
-                .child(div().text_sm().truncate().child(excerpt))
-                .child(div().text_sm().child(message.to_owned()));
-        }
-        view
     }
 }
 
@@ -382,6 +473,18 @@ impl SqlConsole {
 mod tests {
     use super::*;
     use gpui::{KeyContext, Keymap, Keystroke};
+
+    #[test]
+    fn line_number_gutter_keeps_all_digits_as_the_document_grows() {
+        let digit = px(7.5);
+        let gutter = |lines| digit * reserved_gutter_digits(lines) as f32 + px(16.)
+            - gutter_pull(lines, digit, px(15.));
+        assert_eq!(gutter(1), px(35.));
+        assert_eq!(gutter(10), px(38.));
+        assert_eq!(gutter(1_000), px(53.));
+        assert_eq!(gutter(10_000), px(60.5));
+        assert_eq!(gutter(100_000), px(68.));
+    }
 
     #[test]
     fn keyboard_actions_require_this_editor_and_cancel_requires_a_run() {
@@ -408,10 +511,7 @@ mod tests {
             action("escape", &running),
             Some(gpui::Action::name(&CancelQuery).to_owned())
         );
-        assert_eq!(
-            action("escape", &["Workspace", "RunningSqlConsole", "Button"]),
-            Some(gpui::Action::name(&CancelQuery).to_owned())
-        );
+        assert!(action("escape", &["Workspace", "RunningSqlConsole", "Button"]).is_none());
         assert!(action("escape", &editor).is_none());
         assert!(action("enter", &editor).is_none());
         assert!(action(KEYS.0, &["Workspace", "Input"]).is_none());

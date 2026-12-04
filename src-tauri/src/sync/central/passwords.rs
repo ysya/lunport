@@ -732,56 +732,6 @@ pub(crate) fn change_database(
     Ok(())
 }
 
-#[tauri::command]
-pub async fn records_password_status(
-    app: tauri::AppHandle,
-    host_id: String,
-) -> Result<bool, AppError> {
-    tauri::async_runtime::spawn_blocking(move || {
-        crate::sync::engine::with_env(&app, |env| {
-            let background = super::credentials::Background(env.keychain);
-            let safe = SyncEnv {
-                runtime: env.runtime,
-                ssh_dir: env.ssh_dir.clone(),
-                state_path: env.state_path.clone(),
-                home: env.home.clone(),
-                keychain: &background,
-                events: env.events,
-                clock: env.clock,
-                platform: env.platform,
-            };
-            read(&safe, &host_id).map(|value| value.is_some())
-        })?
-    })
-    .await
-    .map_err(crate::sync::engine::join_error)?
-}
-#[tauri::command]
-pub async fn records_password_change(
-    app: tauri::AppHandle,
-    host_id: String,
-    expected: crate::sync::record_commands::RevisionToken,
-    generation: String,
-    invocation: Option<Invocation>,
-    password: Option<String>,
-) -> Result<(), AppError> {
-    let password = password.map(Zeroizing::new);
-    let expected = expected.revision()?;
-    tauri::async_runtime::spawn_blocking(move || {
-        crate::sync::engine::with_env(&app, |env| {
-            change(
-                env,
-                &host_id,
-                &expected,
-                super::wire::number(&generation, true)?,
-                invocation.as_ref(),
-                password.as_deref().map(|s| s.as_str()),
-            )
-        })?
-    })
-    .await
-    .map_err(crate::sync::engine::join_error)?
-}
 
 #[cfg(test)]
 #[path = "password_tests.rs"]

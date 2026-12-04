@@ -9,6 +9,19 @@ use std::ffi::OsStr;
 use std::process::{Child, Command};
 use std::sync::{PoisonError, RwLock};
 
+/// The installed launcher. An AppImage's mounted inner binary is temporary.
+pub(crate) fn current_launch_path() -> std::io::Result<std::path::PathBuf> {
+    #[cfg(target_os = "linux")]
+    if option_env!("LUNPORT_PACKAGE_KIND") == Some("appimage") {
+        if let Some(path) = std::env::var_os("APPIMAGE").map(std::path::PathBuf::from) {
+            if path.is_absolute() && path.is_file() {
+                return Ok(path);
+            }
+        }
+    }
+    std::env::current_exe()
+}
+
 /// Build a background command that never creates a console window on Windows.
 pub fn background_command<S: AsRef<OsStr>>(program: S) -> Command {
     #[cfg(target_os = "windows")]

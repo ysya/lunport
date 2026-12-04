@@ -9,12 +9,8 @@
     "bundle:native": "node scripts/bundle-native-desktop.mjs",
     "dev:native": "node scripts/dev-native-desktop.mjs",
     "build": "tsc && vite build",
-    "preview": "vite preview",
     "test": "vitest run",
-    "test:watch": "vitest",
-    "tauri": "tauri",
-    "tauri:dev": "tauri dev --config src-tauri/tauri.dev.conf.json",
-    "tauri:build:dev": "tauri build --config src-tauri/tauri.dev.conf.json --features development-profile"
+    "test:watch": "vitest"
   },
   "dependencies": {
     "@codemirror/lang-sql": "6.10.0",
@@ -25,14 +21,6 @@
     "@hookform/resolvers": "^7.0.7",
     "@tailwindcss/vite": "^4.3.5",
     "@tanstack/react-query": "^5.108.0",
-    "@tauri-apps/api": "^2",
-    "@tauri-apps/plugin-autostart": "^2.5.1",
-    "@tauri-apps/plugin-clipboard-manager": "~2.3.2",
-    "@tauri-apps/plugin-dialog": "^2.7.1",
-    "@tauri-apps/plugin-global-shortcut": "^2.3.2",
-    "@tauri-apps/plugin-opener": "^2",
-    "@tauri-apps/plugin-process": "^2.3.1",
-    "@tauri-apps/plugin-updater": "^2.10.1",
     "@wterm/dom": "0.6.0",
     "@wterm/ghostty": "0.6.0",
     "class-variance-authority": "^0.7.1",
@@ -53,7 +41,6 @@
     "zustand": "^5.1.0"
   },
   "devDependencies": {
-    "@tauri-apps/cli": "^2",
     "@types/node": "^26.6.6",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",

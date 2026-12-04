@@ -1,8 +1,7 @@
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { listen, type UnlistenFn, referenceInvoke } from "@/lib/ipc";
 
 import type { HostKeyAnswer } from "@/bindings/HostKeyAnswer";
 import type { HostKeyRequest } from "@/bindings/HostKeyRequest";
-import { tauriInvoke } from "@/lib/ipc";
 import { errorMessage } from "@/lib/utils";
 import { revealHidden } from "@/lib/reveal-hidden";
 
@@ -15,14 +14,14 @@ import { revealHidden } from "@/lib/reveal-hidden";
 export const HOSTKEY_EVENT = "hostkey://requests";
 
 export function fetchPending(): Promise<HostKeyRequest[]> {
-  return tauriInvoke<HostKeyRequest[]>("hostkey_pending");
+  return referenceInvoke<HostKeyRequest[]>("hostkey_pending");
 }
 
 export function resolveHostKey(
   requestId: string,
   answer: HostKeyAnswer,
 ): Promise<void> {
-  return tauriInvoke<void>("hostkey_resolve", { requestId, answer });
+  return referenceInvoke<void>("hostkey_resolve", { requestId, answer });
 }
 
 export function onHostKeyRequests(

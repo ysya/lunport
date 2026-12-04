@@ -1,6 +1,6 @@
 //! Exercise the same form rendered by the database editor using only synthetic records.
 use super::super::{DatabaseEditor, PasswordAction};
-use super::{Form, TYPES};
+use super::{Field, Form, RouteHost, TYPES};
 use crate::workspace::smoke::next_frame;
 use gpui::{App, AsyncWindowContext, Entity, Focusable, Window, prelude::*};
 use lunport_service::desktop_core::{DesktopCore, database_editor::*};
@@ -11,8 +11,8 @@ use std::{
 use tokio::runtime::Handle;
 
 pub(in super::super::super) fn smoke(window: &mut Window, cx: &mut App) {
-    let hosts: Vec<(String, String)> = vec![("00000000000000d1".into(), "web-1".into())];
-    for (_, kind) in TYPES {
+    let hosts = vec![RouteHost::smoke("00000000000000d1", "web-1", Some("acme-dev-654321"))];
+    for (kind, _) in TYPES {
         let mut record = new_database(kind);
         record.name = "Orders".into();
         record.environment = DatabaseEnvironment::Prod;
@@ -38,7 +38,7 @@ pub(in super::super::super) fn smoke(window: &mut Window, cx: &mut App) {
             file.path = "/data/orders.sqlite".into();
         } else {
             record.network = DatabaseNetwork::Private;
-            record.via_host = Some(hosts[0].0.clone());
+            record.via_host = Some(hosts[0].id.clone());
         }
         assert_eq!(
             Form::new(record.clone(), true, &hosts, window, cx)
@@ -46,6 +46,20 @@ pub(in super::super::super) fn smoke(window: &mut Window, cx: &mut App) {
                 .unwrap(),
             record
         );
+    }
+    for kind in [DatabaseKind::CloudSql, DatabaseKind::Postgres] {
+        let form = Form::new(new_database(kind), false, &hosts, window, cx);
+        let user = form.checked_text(Field::User).map(|user| (user, 128));
+        for (field, limit) in [(&form.name, 128), (&form.database, 63)].into_iter().chain(user) {
+            let boundary = format!("{}🦀", "a".repeat(limit - 2));
+            field.input.update(cx, |input, cx| {
+                input.set_value("", window, cx);
+                input.insert(boundary.clone(), window, cx);
+                assert_eq!(input.value().as_ref(), boundary);
+                input.insert("x", window, cx);
+                assert_eq!(input.value().as_ref(), boundary);
+            });
+        }
     }
     let mut record = new_database(DatabaseKind::Postgres);
     let unfilled = Form::new(record.clone(), false, &[], window, cx);
@@ -135,7 +149,7 @@ async fn helpers(
     editor: &Entity<DatabaseEditor>,
     core: Arc<DesktopCore>,
     runtime: Handle,
-    hosts: Vec<(String, String)>,
+    hosts: Vec<RouteHost>,
     cx: &mut AsyncWindowContext,
 ) {
     // A pasted URL fills the server fields, hands its password to the password field and leaves the URL field empty.
@@ -210,7 +224,7 @@ async fn helpers(
                             instance("orders", false, true),
                             instance("reports", true, false),
                         ],
-                        jump_hosts: vec![hosts[0].0.clone()],
+                        jump_hosts: vec![hosts[0].id.clone()],
                     },
                 );
                 editor
@@ -246,7 +260,7 @@ async fn helpers(
             );
             assert_eq!(picked.name, "orders");
             assert_eq!(picked.default_database, "postgres");
-            assert_eq!(picked.via_host.as_deref(), Some(hosts[0].0.as_str()));
+            assert_eq!(picked.via_host.as_deref(), Some(hosts[0].id.as_str()));
             assert_eq!(picked.network, DatabaseNetwork::Private);
         })
         .unwrap();

@@ -453,86 +453,9 @@ fn classify(result: &ExecResult) -> Outcome {
     }
 }
 
-use crate::{error::AppError, state::AppState};
+use crate::{error::AppError};
 use std::sync::Arc;
-use tauri::{AppHandle, Manager};
 
-pub(super) fn records_current(app: &AppHandle) -> Result<(), String> {
-    crate::sync::engine::with_env(app, |env| {
-        let _lifecycle = env.runtime.lifecycle.lock().unwrap();
-        crate::sync::record_round::require_no_pending_migration(env)?;
-        crate::sync::record_runtime::snapshot(env).map(|_| ())
-    })
-    .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())
-}
-pub(super) fn broker(app: &AppHandle) -> Result<Arc<super::broker::Broker>, String> {
-    let state = app.state::<AppState>();
-    let broker = state.session.broker.lock().unwrap().clone();
-    broker.ok_or("The native SSH service is unavailable.".into())
-}
-#[tauri::command]
-pub async fn records_deploy_preview(
-    app: AppHandle,
-    host_id: String,
-    key_id: String,
-) -> Result<DeployPreview, AppError> {
-    tauri::async_runtime::spawn_blocking(move || {
-        records_current(&app).map_err(AppError::Other)?;
-        let broker = broker(&app).map_err(AppError::Other)?;
-        app.state::<AppState>()
-            .session
-            .deployments
-            .preview(&broker.connector(), &host_id, &key_id)
-            .map_err(AppError::Other)
-    })
-    .await
-    .map_err(crate::sync::engine::join_error)?
-}
-#[tauri::command]
-pub async fn records_deploy_confirm(
-    app: AppHandle,
-    preview_id: String,
-    authorized: bool,
-) -> Result<DeployResult, AppError> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let state = app.state::<AppState>();
-        state
-            .session
-            .deployments
-            .confirm(&preview_id, authorized, |review, cancel| {
-                let broker = broker(&app).map_err(AppError::Other)?;
-                let _registered = match broker.register_deployment(cancel.clone()) {
-                    Ok(registration) => registration,
-                    Err(_) => return Ok(Outcome::Canceled.into()),
-                };
-                let owner = super::auth_window::NativeOwner {
-                    ai: None,
-                    hub: state.session.auth_questions.clone(),
-                    surface: Arc::new(super::auth_window::TauriAuthSurface { app: app.clone() }),
-                    request_id: preview_id.clone(),
-                    cancel: cancel.clone(),
-                };
-                Ok(execute_recorded(
-                    review,
-                    &broker.connector(),
-                    &owner,
-                    cancel,
-                    &|| records_current(&app),
-                    &state.mcp,
-                ))
-            })
-    })
-    .await
-    .map_err(crate::sync::engine::join_error)?
-}
-#[tauri::command]
-pub fn records_deploy_cancel(app: AppHandle, preview_id: String) {
-    app.state::<AppState>()
-        .session
-        .deployments
-        .cancel(&preview_id);
-}
 fn unix_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

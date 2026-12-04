@@ -257,6 +257,11 @@ fn account_group_enabled(s: &SyncStateV3) -> bool {
         })
 }
 /// Acknowledgement is required for the first local format or shared-account promotion.
+/// Whether the first Group in `scope` upgrades the saved format, which other devices must be ready for.
+pub(crate) fn upgrade_required(s: &SyncStateV3, scope: &HostScope) -> bool {
+    s.version < GROUP_STATE_VERSION
+        || matches!(scope, HostScope::Space { .. }) && !account_group_enabled(s)
+}
 pub(crate) fn promote(
     s: &mut SyncStateV3,
     scope: &HostScope,
@@ -264,7 +269,7 @@ pub(crate) fn promote(
     now: u64,
 ) -> Result<(), RepositoryError> {
     let shared = matches!(scope, HostScope::Space { .. });
-    if (s.version < GROUP_STATE_VERSION || shared && !account_group_enabled(s)) && !confirmed {
+    if upgrade_required(s, scope) && !confirmed {
         return Err(RepositoryError::UpgradeConfirmationRequired);
     }
     s.version = s.version.max(GROUP_STATE_VERSION);

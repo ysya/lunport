@@ -1,3 +1,4 @@
+use super::layout::{action, actions};
 use super::*;
 use crate::approval::ApprovalView;
 use gpui::PromptLevel;
@@ -71,96 +72,93 @@ impl Drop for SshActions {
     }
 }
 impl RecordsEditor {
-    pub(super) fn ssh_controls(&self, mut form: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
-        match &self.edit {
-            Edit::Host(h) => {
-                let unchanged = if let Fields::Host {
-                    alias,
-                    hostname,
-                    user,
-                    port,
-                    key,
-                } = &self.fields
-                {
-                    alias.read(cx).value().as_ref() == h.draft.alias
-                        && hostname.read(cx).value().as_ref() == h.draft.hostname
-                        && user.read(cx).value().as_ref() == h.draft.user
-                        && port.read(cx).value().as_ref() == h.draft.port.to_string()
-                        && matches!(
-                            key.read(cx).selected_value(),
-                            Some(HostAuthentication::Keep)
-                        )
-                        && self.details.as_ref().is_none_or(|d| d.unchanged(cx))
-                } else {
-                    false
-                };
-                form = form.child(
-                    Button::new("verify-server-key")
-                        .label("Verify server fingerprint…")
-                        .disabled(self.saving || !unchanged)
-                        .on_click(cx.listener(|v, _, w, cx| v.verify_host(w, cx))),
+    /// A saved host's fingerprint is verified as it is saved, so the button waits for unsaved changes to be saved or dropped.
+    pub(super) fn verify_button(&self, cx: &mut Context<Self>) -> Button {
+        action("verify-server-key", "Verify server fingerprint…")
+            .disabled(self.saving || !self.unchanged(cx))
+            .on_click(cx.listener(|v, _, w, cx| v.verify_host(w, cx)))
+    }
+
+    pub(super) fn delete_key_button(&self, cx: &mut Context<Self>) -> Button {
+        action("delete-record-key", "Delete SSH key…")
+            .disabled(self.saving)
+            .on_click(cx.listener(|v, _, w, cx| v.review_delete(w, cx)))
+    }
+
+    /// Where the saved key's public half is installed on a saved host: the host, the preview of what will change, and the
+    /// operation's progress.
+    pub(super) fn deployment_box(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let Edit::Key(key) = &self.edit else {
+            return None;
+        };
+        let select = self.ssh.select.as_ref()?;
+        let selected = self.ssh.selected(cx);
+        let mut form = ui::form_box("Deploy to a host", cx)
+            .child(ui::hint(
+                "Install this key's public half on a saved host, so that the host accepts the key.",
+                cx,
+            ))
+            .child(ui::field_size(Select::new(select)).disabled(self.saving))
+            .child(
+                actions().child(
+                    action("preview-key-deployment", "Preview deployment")
+                        .disabled(self.saving || selected.is_none() || !key.available)
+                        .on_click(cx.listener(|v, _, _, cx| v.preview_key(cx))),
+                ),
+            );
+        if let Some(r) = self
+            .ssh
+            .review
+            .as_ref()
+            .filter(|r| selected.is_some_and(|h| h.id == r.preview().host_id))
+        {
+            let p = r.preview();
+            let line = |text: String| {
+                div()
+                    .font_family(ui::mono(cx))
+                    .text_size(rems(0.75))
+                    .child(text)
+            };
+            form = form
+                .child(line(format!(
+                    "{}@{}:{} · {}",
+                    p.user, p.hostname, p.port, p.alias
+                )))
+                .child(line(format!("{} · {}", p.key_name, p.fingerprint)))
+                .child(line(p.route.join(" → ")))
+                .child(
+                    actions().child(
+                        Button::new("confirm-key-deployment")
+                            .primary()
+                            .small()
+                            .label("Install public key…")
+                            .disabled(self.saving)
+                            .on_click(cx.listener(|v, _, w, cx| v.confirm_deployment(w, cx))),
+                    ),
                 );
-            }
-            Edit::Key(key) => {
-                form = form.child(
-                    Button::new("delete-record-key")
-                        .label("Delete SSH key…")
-                        .disabled(self.saving)
-                        .on_click(cx.listener(|v, _, w, cx| v.review_delete(w, cx))),
-                );
-                if let Some(select) = &self.ssh.select {
-                    let selected = self.ssh.selected(cx);
-                    form = form
-                        .child("Deploy this public key to a saved host")
-                        .child(Select::new(select).disabled(self.saving))
-                        .child(
-                            Button::new("preview-key-deployment")
-                                .label("Preview deployment")
-                                .disabled(self.saving || selected.is_none() || !key.available)
-                                .on_click(cx.listener(|v, _, _, cx| v.preview_key(cx))),
-                        );
-                    if let Some(r) = self
-                        .ssh
-                        .review
-                        .as_ref()
-                        .filter(|r| selected.is_some_and(|h| h.id == r.preview().host_id))
-                    {
-                        let p = r.preview();
-                        form = form
-                            .child(format!(
-                                "{}@{}:{} · {}",
-                                p.user, p.hostname, p.port, p.alias
-                            ))
-                            .child(format!("{} · {}", p.key_name, p.fingerprint))
-                            .child(p.route.join(" → "))
-                            .child(
-                                Button::new("confirm-key-deployment")
-                                    .label("Install public key…")
-                                    .disabled(self.saving)
-                                    .on_click(
-                                        cx.listener(|v, _, w, cx| v.confirm_deployment(w, cx)),
-                                    ),
-                            );
-                    }
-                }
-            }
-            _ => {}
         }
+        Some(self.ssh_status(form, cx))
+    }
+
+    /// A running operation's question, the way to cancel it and what it last said, added to `form`.
+    pub(super) fn ssh_status(&self, mut form: Div, cx: &mut Context<Self>) -> Div {
         if let Some((_, view)) = &self.ssh.prompt {
             form = form.child(view.clone());
         }
         if self.ssh.running.is_some() {
             form = form.child(
-                Button::new("cancel-host-operation")
-                    .label("Cancel operation")
-                    .on_click(cx.listener(|v, _, _, cx| {
-                        v.ssh.cancel();
-                        cx.notify();
-                    })),
+                actions().child(
+                    action("cancel-host-operation", "Cancel operation").on_click(cx.listener(
+                        |v, _, _, cx| {
+                            v.ssh.cancel();
+                            cx.notify();
+                        },
+                    )),
+                ),
             );
         }
         if let Some(note) = &self.ssh.note {
-            form = form.child(note.clone());
+            form = form.child(ui::hint(note.clone(), cx));
         }
         form
     }

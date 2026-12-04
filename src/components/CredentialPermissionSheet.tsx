@@ -2,7 +2,7 @@ import { useEffect } from "react";
 import { useMutation } from "@tanstack/react-query";
 import { toast } from "sonner";
 import type { MigrationStatus } from "@/bindings/MigrationStatus";
-import { tauriInvoke } from "@/lib/ipc";
+import { referenceInvoke } from "@/lib/ipc";
 import { usePermissionSheetStore } from "@/stores/permission-sheet";
 import { Button } from "@/components/ui/button";
 import { AlertDialog, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
@@ -94,13 +94,13 @@ export function CredentialPermissionSheet({ status, settle }: { status: Migratio
   const answered = answeredFor(status, usePermissionSheetStore(state => state.answered));
   const request = permissionRequest(status);
   const adopt = useMutation({
-    mutationFn: () => tauriInvoke<MigrationStatus>("identity_migration_adopt_credentials"),
+    mutationFn: () => referenceInvoke<MigrationStatus>("identity_migration_adopt_credentials"),
     onSuccess: next => {
       usePermissionSheetStore.getState().answer(next.credentials_need_permission);
       settle(next);
     },
     // A run that stopped part way may still have moved some: the sheet counts what still waits, and says why it stopped.
-    onError: () => void tauriInvoke<MigrationStatus>("identity_migration_status").then(settle, () => undefined),
+    onError: () => void referenceInvoke<MigrationStatus>("identity_migration_status").then(settle, () => undefined),
   });
   const reminder = permissionReminder(status, answered);
   useEffect(() => {
@@ -130,5 +130,5 @@ export function CredentialPermissionSheet({ status, settle }: { status: Migratio
  */
 function putOff(count: number) {
   usePermissionSheetStore.getState().answer(count);
-  tauriInvoke<void>("identity_migration_put_off_credentials").catch(error => console.warn("[identity-migration] Later was not remembered:", error));
+  referenceInvoke<void>("identity_migration_put_off_credentials").catch(error => console.warn("[identity-migration] Later was not remembered:", error));
 }

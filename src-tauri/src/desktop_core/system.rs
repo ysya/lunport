@@ -22,10 +22,20 @@ impl DesktopCore {
 
 pub fn tray_image() -> (Vec<u8>, u32, u32) {
     #[cfg(target_os = "macos")]
-    let icon = tauri::include_image!("icons/tray.png");
+    let bytes = include_bytes!("../../icons/tray.png");
     #[cfg(not(target_os = "macos"))]
-    let icon = tauri::include_image!("icons/32x32.png");
-    (icon.rgba().to_owned(), icon.width(), icon.height())
+    let bytes = include_bytes!("../../icons/32x32.png");
+
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16 | png::Transformations::ALPHA);
+    let mut reader = decoder.read_info().expect("bundled tray icon header");
+    let mut rgba = vec![0; reader.output_buffer_size().expect("bundled tray icon size")];
+    let frame = reader.next_frame(&mut rgba).expect("bundled tray icon pixels");
+    rgba.truncate(frame.buffer_size());
+    if frame.color_type == png::ColorType::GrayscaleAlpha {
+        rgba = rgba.chunks_exact(2).flat_map(|pixel| [pixel[0], pixel[0], pixel[0], pixel[1]]).collect();
+    }
+    (rgba, frame.width, frame.height)
 }
 
 /// Read or change the login item shared with installations of the same profile.
@@ -34,14 +44,9 @@ pub fn launch_at_login(desired: Option<bool>) -> Result<bool, String> {
     if !profile.allows_os_integrations() {
         return Err("Launch at login is available in the production profile.".into());
     }
-    let exe = tauri::utils::platform::current_exe().map_err(|e| e.to_string())?;
+    let exe = crate::process::current_launch_path().map_err(|e| e.to_string())?;
     #[cfg(target_os = "macos")]
     let exe = exe.canonicalize().map_err(|e| e.to_string())?;
-    #[cfg(target_os = "linux")]
-    let exe = tauri::utils::Env::default()
-        .appimage
-        .map(std::path::PathBuf::from)
-        .unwrap_or(exe);
     let mut builder = auto_launch::AutoLaunchBuilder::new();
     builder.set_app_name(profile.autostart_name());
     builder.set_app_path(

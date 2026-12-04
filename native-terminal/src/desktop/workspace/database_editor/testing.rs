@@ -1,8 +1,8 @@
 //! A connection test of the PostgreSQL server as the form holds it. Nothing is saved.
-use super::{DatabaseEditor, PasswordAction, shown};
-use crate::approval::ApprovalView;
-use gpui::{App, Context, Entity, Task, div, prelude::*, px, rgb};
-use gpui_component::{Disableable, button::Button};
+use super::{DatabaseEditor, shown};
+use crate::{approval::ApprovalView, ui};
+use gpui::{App, Context, Div, Entity, Task, div, prelude::*, px, rems};
+use gpui_component::{ActiveTheme, Disableable};
 use lunport_service::desktop_core::database_editor::{
     DatabaseKind, SavedDatabase, TestCancel, same_connection, test_draft, test_failure_line,
     test_result_line,
@@ -82,8 +82,7 @@ impl DatabaseEditor {
     fn test_input(&self, cx: &App) -> Result<(SavedDatabase, Option<String>), String> {
         let form = self.form.as_ref().ok_or("Choose a database type.")?;
         let draft = test_draft(form.read_for_test(cx)?);
-        let typed = matches!(self.action, PasswordAction::Save | PasswordAction::Remember)
-            .then(|| self.password.read(cx).value().to_string())
+        let typed = Some(self.password.read(cx).value().to_string())
             .filter(|password| !password.is_empty());
         Ok((draft, typed))
     }
@@ -191,42 +190,70 @@ impl DatabaseEditor {
         }
     }
 
-    /// The test button of a PostgreSQL server, its result line and the questions of the host it is reached through.
-    pub(super) fn test_controls(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+    /// The test button of a PostgreSQL server with its result line, for the editor's footer, and the questions of the host it
+    /// is reached through, for its body.
+    pub(super) fn test_controls(&self, cx: &mut Context<Self>) -> Option<(Div, Option<Div>)> {
         let form = self.form.as_ref()?;
         if form.draft.kind() != DatabaseKind::Postgres {
             return None;
         }
-        let colors = crate::settings::palette(cx);
-        let line = |text: String, color: u32| div().text_sm().text_color(rgb(color)).child(text);
+        let theme = cx.theme();
+        let (muted, danger) = (theme.muted_foreground, theme.danger);
+        let line = |text: String, color| {
+            div()
+                .min_w_0()
+                .text_size(rems(0.75))
+                .text_color(color)
+                .child(text)
+        };
         let button = if matches!(self.test.run, Run::Running { .. }) {
-            Button::new("cancel-test")
-                .label("Cancel test")
+            ui::button("cancel-test", None, "Cancel test")
+                .outline()
                 .on_click(cx.listener(|this, _, _, _| this.cancel_test()))
         } else {
-            Button::new("test-connection")
-                .label("Test connection")
+            ui::button("test-connection", None, "Test connection")
+                .outline()
                 .disabled(self.busy)
                 .on_click(cx.listener(|this, _, _, cx| this.start_test(cx)))
         };
-        let controls = div().flex().flex_col().gap_1().child(div().child(button));
+        let controls = div().min_w_0().flex().items_center().gap(rems(0.5)).child(button);
         let controls = match &self.test.run {
             Run::Idle => controls,
-            Run::Running { .. } => {
-                controls.child(line("Testing the connection…".into(), colors.muted))
-            }
-            Run::Passed { line: text, .. } => controls.child(line(shown(text), colors.muted)),
-            Run::Failed { line: text, .. } => controls.child(line(shown(text), colors.error)),
+            Run::Running { .. } => controls.child(line("Testing the connection…".into(), muted)),
+            Run::Passed { line: text, .. } => controls.child(line(shown(text), muted)),
+            Run::Failed { line: text, .. } => controls.child(line(shown(text), danger)),
         };
-        Some(
-            controls
+        let questions = (self.test.target.is_some() || self.test.approval.is_some()).then(|| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(rems(0.5))
                 .when_some(self.test.target.clone(), |view, target| {
-                    view.child(div().text_sm().child(target))
+                    view.child(div().text_size(rems(0.875)).child(target))
                 })
                 .when_some(self.test.approval.clone(), |view, approval| {
                     view.child(div().h(px(320.)).child(approval))
-                }),
-        )
+                })
+        });
+        Some((controls, questions))
+    }
+}
+
+/// A test that passed, as the interface preview shows one without reaching a server.
+#[cfg(debug_assertions)]
+impl DatabaseEditor {
+    pub(super) fn preview_test(&mut self, cx: &App) {
+        let Ok((draft, password)) = self.test_input(cx) else {
+            return;
+        };
+        self.test.reset();
+        self.test.run = Run::Passed {
+            tested: Tested {
+                draft,
+                password: fingerprint(password.as_deref()),
+            },
+            line: "Connected · PostgreSQL 16.4 · TLS · verified · 42 ms".into(),
+        };
     }
 }
 

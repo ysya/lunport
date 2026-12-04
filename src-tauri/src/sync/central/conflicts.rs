@@ -359,11 +359,6 @@ pub(super) fn retire_conflict(
     records_v3::validate_state(&next).map_err(|_| invalid())?;
     Ok(next)
 }
-#[tauri::command]
-pub async fn central_conflicts(app: tauri::AppHandle) -> Result<Vec<View>, AppError> {
-    tauri::async_runtime::spawn_blocking(move || crate::sync::engine::with_env(&app, review)?)
-        .await.map_err(crate::sync::engine::join_error)?
-}
 
 pub(crate) fn review(env: &SyncEnv) -> Result<Vec<View>, AppError> {
     let _life = env.runtime.lifecycle.lock().unwrap();
@@ -381,22 +376,6 @@ pub(crate) fn review(env: &SyncEnv) -> Result<Vec<View>, AppError> {
         generation = record_runtime::commit_candidate(env, generation, captured.clone())?;
     }
     views(&captured, generation, context.keys())
-}
-#[tauri::command]
-pub async fn central_conflict_resolve(
-    app: tauri::AppHandle,
-    id: String,
-    token: String,
-    choice: Choice,
-    copy_alias: Option<String>,
-) -> Result<controller::Status, AppError> {
-    tauri::async_runtime::spawn_blocking(move || {
-        crate::sync::engine::with_env(&app, |env| {
-            resolve(env, &id, &token, choice, copy_alias.as_deref())
-        })?
-    })
-    .await
-    .map_err(crate::sync::engine::join_error)?
 }
 fn archive_operation(state: &SyncStateV3, id: &str) -> Result<String, AppError> {
     let owner = state.local.central.as_ref().ok_or_else(invalid)?;

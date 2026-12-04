@@ -244,7 +244,6 @@ fn known_hosts_path() -> Result<PathBuf, AppError> {
     crate::fsutil::home_dir().map(|h| h.join(".ssh").join("known_hosts"))
 }
 
-#[tauri::command]
 pub fn known_hosts_list() -> Result<Vec<KnownHostEntry>, AppError> {
     let path = known_hosts_path()?;
     let text = match std::fs::read_to_string(&path) {
@@ -258,7 +257,6 @@ pub fn known_hosts_list() -> Result<Vec<KnownHostEntry>, AppError> {
 /// Backups of `known_hosts` kept after a removal: the default of the backup setting that left with the Legacy workspace.
 const KNOWN_HOSTS_BACKUPS: usize = 20;
 
-#[tauri::command]
 pub fn known_hosts_remove(
     line_indices: Vec<u32>,
     expected_hosts: Vec<String>,

@@ -3,7 +3,7 @@ import { Eye, EyeOff, LockKeyhole } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { tauriInvoke } from "@/lib/ipc";
+import { referenceInvoke } from "@/lib/ipc";
 import type { RecordHostView, RecordOverview } from "@/lib/records";
 
 // Kept only in the editor's memory, separate from the host payload and query cache.
@@ -15,7 +15,7 @@ export type PasswordChange =
 export async function saveHostPassword(host: Pick<RecordHostView, "id" | "revision">, change: PasswordChange, overview: Pick<RecordOverview, "generation" | "key_scope">): Promise<void> {
   if (!change) return;
   try {
-    await tauriInvoke("records_password_change", {
+    await referenceInvoke("records_password_change", {
       hostId: host.id,
       expected: host.revision,
       generation: overview.generation,
@@ -48,7 +48,7 @@ export function HostPasswordField({ hostId, change, onChange, syncEnabled = fals
       setSaved(false);
       return;
     }
-    void tauriInvoke<boolean>("records_password_status", { hostId }).then(
+    void referenceInvoke<boolean>("records_password_status", { hostId }).then(
       value => { if (active) setSaved(value); },
       () => { if (active) setFailed(true); },
     );

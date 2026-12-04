@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { toast } from "sonner";
 import type { InstallStatus } from "@/bindings/InstallStatus";
-import { tauriInvoke } from "@/lib/ipc";
+import { referenceInvoke } from "@/lib/ipc";
 import { usePlatform } from "@/lib/queries";
 import { showSettings } from "@/lib/desktop-windows";
 import { Button } from "@/components/ui/button";
@@ -11,7 +11,7 @@ import { AlertDialog, AlertDialogContent, AlertDialogHeader, AlertDialogTitle, A
 
 function useInstallationStatus() {
   const platform = usePlatform();
-  return useQuery({ queryKey: ["app", "installation"], queryFn: () => tauriInvoke<InstallStatus>("app_installation_status"), enabled: platform.data === "macos", staleTime: Infinity, retry: false });
+  return useQuery({ queryKey: ["app", "installation"], queryFn: () => referenceInvoke<InstallStatus>("app_installation_status"), enabled: platform.data === "macos", staleTime: Infinity, retry: false });
 }
 
 export function InstallationRenameNotice() {
@@ -31,7 +31,7 @@ export function InstallationRenameNotice() {
 export function InstallationRenameRepair() {
   const status = useInstallationStatus();
   const [confirm, setConfirm] = useState(false);
-  const finish = useMutation({ mutationFn: () => tauriInvoke<void>("app_finish_rename") });
+  const finish = useMutation({ mutationFn: () => referenceInvoke<void>("app_finish_rename") });
   if (!status.data?.needs_attention) return null;
   return <Section title="Finish the Lunport rename" description={status.data.message ?? undefined}>
     <p className="mb-3 text-sm text-muted-foreground">Lunport can retry the migration without reinstalling. Existing MCP commands and the launch-at-login preference are preserved. macOS may ask for installation permission.</p>

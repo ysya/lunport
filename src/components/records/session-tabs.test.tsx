@@ -8,15 +8,11 @@ import { useSettingsStore } from "@/stores/settings";
 const tab: TerminalTab = { kind: "terminal", id: "t1", host: {} as TerminalTab["host"], name: "web-1", address: "frank@192.0.2.8:22", historyKey: "k", state: "open" };
 
 describe("the session tab strip in the title bar", () => {
-  it("drags the window from the strip, between and around the tabs, but not from the tabs' buttons", () => {
+  it("labels the workspace tab list and its terminal actions", () => {
     const html = renderToStaticMarkup(<SessionTabBar tabs={[tab]} activeId={null} activate={() => {}} requestClose={() => {}} strip={{ current: null }} />);
-    const opening = (cls: string) => [...html.matchAll(/<(?:div|nav)\b[^>]*>/g)].map((m) => m[0]).find((t) => t.includes(`class="${cls}"`)) ?? `missing ${cls}`;
-    // Tauri looks for the attribute's presence on the pressed element itself, whatever its value.
-    expect(opening("embedded-tabbar")).toContain("data-tauri-drag-region");
-    expect(opening("embedded-tabs")).toContain("data-tauri-drag-region");
-    expect(opening("embedded-tab")).toContain("data-tauri-drag-region");
-    for (const button of html.matchAll(/<button\b[^>]*>/g)) expect(button[0]).not.toContain("data-tauri-drag-region");
-    expect(html).toContain("web-1");
+    expect(html).toContain('role="tablist" aria-label="Workspace sessions"');
+    expect(html).toContain('aria-label="web-1, open"');
+    expect(html).toContain('aria-label="Close terminal web-1"');
   });
 });
 

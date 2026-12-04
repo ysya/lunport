@@ -1,4 +1,4 @@
-//! Whether a saved host can be reached from this computer. No login, trust or credential IO.
+//! Whether a saved host can be reached from this computer. The check opens no SSH session and verifies no host key.
 use super::*;
 use crate::{
     connection_probe::{self, ProbeResult, ProbeStatus},
@@ -43,7 +43,7 @@ impl From<ProbeResult> for ConnectionCheck {
             ProbeStatus::TimedOut => "Connection timed out".into(),
             ProbeStatus::DnsFailed => "Could not resolve this address".into(),
             ProbeStatus::RequiresJump => "Uses a jump host".into(),
-            ProbeStatus::SettingsChanged => "Connection settings changed — check again".into(),
+            ProbeStatus::SettingsChanged => SETTINGS_CHANGED.into(),
             ProbeStatus::Failed => "Could not reach this port".into(),
         };
         Self {
@@ -80,26 +80,78 @@ impl From<IapProbeView> for ConnectionCheck {
     }
 }
 
+/// The saved address or route the check's result describes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostCheckTarget {
+    id: String,
+    hostname: String,
+    port: u16,
+    jump: Vec<String>,
+    route: Option<crate::sync::transports::HostTransport>,
+}
+
+impl EditableHost {
+    pub fn check_description(&self) -> &'static str {
+        if self.route.is_some() {
+            "Check whether this computer reaches the instance's port through IAP with its Google sign-in. Login and server identity are verified separately."
+        } else {
+            "Check whether the saved TCP port can be reached from this computer. Login and server identity are verified separately."
+        }
+    }
+
+    pub fn check_target(&self) -> HostCheckTarget {
+        HostCheckTarget {
+            id: self.id.clone(),
+            hostname: self.effective_address.clone(),
+            port: self.effective_port,
+            jump: self.details.jump.clone(),
+            route: self.route.clone(),
+        }
+    }
+}
+
+const SETTINGS_CHANGED: &str = "Connection settings changed — check again";
+
 impl DesktopCore {
-    /// Check the saved host as it is now: through its Google Cloud IAP route when it has one, else at its TCP port.
+    /// Check the reviewed host through its saved IAP route when it has one, else at its TCP port.
     pub fn check_host_connection(
         &self,
         runtime: &tokio::runtime::Handle,
         host: &EditableHost,
     ) -> Result<ConnectionCheck, String> {
+        let expected = host.check_target();
+        let check = |state: &SyncStateV3| {
+            let current = repo::get_host(state, &host.id)
+                .map_err(|_| AppError::Other(SETTINGS_CHANGED.into()))?;
+            let endpoint = current.effective_payload;
+            if endpoint.hostname != expected.hostname
+                || endpoint.port != expected.port
+                || endpoint.jump != expected.jump
+                || crate::sync::transports::get(state, &host.id) != expected.route
+            {
+                return Err(AppError::Other(SETTINGS_CHANGED.into()));
+            }
+            Ok(())
+        };
         let state = self
             .with_env(|env| record_runtime::snapshot(env).map(|(state, _)| state))
             .map_err(|e| e.to_string())?;
-        if crate::sync::transports::get(&state, &host.id).is_some() {
+        check(&state).map_err(|e| e.to_string())?;
+        if host.route.is_some() {
             let probe = google::probe_target(&state, &host.id)?;
             let tokens = self.terminal_services().gcp.tokens();
-            return runtime
-                .block_on(google::probe_saved(probe, tokens))
-                .map(Into::into);
+            let outcome = runtime.block_on(google::probe_saved(probe, tokens))?;
+            self.with_env(|env| check(&record_runtime::snapshot(env)?.0))
+                .map_err(|e| e.to_string())?;
+            return Ok(outcome.into());
         }
         runtime
             .block_on(connection_probe::check_saved(host.id.clone(), |id| {
-                self.with_env(|env| connection_probe::saved_target(env, id))
+                self.with_env(|env| {
+                    let state = record_runtime::snapshot(env)?.0;
+                    check(&state)?;
+                    connection_probe::target_in_state(&state, id)
+                })
             }))
             .map(Into::into)
             .map_err(|e| e.to_string())
@@ -132,7 +184,7 @@ mod tests {
         };
         core.create_host(&draft).unwrap();
         let host = core.snapshot().unwrap().hosts.remove(0);
-        assert!(!host.iap_route);
+        assert!(host.route.is_none());
         let found = core.check_host_connection(runtime.handle(), &host).unwrap();
         assert!(found.reachable && !found.via_jump);
         assert!(found.label.starts_with("Port reachable · "));
@@ -159,6 +211,39 @@ mod tests {
         let found = core.check_host_connection(runtime.handle(), routed).unwrap();
         assert_eq!(found.label, "Uses a jump host");
         assert!(found.via_jump && !found.reachable);
+    }
+
+    #[test]
+    fn a_check_declines_when_the_saved_target_no_longer_matches() {
+        let root = tempfile::tempdir().unwrap();
+        let core = open_fixture(root.path(), Arc::new(MemKeychain::default())).unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let draft = HostDraft {
+            alias: "web-1".into(),
+            hostname: "web-1".into(),
+            user: "frank".into(),
+            port: 22,
+        };
+        core.create_host(&draft).unwrap();
+        let saved = core.snapshot().unwrap().hosts.remove(0);
+        // A direct port check cannot silently become an IAP check.
+        let route = crate::sync::transports::TransportKind::GcpIap {
+            project: "acme-dev-654321".into(),
+            zone: "asia-east1-b".into(),
+            instance: "web-1".into(),
+            interface: "nic0".into(),
+            account: None,
+            os_login: false,
+            pam: None,
+        };
+        core.save_host_with_route(
+            Some(&saved), &draft, &saved.details, HostAuthentication::Keep,
+            Some(&crate::sync::transports::RouteChange { expected: None, kind: Some(route) }),
+        ).unwrap();
+        assert_eq!(
+            core.check_host_connection(runtime.handle(), &saved),
+            Err(SETTINGS_CHANGED.into())
+        );
     }
 
     #[test]

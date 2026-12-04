@@ -8,6 +8,7 @@ mod ssh_actions;
 use super::DesktopCore;
 use crate::error::AppError;
 use crate::sync::{
+    central::payload::KeyStorage,
     record_commands::{self, edit_records},
     record_import::central_local::{self, Invocation},
     record_repository::{self as repo, RecordRevision},
@@ -15,12 +16,12 @@ use crate::sync::{
     records_v3::{HostPayload, HostScope, KeySlotPayload, SyncStateV3, HOST_SCHEMA},
 };
 pub use crate::sync::records_v3::{AuthKind, InheritedField};
-pub use connection_check::ConnectionCheck;
+pub use connection_check::{ConnectionCheck, HostCheckTarget};
 pub use credentials::{HostAuthentication, HostPasswordTarget, HostPasswordValue};
 pub use details::{host_problem, tags_from_text, HostDetails, InheritedSettings};
 pub use key_management::{KeyAlgorithm, KeyDeletion};
 #[doc(hidden)]
-pub use smoke::isolated_hosts_smoke;
+pub use smoke::{isolated_hosts_smoke, isolated_preview};
 pub use ssh_actions::{
     DeploymentPreview, DeploymentResult, HostOperation, Outcome as DeployOutcome,
     ReviewedDeployment,
@@ -41,10 +42,11 @@ pub struct EditableHost {
     pub details: HostDetails,
     /// What the Group would supply for the settings this host can leave to it.
     pub inherited: Option<InheritedSettings>,
-    /// Whether a Google Cloud IAP route is saved for this host.
-    pub iap_route: bool,
+    pub route: Option<crate::sync::transports::HostTransport>,
     pub effective_address: String,
     pub effective_port: u16,
+    pub effective_user: String,
+    pub group_error: Option<String>,
     pub shared: bool,
     pub group_id: Option<String>,
     pin: Option<crate::sync::records_v3::StoredHostKey>,
@@ -57,6 +59,8 @@ pub struct EditableHost {
     pub key_id: Option<String>,
     pub password_auth: bool,
     pub ready: bool,
+    /// What keeps the host from connecting, in the web interface's words: "Ready" when nothing does.
+    pub readiness: &'static str,
     generation: u64,
     invocation: Option<Invocation>,
     pub(super) revision: RecordRevision,
@@ -77,6 +81,11 @@ pub struct KeySummary {
     pub fingerprint: String,
     pub available: bool,
     pub kind: String,
+    /// Whether the key is this device's own or the account's, which syncs to the account's devices.
+    pub authority: KeyAuthority,
+    pub status: KeyState,
+    /// Where an account's central server says the private key lives; `None` outside central sync.
+    pub storage: Option<KeyHolder>,
     expected: KeySlotPayload,
     invocation: Option<Invocation>,
 }
@@ -87,11 +96,35 @@ impl KeySummary {
     }
 }
 
+/// Whose a saved key is: this device's library, or the account's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyAuthority {
+    Local,
+    Account,
+}
+
+/// What the library says of a key's private half: here and matching, missing on this device, or not matching the account's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyState {
+    Available,
+    NeedsMaterial,
+    Conflict,
+}
+
+/// Where a centrally managed key's private half lives: in the encrypted vault, on a hardware device or in an SSH agent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyHolder {
+    Managed,
+    Hardware,
+    ExternalAgent,
+}
+
 #[derive(Clone, Debug)]
 pub struct KeyDestination(Option<Invocation>);
 
 #[derive(Clone, Debug)]
 pub struct DatabaseSummary {
+    pub environment: crate::sync::databases::DatabaseEnvironment,
     pub id: String,
     pub supports_console: bool,
     pub name: String,
@@ -103,6 +136,10 @@ pub struct DatabaseSummary {
 #[derive(Clone, Debug)]
 pub struct LibrarySnapshot {
     pub account_locked: bool,
+    /// Whether the library is managed by an account's central server.
+    pub central: bool,
+    /// Whether changes to the account's shared records are paused, as during a migration or an update.
+    pub shared_writes_blocked: bool,
     pub groups: super::groups::Groups,
     pub hosts: Vec<EditableHost>,
     pub keys: Vec<KeySummary>,
@@ -182,10 +219,10 @@ impl DesktopCore {
                 super::groups::Groups::from_snapshot(&state, &records, account_keys.as_ref())?;
             let invocation =
                 central_local::invocation(&state).map(|i| i.with_generation(generation));
-            let routed: std::collections::BTreeSet<String> =
+            let mut routes: std::collections::HashMap<_, _> =
                 crate::sync::transports::view(&state)
                     .into_iter()
-                    .map(|route| route.host_id)
+                    .map(|route| (route.host_id.clone(), route))
                     .collect();
             let hosts = records
                 .hosts
@@ -196,10 +233,18 @@ impl DesktopCore {
                     EditableHost {
                         details: HostDetails::of(&payload),
                         inherited,
-                        iap_route: routed.contains(&row.host.id),
+                        route: routes.remove(&row.host.id),
                         id: row.host.id,
                         ready: row.group_error.is_none()
                             && row.readiness == repo::HostReadiness::Ready,
+                        readiness: match &row.readiness {
+                            _ if row.group_error.is_some() => "Needs review",
+                            repo::HostReadiness::Ready => "Ready",
+                            repo::HostReadiness::NeedsKey(_) => "Needs key",
+                            repo::HostReadiness::KeyConflict(_) => "Key conflict",
+                            repo::HostReadiness::NeedsReview => "Needs review",
+                        },
+                        group_error: row.group_error,
                         password_auth: row.effective_payload.auth == AuthKind::Password,
                         generation,
                         invocation: invocation.clone(),
@@ -220,16 +265,37 @@ impl DesktopCore {
                             port: payload.port,
                         },
                         effective_address: row.effective_payload.hostname,
+                        effective_user: row.effective_payload.user,
                         revision: row.revision,
                     }
                 })
                 .collect();
+            let ledger = state.local.central_projection.as_ref();
+            // A deleted account key has no public half and is not listed, as the web interface leaves it out.
             let keys = records
                 .keys
                 .into_iter()
                 .filter_map(|row| {
                     let key = row.public?;
+                    let status = match row.status {
+                        repo::KeyStatus::Available => KeyState::Available,
+                        repo::KeyStatus::NeedsMaterial => KeyState::NeedsMaterial,
+                        repo::KeyStatus::Conflict => KeyState::Conflict,
+                        repo::KeyStatus::Deleted => return None,
+                    };
                     Some(KeySummary {
+                        storage: ledger.and_then(|ledger| ledger.key_storage(&row.id)).map(
+                            |storage| match storage {
+                                KeyStorage::Managed { .. } => KeyHolder::Managed,
+                                KeyStorage::Hardware => KeyHolder::Hardware,
+                                KeyStorage::ExternalAgent => KeyHolder::ExternalAgent,
+                            },
+                        ),
+                        authority: match row.authority {
+                            repo::KeyAuthority::Local => KeyAuthority::Local,
+                            repo::KeyAuthority::Account => KeyAuthority::Account,
+                        },
+                        status,
                         id: row.id,
                         name: key.name.clone(),
                         fingerprint: key.fingerprint.clone(),
@@ -251,10 +317,17 @@ impl DesktopCore {
                     route: row.route,
                     kind: row.kind.into(),
                     supports_console: row.supports_console,
+                    environment: row.environment,
                 })
                 .collect();
             Ok(LibrarySnapshot {
                 account_locked: Self::account_locked(env)?,
+                central: state
+                    .local
+                    .central
+                    .as_ref()
+                    .is_some_and(|owner| owner.control.cutover),
+                shared_writes_blocked: crate::sync::records_v3::account_writes_blocked(&state),
                 hosts,
                 groups,
                 keys,
@@ -400,6 +473,27 @@ impl DesktopCore {
         .map_err(|e| e.to_string())
     }
 
+    /// Copies a pasted OpenSSH private key into the vault, with the same checks as a chosen file.
+    pub fn import_key_text(
+        &self,
+        name: &str,
+        private: &str,
+        destination: &KeyDestination,
+    ) -> Result<(), String> {
+        let private = zeroize::Zeroizing::new(private.to_owned());
+        self.with_edit_env(|env| {
+            crate::sync::record_keys::import_local_scoped(
+                env,
+                name,
+                private,
+                crate::vault::store::EntryOrigin::Imported,
+                destination.0.as_ref(),
+            )?;
+            Ok(())
+        })
+        .map_err(|e| e.to_string())
+    }
+
     pub fn rename_key(&self, original: &KeySummary, name: &str) -> Result<(), String> {
         self.with_edit_env(|env| {
             if let Some(scope) = original.invocation.as_ref() {
@@ -509,6 +603,45 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    #[test]
+    fn pasted_private_keys_are_imported_as_local_keys_and_unreadable_text_saves_nothing() {
+        use crate::sync::slot_rules::test_keys;
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let (owner, _) = DesktopCore::activate(
+            engine::acquire_engine_lock(root).unwrap(),
+            root.join("sync-state.json"),
+            root.join(".ssh"),
+            Some(root.into()),
+            Arc::new(MemKeychain::default()),
+        )
+        .unwrap();
+        let destination = owner.snapshot().unwrap().key_destination;
+        let pasted = test_keys::armor(test_keys::PLAIN_BODY);
+        owner
+            .import_key_text("pasted", &pasted, &destination)
+            .unwrap();
+        let snapshot = owner.snapshot().unwrap();
+        assert!(!snapshot.central && !snapshot.shared_writes_blocked);
+        let [key] = snapshot.keys.as_slice() else {
+            panic!("one key: {:?}", snapshot.keys)
+        };
+        assert_eq!(key.name, "pasted");
+        assert_eq!(key.authority, KeyAuthority::Local);
+        assert_eq!(key.status, KeyState::Available);
+        assert!(key.available);
+        assert_eq!(key.storage, None);
+        let unreadable = format!("{}\nnot a key\n{}\n", test_keys::BEGIN, test_keys::END);
+        for (name, text) in [
+            ("other", unreadable.as_str()),
+            ("other", key.public_key()),
+            ("other.pub", pasted.as_str()),
+        ] {
+            assert!(owner.import_key_text(name, text, &destination).is_err(), "{name}");
+        }
+        assert_eq!(owner.snapshot().unwrap().keys.len(), 1);
     }
 }
 

@@ -1,4 +1,4 @@
-import { tauriInvoke } from "@/lib/ipc";
+import { referenceInvoke } from "@/lib/ipc";
 import { pushBackendSettings } from "@/lib/backend-settings";
 import { SETTINGS_STORAGE_KEY, SETTINGS_VERSION, useSettingsStore } from "@/stores/settings";
 
@@ -66,7 +66,7 @@ export function currentSettingsJson(): string {
  * to the chosen path, or null when the user cancels. Errors reject.
  */
 export function exportSettings(): Promise<string | null> {
-  return tauriInvoke<string | null>("settings_export", { json: currentSettingsJson() });
+  return referenceInvoke<string | null>("settings_export", { json: currentSettingsJson() });
 }
 
 /**
@@ -75,7 +75,7 @@ export function exportSettings(): Promise<string | null> {
  * Invalid files / IO errors reject with a readable message.
  */
 export async function pickSettingsImport(): Promise<SettingsEnvelope | null> {
-  const contents = await tauriInvoke<string | null>("settings_import");
+  const contents = await referenceInvoke<string | null>("settings_import");
   if (contents === null) return null;
   return parseSettingsEnvelope(contents);
 }

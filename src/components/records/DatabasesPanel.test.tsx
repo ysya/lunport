@@ -15,7 +15,7 @@ import { Dialog } from "@/components/ui/dialog";
 import { AlertDialog } from "@/components/ui/alert-dialog";
 import { PageHeader } from "@/components/app/PageHeader";
 import { renderHook } from "@/lib/test-ipc";
-import { tauriInvoke } from "@/lib/ipc";
+import { referenceInvoke } from "@/lib/ipc";
 import { useNow } from "@/lib/use-now";
 import { mcpStatusKey } from "@/lib/mcp";
 import type { McpStatus } from "@/bindings/McpStatus";
@@ -24,7 +24,7 @@ import { databasesKey, earlierConnectionsNotice, earlierConnectionsQuery, forget
 import { gcloudAccountsKey, pamStatusQuery, type GcloudAccountsView, type PamStatusView } from "@/lib/transports";
 
 const ui = vi.hoisted(() => ({ librarySidebarCollapsed: false }));
-vi.mock("@/lib/ipc", () => ({ tauriInvoke: vi.fn() }));
+vi.mock("@/lib/ipc", () => ({ referenceInvoke: vi.fn() }));
 vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
 vi.mock("@/lib/use-now", () => ({ useNow: vi.fn() }));
 vi.mock("@/stores/ui", () => ({ useUiStore: (selector: (state: typeof ui) => unknown) => selector(ui) }));
@@ -57,7 +57,7 @@ const status = (patch: Partial<PamStatusView>): PamStatusView => ({ entitlement:
 /** What the details of a database on its public IP show of its route: no host, and no IAP. */
 const PUBLIC_ROUTE = { alias: null, iap: false };
 
-const invoke = vi.mocked(tauriInvoke);
+const invoke = vi.mocked(referenceInvoke);
 const lastInvoke = (command: string) => invoke.mock.calls.filter(([name]) => name === command).slice(-1)[0]?.[1] as Record<string, unknown>;
 const grantQueries = (client: QueryClient) => client.getQueryCache().findAll({ queryKey: ["gcp", "pam-status", "database"] });
 

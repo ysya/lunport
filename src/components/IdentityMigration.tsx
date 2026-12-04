@@ -4,7 +4,7 @@ import { toast } from "sonner";
 import type { ConflictChoice } from "@/bindings/ConflictChoice";
 import type { MigrationStatus } from "@/bindings/MigrationStatus";
 import type { MigrationStep } from "@/bindings/MigrationStep";
-import { tauriInvoke } from "@/lib/ipc";
+import { referenceInvoke } from "@/lib/ipc";
 import { BrandMark } from "@/components/app/BrandMark";
 import { CredentialPermissionSheet } from "@/components/CredentialPermissionSheet";
 import { usePermissionSheetStore } from "@/stores/permission-sheet";
@@ -17,7 +17,7 @@ export const identityMigrationKey = ["app", "identity-migration"] as const;
 function useIdentityMigrationStatus() {
   // Asked again whenever the window comes back: another start of Lunport that handed over to this one may have moved what this one's
   // start left (the backend reads its journal again then).
-  return useQuery({ queryKey: identityMigrationKey, queryFn: () => tauriInvoke<MigrationStatus>("identity_migration_status"), staleTime: Infinity, retry: false, refetchOnWindowFocus: "always" });
+  return useQuery({ queryKey: identityMigrationKey, queryFn: () => referenceInvoke<MigrationStatus>("identity_migration_status"), staleTime: Infinity, retry: false, refetchOnWindowFocus: "always" });
 }
 
 /**
@@ -90,7 +90,7 @@ export function CredentialsPendingNotice() {
   const status = useIdentityMigrationStatus();
   const queryClient = useQueryClient();
   const { mutate: retry, isPending: retrying } = useMutation({
-    mutationFn: () => tauriInvoke<MigrationStatus>("identity_migration_retry_credentials"),
+    mutationFn: () => referenceInvoke<MigrationStatus>("identity_migration_retry_credentials"),
     onSuccess: (next) => queryClient.setQueryData(identityMigrationKey, next),
     onError: (error) => toast.error("Could not move the saved credentials", { description: String(error) }),
   });
@@ -164,9 +164,9 @@ type Confirm = ConflictChoice | "continue";
 function IdentityMigrationBlocked({ status }: { status: MigrationStatus }) {
   const queryClient = useQueryClient();
   const settle = (next: MigrationStatus) => queryClient.setQueryData(identityMigrationKey, next);
-  const retry = useMutation({ mutationFn: () => tauriInvoke<MigrationStatus>("identity_migration_retry"), onSuccess: settle });
-  const resolve = useMutation({ mutationFn: (choice: ConflictChoice) => tauriInvoke<MigrationStatus>("identity_migration_resolve_conflict", { choice }), onSuccess: settle });
-  const leave = useMutation({ mutationFn: () => tauriInvoke<MigrationStatus>("identity_migration_continue_without_moving"), onSuccess: settle });
+  const retry = useMutation({ mutationFn: () => referenceInvoke<MigrationStatus>("identity_migration_retry"), onSuccess: settle });
+  const resolve = useMutation({ mutationFn: (choice: ConflictChoice) => referenceInvoke<MigrationStatus>("identity_migration_resolve_conflict", { choice }), onSuccess: settle });
+  const leave = useMutation({ mutationFn: () => referenceInvoke<MigrationStatus>("identity_migration_continue_without_moving"), onSuccess: settle });
   const [confirm, setConfirm] = useState<Confirm | null>(null);
   const busy = retry.isPending || resolve.isPending || leave.isPending;
   const failure = retry.error ?? resolve.error ?? leave.error;

@@ -8,13 +8,14 @@ use crate::{
     gcp::cloudsql::RestSqlAdmin,
     session::{
         auth::Owner,
+        broker::Broker,
         connect::CancelToken,
         database_path::{open_on, HostLink},
         database_ports::Upstream,
         database_secrets::{DatabaseSecrets, LoginsFor},
         database_upstream::{remember_grant, CloudSqlUpstream},
         postgres_upstream::{by_kind, Library, MakeOwner, PostgresUpstream},
-        protocol::AiAsker,
+        protocol::{AiAsker, HostQuery},
     },
     ssh::Session,
 };
@@ -64,18 +65,7 @@ impl HostLink for BoundHost {
         if host != host_id {
             return Err("The database route changed. Reconnect to review the saved host.".into());
         }
-        let core = self.routes.core.upgrade().ok_or("The library closed.")?;
-        let attempt = self.attempt.clone();
-        let guard = Arc::new(move |state: &crate::sync::records_v3::SyncStateV3| {
-            attempt
-                .check(state)
-                .map(drop)
-                .map_err(crate::session::directory::DirectoryError::Failed)
-        });
-        let pins = self.attempt.pins.clone();
-        let confirmed =
-            Arc::new(move |host: &crate::ssh::HostId, receipt| pins.record(host, receipt));
-        let broker = core.human_broker(&self.routes.interaction, Some((guard, confirmed)));
+        let broker = self.routes.bound_broker(&self.attempt)?;
         open_on(&broker.connector(), host, owner, cancel, None)
     }
 }
@@ -129,6 +119,83 @@ impl DatabaseRoutes {
         Box::new(self.interaction.owner(cancel))
     }
 
+    /// The broker that opens the hosts of `attempt`'s route only while they stay as the attempt captured them, putting their
+    /// questions to the person.
+    fn bound_broker(&self, attempt: &super::sql::RouteAttempt) -> Result<Arc<Broker>, String> {
+        let core = self.core.upgrade().ok_or("The library closed.")?;
+        let checked = attempt.clone();
+        let guard = Arc::new(move |state: &crate::sync::records_v3::SyncStateV3| {
+            checked
+                .check(state)
+                .map(drop)
+                .map_err(crate::session::directory::DirectoryError::Failed)
+        });
+        let pins = attempt.pins.clone();
+        let confirmed =
+            Arc::new(move |host: &crate::ssh::HostId, receipt| pins.record(host, receipt));
+        Ok(core.human_broker(&self.interaction, Some((guard, confirmed))))
+    }
+
+    /// The way to `attempt`'s Cloud SQL instance, with its questions, its Request-a-grant window included, put to the person.
+    pub(super) fn cloud_sql(
+        &self,
+        attempt: &super::sql::RouteAttempt,
+        library: Library,
+    ) -> Result<CloudSqlUpstream, String> {
+        let core = self.core.upgrade().ok_or("The library closed.")?;
+        Ok(self.cloud_sql_on(&core, attempt, library))
+    }
+
+    fn cloud_sql_on(
+        &self,
+        core: &DesktopCore,
+        attempt: &super::sql::RouteAttempt,
+        library: Library,
+    ) -> CloudSqlUpstream {
+        let link: Arc<dyn HostLink> = Arc::new(BoundHost {
+            routes: self.clone(),
+            attempt: attempt.clone(),
+        });
+        let owner = self.interaction.clone();
+        let remember = self.core.clone();
+        let services = core.terminal_services();
+        CloudSqlUpstream::new(
+            services.gcp.clone(),
+            Arc::new(RestSqlAdmin::new(services.gcp.tokens())),
+            services.grants.clone(),
+            Arc::new(move |cancel, _| Box::new(owner.owner(cancel.clone()))),
+            library,
+            Arc::new(move |name, justification, seconds| {
+                if let Some(core) = remember.upgrade() {
+                    let _ = core.with_env(|env| remember_grant(env, name, justification, seconds));
+                }
+            }),
+            link,
+        )
+    }
+
+    /// Asks for the grant the host `attempt`'s database is reached through needs, as a connection to that host does when none is
+    /// held: in the Request-a-grant window, through the gates hosts use. Answers once the grant is active or none is needed, or with
+    /// the sentence of why not. Blocks for as long as the person takes to answer, and then for the request.
+    pub(super) fn request_route_grant(
+        &self,
+        attempt: &super::sql::RouteAttempt,
+        cancel: &CancelToken,
+    ) -> Result<(), String> {
+        let host = attempt
+            .saved
+            .db
+            .route_host()
+            .ok_or("This database connects through no host.")?
+            .to_owned();
+        let broker = self.bound_broker(attempt)?;
+        let owner = self.interaction.owner(cancel.clone());
+        broker
+            .connector()
+            .request_route_grant(&HostQuery::Id(host), &owner, cancel)
+            .map_err(|failure| failure.text)
+    }
+
     pub(crate) fn upstream(
         &self,
         attempt: &super::sql::RouteAttempt,
@@ -143,30 +210,11 @@ impl DatabaseRoutes {
             routes: self.clone(),
             attempt: attempt.clone(),
         });
-        let cloud_library = library.clone();
-        let cloud_link = link.clone();
-        let cloud_owner = self.interaction.clone();
         let host_owner = self.interaction.clone();
-        let remember = self.core.clone();
+        let cloud_library = library.clone();
         by_kind(
             db,
-            || {
-                let services = core.terminal_services();
-                Arc::new(CloudSqlUpstream::new(
-                    services.gcp.clone(),
-                    Arc::new(RestSqlAdmin::new(services.gcp.tokens())),
-                    services.grants.clone(),
-                    Arc::new(move |cancel, _| Box::new(cloud_owner.owner(cancel.clone()))),
-                    cloud_library,
-                    Arc::new(move |name, justification, seconds| {
-                        if let Some(core) = remember.upgrade() {
-                            let _ = core
-                                .with_env(|env| remember_grant(env, name, justification, seconds));
-                        }
-                    }),
-                    cloud_link,
-                ))
-            },
+            || Arc::new(self.cloud_sql_on(&core, attempt, cloud_library)),
             || {
                 Arc::new(PostgresUpstream::new(
                     link,

@@ -225,7 +225,7 @@ impl McpProgress {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(test, ts(export, export_to = "../../src/bindings/", rename = "McpMigrationFailure"))]
-pub(crate) struct McpFailure {
+pub struct McpFailure {
     pub client: Option<SetupClient>,
     pub reason: String,
 }

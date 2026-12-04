@@ -1,0 +1,361 @@
+//! The Settings window's own blocks, at the web interface's measures: a category's sections, the grouped rows of preferences,
+//! a switch, a segmented choice, a select's size, the category column and the disclosure of notices.
+use super::ActivateChoice;
+use crate::ui;
+use gpui::{
+    AnyElement, App, ClickEvent, Div, ElementId, FontWeight, SharedString, Stateful, Window, div,
+    prelude::*, px, relative, rems,
+};
+use gpui_component::ActiveTheme;
+use std::rc::Rc;
+
+/// The width of the category column.
+pub(super) const NAVIGATION_WIDTH: f32 = 12.75;
+/// The space between a category's sections.
+pub(super) const PANE_GAP: f32 = 1.6;
+
+/// What a press or the keyboard does to one of the window's own controls.
+pub(super) type Activate = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// The column a category's sections stand in, a little apart.
+pub(super) fn pane() -> Div {
+    div().w_full().min_w_0().flex().flex_col().gap(rems(PANE_GAP))
+}
+
+/// A section of a category: a rule above it unless it comes first, its heading over what it is for, then what it holds.
+pub(crate) fn section(
+    title: impl Into<SharedString>,
+    description: Option<&'static str>,
+    first: bool,
+    cx: &App,
+) -> Div {
+    let theme = cx.theme();
+    div()
+        .flex_none()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .when(!first, |section| {
+            section.pt(rems(1.1)).border_t_1().border_color(theme.border)
+        })
+        .child(
+            div()
+                .mb(rems(0.7))
+                .min_w_0()
+                .child(
+                    div()
+                        .text_size(rems(0.95))
+                        .line_height(relative(1.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title.into()),
+                )
+                .children(description.map(|description| {
+                    div()
+                        .max_w(rems(42.))
+                        .mt(rems(0.35))
+                        .text_size(rems(0.8))
+                        .line_height(relative(1.6))
+                        .text_color(theme.muted_foreground)
+                        .child(description)
+                })),
+        )
+}
+
+/// Rows of preferences in a card of their own, a hairline between each two.
+pub(crate) fn group(rows: impl IntoIterator<Item = AnyElement>, cx: &App) -> Div {
+    let theme = cx.theme();
+    let border = theme.border;
+    div()
+        .flex_none()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .border_1()
+        .border_color(border)
+        .rounded(rems(0.5))
+        .bg(theme.group_box)
+        .overflow_hidden()
+        .children(rows.into_iter().enumerate().map(move |(index, row)| {
+            div()
+                .when(index > 0, |row| row.border_t_1().border_color(border))
+                .child(row)
+        }))
+}
+
+/// A preference: its label over what it does, and its control at the right.
+pub(crate) fn row(
+    label: impl Into<SharedString>,
+    description: Option<SharedString>,
+    control: impl IntoElement,
+    cx: &App,
+) -> AnyElement {
+    let muted = cx.theme().muted_foreground;
+    div()
+        .min_h(rems(3.4))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(rems(1.))
+        .p(rems(0.8))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .text_size(rems(0.875))
+                        .line_height(relative(1.5))
+                        .child(label.into()),
+                )
+                .children(description.map(|description| {
+                    div()
+                        .mt(rems(0.25))
+                        .text_size(rems(0.75))
+                        .line_height(relative(1.6))
+                        .text_color(muted)
+                        .child(description)
+                })),
+        )
+        .child(div().flex_none().flex().items_center().child(control))
+        .into_any_element()
+}
+
+/// One of the window's own controls that Tab reaches and Enter or Space presses, as a press of the mouse does.
+fn control(id: impl Into<ElementId>, activate: Activate) -> Stateful<Div> {
+    let click = activate.clone();
+    div()
+        .key_context("SettingsChoice")
+        .id(id)
+        .tab_index(0)
+        .on_action(move |_: &ActivateChoice, window, cx| activate(window, cx))
+        .on_click(move |event, window, cx| {
+            if matches!(event, ClickEvent::Mouse(_)) {
+                click(window, cx);
+            }
+        })
+}
+
+/// A switch as the web interface draws it: a pill of the primary colour when on, its knob at the side it is turned to.
+pub(crate) fn switch(
+    id: impl Into<ElementId>,
+    on: bool,
+    disabled: bool,
+    toggle: impl Fn(&mut Window, &mut App) + 'static,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let dark = theme.mode.is_dark();
+    let ground = if on {
+        theme.primary
+    } else if dark {
+        theme.input.opacity(0.8)
+    } else {
+        theme.input
+    };
+    let knob = match (dark, on) {
+        (false, _) => theme.background,
+        (true, true) => theme.primary_foreground,
+        (true, false) => theme.foreground,
+    };
+    let ring = theme.ring;
+    let knob = div()
+        .absolute()
+        .top(px(0.2))
+        .left(px(if on { 14. } else { 0. }))
+        .size(px(16.))
+        .rounded_full()
+        .bg(knob);
+    let pill = div()
+        .relative()
+        .flex_none()
+        .w(px(32.))
+        .h(px(18.4))
+        .border_1()
+        .border_color(gpui::transparent_black())
+        .rounded_full()
+        .bg(ground)
+        .child(knob);
+    if disabled {
+        return div().id(id).opacity(0.5).child(pill).into_any_element();
+    }
+    control(id, Rc::new(toggle))
+        .cursor_pointer()
+        .rounded_full()
+        .border_1()
+        .border_color(gpui::transparent_black())
+        .focus(move |style| style.border_color(ring))
+        .child(pill)
+        .into_any_element()
+}
+
+/// Options side by side on the muted ground, the chosen one raised on the background.
+pub(super) fn segmented(
+    id: &'static str,
+    options: Vec<(&'static str, &'static str, bool, Activate)>,
+    cx: &App,
+) -> Div {
+    let theme = cx.theme();
+    let (background, foreground, muted, ring) = (
+        theme.background,
+        theme.foreground,
+        theme.muted_foreground,
+        theme.ring,
+    );
+    div()
+        .flex()
+        .items_center()
+        .gap(rems(0.125))
+        .p(rems(0.125))
+        .rounded(rems(0.4))
+        .bg(theme.muted)
+        .children(
+            options
+                .into_iter()
+                .enumerate()
+                .map(move |(index, (icon, label, chosen, activate))| {
+                    control(ElementId::NamedInteger(id.into(), index as u64), activate)
+                        .flex()
+                        .items_center()
+                        .gap(rems(0.375))
+                        .px(rems(0.625))
+                        .py(rems(0.25))
+                        .border_1()
+                        .border_color(gpui::transparent_black())
+                        .rounded(px(5.))
+                        .text_size(rems(0.875))
+                        .line_height(relative(1.43))
+                        .focus(move |style| style.border_color(ring))
+                        .when(chosen, |option| {
+                            option.bg(background).text_color(foreground).shadow_sm()
+                        })
+                        .when(!chosen, |option| {
+                            option
+                                .text_color(muted)
+                                .hover(move |option| option.text_color(foreground))
+                        })
+                        .child(ui::icon(icon).size(rems(0.875)))
+                        .child(label)
+                }),
+        )
+}
+
+/// A choice the keyboard can make, drawn however the caller draws it.
+pub(super) fn choice(id: impl Into<ElementId>, activate: Activate) -> Stateful<Div> {
+    control(id, activate).cursor_pointer()
+}
+
+/// A select of a preference row, at the web interface's size.
+pub(super) fn select_size<E: gpui::Styled>(control: E) -> E {
+    control.w(rems(10.5)).h(rems(2.2)).text_size(rems(0.8))
+}
+
+/// A heading that shows or hides what follows it, as the web interface's disclosures do.
+pub(super) fn disclosure(
+    id: &'static str,
+    label: &'static str,
+    open: bool,
+    toggle: impl Fn(&mut Window, &mut App) + 'static,
+    cx: &App,
+) -> Stateful<Div> {
+    let foreground = cx.theme().foreground;
+    choice(id, Rc::new(toggle))
+        .flex()
+        .items_center()
+        .gap(rems(0.25))
+        .hover(move |summary| summary.text_color(foreground))
+        .child(ui::icon(if open { "chevron-down" } else { "chevron-right" }).size(rems(0.75)))
+        .child(label)
+}
+
+/// A row of the category column: its icon and name, and a dot when it needs attention.
+pub(super) fn navigation_item(
+    id: impl Into<ElementId>,
+    icon: &'static str,
+    label: &'static str,
+    current: bool,
+    attention: bool,
+    activate: Activate,
+    cx: &App,
+) -> Stateful<Div> {
+    let theme = cx.theme();
+    let (foreground, hover, ring) = (theme.foreground, theme.muted, theme.ring);
+    control(id, activate)
+        .tab_index(1)
+        .flex()
+        .items_center()
+        .gap(rems(0.6))
+        .my(rems(0.1))
+        .p(rems(0.55))
+        .border_1()
+        .border_color(gpui::transparent_black())
+        .rounded(rems(0.4))
+        .cursor_pointer()
+        .text_size(rems(0.8))
+        .line_height(relative(1.5))
+        .focus(move |item| item.border_color(ring))
+        .when(current, |item| {
+            item.bg(ui::mix(theme.primary, gpui::transparent_black(), 0.12))
+                .text_color(foreground)
+        })
+        .when(!current, |item| {
+            item.text_color(theme.muted_foreground)
+                .hover(move |item| item.bg(hover).text_color(foreground))
+        })
+        .child(ui::icon(icon).size(rems(1.)).flex_none())
+        .child(div().min_w_0().truncate().child(label))
+        .when(attention, |item| {
+            item.child(div().ml_auto().child(ui::dot(theme.primary)))
+        })
+}
+
+/// The heading above a group of the category column.
+pub(super) fn navigation_heading(label: &'static str, cx: &App) -> Div {
+    div()
+        .px(rems(0.55))
+        .pb(rems(0.4))
+        .text_size(rems(0.7))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(cx.theme().muted_foreground)
+        .child(label)
+}
+
+/// The square tile a product mark or a symbol sits on beside a heading.
+#[cfg(feature = "owned-core")]
+pub(crate) fn symbol(icon: &str, cx: &App) -> Div {
+    let theme = cx.theme();
+    div()
+        .size(rems(2.65))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .border_1()
+        .border_color(theme.border)
+        .rounded(rems(0.65))
+        .bg(theme.muted)
+        .child(ui::icon(icon).size(rems(1.25)).text_color(theme.muted_foreground))
+}
+
+/// A line under a group that explains it.
+pub(crate) fn footnote(text: impl Into<SharedString>, cx: &App) -> Div {
+    div()
+        .text_size(rems(0.75))
+        .line_height(relative(1.625))
+        .text_color(cx.theme().muted_foreground)
+        .child(text.into())
+}
+
+/// What a panel shows while it reads, has nothing, or failed to read.
+#[cfg(feature = "owned-core")]
+pub(super) fn task_state(text: impl Into<SharedString>, cx: &App) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .items_start()
+        .gap(rems(0.6))
+        .py(rems(1.5))
+        .text_size(rems(0.85))
+        .line_height(relative(1.6))
+        .text_color(cx.theme().muted_foreground)
+        .child(text.into())
+}

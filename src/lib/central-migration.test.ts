@@ -9,7 +9,7 @@ import {
 } from "./central-migration";
 import type { CentralStatus } from "./central-sync";
 const invoke = vi.hoisted(() => vi.fn());
-vi.mock("@/lib/ipc", () => ({ tauriInvoke: invoke }));
+vi.mock("@/lib/ipc", () => ({ referenceInvoke: invoke }));
 const status = {
   service: "https://sync.test",
   account_id: "account",

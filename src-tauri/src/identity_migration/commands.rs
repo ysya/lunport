@@ -96,7 +96,6 @@ impl MigrationStatus {
     }
 }
 
-#[tauri::command]
 pub fn identity_migration_status() -> MigrationStatus {
     MigrationStatus::of(last().as_ref().map(|(_, report)| report))
 }
@@ -129,27 +128,8 @@ pub fn apply_folder_action(action: FolderAction) -> Result<MigrationStatus, AppE
     Ok(MigrationStatus::of(Some(&record(Entry::Desktop, next))))
 }
 
-#[tauri::command]
-pub async fn identity_migration_retry(app: tauri::AppHandle) -> Result<MigrationStatus, AppError> {
-    if !super::blocks_startup() {
-        return Ok(identity_migration_status());
-    }
-    way_on(app, FolderAction::Retry).await
-}
 
-#[tauri::command]
-pub async fn identity_migration_resolve_conflict(app: tauri::AppHandle, choice: ConflictChoice) -> Result<MigrationStatus, AppError> {
-    way_on(app, FolderAction::Choose(choice)).await
-}
 
-/// Moves the saved credentials again, from the window: once the user has unlocked their keyring, say. Only when the status asks for
-/// it (a blocked start has `identity_migration_retry`), and never at the same time as another run of the saved credentials. Lunport
-/// restarts only when the retry changed what the running app has (`restarts_after`); otherwise the status says what is left, and why.
-/// A run that finds the migration's lock held by another process is not recorded: this start stays as it was.
-#[tauri::command]
-pub async fn identity_migration_retry_credentials(app: tauri::AppHandle) -> Result<MigrationStatus, AppError> {
-    apply_credentials_in_app(app, false).await
-}
 
 /// Reuse the existing credential mover for a foreground decision in either desktop.
 /// The native owner lets the user finish open sessions before restarting.
@@ -167,15 +147,6 @@ pub fn review_credentials(allow_permission: bool) -> Result<(MigrationStatus, bo
     Ok((MigrationStatus::of(Some(&report)), restarts_after(&before, &report), stopped))
 }
 
-async fn apply_credentials_in_app(app: tauri::AppHandle, allow_permission: bool) -> Result<MigrationStatus, AppError> {
-    let (status, restart, stopped) = tauri::async_runtime::spawn_blocking(move || review_credentials(allow_permission)).await
-        .map_err(|_| AppError::Other("The saved credentials could not be moved.".into()))??;
-    if restart { app.restart(); }
-    if let Some(why) = stopped {
-        return Err(AppError::Other(format!("Lunport could not ask macOS about every saved item: {why}")));
-    }
-    Ok(status)
-}
 
 /// Why a run of the saved credentials' step from the window (a retry, or the adopt run) could not go ahead, `report` being that run,
 /// which found the migration blocked: another process holds what the move needs, or a step failed (the record of the move cannot be
@@ -216,29 +187,16 @@ pub(super) fn restarts_after(before: &Report, after: &Report) -> bool {
 
 // The saved credentials that wait for the user's permission (macOS Production): the window asks once for all of them.
 
-/// Moves the saved credentials that wait for the user's permission (`MigrationStatus::credentials_need_permission`), as the user chose
-/// Continue in the window that says so: helper v2 moves each, macOS asking once for each, then the credential step runs again. Only
-/// when the status counts some, and never at the same time as another run of the saved credentials. Lunport restarts when the run
-/// changed what the running app has (`restarts_after`). A run that stopped before it got to every item says why, as an error.
-#[tauri::command]
-pub async fn identity_migration_adopt_credentials(app: tauri::AppHandle) -> Result<MigrationStatus, AppError> {
-    apply_credentials_in_app(app, true).await
-}
 
-/// Remembers that the user chose Later in the sheet that asks their permission for saved credentials: later starts offer the reminder
-/// with Allow… instead of the sheet, until more wait or a vault key does (`credentials::put_off_in`). Nothing while this start is
-/// blocked, whose window has no such sheet.
-#[tauri::command]
-pub async fn identity_migration_put_off_credentials() -> Result<(), AppError> {
+
+/// Later in either desktop's sheet (`identity_migration_put_off_credentials`), on the calling thread: it may wait a few seconds for
+/// the migration's lock. Nothing while this start is blocked, whose window has no such sheet.
+pub fn put_off_credentials() -> Result<(), AppError> {
     if super::blocks_startup() {
         return Ok(());
     }
-    tauri::async_runtime::spawn_blocking(|| {
-        let roots = Roots::current().ok_or_else(|| AppError::Other("The data folder cannot be found.".into()))?;
-        super::credentials::put_off_in(&roots, std::time::Duration::from_secs(5))
-    })
-    .await
-    .map_err(|_| AppError::Other("Later could not be remembered.".into()))?
+    let roots = Roots::current().ok_or_else(|| AppError::Other("The data folder cannot be found.".into()))?;
+    super::credentials::put_off_in(&roots, std::time::Duration::from_secs(5))
 }
 
 /// The adopt run with this computer's helpers, and why it stopped early, if it did. Only macOS Production has items that wait for the
@@ -270,27 +228,8 @@ impl Drop for Retrying {
     }
 }
 
-/// Goes on without the roaming backups or the WebKit store when it keeps failing to move: its old folder stays where it is, untouched.
-#[tauri::command]
-pub async fn identity_migration_continue_without_moving(app: tauri::AppHandle) -> Result<MigrationStatus, AppError> {
-    way_on(app, FolderAction::LeaveFolder).await
-}
 
-async fn way_on(app: tauri::AppHandle, action: FolderAction) -> Result<MigrationStatus, AppError> {
-    let status = tauri::async_runtime::spawn_blocking(move || apply_folder_action(action)).await
-        .map_err(|_| AppError::Other("The data folders could not be checked again.".into()))??;
-    if !matches!(status.state, MigrationState::Deferred | MigrationState::Conflict) {
-        app.restart();
-    }
-    Ok(status)
-}
 
-/// What the window says of the AI tools' MCP settings (`McpMigrationNotice`), by the journal of this computer's data root: after an
-/// upgrade, what the move did with the reminder, until the user dismisses it (`mcp_configs::notice`); `null` otherwise.
-#[tauri::command]
-pub async fn identity_migration_mcp_settings() -> Option<super::mcp_configs::McpNotice> {
-    tauri::async_runtime::spawn_blocking(|| mcp_settings_with(Roots::current)).await.ok().flatten()
-}
 
 /// `identity_migration_mcp_settings` with `roots` naming this computer's folders: nothing while this start is blocked, whose window
 /// says why instead, and reads no folder.
@@ -299,18 +238,4 @@ pub(super) fn mcp_settings_with(roots: impl FnOnce() -> Option<Roots>) -> Option
         return None;
     }
     super::mcp_configs::notice_in(&roots()?)
-}
-
-/// Remembers that the user dismissed the notice having seen `failed` fail, by client (`null`: the whole attempt): it comes back only
-/// when something else fails (`mcp_configs::dismiss_in`).
-#[tauri::command]
-pub async fn identity_migration_dismiss_mcp_settings(
-    failed: Vec<Option<crate::mcp_setup::SetupClient>>,
-) -> Result<(), AppError> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let roots = Roots::current().ok_or_else(|| AppError::Other("The data folder cannot be found.".into()))?;
-        super::mcp_configs::dismiss_in(&roots, &failed, std::time::Duration::from_secs(5))
-    })
-    .await
-    .map_err(|_| AppError::Other("The notice could not be dismissed.".into()))?
 }

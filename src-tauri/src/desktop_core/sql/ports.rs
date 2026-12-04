@@ -5,7 +5,7 @@ use crate::os_auth;
 use crate::session::{
     connect::CancelToken,
     database_ports::{ensure_password, Unlockable},
-    databases::{self, DatabaseView},
+    databases,
 };
 use std::{
     collections::HashMap,
@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub use crate::session::databases::{DatabasePhase, DatabaseStep};
+pub use crate::session::databases::{DatabaseLive, DatabasePhase, DatabaseStep, DatabaseView};
 pub use crate::sync::databases::DatabaseEnvironment;
 
 struct Running {
@@ -75,6 +75,13 @@ impl PortUnlock {
 impl SqlService {
     pub fn port_is_ready(&self, id: &str) -> bool {
         self.ports.live(id).phase == DatabasePhase::Running
+    }
+
+    /// Every saved database with what its port is doing here, and each one that still runs here after its record went, as the
+    /// Databases page lists them. Nothing is read from the keychain.
+    pub fn database_views(&self) -> Result<Vec<DatabaseView>, String> {
+        let state = (self.library)()?;
+        Ok(databases::views(&state, &self.ports))
     }
 
     pub fn port_rows(&self) -> Result<Vec<PortRow>, String> {

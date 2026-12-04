@@ -82,10 +82,61 @@ impl DesktopCore {
         }
         self.write_host(original, draft, Some(details), auth, None)
     }
+    /// Save the host with its details and, in the same write, its route: `route` names the route the editor began from and the one to
+    /// save, as the web interface's host editor sends it, or is `None` to leave the route as it is. A new IAP host that has no hostname
+    /// takes the instance's name, since the record needs one and Connect via does not show it.
+    pub fn save_host_with_route(
+        &self,
+        original: Option<&EditableHost>,
+        draft: &HostDraft,
+        details: &HostDetails,
+        auth: HostAuthentication,
+        route: Option<&crate::sync::transports::RouteChange>,
+    ) -> Result<HostPasswordTarget, String> {
+        let draft = with_route_hostname(draft, route.and_then(|change| change.kind.as_ref()));
+        if let Some(problem) = host_problem(original.map(|host| host.id.as_str()), &draft, details)
+        {
+            return Err(problem.into());
+        }
+        self.write_host(original, &draft, Some(details), auth, route)
+    }
+    /// Save a new host that starts from `source`'s saved settings, in its scope and Group, as the web interface's Duplicate
+    /// host does: the editor's fields and details replace the source's, and the copy trusts no server key yet. `route` is the route
+    /// the copy is saved with, the source's as the editor copied it unless the person chose Address.
+    pub fn duplicate_host(
+        &self,
+        source: &EditableHost,
+        draft: &HostDraft,
+        details: &HostDetails,
+        auth: HostAuthentication,
+        route: Option<crate::sync::transports::TransportKind>,
+    ) -> Result<HostPasswordTarget, String> {
+        let draft = with_route_hostname(draft, route.as_ref());
+        if let Some(problem) = host_problem(None, &draft, details) {
+            return Err(problem.into());
+        }
+        let change = route.map(|kind| crate::sync::transports::RouteChange {
+            expected: None,
+            kind: Some(kind),
+        });
+        self.write_host_from(None, Some(source), &draft, Some(details), auth, change.as_ref())
+    }
     /// Without `details` the saved tags, notes, jump hosts and inherited settings stay as they are.
     pub(super) fn write_host(
         &self,
         original: Option<&EditableHost>,
+        draft: &HostDraft,
+        details: Option<&HostDetails>,
+        auth: HostAuthentication,
+        route: Option<&crate::sync::transports::RouteChange>,
+    ) -> Result<HostPasswordTarget, String> {
+        self.write_host_from(original, None, draft, details, auth, route)
+    }
+    /// Saves `original`, or a new host that starts from `copy_of`'s saved settings, or a new host of its own.
+    fn write_host_from(
+        &self,
+        original: Option<&EditableHost>,
+        copy_of: Option<&EditableHost>,
         draft: &HostDraft,
         details: Option<&HostDetails>,
         auth: HostAuthentication,
@@ -102,6 +153,7 @@ impl DesktopCore {
             };
             let review = RefCell::new(None);
             let generation = record_commands::apply_records(env, |state, now| {
+                let mut scope = HostScope::Local;
                 let mut payload = if let Some(host) = original {
                     let current =
                         repo::get_host(state, &id).map_err(|e| AppError::Other(e.to_string()))?;
@@ -111,6 +163,14 @@ impl DesktopCore {
                         ));
                     }
                     current.host.payload
+                } else if let Some(source) = copy_of {
+                    let current = repo::get_host(state, &source.id)
+                        .map_err(|e| AppError::Other(e.to_string()))?;
+                    scope = current.host.scope;
+                    HostPayload {
+                        host_key: None,
+                        ..current.host.payload
+                    }
                 } else {
                     serde_json::from_value::<HostPayload>(serde_json::json!({
                         "schema": HOST_SCHEMA, "alias": draft.alias, "hostname": draft.hostname,
@@ -167,7 +227,7 @@ impl DesktopCore {
                     None => record_commands::create_host_with_route(
                         state,
                         &id,
-                        &HostScope::Local,
+                        &scope,
                         &payload,
                         false,
                         route,
@@ -193,4 +253,18 @@ impl DesktopCore {
         })
         .map_err(|e| e.to_string())
     }
+}
+
+/// `draft` with the instance's name as its hostname when it has none and is saved with an IAP route.
+fn with_route_hostname(
+    draft: &HostDraft,
+    route: Option<&crate::sync::transports::TransportKind>,
+) -> HostDraft {
+    let mut draft = draft.clone();
+    if let (true, Some(crate::sync::transports::TransportKind::GcpIap { instance, .. })) =
+        (draft.hostname.is_empty(), route)
+    {
+        draft.hostname.clone_from(instance);
+    }
+    draft
 }

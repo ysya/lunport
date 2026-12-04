@@ -1,6 +1,6 @@
-import { writeText } from "@tauri-apps/plugin-clipboard-manager";
+import { writeText } from "@/lib/ipc";
 
-/** Write text through Tauri's native clipboard implementation. */
+/** Write text through the local reference fixture. */
 export async function copyText(text: string): Promise<void> {
   await writeText(text);
 }

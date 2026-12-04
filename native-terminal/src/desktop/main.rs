@@ -27,6 +27,7 @@ mod system;
 mod terminal;
 mod tmux_control;
 mod tmux_view;
+mod ui;
 #[cfg(feature = "owned-core")]
 mod updates;
 mod workspace;
@@ -88,6 +89,22 @@ fn run() -> Result<(), String> {
     let source = match args.as_slice() {
         #[cfg(all(debug_assertions, feature = "owned-core"))]
         _ if system_smoke => Source::Smoke,
+        // The interface on a synthetic library that exists in memory only, for looking at it without a profile.
+        #[cfg(all(debug_assertions, feature = "owned-core"))]
+        [flag, ..] if flag == "--preview" && args.len() <= 2 => {
+            let (core, directory) = lunport_service::desktop_core::isolated_preview()?;
+            core.keep_ai_access_unsaved();
+            // The library's folder lasts as long as the process.
+            std::mem::forget(directory);
+            runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| error.to_string())?;
+            Source::Owned {
+                core,
+                runtime: runtime.handle().clone(),
+            }
+        }
         // The MCP adapter an AI client starts: JSON-RPC on standard input and output, every tool served by the running owner.
         #[cfg(feature = "owned-core")]
         [flag] if flag == "--mcp" => {
@@ -155,11 +172,14 @@ fn run() -> Result<(), String> {
     #[cfg(all(target_os = "linux", feature = "owned-core"))]
     system::register_portal_identity();
     let application = Application::new();
+    let application = application.with_assets(ui::Assets);
     #[cfg(feature = "owned-core")]
     if matches!(source, Source::Owned { .. }) {
         application.on_reopen(|cx| connections::open(None, cx));
     }
     application.run(move |cx: &mut App| {
+        #[cfg(all(feature = "owned-core", target_os = "macos"))]
+        show_dock_icon();
         gpui_component::init(cx);
         // Single-line fields emit PressEnter and propagate. Consume the action after
         // their parents handle it, before a platform commits a newline as text.
@@ -185,16 +205,35 @@ fn run() -> Result<(), String> {
         }
         #[cfg(feature = "owned-core")]
         if let Source::Owned { core, .. } = &source {
+            #[cfg(target_os = "macos")]
+            let installed_owner = listener.is_some();
             if let Some(listener) = listener {
                 listener.attach(host, cx);
+                identity::mcp_notice::load(cx);
             }
             system::init(core.clone(), cx);
             if !hidden {
                 connections::open(None, cx);
-                cx.activate(true);
+                // A preview is looked at beside other work, so it leaves the keyboard where it was.
+                #[cfg(debug_assertions)]
+                let preview = args.first().is_some_and(|flag| flag == "--preview");
+                #[cfg(not(debug_assertions))]
+                let preview = false;
+                if !preview {
+                    cx.activate(true);
+                }
+            }
+            // The preview can start on one of the Workspace's documents.
+            #[cfg(debug_assertions)]
+            if let [flag, document] = args.as_slice()
+                && flag == "--preview"
+            {
+                connections::preview(document.to_str().unwrap_or_default(), cx);
             }
             #[cfg(target_os = "macos")]
-            installation::init(core.clone(), hidden, cx);
+            if installed_owner {
+                installation::init(core.clone(), hidden, cx);
+            }
             return;
         }
         let smoke = matches!(source, Source::Smoke);
@@ -202,6 +241,33 @@ fn run() -> Result<(), String> {
         cx.activate(true);
     });
     Ok(())
+}
+
+/// The Dock shows a bundle's own icon. A program started outside a bundle has none, and takes the product's here.
+#[cfg(all(feature = "owned-core", target_os = "macos"))]
+fn show_dock_icon() {
+    use objc2::{class, msg_send, runtime::AnyObject};
+    const ICON: &[u8] = include_bytes!("../../../src-tauri/icons/128x128@2x.png");
+    let bundled = std::env::current_exe()
+        .is_ok_and(|path| path.to_string_lossy().contains(".app/Contents/MacOS/"));
+    if bundled {
+        return;
+    }
+    // SAFETY: the application object exists once GPUI runs this on the main thread, and the image keeps its own copy of the bytes.
+    unsafe {
+        let data: *mut AnyObject = msg_send![
+            class!(NSData),
+            dataWithBytes: ICON.as_ptr().cast::<std::ffi::c_void>(),
+            length: ICON.len()
+        ];
+        let image: *mut AnyObject = msg_send![class!(NSImage), alloc];
+        let image: *mut AnyObject = msg_send![image, initWithData: data];
+        if image.is_null() {
+            return;
+        }
+        let application: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        let _: () = msg_send![application, setApplicationIconImage: image];
+    }
 }
 
 fn window_options() -> gpui::WindowOptions {
@@ -224,9 +290,12 @@ fn open_workspace(
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             display_id: display,
             window_min_size: Some(size(px(720.), px(450.))),
+            // The header takes the title bar's place on macOS, under the window's own buttons.
             titlebar: Some(TitlebarOptions {
                 title: Some("Workspace".into()),
-                ..Default::default()
+                appears_transparent: cfg!(target_os = "macos"),
+                traffic_light_position: cfg!(target_os = "macos")
+                    .then(|| gpui::point(px(14.), px(17.))),
             }),
             ..crate::window_options()
         },

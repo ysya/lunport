@@ -1,6 +1,6 @@
 import { useId, useLayoutEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { open } from "@tauri-apps/plugin-dialog";
+import { openFile } from "@/lib/ipc";
 import { KeyRound, Search, Plus, Upload, ArrowUpRight, Copy, PencilLine, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -92,7 +92,7 @@ export function RecordsKeysPanel({ overview, openSync, syncStatus }: { overview:
     inFlight.current = true;
     update({ busy: true, error: null });
     try {
-      const path = await open({ multiple: false, directory: false, title: "Choose an OpenSSH private key" });
+      const path = await openFile({ multiple: false, directory: false, title: "Choose an OpenSSH private key" });
       if (current() && typeof path === "string") setDraft((current) => ({
         ...current, path, source: "file",
         name: current.name || (isValidSlotName(basename(path)) ? basename(path) : ""),

@@ -3,12 +3,10 @@ mod render;
 mod smoke;
 pub(super) use smoke::smoke;
 
-use super::render::button;
 use super::{Content, Source, Tab, Workspace};
 use crate::approval::ApprovalView;
 use gpui::{
     App, Context, Entity, PathPromptOptions, PromptLevel, SharedString, Window, div, prelude::*,
-    px, rgb,
 };
 use lunport_service::desktop_core::{
     DesktopCore,
@@ -96,6 +94,24 @@ impl HostFiles {
             message: None,
             error: None,
         }
+    }
+
+    /// A browser of `folder` on the host, as the preview shows it without a connection.
+    #[cfg(debug_assertions)]
+    pub(super) fn preview(
+        core: Arc<DesktopCore>,
+        runtime: tokio::runtime::Handle,
+        host_id: &str,
+        alias: &str,
+        folder: RemoteFolder,
+        cx: &mut App,
+    ) -> Entity<Self> {
+        cx.new(|_| {
+            let mut view = Self::idle(core, runtime, host_id.into(), alias.into());
+            view.path = folder.path.clone();
+            view.folder = Some(folder);
+            view
+        })
     }
 
     pub(super) fn transferring(&self) -> bool {
@@ -411,26 +427,12 @@ impl HostFiles {
 }
 
 impl Workspace {
-    pub(super) fn host_files_action(
-        &self,
-        row: gpui::Div,
+    pub(super) fn open_host_files(
+        &mut self,
         host_id: &str,
+        window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        if !matches!(self.source, Source::Owned { .. }) {
-            return row;
-        }
-        let id = host_id.to_owned();
-        row.child(button(
-            crate::settings::palette(cx),
-            SharedString::from(format!("files-{id}")),
-            "Files",
-            false,
-            cx.listener(move |this, _, window, cx| this.open_host_files(&id, window, cx)),
-        ))
-    }
-
-    fn open_host_files(&mut self, host_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    ) {
         let existing = self.tabs.iter().find(
             |tab| matches!(&tab.content, Content::HostFiles(view) if view.read(cx).host_id == host_id),
         );

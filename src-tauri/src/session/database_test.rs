@@ -9,26 +9,22 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use tauri::Manager;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::{Config, NoTls, SimpleQueryMessage};
 use zeroize::Zeroizing;
 
 use super::auth::{label, Owner, Reply};
-use super::auth_window::{NativeOwner, TauriAuthSurface};
+use super::auth_window::{NativeOwner};
 use super::connect::CancelToken;
-use super::database_path::{BrokerLink, HostLink};
+use super::database_path::{HostLink};
 use super::database_ports::{locked, BoxStream};
 use super::database_reach::{Endpoint, Reach};
-use super::database_secrets::{checked_password, logins_now, DatabaseSecrets, LoginError, LoginsFor};
+use super::database_secrets::{checked_password, DatabaseSecrets, LoginError, LoginsFor};
 use super::databases::saved;
 use super::postgres_tls::{self, TlsState};
 use super::postgres_upstream::ClearTextGuard;
 use super::protocol::QuestionKind;
-use super::tunnels::snapshot;
-use crate::desktop_windows::management_window;
 use crate::ssh::HopRef;
-use crate::state::AppState;
 use crate::sync::databases::{DatabaseKind, SavedDatabase, ServerTarget};
 use crate::sync::records_v3::SyncStateV3;
 
@@ -203,31 +199,6 @@ impl Tester {
         Tester { link, library, secrets, logins, make_owner, limit }
     }
 
-    /// The tester of the app: the broker's connector for the hosts, the library as this device holds it, this device's passwords in
-    /// the session's memory and in their stores (the library, or the system keychain), and a host's questions in Lunport's windows, in
-    /// the person's name.
-    pub(crate) fn for_app(app: &tauri::AppHandle) -> Tester {
-        static REQUESTS: AtomicU64 = AtomicU64::new(0);
-        let state = app.state::<AppState>();
-        let hub = Arc::clone(&state.session.auth_questions);
-        let (for_owner, for_library, for_logins) = (app.clone(), app.clone(), app.clone());
-        Tester {
-            link: Arc::new(BrokerLink { app: app.clone() }),
-            library: Arc::new(move || snapshot(&for_library)),
-            secrets: Arc::clone(&state.session.database_secrets),
-            logins: Arc::new(move |db: &SavedDatabase| logins_now(&for_logins, db)),
-            make_owner: Arc::new(move |cancel: &CancelToken| -> Box<dyn Owner + Send> {
-                Box::new(NativeOwner {
-                    ai: None,
-                    hub: Arc::clone(&hub),
-                    surface: Arc::new(TauriAuthSurface { app: for_owner.clone() }),
-                    request_id: format!("database-test-{}", REQUESTS.fetch_add(1, Ordering::Relaxed)),
-                    cancel: cancel.clone(),
-                })
-            }),
-            limit: LIMIT,
-        }
-    }
 
     /// Tests `draft` with `password`, or without one with the password this device holds for the saved database of its id, until
     /// `cancel` is set. The sentence of a failure is led by the step that failed; a saved password in a locked library fails it with the
@@ -257,12 +228,13 @@ impl Tester {
         }
     }
 
+
     /// The password this device holds for the saved database of `db`'s id, read for `db` as the draft names its server through its store:
     /// none when no database of that id is saved, and none when the one held is stale or cannot be read. A locked library is the sentence
     /// of that. Blocks on the library and the keychain, so it runs on a blocking thread.
     async fn saved_password(&self, db: &SavedDatabase) -> Result<Option<Zeroizing<String>>, String> {
         let (library, secrets, logins, db) = (Arc::clone(&self.library), Arc::clone(&self.secrets), Arc::clone(&self.logins), db.clone());
-        let read = tauri::async_runtime::spawn_blocking(move || {
+        let read = tokio::task::spawn_blocking(move || {
             if library().ok().and_then(|library| saved(&library, &db.id).ok()).is_none() {
                 return Ok(None);
             }
@@ -280,7 +252,7 @@ impl Tester {
         let server = db.server.as_ref().ok_or_else(|| ONLY_POSTGRES.to_string())?;
         let owner = Timed { inner: (self.make_owner)(cancel), asking };
         let (opening, for_open, stop) = (Arc::clone(&reach), db.clone(), cancel.clone());
-        let endpoint = tauri::async_runtime::spawn_blocking(move || {
+        let endpoint = tokio::task::spawn_blocking(move || {
             let opened = opening.open(&for_open, &owner, &stop, None, &|_| {});
             // A test that ended while the host's session opened lets go of it: the test closed the way before it was there.
             if stop.is_cancelled() {
@@ -372,31 +344,7 @@ fn sign_in_sentence(error: &tokio_postgres::Error, user: &str) -> String {
     }
 }
 
-/// Tests the draft `database` as the editor holds it, with `password` when the person typed one: reaches the server, negotiates TLS,
-/// signs in and runs `SHOW server_version`, then closes. It saves nothing and remembers nothing. `test_id` names the test for
-/// `databases_cancel_test`.
-#[tauri::command]
-pub async fn databases_test(
-    app: tauri::AppHandle,
-    window: tauri::WebviewWindow,
-    test_id: String,
-    database: SavedDatabase,
-    password: Option<String>,
-) -> Result<ConnectionTest, String> {
-    let password = password.map(Zeroizing::new);
-    management_window(window.label(), "Database management")?;
-    let tests = Arc::clone(&app.state::<AppState>().session.connection_tests);
-    let running = tests.begin(&test_id)?;
-    Tester::for_app(&app).run(database, password, &running.cancel).await
-}
 
-/// Cancels the connection test `test_id`; one that does not run is left alone.
-#[tauri::command]
-pub fn databases_cancel_test(app: tauri::AppHandle, window: tauri::WebviewWindow, test_id: String) -> Result<(), String> {
-    management_window(window.label(), "Database management")?;
-    app.state::<AppState>().session.connection_tests.cancel(&test_id);
-    Ok(())
-}
 
 #[cfg(test)]
 #[path = "database_test_tests.rs"]

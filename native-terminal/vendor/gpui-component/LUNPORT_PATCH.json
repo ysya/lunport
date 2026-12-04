@@ -1,0 +1,22 @@
+{
+  "crate": "gpui-component",
+  "version": "0.5.1",
+  "upstream": "https://github.com/longbridge/gpui-component",
+  "archive_sha256": "d021d46b4088d3d93a57ccdf443da85695a77272108caca2f6fe5369f584966a",
+  "vcs": {
+    "git": {
+      "sha1": "0f0ab35233212f8f3277028995caf0c41e13ee6c"
+    },
+    "path_in_vcs": "crates/ui"
+  },
+  "changed_files": [
+    "src/input/popovers/completion_menu.rs",
+    "src/menu/dropdown_menu.rs",
+    "src/menu/popup_menu.rs",
+    "src/notification.rs",
+    "src/root.rs"
+  ],
+  "omitted_packaging_files": [
+    "Cargo.lock"
+  ]
+}

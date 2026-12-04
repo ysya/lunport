@@ -1,4 +1,4 @@
-import { tauriInvoke } from "@/lib/ipc";
+import { referenceInvoke } from "@/lib/ipc";
 import type { CentralStatus } from "./central-sync";
 
 export type MigrationScope = {
@@ -62,13 +62,13 @@ export type MigrationPreparation = {
   review: LibraryReview | null;
 };
 export const migrationStatus = (expected: MigrationScope) =>
-  tauriInvoke<MigrationProgress>("central_migration_status", { expected });
+  referenceInvoke<MigrationProgress>("central_migration_status", { expected });
 export const prepareMigration = (expected: MigrationScope) =>
-  tauriInvoke<MigrationPreparation>("central_migration_prepare", { expected });
+  referenceInvoke<MigrationPreparation>("central_migration_prepare", { expected });
 export const confirmMigration = (expected: MigrationScope, ticket: string) =>
-  tauriInvoke<MigrationProgress>("central_migration_confirm", {
+  referenceInvoke<MigrationProgress>("central_migration_confirm", {
     expected,
     ticket,
   });
 export const continueMigration = (expected: MigrationScope) =>
-  tauriInvoke<MigrationProgress>("central_migration_continue", { expected });
+  referenceInvoke<MigrationProgress>("central_migration_continue", { expected });

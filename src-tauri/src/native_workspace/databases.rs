@@ -1,5 +1,5 @@
 use crate::sync::{
-    databases::{self, DatabaseKind, SavedDatabase},
+    databases::{self, DatabaseEnvironment, DatabaseKind, SavedDatabase},
     records_v3::SyncStateV3,
 };
 use serde::Serialize;
@@ -12,6 +12,8 @@ pub(crate) struct DisplayDatabase {
     pub(crate) kind: &'static str,
     #[serde(skip)]
     pub(crate) supports_console: bool,
+    #[serde(skip)]
+    pub(crate) environment: DatabaseEnvironment,
     pub(crate) target: String,
     pub(crate) route: String,
 }
@@ -91,6 +93,7 @@ fn display(db: SavedDatabase, hosts: &HashMap<String, String>) -> DisplayDatabas
             DatabaseKind::Sqlite => "SQLite",
         },
         supports_console: matches!(kind, DatabaseKind::CloudSql | DatabaseKind::Postgres),
+        environment: db.environment,
         target: display_text(target),
         route,
     }

@@ -1,127 +1,135 @@
-name: Recovery - Release platform (manual)
+name: Build release packages
 
-# Manual fallback: rebuild ONE platform's installers and attach them to an
-# EXISTING release (by tag). Used when a single matrix leg of the release
-# workflow fails (e.g. a runner-image quirk) — re-running the original job
-# would reuse the old workflow definition, so this builds with current main.
-# Stable tags only. Afterwards run "update beta channel" for the same tag: the rebuilt installers
-# have new signatures, and this workflow does not refresh the Beta update manifest's copy.
 on:
-  workflow_dispatch:
+  workflow_call:
     inputs:
-      tag:
-        description: "Existing release tag to attach installers to (e.g. v0.2.0)"
+      revision:
         required: true
-      platform:
-        description: "Runner platform to build on"
+        type: string
+      version:
         required: true
-        type: choice
-        options:
-          - ubuntu-26.04
-          - ubuntu-26.04-arm
-          - macos-latest
-          - windows-latest
-      args:
-        description: "Extra tauri build args (e.g. --target aarch64-apple-darwin). On Windows, --target breaks the MSI build: src-tauri/installers/main.wxs includes legacy.wxi by a path relative to target/release/wix/<arch>"
-        required: false
-        default: ""
+        type: string
+      beta:
+        required: true
+        type: boolean
+    secrets:
+      LUNPORT_MACOS_CERTIFICATE:
+        required: true
+      LUNPORT_MACOS_CERTIFICATE_PASSWORD:
+        required: true
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build:
-    runs-on: ${{ inputs.platform }}
+  packages:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-latest
+            platform: macos
+          - runner: ubuntu-26.04
+            platform: linux-x86_64
+          - runner: ubuntu-26.04-arm
+            platform: linux-aarch64
+          - runner: windows-latest
+            platform: windows
+    runs-on: ${{ matrix.runner }}
     steps:
-      # Betas have a dash in their tag (vX.Y.Z-N). This workflow builds the tag's commit without
-      # the beta version stamp (scripts/set-app-version.mjs, applied by beta.yml only), so its
-      # installers would carry the stable version. Fail before anything is built.
-      - name: Refuse beta tags
-        shell: bash
-        env:
-          TAG: ${{ inputs.tag }}
-        run: |
-          if [[ "$TAG" == *-* ]]; then
-            echo '::error::build-platform.yml is for stable tags; re-run the failed job of the "publish beta" run instead.'
-            exit 1
-          fi
-
-      # Build from the release tag so the artifacts match the released version.
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.tag }}
+          ref: ${{ inputs.revision }}
+          persist-credentials: false
 
-      # This workflow's own build scripts beside the tag's tree: the tag may be older than they are. They read the names they need from
-      # the tree they build. The list is the helper script and the modules it imports (scripts/windows-console-helper.test-node.mjs).
-      - name: Check out this workflow's build scripts
-        if: inputs.platform == 'windows-latest'
-        uses: actions/checkout@v7
-        with:
-          path: .workflow-scripts
-          sparse-checkout: |
-            scripts/identity.mjs
-            scripts/windows-console-helper.mjs
-          sparse-checkout-cone-mode: false
+      - name: Check the candidate source
+        shell: bash
+        env:
+          REVISION: ${{ inputs.revision }}
+        run: test "$(git rev-parse HEAD)" = "$REVISION"
 
-      - name: Install Linux dependencies
-        if: startsWith(inputs.platform, 'ubuntu')
-        run: |
-          sudo apt-get update
-          # xdg-utils: the AppImage bundler needs xdg-open; the arm64 runner image lacks it.
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf xdg-utils
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v6.1.0
-        with:
-          version: 11.3.0
-
-      - name: Setup Node
-        uses: actions/setup-node@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: lts/*
-          cache: pnpm
 
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ startsWith(inputs.platform, 'macos') && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
-
-      - name: Rust cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: "./src-tauri -> target"
-
-      # The console helper, as in release.yml, by this workflow's script for the tag's tree, under the name the helper has there. A tag
-      # from before the helper has no src-tauri/cli-helper: its Windows installers are built as they were then.
-      - name: Build the console helper (Windows)
-        id: helper
-        if: inputs.platform == 'windows-latest' && hashFiles('src-tauri/cli-helper/Cargo.toml') != ''
-        shell: bash
-        run: node .workflow-scripts/scripts/windows-console-helper.mjs --root .
-
-      - name: Install frontend dependencies
-        run: pnpm install
-
-      # Supplying releaseId makes tauri-action upload without editing existing release notes.
-      - name: Locate the existing release
-        id: target-release
+      - name: Stamp the beta version
+        if: inputs.beta
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG_NAME: ${{ inputs.tag }}
+          VERSION: ${{ inputs.version }}
+        run: node scripts/set-app-version.mjs "$VERSION"
+
+      - name: Install the Linux build tools
+        if: runner.os == 'Linux'
         run: |
-          release_id="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG_NAME" --jq '.id')"
-          echo "id=$release_id" >> "$GITHUB_OUTPUT"
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev libasound2-dev libfontconfig1-dev libfreetype-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev patchelf xdg-utils desktop-file-utils rpm squashfs-tools file
 
-      - name: Build and upload installers to the release
-        uses: tauri-apps/tauri-action@v1
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # Updater artifact signing (minisign). The key has no password; the
-          # empty PASSWORD var keeps the CLI from prompting interactively.
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+      - name: Install Windows installer tools
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install nsis --yes --no-progress --version=3.11
+          if ($LASTEXITCODE -ne 0) { throw 'Could not install NSIS' }
+          Add-Content $env:GITHUB_PATH "${env:ProgramFiles(x86)}\NSIS"
+          $archive = Join-Path $env:RUNNER_TEMP 'wix.zip'
+          Invoke-WebRequest -Uri 'https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip' -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne '6AC824E1642D6F7277D0ED7EA09411A508F6116BA6FAE0AA5F2C7DAA2FF43D31') {
+            throw 'WiX bundle does not match its pinned checksum'
+          }
+          $wix = Join-Path $env:RUNNER_TEMP 'wix'
+          Expand-Archive -LiteralPath $archive -DestinationPath $wix
+          Add-Content $env:GITHUB_PATH $wix
+
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          releaseId: ${{ steps.target-release.outputs.id }}
-          tagName: ${{ inputs.tag }}
-          args: ${{ inputs.args }} ${{ steps.helper.outputs.args }}
+          targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ./native-terminal -> target/package-production
+
+      - name: Prepare the fixed macOS signing identity
+        if: runner.os == 'macOS'
+        env:
+          LUNPORT_MACOS_CERTIFICATE: ${{ secrets.LUNPORT_MACOS_CERTIFICATE }}
+          LUNPORT_MACOS_CERTIFICATE_PASSWORD: ${{ secrets.LUNPORT_MACOS_CERTIFICATE_PASSWORD }}
+        run: bash scripts/macos-signing.sh prepare
+
+      - name: Build native installers
+        shell: bash
+        run: node scripts/bundle-native-desktop.mjs --profile production --output release-assets
+
+      - name: Remove the temporary macOS signing keychain
+        if: always() && runner.os == 'macOS'
+        run: bash scripts/macos-signing.sh cleanup
+
+      - name: Upgrade the published macOS and Linux package formats
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: bash scripts/validate-native-package-upgrades.sh release-assets "$VERSION"
+
+      - name: Upgrade the published Windows installers
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: ./scripts/validate-native-windows-upgrades.ps1 -PackageDirectory release-assets -Version $env:VERSION
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ matrix.platform }}
+          path: |
+            release-assets/*.app.tar.gz
+            release-assets/*.dmg
+            release-assets/*.AppImage
+            release-assets/*.deb
+            release-assets/*.rpm
+            release-assets/*-setup.exe
+            release-assets/*.msi
+          if-no-files-found: error
+          retention-days: 7

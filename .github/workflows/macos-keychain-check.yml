@@ -185,13 +185,12 @@ jobs:
       - name: Exercise the production verifier before the full build
         run: bash scripts/validate-macos-signing.sh
       - name: Build and verify the actual release bundles without publishing
-        uses: tauri-apps/tauri-action@v1
-        env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
-        with:
-          args: --target universal-apple-darwin
-          tauriScript: bash scripts/build-macos-release.sh
+        run: node scripts/bundle-native-desktop.mjs --profile production --output "$RUNNER_TEMP/release-assets"
+      - name: Migrate earlier settings in the signed Development bundle
+        run: |
+          node scripts/bundle-native-desktop.mjs --profile development --output "$RUNNER_TEMP/dev-assets" --bundles=app
+          eval "$(node scripts/identity.mjs | jq -r '.development | @sh "product=\(.productName) binary=\(.mainBinary)"')"
+          "$RUNNER_TEMP/dev-assets/app/$product.app/Contents/MacOS/$binary" --smoke-settings-import
       - name: Remove the temporary macOS signing keychain
         if: always()
         run: bash scripts/macos-signing.sh cleanup

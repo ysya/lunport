@@ -37,7 +37,7 @@ pub fn dispatch() -> Option<Result<(), String>> {
     std::env::remove_var(MODE);
     Some((|| {
         let binary =
-            tauri::process::current_binary(&tauri::Env::default()).map_err(|e| e.to_string())?;
+            crate::process::current_launch_path().map_err(|e| e.to_string())?;
         if !binary.is_absolute() || !binary.is_file() {
             return Err("Cannot locate the desktop executable.".into());
         }

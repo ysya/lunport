@@ -39,7 +39,10 @@ pub struct Window {
 }
 #[derive(Debug, Clone)]
 pub struct Snapshot {
+    pub session_id: String,
     pub session_name: String,
+    pub session_created: String,
+    pub server: String,
     pub destroy_unattached: bool,
     pub active_window_id: String,
     pub windows: Vec<Window>,
@@ -75,6 +78,7 @@ impl Snapshot {
 pub enum Update {
     Topology,
     Snapshot(Snapshot),
+    NewWindow(String),
     Capture(String, Vec<u8>),
     CaptureError(String, String),
     SnapshotError(String),
@@ -121,6 +125,7 @@ fn snapshot(lines: &[Vec<u8>], session: &(String, String)) -> Result<Snapshot, S
     let mut windows = BTreeMap::new();
     let mut membership = HashMap::new();
     let mut current = None;
+    let mut identity = None;
     let mut destroy_unattached = false;
     for bytes in lines {
         let row = String::from_utf8_lossy(bytes);
@@ -132,6 +137,13 @@ fn snapshot(lines: &[Vec<u8>], session: &(String, String)) -> Result<Snapshot, S
                 .split_once(':')
                 .is_some_and(|(a, b)| number::<u64>(a).is_ok() && number::<u64>(b).is_ok())
         {
+            return Err("Invalid tmux snapshot.".into());
+        }
+        let row_identity = (f[1], f[2]);
+        let (created, server) = identity.get_or_insert_with(|| {
+            (row_identity.0.to_owned(), row_identity.1.to_owned())
+        });
+        if (created.as_str(), server.as_str()) != row_identity {
             return Err("Invalid tmux snapshot.".into());
         }
         destroy_unattached |= !matches!(f[15], "" | "off" | "0" | "false");
@@ -206,8 +218,12 @@ fn snapshot(lines: &[Vec<u8>], session: &(String, String)) -> Result<Snapshot, S
     if windows.iter().any(|w| w.active_pane_id.is_empty()) {
         return Err("Missing active tmux pane.".into());
     }
+    let (session_created, server) = identity.ok_or("Missing active tmux window.")?;
     Ok(Snapshot {
+        session_id: session.0.clone(),
         session_name: session.1.clone(),
+        session_created,
+        server,
         destroy_unattached,
         active_window_id: current.ok_or("Missing active tmux window.")?,
         windows,
@@ -310,6 +326,7 @@ pub enum Split {
 
 enum Kind {
     Layout,
+    NewWindow,
     Snapshot,
     Capture(String),
     Action,
@@ -436,7 +453,7 @@ impl Control {
     }
     pub fn new_window(&mut self) -> Result<Vec<u8>, String> {
         let session = self.session_id()?;
-        self.enqueue(Kind::Layout, vec![format!("new-window -t '{session}:'")])
+        self.enqueue(Kind::NewWindow, vec![format!("new-window -P -F '#{{window_id}}' -t '{session}:'")])
     }
 
     pub fn split_pane(&mut self, pane: &str, direction: Split) -> Result<Vec<u8>, String> {
@@ -672,7 +689,7 @@ impl Control {
             out.push(match req.kind {
                 Kind::Capture(pane) => Update::CaptureError(pane, reason),
                 Kind::Snapshot => Update::SnapshotError(reason),
-                Kind::Action | Kind::Layout | Kind::EndSession => Update::Error(reason),
+                Kind::Action | Kind::Layout | Kind::NewWindow | Kind::EndSession => Update::Error(reason),
             });
             return;
         }
@@ -688,6 +705,13 @@ impl Control {
             Kind::Layout => {
                 self.dirty = true;
                 return;
+            }
+            Kind::NewWindow => {
+                self.dirty = true;
+                match req.replies[0].as_slice() {
+                    [row] => std::str::from_utf8(row).ok().and_then(|value| id(value, b'@').ok()),
+                    _ => None,
+                }.map_or_else(|| Update::Error("Could not identify the new tmux window.".into()), |id| Update::NewWindow(id.to_owned()))
             }
             Kind::Action => return,
             Kind::EndSession => Update::SessionEnded,
@@ -736,6 +760,19 @@ mod tests {
         data.extend(format!("%end 2 {seq} 1\n").bytes());
         data
     }
+    #[test]
+    fn rejects_rows_from_different_tmux_session_instances() {
+        let session = ("$3".to_owned(), "main".to_owned());
+        let first = b"$3|2|4:5|@12|0|1|80|24|0|%0|0|0|80|24|1|off|shell".to_vec();
+        let other = |created, server| {
+            format!("$3|{created}|{server}|@13|1|0|80|24|0|%1|0|0|80|24|1|off|logs")
+                .into_bytes()
+        };
+        assert!(snapshot(&[first.clone(), other("2", "4:5")], &session).is_ok());
+        assert!(snapshot(&[first.clone(), other("3", "4:5")], &session).is_err());
+        assert!(snapshot(&[first, other("2", "6:5")], &session).is_err());
+    }
+
     #[test]
     fn bounds_visible_layouts_before_constructing_terminals() {
         let session = ("$1".to_string(), "test".to_string());
@@ -815,8 +852,8 @@ mod tests {
             b"$0|2|4:5|@0|0|1|80|24|0|%0|0|0|80|24|1|off|shell\n",
         ));
         assert!(c.split_pane("@1", Split::Horizontal).is_err());
-        assert_eq!(c.new_window().unwrap(), b"new-window -t '$0:'\n");
-        assert!(matches!(&c.feed(&frame(1, b""))[..], [Update::Topology]));
+        assert_eq!(c.new_window().unwrap(), b"new-window -P -F '#{window_id}' -t '$0:'\n");
+        assert!(matches!(&c.feed(&frame(1, b"@2\n"))[..], [Update::NewWindow(id), Update::Topology] if id == "@2"));
         assert_eq!(
             c.split_pane("%12", Split::Horizontal).unwrap(),
             b"split-window -h -t %12\n"

@@ -1,4 +1,4 @@
-import { tauriInvoke } from "@/lib/ipc";
+import { referenceInvoke } from "@/lib/ipc";
 import type { HostTransport } from "@/bindings/HostTransport";
 import type { SavedDatabase } from "@/bindings/SavedDatabase";
 import type { TunnelRule } from "@/bindings/TunnelRule";
@@ -43,22 +43,22 @@ export type CentralStatus = {
   automatic_sync?: boolean;
 };
 export const centralServerCapabilities = (service: string) =>
-  tauriInvoke<{ passkey: boolean; oidc: boolean }>("central_server_capabilities", { service });
+  referenceInvoke<{ passkey: boolean; oidc: boolean }>("central_server_capabilities", { service });
 export const centralStatusKey = ["central-account-status"] as const;
-export const centralStatus = () => tauriInvoke<CentralStatus>("central_status");
+export const centralStatus = () => referenceInvoke<CentralStatus>("central_status");
 export const centralSignIn = (service: string, method?: "passkey" | "oidc") =>
-  tauriInvoke<CentralStatus>("central_sign_in", {
+  referenceInvoke<CentralStatus>("central_sign_in", {
     service,
     ...(method ? { method } : {}),
   });
 export const centralChangeServer = (service: string) =>
-  tauriInvoke<void>("central_change_server", { service });
+  referenceInvoke<void>("central_change_server", { service });
 export const centralCancelSignIn = () =>
-  tauriInvoke<void>("central_cancel_sign_in");
+  referenceInvoke<void>("central_cancel_sign_in");
 export const centralRefresh = () =>
-  tauriInvoke<CentralStatus>("central_refresh");
+  referenceInvoke<CentralStatus>("central_refresh");
 export const centralSignOut = () =>
-  tauriInvoke<CentralStatus>("central_sign_out");
+  referenceInvoke<CentralStatus>("central_sign_out");
 export type CentralDevice = {
   id: string;
   name: string;
@@ -80,7 +80,7 @@ export const centralDevicesKey = (status: CentralStatus) =>
     status.authorization_epoch,
   ] as const;
 export const centralDevices = () =>
-  tauriInvoke<CentralDeviceRegistry>("central_devices");
+  referenceInvoke<CentralDeviceRegistry>("central_devices");
 
 export type CentralRevokeResult = {
   status: CentralStatus;
@@ -92,7 +92,7 @@ export const centralRevokeDevice = (
   device: CentralDevice,
   registry: CentralDeviceRegistry,
 ) =>
-  tauriInvoke<CentralRevokeResult>("central_revoke_device", {
+  referenceInvoke<CentralRevokeResult>("central_revoke_device", {
     device: device.id,
     membershipHead: registry.membership_head,
     authorizationEpoch: registry.authorization_epoch,
@@ -122,13 +122,13 @@ export const centralAccountAccessKey = (status: CentralStatus) =>
     status.phase,
   ] as const;
 export const centralAccountAccess = () =>
-  tauriInvoke<CentralAccountAccess>("central_account_access");
+  referenceInvoke<CentralAccountAccess>("central_account_access");
 export const centralRevokeAccountDevice = (selection: {
   device: string;
   authorization_epoch: string;
   created_at_ms: string;
 }) =>
-  tauriInvoke<CentralRevokeResult>("central_revoke_account_device", {
+  referenceInvoke<CentralRevokeResult>("central_revoke_account_device", {
     selection,
   });
 
@@ -136,10 +136,10 @@ export type AutomaticSyncProgress = {
   phase: AutomaticSyncPhase;
   status: CentralStatus;
 };
-export const centralAutomaticStart = () => tauriInvoke<AutomaticSyncProgress>("central_automatic_start");
-export const centralAutomaticStep = () => tauriInvoke<AutomaticSyncProgress>("central_automatic_step");
+export const centralAutomaticStart = () => referenceInvoke<AutomaticSyncProgress>("central_automatic_start");
+export const centralAutomaticStep = () => referenceInvoke<AutomaticSyncProgress>("central_automatic_step");
 // Password stays in the form/call only; never put it in a Query or mutation cache.
-export const centralUnlockPassword = (password: string) => tauriInvoke<AutomaticSyncProgress>("central_unlock_password", { password });
+export const centralUnlockPassword = (password: string) => referenceInvoke<AutomaticSyncProgress>("central_unlock_password", { password });
 
 /** An item of the shared Catalog that this device and another changed differently; `null` where that side removed it or never had it. */
 export type CatalogCollision =
@@ -152,6 +152,6 @@ export type CatalogCollision =
 /** The Catalog's review: its colliding items, which choice fits, and why none does (`over`). Without items the merge waits for the next sync. */
 export type CatalogReview = { items: CatalogCollision[]; over: string | null; can_local: boolean; can_remote: boolean };
 export type CentralConflict = { id: string; token: string; kind: string; name: string; database: boolean; local: Record<string, unknown> | null; remote: Record<string, unknown> | null; local_deleted: boolean; remote_deleted: boolean; remote_revision: string; can_resolve: boolean; can_remote: boolean; can_copy: boolean; catalog: CatalogReview | null };
-export const centralConflicts = () => tauriInvoke<CentralConflict[]>("central_conflicts");
+export const centralConflicts = () => referenceInvoke<CentralConflict[]>("central_conflicts");
 export const centralResolveConflict = (row: CentralConflict, choice: "local" | "remote" | "copy_remote", copyAlias?: string) =>
-  tauriInvoke<CentralStatus>("central_conflict_resolve", { id: row.id, token: row.token, choice, copyAlias: copyAlias ?? null });
+  referenceInvoke<CentralStatus>("central_conflict_resolve", { id: row.id, token: row.token, choice, copyAlias: copyAlias ?? null });

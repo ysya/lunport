@@ -1,10 +1,22 @@
-//! Native preference transfer, product information and local diagnostics.
+//! The categories that work with the library's owner: the default terminal and known hosts of Connections, Local data, AI
+//! access, Diagnostics, and the installation's own state in About.
 mod activity;
 mod ai_access;
+pub(crate) use ai_access::migration_card;
 mod known_hosts;
-use super::{Settings, preferences};
-use gpui::{Context, PathPromptOptions, PromptLevel, Window, div, prelude::*};
-use gpui_component::{Disableable, button::Button};
+use super::{Choices, Settings, choices, frame, navigation::Category, preferences};
+use crate::{
+    connections::{self, Open},
+    ui,
+};
+use gpui::{
+    AnyElement, Context, Div, Entity, PathPromptOptions, PromptLevel, Window, div, prelude::*,
+    relative, rems,
+};
+use gpui_component::{
+    ActiveTheme, Disableable,
+    select::{Select, SelectEvent},
+};
 use lunport_service::{desktop_core::system, identity_migration as migration};
 
 pub(super) fn smoke_ai_access(
@@ -15,24 +27,80 @@ pub(super) fn smoke_ai_access(
     cx.new(|cx| ai_access::AiAccess::smoke(core, window, cx)).into()
 }
 
+pub(super) fn activity_page(window: &mut Window, cx: &mut gpui::App) -> gpui::AnyView {
+    cx.new(|cx| activity::Activity::new(window, cx)).into()
+}
+
+/// The Settings window on AI access, in the state a preview names after `ai`, which the AI access view reads as it is made.
+#[cfg(debug_assertions)]
+pub(super) fn preview_ai(_state: &str, cx: &mut gpui::App) {
+    super::open_at(Some(Category::Ai), cx);
+}
+
+/// The AI access category's view, made when it is first shown.
+struct Ai {
+    access: Option<Entity<ai_access::AiAccess>>,
+}
+
 pub(super) struct Tools {
     busy: bool,
-    status: Option<String>,
+    /// What the last action in a category ended with, shown in that category.
+    status: Option<(Category, String)>,
     terminals: Vec<system::TerminalInfo>,
-    activity: Option<gpui::Entity<activity::Activity>>,
-    access: Option<gpui::Entity<ai_access::AiAccess>>,
-    identities: Option<gpui::Entity<known_hosts::KnownHosts>>,
+    terminal: Choices<Option<String>>,
+    ai: Option<Ai>,
+    identities: Option<Entity<known_hosts::KnownHosts>>,
+    /// Whether the Known hosts dialog shows made-up OpenSSH entries, as a preview does.
+    synthetic: bool,
+}
+
+/// The terminal SSH connections open in: Lunport's own, the system's default, or an installed one.
+fn current_terminal(cx: &gpui::App) -> Option<String> {
+    cx.global::<Settings>()
+        .document
+        .values
+        .terminal_id
+        .clone()
+        .unwrap_or_else(|| Some("lunport".into()))
 }
 
 impl Tools {
-    pub(super) fn new(_: &mut Context<Self>) -> Self {
+    pub(super) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let terminals = system::detect_terminals();
+        let terminal = choices(
+            [
+                ("Lunport (in app)".into(), None, Some("lunport".to_owned())),
+                ("System default".into(), None, None),
+            ]
+            .into_iter()
+            .chain(
+                terminals
+                    .iter()
+                    .map(|t| (t.label.clone().into(), None, Some(t.id.clone()))),
+            ),
+            &current_terminal(cx),
+            window,
+            cx,
+        );
+        cx.subscribe_in(
+            &terminal,
+            window,
+            |_, _, event: &SelectEvent<Vec<super::Choice<Option<String>>>>, _, cx| {
+                if let SelectEvent::Confirm(Some(id)) = event {
+                    let id = id.clone();
+                    super::SettingsView::change(cx, |v| v.terminal_id = Some(id));
+                }
+            },
+        )
+        .detach();
         Self {
             busy: false,
             status: None,
-            terminals: system::detect_terminals(),
+            terminals,
+            terminal,
+            ai: None,
             identities: None,
-            activity: None,
-            access: None,
+            synthetic: false,
         }
     }
 
@@ -71,11 +139,11 @@ impl Tools {
                     .update(|window, cx| {
                         window.prompt(
                             PromptLevel::Warning,
-                            "Replace all preferences?",
+                            "Replace all settings?",
                             Some(
-                                "Apply the appearance, terminal and desktop settings in this file.",
+                                "Importing replaces every Lunport preference with the contents of the selected file. Your SSH config files are not affected.",
                             ),
-                            &["Cancel", "Replace"],
+                            &["Cancel", "Import"],
                             cx,
                         )
                     })
@@ -86,10 +154,10 @@ impl Tools {
                 // Ignore a closed Settings window even if the OS picker or prompt returns late.
                 view.update(cx, |_, cx| preferences::replace(values, cx))
                     .map_err(|e| e.to_string())??;
-                Ok(Some("Preferences imported.".into()))
+                Ok(Some("Settings imported".into()))
             }
             .await;
-            let _ = view.update(cx, |this, cx| this.finish(result, cx));
+            let _ = view.update(cx, |this, cx| this.finish(Category::LocalData, result, cx));
         })
         .detach();
         cx.notify();
@@ -105,7 +173,7 @@ impl Tools {
         let json = match preferences::transfer_json(cx) {
             Ok(json) => json,
             Err(e) => {
-                self.finish(Err(e), cx);
+                self.finish(Category::LocalData, Err(e), cx);
                 return;
             }
         };
@@ -157,16 +225,28 @@ impl Tools {
                         return Ok(None);
                     }
                 }
+                let saved = target.path().display().to_string();
                 cx.background_executor()
                     .spawn(async move { core.save_settings_export(&json, target) })
                     .await?;
-                Ok(Some("Preferences exported.".into()))
+                Ok(Some(format!("Settings exported to {}", saved.escape_debug())))
             }
             .await;
-            let _ = view.update(cx, |this, cx| this.finish(result, cx));
+            let _ = view.update(cx, |this, cx| this.finish(Category::LocalData, result, cx));
         })
         .detach();
         cx.notify();
+    }
+
+    /// Asks for the saved credentials' permission in the same sheet the start shows, as the web interface's Allow… does.
+    fn allow_credentials(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        if let Some(core) = cx.global::<Settings>().owner.clone() {
+            let _ = window;
+            crate::identity::reopen_credential_permission(core, cx);
+            return;
+        }
+        self.review_credentials(true, window, cx);
     }
 
     fn review_credentials(&mut self, allow: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -201,222 +281,341 @@ impl Tools {
             } else {
                 Ok(None)
             };
-            let _ = view.update(cx, |this, cx| this.finish(result, cx));
+            let _ = view.update(cx, |this, cx| this.finish(Category::About, result, cx));
         })
         .detach();
         cx.notify();
     }
 
-    fn credential_controls(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let status = migration::identity_migration_status();
-        let mut row = div().flex().flex_col().items_start().gap_2();
-        if status.credentials_need_permission > 0 || status.credentials_retry_helps {
-            row = row
-                .child("Credentials from the earlier installation")
-                .when_some(status.detail, |el, detail| {
-                    el.child(detail.escape_debug().to_string())
-                });
-            if status.credentials_need_permission > 0 {
-                row = row.child(
-                    Button::new("allow-migration")
-                        .label("Review credential permissions…")
-                        .disabled(self.busy)
-                        .on_click(cx.listener(|v, _, w, cx| v.review_credentials(true, w, cx))),
-                );
-            }
-            if status.credentials_retry_helps {
-                row = row.child(
-                    Button::new("retry-credentials")
-                        .label("Retry credential migration")
-                        .disabled(self.busy)
-                        .on_click(cx.listener(|v, _, w, cx| v.review_credentials(false, w, cx))),
-                );
-            }
-        }
-        row
+    fn finish(
+        &mut self,
+        category: Category,
+        result: Result<Option<String>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.busy = false;
+        self.status = result.unwrap_or_else(Some).map(|text| (category, text));
+        cx.notify();
     }
 
-    fn terminal_choices(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let current = cx
-            .global::<Settings>()
-            .document
-            .values
-            .terminal_id
-            .clone()
-            .unwrap_or_else(|| Some("lunport".into()));
+    /// What the last action in `category` ended with, under its controls.
+    fn status_of(&self, category: Category, cx: &gpui::App) -> Option<Div> {
+        self.status
+            .as_ref()
+            .filter(|(shown, _)| *shown == category)
+            .map(|(_, text)| frame::footnote(text.clone(), cx).mt(rems(0.5)))
+    }
+
+    /// The Terminal section of Connections: where SSH connections open, and whether in a new tab.
+    pub(super) fn terminal_section(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let current = current_terminal(cx);
+        super::sync_choice(&self.terminal, &current, window, cx);
         let new_tab = cx
             .global::<Settings>()
             .document
             .values
             .new_tab_connect
             .unwrap_or(false);
-        let mut row = div().flex().flex_wrap().gap_2();
-        let items = [
-            ("Lunport (in app)".to_owned(), Some("lunport".to_owned())),
-            ("System default".to_owned(), None),
-        ]
-        .into_iter()
-        .chain(
-            self.terminals
-                .iter()
-                .map(|t| (t.label.clone(), Some(t.id.clone()))),
-        );
-        for (label, id) in items {
-            let selected = current == id;
-            let key = gpui::SharedString::from(format!(
-                "terminal-choice-{}",
-                id.as_deref().unwrap_or("default")
-            ));
-            row = row.child(Button::new(key).label(label).disabled(selected).on_click(
-                cx.listener(move |this, _, _, cx| {
-                    if let Err(error) =
-                        preferences::change(cx, |v| v.terminal_id = Some(id.clone()))
-                    {
-                        this.status = Some(error);
-                        cx.notify();
-                    }
-                }),
-            ));
-        }
+        let in_app = current.as_deref() == Some("lunport");
         let can_tab = match &current {
             Some(id) => self.terminals.iter().find(|t| &t.id == id),
             None => self.terminals.first(),
         }
         .is_some_and(|t| t.supports_new_tab);
-        let mut panel = div()
-            .flex()
-            .flex_col()
-            .items_start()
-            .gap_2()
-            .child("Open SSH connections in")
-            .child(row);
-        if can_tab {
-            panel = panel.child(
-                Button::new("new-tab")
-                    .label(if new_tab {
-                        "Open in a new tab · On"
-                    } else {
-                        "Open in a new tab · Off"
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Err(error) =
-                            preferences::change(cx, |v| v.new_tab_connect = Some(!new_tab))
-                        {
-                            this.status = Some(error);
-                            cx.notify();
-                        }
-                    })),
-            );
-        }
-        panel
+        let description = if in_app {
+            "Lunport opens each connection in its own session tab."
+        } else if can_tab {
+            "Opens a tab in an existing window instead of a new window."
+        } else {
+            "The selected terminal doesn’t support opening new tabs."
+        };
+        frame::section(
+            "Terminal",
+            Some("Connect inside Lunport or open an external terminal. Existing terminal sessions stay connected when you switch views."),
+            true,
+            cx,
+        )
+        .child(frame::group(
+            [
+                frame::row(
+                    "Default terminal",
+                    None,
+                    frame::select_size(Select::new(&self.terminal)),
+                    cx,
+                ),
+                frame::row(
+                    "Open connections in a new tab",
+                    Some(description.into()),
+                    frame::switch(
+                        "set-new-tab",
+                        in_app || new_tab,
+                        !can_tab,
+                        move |_, cx| {
+                            super::SettingsView::change(cx, |v| v.new_tab_connect = Some(!new_tab))
+                        },
+                        cx,
+                    ),
+                    cx,
+                ),
+            ],
+            cx,
+        ))
     }
 
-    fn finish(&mut self, result: Result<Option<String>, String>, cx: &mut Context<Self>) {
-        self.busy = false;
-        self.status = result.unwrap_or_else(Some);
+    /// The Known hosts section of Connections, whose button opens the dialog that manages them.
+    pub(super) fn known_hosts_section(&mut self, cx: &mut Context<Self>) -> Div {
+        frame::section(
+            "Known hosts",
+            Some("Inspect trusted server fingerprints and manage local OpenSSH host keys."),
+            false,
+            cx,
+        )
+        .child(frame::group(
+            [frame::row(
+                "Saved server identities",
+                Some("Review fingerprints, verify a server again, or forget an old identity.".into()),
+                ui::small_button("manage-known-hosts", Some("shield-check"), "Manage known hosts…")
+                    .outline()
+                    .on_click(cx.listener(|this, _, window, cx| this.show_known_hosts(true, window, cx))),
+                cx,
+            )],
+            cx,
+        ))
+    }
+
+    pub(super) fn show_known_hosts(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let synthetic = self.synthetic;
+        self.identities =
+            open.then(|| cx.new(|cx| known_hosts::KnownHosts::new(synthetic, window, cx)));
         cx.notify();
     }
-}
 
-impl Render for Tools {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut links = div().flex().flex_wrap().gap_2();
-        let product: &serde_json::Value = product();
-        for (label, page) in [
-            ("Project", ""),
-            ("Releases", "/releases"),
-            ("Issues", "/issues"),
-            ("License", "/blob/main/LICENSE"),
-        ] {
-            let url = format!("{}{page}", product["repository"].as_str().unwrap());
-            links = links.child(
-                Button::new(label)
-                    .label(label)
-                    .on_click(move |_, _, cx| cx.open_url(&url)),
-            );
-        }
-        div()
-            .mt_4()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(self.credential_controls(cx))
-            .child(self.terminal_choices(cx))
-            .child(
-                Button::new("show-identities")
-                    .label(if self.identities.is_some() {
-                        "Close OpenSSH identities"
-                    } else {
-                        "Manage OpenSSH identities…"
-                    })
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        if view.identities.take().is_none() {
-                            view.identities =
-                                Some(cx.new(|cx| known_hosts::KnownHosts::new(window, cx)));
-                        }
-                        cx.notify();
-                    })),
-            )
-            .when_some(self.identities.clone(), |el, panel| el.child(panel))
-            .child(
-                Button::new("show-ai-activity")
-                    .label(if self.activity.is_some() {
-                        "Close AI access and activity"
-                    } else {
-                        "Manage AI access and activity…"
-                    })
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        if view.activity.take().is_none() {
-                            view.access = ai_access::AiAccess::new_entity(window, cx);
-                            view.activity = Some(cx.new(|cx| activity::Activity::new(window, cx)));
-                        } else {
-                            view.access = None;
-                        }
-                        cx.notify();
-                    })),
-            )
-            .when_some(self.access.clone(), |el, panel| el.child(panel))
-            .when_some(self.activity.clone(), |el, panel| el.child(panel))
-            .child("Preferences transfer")
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(
-                        Button::new("export-prefs")
-                            .label("Export preferences…")
-                            .disabled(self.busy)
-                            .on_click(cx.listener(|v, _, w, cx| v.export(w, cx))),
-                    )
-                    .child(
-                        Button::new("import-prefs")
-                            .label("Import preferences…")
-                            .disabled(self.busy)
-                            .on_click(cx.listener(|v, _, w, cx| v.import(w, cx))),
-                    ),
-            )
-            .child(
-                Button::new("logs")
-                    .label("Open diagnostic logs")
-                    .on_click(
-                        cx.listener(|v, _, _, cx| match system::diagnostics_directory() {
-                            Ok(path) => cx.reveal_path(&path.join("app.log")),
-                            Err(e) => {
-                                v.status = Some(e);
-                                cx.notify();
-                            }
-                        }),
-                    ),
-            )
-            .when_some(self.status.clone(), |el, text| el.child(text))
-            .child(links)
+    /// Opens the Known hosts dialog with made-up OpenSSH entries instead of this computer's own, for a preview.
+    #[cfg(debug_assertions)]
+    pub(super) fn preview_known_hosts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.synthetic = true;
+        self.show_known_hosts(true, window, cx);
     }
-}
 
-fn product() -> &'static serde_json::Value {
-    static PRODUCT: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
-    PRODUCT.get_or_init(|| {
-        serde_json::from_str(include_str!("../../../../src/brand/product.json"))
-            .expect("product metadata")
-    })
+    /// The Known hosts dialog over the whole window, while it is open.
+    pub(super) fn known_hosts_layer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let identities = self.identities.clone()?;
+        let view = cx.weak_entity();
+        let close = move |window: &mut Window, cx: &mut gpui::App| {
+            let _ = view.update(cx, |this, cx| this.show_known_hosts(false, window, cx));
+        };
+        let dismiss = close.clone();
+        let dialog = ui::dialog(
+            "known-hosts",
+            42.,
+            [
+                ui::dialog_header(
+                    "Known hosts",
+                    Some("Review the server identities you have trusted in Lunport and OpenSSH.".into()),
+                    cx,
+                )
+                .into_any_element(),
+                ui::dialog_body("known-hosts-body").child(identities).into_any_element(),
+                ui::dialog_footer(
+                    div().child(
+                        ui::button("close-known-hosts", None, "Close")
+                            .outline()
+                            .on_click(move |_, window, cx| close(window, cx)),
+                    ),
+                    cx,
+                )
+                .into_any_element(),
+            ],
+            cx,
+        );
+        Some(ui::layer("known-hosts-layer", window, dismiss, dialog).into_any_element())
+    }
+
+    /// Local data, AI access or Diagnostics.
+    pub(super) fn pane(&mut self, category: Category, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        match category {
+            Category::Ai => self.ai_pane(window, cx),
+            Category::Diagnostics => self.diagnostics_pane(cx).into_any_element(),
+            _ => self.local_data_pane(cx).into_any_element(),
+        }
+    }
+
+    fn local_data_pane(&mut self, cx: &mut Context<Self>) -> Div {
+        let busy = self.busy;
+        let button = |id: &'static str, label: &'static str| {
+            ui::small_button(id, None, label)
+                .h(rems(1.75))
+                .disabled(busy)
+        };
+        let open = |id: &'static str, label: &'static str, action: Open| {
+            ui::small_button(id, None, label)
+                .h(rems(1.75))
+                .outline()
+                .on_click(move |_, _, cx| connections::open_in_library(action.clone(), cx))
+        };
+        frame::pane()
+            .child(
+                frame::section(
+                    "Library & workspace tools",
+                    Some("Use the library locally without an account. Signing in and unlocking enables automatic encrypted sync, including saved SSH passwords and all managed SSH keys. Import copies settings and leaves the source files in place."),
+                    true,
+                    cx,
+                )
+                .child(frame::group(
+                    [
+                        frame::row(
+                            "Import hosts and Groups",
+                            Some("Review SSH configuration, host exports or saved workspaces before adding settings.".into()),
+                            open("open-import", "Open import…", Open::LibraryFiles),
+                            cx,
+                        ),
+                        frame::row(
+                            "Automatic sync",
+                            Some("Manage your account, devices and self-hosted server in the Sync workspace.".into()),
+                            open("open-sync", "Open sync", Open::Sync),
+                            cx,
+                        ),
+                        frame::row(
+                            "Host and Group settings",
+                            Some("Export this library or choose a retained workspace. Passwords, SSH private keys and account credentials are excluded.".into()),
+                            open("open-saved-workspaces", "Export / saved workspaces…", Open::SavedWorkspaces),
+                            cx,
+                        ),
+                    ],
+                    cx,
+                )),
+            )
+            .child(frame::section(
+                "Preferences transfer",
+                Some("Preferences only — your SSH config, keys, and hosts are never included."),
+                false,
+                cx,
+            )
+            .child(frame::group(
+                [
+                    frame::row(
+                        "Export app preferences",
+                        Some("Save all preferences to a JSON file.".into()),
+                        button("export-prefs", "Export…")
+                            .on_click(cx.listener(|v, _, w, cx| v.export(w, cx))),
+                        cx,
+                    ),
+                    frame::row(
+                        "Import app preferences",
+                        Some("Replace all preferences from a JSON file.".into()),
+                        button("import-prefs", "Import…")
+                            .on_click(cx.listener(|v, _, w, cx| v.import(w, cx))),
+                        cx,
+                    ),
+                ],
+                cx,
+            ))
+            .children(self.status_of(Category::LocalData, cx)))
+    }
+
+    fn ai_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if self.ai.is_none() {
+            self.ai = Some(Ai {
+                access: ai_access::AiAccess::new_entity(window, cx),
+            });
+        }
+        let ai = self.ai.as_ref().expect("made above");
+        let Some(access) = ai.access.clone() else {
+            return div()
+                .text_size(rems(0.875))
+                .text_color(cx.theme().muted_foreground)
+                .child("The connection library is unavailable.")
+                .into_any_element();
+        };
+        frame::pane().child(access).into_any_element()
+    }
+
+    fn diagnostics_pane(&mut self, cx: &mut Context<Self>) -> Div {
+        let muted = cx.theme().muted_foreground;
+        frame::pane()
+            .child(
+                frame::section(
+                    "Diagnostic logs",
+                    Some("Local diagnostics for troubleshooting this installation."),
+                    true,
+                    cx,
+                )
+                .child(frame::group(
+                    [frame::row(
+                        "Diagnostic logs",
+                        Some("Local startup and error logs. Hosts, credentials and sync codes are excluded.".into()),
+                        ui::small_button("logs", None, "Open logs").h(rems(1.75)).on_click(cx.listener(
+                            |v, _, _, cx| match system::diagnostics_directory() {
+                                Ok(path) => cx.reveal_path(&path.join("app.log")),
+                                Err(e) => v.finish(Category::Diagnostics, Err(e), cx),
+                            },
+                        )),
+                        cx,
+                    )],
+                    cx,
+                ))
+                .children(self.status_of(Category::Diagnostics, cx)),
+            )
+            .child(
+                frame::section(
+                    "Workspace capabilities",
+                    Some("This workspace uses Lunport's built-in SSH engine. Use hosts and keys locally without an account, or enable encrypted library sync across your approved devices."),
+                    false,
+                    cx,
+                )
+                .child(
+                    div()
+                        .text_size(rems(0.875))
+                        .line_height(relative(1.625))
+                        .text_color(muted)
+                        .child("MCP can inspect hosts allowed individually or through explicitly allowed Groups, and execute SSH commands with Ask approval or explicitly acknowledged Auto-log. Databases can be allowed individually in AI access; direct SQL writes always require confirmation. Connection defaults alone never grant AI access. Both modes can request credentials through Lunport’s native windows for the current connection."),
+                ),
+            )
+    }
+
+    /// What About shows of this installation: the rename to finish and the saved credentials still to move.
+    pub(super) fn installation(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let _ = window;
+        let mut parts = Vec::new();
+        #[cfg(target_os = "macos")]
+        parts.extend(
+            crate::installation::settings_entry(cx).map(|entry| entry.into_any_element()),
+        );
+        let status = migration::identity_migration_status();
+        if status.credentials_need_permission > 0 || status.credentials_retry_helps {
+            let mut notice = ui::notice(cx)
+                .child(
+                    div()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child("Credentials from the earlier installation"),
+                )
+                .when_some(status.detail, |notice, detail| {
+                    notice.child(detail.escape_debug().to_string())
+                });
+            let mut buttons = div().flex().flex_wrap().gap(rems(0.5));
+            if status.credentials_need_permission > 0 {
+                buttons = buttons.child(
+                    ui::small_button("allow-migration", None, "Review credential permissions…")
+                        .outline()
+                        .disabled(self.busy)
+                        .on_click(cx.listener(|v, _, w, cx| v.allow_credentials(w, cx))),
+                );
+            }
+            if status.credentials_retry_helps {
+                buttons = buttons.child(
+                    ui::small_button("retry-credentials", None, "Retry credential migration")
+                        .outline()
+                        .disabled(self.busy)
+                        .on_click(cx.listener(|v, _, w, cx| v.review_credentials(false, w, cx))),
+                );
+            }
+            notice = notice.child(buttons);
+            parts.push(notice.into_any_element());
+        }
+        parts.extend(
+            self.status_of(Category::About, cx)
+                .map(|status| status.into_any_element()),
+        );
+        parts
+    }
 }

@@ -202,3 +202,18 @@ fn a_pending_human_question_cannot_be_answered_after_its_panel_closes_or_port_st
         core.stop_database_ports_on_quit();
     }
 }
+
+#[test]
+fn the_databases_page_lists_every_saved_database_with_what_its_port_does() {
+    let (core, _dir, port) = fixture();
+    let views = core.sql().database_views().unwrap();
+    assert_eq!(views.len(), 1);
+    let view = &views[0];
+    assert_eq!(
+        (view.database.id.as_str(), view.database.local_port),
+        (ID, Some(port))
+    );
+    assert_eq!(view.live.phase, DatabasePhase::Stopped);
+    assert!(!view.removed);
+    assert!(*view == row(&core).view);
+}

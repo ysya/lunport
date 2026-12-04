@@ -14,12 +14,14 @@ use tokio::sync::Notify;
 
 const SCRIPT: &str = "SELECT '🐟';\nSELECT 20;\nSELECT 3;";
 const SLOW: &str = "SELECT pg_sleep(10);";
+const SLOW_TABLE: &str = "slow_orders";
 
 #[derive(Default)]
 pub(super) struct Fixture {
     result_id: AtomicU32,
     sleeping: AtomicBool,
     cancel: Notify,
+    fail_cancel: AtomicBool,
 }
 
 impl Fixture {
@@ -29,35 +31,47 @@ impl Fixture {
         requests: watch::Receiver<u64>,
         events: async_channel::Sender<batch::Event>,
     ) {
+        let slow_table = lunport_service::desktop_core::sql::table_preview_sql("public", SLOW_TABLE);
         batch::execute(
             statements,
-            |sql, _| async move {
-                let value = match sql.as_ref() {
-                    "SELECT '🐟';" => "🐟",
-                    "SELECT 20;" => "20",
-                    "SELECT 3;" => "3",
-                    "SELECT 2" => "2",
-                    SLOW => {
+            |sql, _| {
+                let slow = sql.as_ref() == SLOW || sql.as_ref() == slow_table;
+                async move {
+                    if slow {
                         self.sleeping.store(true, Ordering::Release);
                         self.cancel.notified().await;
+                        self.sleeping.store(false, Ordering::Release);
                         return Ok(ConsoleRun::Canceled { elapsed_ms: 1 });
                     }
-                    other => return Err(format!("Unexpected fixture statement {other}")),
-                };
-                Ok(ConsoleRun::Rows {
-                    result_id: self.result_id.fetch_add(1, Ordering::Relaxed),
-                    columns: vec![ConsoleColumn {
-                        name: "value".into(),
-                        type_name: "text".into(),
-                    }],
-                    row_count: 1,
-                    truncated: None,
-                    elapsed_ms: 1,
-                    first_page: vec![vec![Some(value.into())]],
-                })
+                    let value = match sql.as_ref() {
+                        "SELECT '🐟';" => "🐟",
+                        "SELECT 20;" => "20",
+                        "SELECT 3;" => "3",
+                        "SELECT 2" => "2",
+                        #[cfg(debug_assertions)]
+                        statement if statement == lunport_service::desktop_core::sql::table_preview_sql("public", "orders") => {
+                            return Ok(super::preview::rows());
+                        }
+                        other => return Err(format!("Unexpected fixture statement {other}")),
+                    };
+                    Ok(ConsoleRun::Rows {
+                        result_id: self.result_id.fetch_add(1, Ordering::Relaxed),
+                        columns: vec![ConsoleColumn {
+                            name: "value".into(),
+                            type_name: "text".into(),
+                        }],
+                        row_count: 1,
+                        truncated: None,
+                        elapsed_ms: 1,
+                        first_page: vec![vec![Some(value.into())]],
+                    })
+                }
             },
             || async {
                 self.cancel.notify_one();
+                if self.fail_cancel.swap(false, Ordering::AcqRel) {
+                    return Err("Cancellation failed in the fixture.".into());
+                }
                 Ok(())
             },
             requests,
@@ -224,7 +238,7 @@ pub(in super::super) fn smoke(workspace: WeakEntity<Workspace>, window: &mut Win
             assert!(matches!(view.source, Source::Smoke));
             let id = view.next_id;
             view.next_id += 1;
-            view.attach_console(id, "Orders · SQL".into(), document.clone(), window, cx);
+            view.attach_console(id, "Orders".into(), document.clone(), window, cx);
             id
         })
         .unwrap();
@@ -317,13 +331,58 @@ async fn exercise(
     })
     .unwrap();
     complete(document, editor, cx).await;
-    cx.update(|window, cx| {
+    let table = cx.update(|window, cx| {
         workspace.update(cx, |workspace, cx| {
+            let table = workspace.open_console_table(id, "public", SLOW_TABLE, window, cx).unwrap();
+            assert_ne!(table, id);
+            assert_eq!(workspace.layout.active, table);
+            table
+        }).unwrap()
+    }).unwrap();
+    until(|_| fixture.sleeping.load(Ordering::Acquire), cx).await;
+    cx.update(|window, cx| {
+        workspace.update(cx, |workspace, cx| workspace.select(id, window, cx)).unwrap();
+    }).unwrap();
+    next_frame(cx).await;
+    cx.update(|window, cx| {
+        window.dispatch_keystroke(gpui::Keystroke::parse("escape").unwrap(), cx);
+        assert!(fixture.sleeping.load(Ordering::Acquire));
+        assert_eq!(document.read(cx).results.len(), 2);
+        workspace.update(cx, |workspace, cx| workspace.select(table, window, cx)).unwrap();
+    }).unwrap();
+    next_frame(cx).await;
+    press("escape", cx).await;
+    until(|cx| document.read(cx).phase == Phase::Ready, cx).await;
+    document.read_with(cx, |view, _| {
+        assert!(matches!(view.results[0].outcome, Some(execution::Outcome::Canceled)));
+    }).unwrap();
+    let next_table = cx.update(|window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            assert_eq!(workspace.layout.active, table);
+            assert_eq!(workspace.open_console_table(id, "public", SLOW_TABLE, window, cx), Some(table));
+            workspace.close(table, window, cx);
+            assert!(workspace.tab(table).is_none());
+            assert_eq!(workspace.layout.active, id);
+            workspace.open_console_table(id, "public", SLOW_TABLE, window, cx).unwrap()
+        }).unwrap()
+    }).unwrap();
+    assert_ne!(next_table, table);
+    until(|_| fixture.sleeping.load(Ordering::Acquire), cx).await;
+    fixture.fail_cancel.store(true, Ordering::Release);
+    cx.update(|window, cx| {
+        workspace.update(cx, |workspace, cx| workspace.close(next_table, window, cx)).unwrap();
+    }).unwrap();
+    until(|cx| document.read(cx).phase == Phase::Ready, cx).await;
+    cx.update(|window, cx| {
+        assert!(document.read(cx).status.is_empty());
+        workspace.update(cx, |workspace, cx| {
+            assert!(workspace.tab(next_table).is_none());
             assert_eq!(workspace.layout.active, id);
             assert!(matches!(workspace.tab(id).map(|t| &t.content), Some(Content::Console(v)) if v.entity_id() == document.entity_id()));
             workspace.close(id, window, cx);
         }).unwrap();
         println!("Verified SQL keyboard selection, current statement, Run all results and Escape cancellation in the active document.");
+        println!("Verified table tabs keep SQL results separate, reuse an open table, and scope Escape to the tab loading rows.");
         println!("Verified schema-aware completion, its Enter and Escape keys and the PostgreSQL grammar in the SQL editor.");
         crate::connections::smoke(window, cx, crate::workspace::records_editor::smoke);
     }).unwrap();

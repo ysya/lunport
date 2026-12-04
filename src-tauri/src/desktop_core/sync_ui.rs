@@ -108,7 +108,7 @@ pub enum SyncResult {
 }
 
 fn open_browser(url: String) -> Result<(), AppError> {
-    tauri_plugin_opener::open_url(url, None::<&str>)
+    open::that_detached(url)
         .map_err(|_| AppError::Other("Could not open the system browser for sign-in.".into()))
 }
 
@@ -125,6 +125,16 @@ fn revoke_notice(result: devices::RevokeResult) -> SyncResult {
 impl DesktopCore {
     pub fn sync_status(&self) -> Result<Status, String> {
         self.with_env(controller::status).map_err(|e| e.to_string())
+    }
+
+    /// Cancels the browser sign-in waiting for this library, whichever page started it, as the web interface's Cancel sign-in
+    /// does.
+    pub fn cancel_sign_in(&self) -> Result<(), String> {
+        controller::require_enabled().map_err(|e| e.to_string())?;
+        if browser_account::cancel(&self.runtime, None) {
+            crate::sync::env::SyncEvents::status(self);
+        }
+        Ok(())
     }
 
     pub fn begin_browser_operation(self: &Arc<Self>) -> Result<Arc<BrowserOperation>, String> {
@@ -171,6 +181,12 @@ impl DesktopCore {
         })
         .map_err(|e| e.to_string())
     }
+}
+
+/// Whether `value` is a sync server's origin that the page may ask for its sign-in methods: an HTTPS address with nothing
+/// after its host and port.
+pub fn service_origin(value: &str) -> bool {
+    central::wire::origin(value)
 }
 
 pub fn migration_available(status: &Status) -> bool {
@@ -384,6 +400,18 @@ mod tests {
     };
 
     #[test]
+    fn service_origin_accepts_only_a_bare_https_origin() {
+        assert!(service_origin("https://sync.example.com"));
+        assert!(service_origin("https://sync.example.com:8443"));
+        assert!(!service_origin("https://sync.example.com/"));
+        assert!(!service_origin("https://sync.example.com/path"));
+        assert!(!service_origin("https://frank@sync.example.com"));
+        assert!(!service_origin("ftp://sync.example.com"));
+        assert!(!service_origin("sync.example.com"));
+        assert!(!service_origin(""));
+    }
+
+    #[test]
     fn cancellation_is_bound_to_its_browser_operation_and_status_is_local() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("sync-state.json");
@@ -408,6 +436,13 @@ mod tests {
         assert!(core.sync_status().unwrap().login_pending);
         drop(next);
         assert!(!core.sync_status().unwrap().login_pending);
+        // A sign-in started elsewhere in the program can be cancelled without its operation.
+        let other = core.begin_browser_operation().unwrap();
+        assert!(core.sync_status().unwrap().login_pending);
+        core.cancel_sign_in().unwrap();
+        assert!(!core.sync_status().unwrap().login_pending);
+        drop(other);
+        core.cancel_sign_in().unwrap();
         assert_eq!(std::fs::read(path).ok(), saved);
     }
 

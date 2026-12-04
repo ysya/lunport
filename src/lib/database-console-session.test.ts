@@ -6,8 +6,8 @@ import type { SchemaTree } from "@/bindings/SchemaTree";
 
 type FakeChannel = { onmessage: (event: ConsoleEvent) => void };
 const mocks = vi.hoisted(() => ({ invoke: vi.fn(), channels: [] as FakeChannel[] }));
-vi.mock("@/lib/ipc", () => ({ tauriInvoke: mocks.invoke }));
-vi.mock("@tauri-apps/api/core", () => ({
+vi.mock("@/lib/ipc", () => ({
+  referenceInvoke: mocks.invoke,
   Channel: class {
     onmessage = () => {};
     constructor() {

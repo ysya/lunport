@@ -13,25 +13,22 @@ use std::time::{Duration, Instant, SystemTime};
 use futures_util::future::BoxFuture;
 use rustls::pki_types::ServerName;
 use rustls::ClientConfig;
-use tauri::Manager;
 
 use super::auth::{label, Owner, Reply};
-use super::auth_window::{NativeOwner, TauriAuthSurface};
+use super::auth_window::{NativeOwner};
 use super::broker::Broker;
 use super::connect::CancelToken;
 use super::database_access::{fetch_material, grant_state, obtain_grant, Grace, GrantState};
-use super::database_path::{host_alias, open_host, BrokerLink, HostLink, HostPath};
+use super::database_path::{host_alias, open_host, HostLink, HostPath};
 use super::database_ports::{locked, BoxStream, Dialling, NotReady, Prepared, Upstream};
 use super::databases::DatabaseStep;
 use super::grants::GrantGates;
 use super::protocol::{AiAsker, QuestionKind};
-use super::tunnels::snapshot;
 use crate::error::AppError;
 use crate::gcp::cloudsql::SqlAdmin;
 use crate::gcp::cloudsql_tls::{self, client_config, server_name, ServerIdentity};
 use crate::gcp::rest::GcpClient;
 use crate::ssh::forward;
-use crate::state::AppState;
 use crate::sync::databases::SavedDatabase;
 use crate::sync::records_v3::SyncStateV3;
 
@@ -234,34 +231,6 @@ impl CloudSqlUpstream {
         }
     }
 
-    /// The upstream of the app's ports: Google's APIs through the app's clients, the broker's grant gates and its connector for the hosts
-    /// databases are reached through, the person's questions in Lunport's windows (naming the AI client whose request starts a database,
-    /// when one does), and this device's grant memory.
-    pub(crate) fn for_app(app: &tauri::AppHandle, broker: &Broker) -> CloudSqlUpstream {
-        let state = app.state::<AppState>();
-        let hub = Arc::clone(&state.session.auth_questions);
-        let requests = AtomicU64::new(0);
-        let (for_owner, for_library, for_memory) = (app.clone(), app.clone(), app.clone());
-        Self::new(
-            state.gcp.clone(), state.sqladmin.clone(), broker.grants(),
-            Arc::new(move |cancel: &CancelToken, ai: Option<&AiAsker>| -> Box<dyn Owner + Send> {
-                Box::new(NativeOwner {
-                    ai: ai.cloned(),
-                    hub: Arc::clone(&hub),
-                    surface: Arc::new(TauriAuthSurface { app: for_owner.clone() }),
-                    request_id: format!("database-{}", requests.fetch_add(1, Ordering::Relaxed)),
-                    cancel: cancel.clone(),
-                })
-            }),
-            Arc::new(move || snapshot(&for_library)),
-            Arc::new(move |name: &str, justification: &str, duration_secs: u32| {
-                let _ = crate::sync::engine::with_env(&for_memory, |env| {
-                    remember_grant(env, name, justification, duration_secs)
-                });
-            }),
-            Arc::new(BrokerLink { app: app.clone() }),
-        )
-    }
 
     pub(crate) fn new(
         gcp: Arc<dyn GcpClient>, sql: Arc<dyn SqlAdmin>, gates: Arc<GrantGates>,

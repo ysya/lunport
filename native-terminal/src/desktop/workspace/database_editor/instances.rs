@@ -1,7 +1,15 @@
 //! The Cloud SQL instances of the project the form names, to pick one instead of typing where it is.
-use super::{DatabaseEditor, form::Form, shown};
-use gpui::{AnyElement, Context, ElementId, Subscription, Window, div, prelude::*, rgb};
-use gpui_component::{Disableable, Selectable, button::Button, input::InputEvent};
+use super::{
+    DatabaseEditor,
+    form::{Form, segmented},
+    shown,
+};
+use crate::ui;
+use gpui::{
+    AnyElement, Context, ElementId, Focusable, FontWeight, Subscription, Window, div, prelude::*, px,
+    rems,
+};
+use gpui_component::{ActiveTheme, input::InputEvent};
 use lunport_service::desktop_core::database_editor::{
     InstanceSummary, ProjectInstances, addresses, instance_problem, is_project_id, sensitive_field,
     version_name,
@@ -30,7 +38,7 @@ pub(super) struct Instances {
     generation: u64,
     /// The smoke run lists synthetic instances and never asks Google.
     fixture: bool,
-    _events: [Subscription; 2],
+    _events: [Subscription; 3],
 }
 
 impl Instances {
@@ -42,19 +50,35 @@ impl Instances {
         cx: &mut Context<DatabaseEditor>,
     ) -> Option<Self> {
         let inputs = form.cloud_lookup_inputs()?;
-        let _events = inputs.map(|input| {
+        let [project, account] = inputs.map(|input| {
             cx.subscribe_in(&input, window, |editor, _, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     editor.list_instances(LOOKUP_DELAY, cx);
+                    editor.suggest_entitlements(LOOKUP_DELAY, cx);
                 }
             })
         });
+        let connection = form.connection_input()?;
+        // Only what the person types moves the form: the field is also filled when an instance is picked or the mode changes.
+        let typed = cx.subscribe_in(
+            &connection,
+            window,
+            |editor, input, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change)
+                    && input.read(cx).focus_handle(cx).is_focused(window)
+                    && let Some(form) = &mut editor.form
+                {
+                    form.type_connection(window, cx);
+                    cx.notify();
+                }
+            },
+        );
         Some(Self {
             listing,
             read: Read::Waiting,
             generation: 0,
             fixture: false,
-            _events,
+            _events: [project, account, typed],
         })
     }
 }
@@ -154,7 +178,7 @@ impl DatabaseEditor {
             return None;
         }
         let via = |id: &String| {
-            let alias = self.hosts.iter().find(|host| &host.0 == id).map(|h| &h.1);
+            let alias = self.hosts.iter().find(|host| &host.id == id).map(|host| &host.alias);
             match alias {
                 Some(alias) if sensitive_field(alias) => "via a hidden host name".to_owned(),
                 Some(alias) => format!("via {}", shown(alias)),
@@ -174,50 +198,97 @@ impl DatabaseEditor {
         }
     }
 
+    /// The choice between picking the instance from the project's list and typing where it is.
+    pub(super) fn instance_mode(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let list = self.instances.as_ref()?;
+        Some(
+            segmented(
+                "instance-mode",
+                &["Pick from Google Cloud", "Enter a connection name"],
+                Some(if list.listing { 0 } else { 1 }),
+                self.busy,
+                |editor, index, window, cx| {
+                    let listing = index == 0;
+                    let Some(list) = &mut editor.instances else {
+                        return;
+                    };
+                    if list.listing != listing {
+                        list.listing = listing;
+                        if listing {
+                            editor.list_instances(Duration::ZERO, cx);
+                        } else if let Some(form) = &mut editor.form {
+                            form.show_connection(window, cx);
+                        }
+                    }
+                },
+                cx,
+            )
+            .into_any_element(),
+        )
+    }
+
     pub(super) fn instances_element(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (form, list) = (self.form.as_ref()?, self.instances.as_ref()?);
-        let colors = crate::settings::palette(cx);
         if !list.listing {
-            let pick = Button::new("list-instances")
-                .label("Pick from Google Cloud")
-                .disabled(self.busy)
-                .on_click(cx.listener(|editor, _, _, cx| {
-                    if let Some(list) = &mut editor.instances {
-                        list.listing = true;
-                    }
-                    editor.list_instances(Duration::ZERO, cx);
-                }));
-            return Some(div().child(pick).into_any_element());
+            return None;
         }
-        let note = |text: String| div().text_xs().text_color(rgb(colors.muted)).child(text);
+        let theme = cx.theme();
+        let (muted, danger, warning, border, primary) = (
+            theme.muted_foreground,
+            theme.danger,
+            theme.warning,
+            theme.border,
+            theme.primary,
+        );
+        let hover = ui::mix(theme.muted, gpui::transparent_black(), 0.4);
+        let chosen_ground = ui::mix(primary, gpui::transparent_black(), 0.05);
+        let note = |text: String, cx: &gpui::App| ui::hint(text, cx);
         let legend = match &list.read {
             Read::Waiting => "Cloud SQL instances".to_owned(),
-            _ => match form.cloud_lookup(cx) {
+            Read::Listed { project, .. } => format!("Cloud SQL instances in {project}"),
+            _ => match form.cloud_lookup(cx).filter(|(project, _)| !project.is_empty()) {
                 Some((project, _)) => format!("Cloud SQL instances in {project}"),
                 None => "Cloud SQL instances".to_owned(),
             },
         };
-        let mut view = div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(div().text_sm().child(legend));
+        let mut view = div().flex().flex_col().gap(rems(0.5)).child(
+            div()
+                .text_size(rems(0.875))
+                .font_weight(FontWeight::MEDIUM)
+                .child(legend),
+        );
         view = match &list.read {
             Read::Waiting => view.child(note(
                 "Enter a project id to list its Cloud SQL instances.".into(),
+                cx,
             )),
-            Read::Loading => view.child(note("Loading instances…".into())),
+            Read::Loading => view.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(rems(0.375))
+                    .child(ui::icon("loader-circle").size(rems(0.75)).text_color(muted))
+                    .child(note("Loading instances…".into(), cx)),
+            ),
             Read::Failed(message) => view.child(
                 div()
-                    .text_sm()
-                    .text_color(rgb(colors.error))
+                    .text_size(rems(0.875))
+                    .text_color(danger)
                     .child(shown(message)),
             ),
             Read::Listed { project, found } if found.instances.is_empty() => {
-                view.child(note(format!("No PostgreSQL instances in {project}.")))
+                view.child(note(format!("No PostgreSQL instances in {project}."), cx))
             }
             Read::Listed { found, .. } => {
                 let place = form.cloud_place(cx);
+                let mut rows = div()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(border)
+                    .rounded(rems(0.5));
+                let count = found.instances.len();
                 for (index, instance) in found.instances.iter().enumerate() {
                     let chosen = place.as_ref().is_some_and(|(region, name, _)| {
                         *region == instance.region && *name == instance.name
@@ -232,36 +303,78 @@ impl DatabaseEditor {
                         facts.extend(self.host_note(instance, chosen, route, &found.jump_hosts));
                         facts.push("IAM sign-in on".into());
                     }
-                    view = view
-                        .child(
-                            div().child(
-                                Button::new(ElementId::NamedInteger(
-                                    "pick-instance".into(),
-                                    index as u64,
-                                ))
-                                .label(format!(
-                                    "{} · {}",
-                                    shown(&instance.name),
-                                    shown(&version_name(&instance.database_version))
-                                ))
-                                .selected(chosen)
-                                .disabled(self.busy || problem.is_some())
-                                .on_click(cx.listener(
-                                    move |editor, _, window, cx| {
+                    let pickable = !self.busy && problem.is_none();
+                    let radio = div()
+                        .mt(px(3.))
+                        .size(rems(0.875))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .border_1()
+                        .border_color(if chosen { primary } else { theme.input })
+                        .rounded_full()
+                        .when(chosen, |ring| {
+                            ring.child(div().size(rems(0.45)).rounded_full().bg(primary))
+                        });
+                    let name = div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(rems(0.375))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(shown(&instance.name))
+                        .child(ui::badge(
+                            shown(&version_name(&instance.database_version)),
+                            ui::Tone::Secondary,
+                            cx,
+                        ));
+                    rows = rows.child(
+                        div()
+                            .id(ElementId::NamedInteger("pick-instance".into(), index as u64))
+                            .flex()
+                            .items_start()
+                            .gap(rems(0.75))
+                            .px(rems(0.75))
+                            .py(rems(0.625))
+                            .text_size(rems(0.875))
+                            .when(index + 1 < count, |row| row.border_b_1().border_color(border))
+                            .when(chosen, |row| row.bg(chosen_ground))
+                            .when(problem.is_some(), |row| row.text_color(muted))
+                            .when(pickable, |row| {
+                                row.cursor_pointer()
+                                    .hover(move |row| row.bg(hover))
+                                    .on_click(cx.listener(move |editor, _, window, cx| {
                                         editor.pick_instance(index, window, cx)
-                                    },
-                                )),
+                                    }))
+                            })
+                            .child(radio)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(name)
+                                    .child(note(facts.join(" · "), cx))
+                                    .children(problem.map(|problem| {
+                                        note(problem.into(), cx).text_color(warning)
+                                    })),
                             ),
-                        )
-                        .child(note(facts.join(" · ")))
-                        .children(problem.map(|problem| note(problem.into())));
+                    );
                 }
-                view.child(note(
+                view.child(rows).child(note(
                     "Listed from the Cloud SQL Admin API with your Google account. Choosing one fills in the settings below.".into(),
+                    cx,
                 ))
             }
         };
         Some(view.into_any_element())
+    }
+}
+
+impl Instances {
+    /// Whether the instances are picked from the project's list rather than typed.
+    pub(super) fn listing(&self) -> bool {
+        self.listing
     }
 }
 

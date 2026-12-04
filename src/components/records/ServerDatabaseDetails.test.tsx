@@ -6,12 +6,12 @@ import { toast } from "sonner";
 import { AlertDialog } from "@/components/ui/alert-dialog";
 import { DISABLED, buttonTag, buttonsIn, elementsOf, text, textIn } from "@/components/keychain/test-markup";
 import { copyText } from "@/lib/clipboard";
-import { tauriInvoke } from "@/lib/ipc";
+import { referenceInvoke } from "@/lib/ipc";
 import { renderHook } from "@/lib/test-ipc";
 import { loginStateKey, runDatabaseAction, serverUrl, type DatabaseView, type PasswordState, type SavedDatabase } from "@/lib/databases";
 import { ServerDatabaseDetails, ServerDatabaseDetailsView, UnsupportedDatabaseDetails, tunnelDraftFor, type ServerDetailsActions } from "./ServerDatabaseDetails";
 
-vi.mock("@/lib/ipc", () => ({ tauriInvoke: vi.fn() }));
+vi.mock("@/lib/ipc", () => ({ referenceInvoke: vi.fn() }));
 vi.mock("@/lib/clipboard", () => ({ copyText: vi.fn() }));
 vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
 
@@ -47,7 +47,7 @@ const props = (patch: Partial<ViewProps> = {}): ViewProps => ({
 });
 const draw = (patch: Partial<ViewProps> = {}) => renderToStaticMarkup(<ServerDatabaseDetailsView {...props(patch)} />);
 
-const invoke = vi.mocked(tauriInvoke);
+const invoke = vi.mocked(referenceInvoke);
 beforeEach(() => invoke.mockReset());
 afterEach(() => vi.clearAllMocks());
 

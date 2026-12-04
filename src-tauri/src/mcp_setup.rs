@@ -716,7 +716,7 @@ fn install_link(client: SetupClient, exe: &Path) -> Result<String, AppError> {
     if client == SetupClient::Cursor {
         let config = base64::engine::general_purpose::STANDARD
             .encode(serde_json::to_vec(&server).expect("JSON values serialize"));
-        let mut url = tauri::Url::parse("cursor://anysphere.cursor-deeplink/mcp/install").unwrap();
+        let mut url = url::Url::parse("cursor://anysphere.cursor-deeplink/mcp/install").unwrap();
         url.query_pairs_mut()
             .append_pair("name", SERVER_ID)
             .append_pair("config", &config);
@@ -785,52 +785,8 @@ pub fn setup_is_external(client: SetupClient) -> bool {
     client.external()
 }
 
-#[tauri::command]
-pub async fn mcp_setup_overview() -> Result<SetupOverview, AppError> {
-    tauri::async_runtime::spawn_blocking(overview)
-        .await
-        .map_err(|_| AppError::Other("Client setup could not be inspected.".into()))?
-}
 
-#[tauri::command]
-pub async fn mcp_setup_add(
-    app: tauri::AppHandle,
-    client: SetupClient,
-) -> Result<SetupResult, AppError> {
-    tauri::async_runtime::spawn_blocking(move || {
-        if client.external() {
-            let link = setup_link(client)?;
-            use tauri_plugin_opener::OpenerExt;
-            app.opener().open_url(link, None::<String>)
-                .map_err(|_| AppError::Other(format!("Could not open {}. Install it first, or use manual setup.", client.name())))?;
-            return Ok(SetupResult { external: true, changed: false, backup_path: None });
-        }
-        setup_add(client)
-    }).await.map_err(|_| AppError::Other("Client setup could not be completed.".into()))?
-}
 
-#[tauri::command]
-pub async fn mcp_setup_export(
-    app: tauri::AppHandle,
-    format: SetupFormat,
-) -> Result<Option<String>, AppError> {
-    use tauri_plugin_dialog::DialogExt;
-    let (name, extension, bytes) = setup_file(format)?;
-    let Some(picked) = app
-        .dialog()
-        .file()
-        .set_file_name(name)
-        .add_filter("MCP configuration", &[extension])
-        .blocking_save_file()
-    else {
-        return Ok(None);
-    };
-    let path = picked
-        .into_path()
-        .map_err(|_| AppError::Other("The selected file location is unavailable.".into()))?;
-    crate::fsutil::atomic_write(&path, &bytes, 0o600)?;
-    Ok(Some(path.to_string_lossy().into_owned()))
-}
 
 #[cfg(test)]
 #[path = "mcp_setup_tests.rs"]

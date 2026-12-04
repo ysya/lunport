@@ -7,7 +7,7 @@ import { Input } from "@/components/ui/input";
 import { CommandGroup, CommandInput, CommandItem } from "@/components/ui/command";
 import { Switch } from "@/components/ui/switch";
 import { buttonsIn, buttonTag, DISABLED, elementsOf, text, textIn } from "@/components/keychain/test-markup";
-import { tauriInvoke } from "@/lib/ipc";
+import { referenceInvoke } from "@/lib/ipc";
 import type { RecordOverview } from "@/lib/records";
 import { renderHook } from "@/lib/test-ipc";
 import { databaseInstancesQuery, newDatabase, suggestPort, type DatabaseDraft, type InstanceSummary, type SavedDatabase } from "@/lib/databases";
@@ -30,8 +30,8 @@ import { groupView, hostPayload, hostTransport, hostView, recordOverview } from 
 import { RecordField } from "./form";
 import { EntitlementsInput, EntitlementSuggestions, EntitlementSuggestionsView, GoogleAccountField, IapRouteFields, segmented } from "./IapRouteFields";
 
-vi.mock("@/lib/ipc", () => ({ tauriInvoke: vi.fn() }));
-beforeEach(() => vi.mocked(tauriInvoke).mockReset());
+vi.mock("@/lib/ipc", () => ({ referenceInvoke: vi.fn() }));
+beforeEach(() => vi.mocked(referenceInvoke).mockReset());
 
 /*
  * There is no DOM here, so the dialog is drawn two ways: as static markup (its words and the state of its controls), and as the
@@ -903,7 +903,7 @@ describe("the dialog as the Databases page mounts it", () => {
     // The account is chosen from gcloud's, the project is typed, and nothing was asked of the backend to draw this.
     expect(text(html)).toContain("gcloud's active account (frank@example.com)");
     expect(html).toContain(`value="${PROD}"`);
-    expect(vi.mocked(tauriInvoke)).not.toHaveBeenCalled();
+    expect(vi.mocked(referenceInvoke)).not.toHaveBeenCalled();
     expect(viewOf(client, { initial: newInProd }).props.instances).toEqual(listed([ORDERS_PG, REPORTS_PG]));
   });
 

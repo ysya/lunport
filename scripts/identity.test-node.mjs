@@ -149,7 +149,7 @@ test("the console helper is the main binary's name with -cli in both profiles", 
   for (const values of Object.values(readProfiles())) assert.equal(values.consoleHelper, `${values.mainBinary}-cli`);
 });
 
-test("Development is merged over Production, as tauri:dev merges it", t => {
+test("Development package metadata overrides Production", t => {
   const root = checkout(t, {
     [CONFIGURATIONS.production]: BASE,
     [CONFIGURATIONS.development]: { identifier: "com.example.acme.dev", productName: "Acme Dev", bundle: { active: false } },

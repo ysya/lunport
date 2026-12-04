@@ -1,0 +1,695 @@
+//! The host editor's Connect via, as the web interface draws it: how the host is reached, at its address or through a Google Cloud
+//! IAP route saved with it. The route is saved with the host, in the same write, against the route the draft began from.
+use super::super::cloud::{IapFields, blank_route};
+use super::*;
+use gpui::{ElementId, FontWeight, Subscription, Task, px};
+use lunport_service::desktop_core::cloud::{
+    CloudHost, GcloudAccountsView, HostRoute, HostTransport, OsLoginProfileView, RouteChange,
+    TransportKind, route_problem,
+};
+
+/// What the web interface says of a library whose writes are blocked, a refused route write included.
+const SYNC_PAUSED: &str = "Sync changes are paused while account data is reviewed.";
+/// Where an IAP route is kept, said under Connect via for the save the draft would make.
+const SYNCED: &str = "Saved with the host, so it syncs wherever the host does.";
+const LOCAL: &str = "Saved on this computer only.";
+
+/// The account, project and OS Login setting a Use OS Login username note speaks of.
+type NoteKey = (Option<String>, String, bool);
+
+/// The route half of the editor's draft: the choice, and the IAP fields as last typed. They stay while Address is chosen, so
+/// switching back finds them; only the choice decides what is saved.
+pub(super) struct ConnectVia {
+    /// Whether a new host begins on Google Cloud IAP, as the Google Cloud page's New IAP host asks.
+    prefer_iap: bool,
+    /// The host's saved route as it was read, where it is kept, and whether a route can be written; none until it is read.
+    begun: Option<HostRoute>,
+    latest: Option<HostRoute>,
+    _library_changes: Option<Task<()>>,
+    /// Why the saved route could not be read. The route is then left as it is.
+    failed: Option<String>,
+    /// Whether Google Cloud IAP is chosen rather than Address.
+    iap: bool,
+    fields: Option<IapFields>,
+    /// What the last use of the OS Login username learned, while it still speaks of the route's account, project and OS Login.
+    note: Option<(NoteKey, String)>,
+    /// Whether gcloud's accounts were asked for.
+    accounts: bool,
+    _watch: Vec<Subscription>,
+}
+
+/// The document the preview was started on.
+#[cfg(debug_assertions)]
+fn preview_document() -> Option<String> {
+    let mut args = std::env::args().skip_while(|arg| arg != "--preview");
+    args.next()?;
+    args.next()
+}
+
+/// Whether the program runs as the preview, which reaches neither gcloud nor Google.
+fn previewing() -> bool {
+    #[cfg(debug_assertions)]
+    return std::env::args_os().nth(1).is_some_and(|flag| flag == "--preview");
+    #[cfg(not(debug_assertions))]
+    false
+}
+
+/// The route the `host-iap` preview shows on its host, with synthetic accounts and suggestions.
+#[cfg(debug_assertions)]
+fn preview_route(host: &str) -> HostRoute {
+    use lunport_service::desktop_core::cloud::PamCheck;
+    HostRoute {
+        available: true,
+        route: Some(HostTransport {
+            host_id: host.into(),
+            kind: TransportKind::GcpIap {
+                project: "acme-prod-123456".into(),
+                zone: "asia-east1-b".into(),
+                instance: "web-2".into(),
+                interface: "nic0".into(),
+                account: Some("frank@example.com".into()),
+                os_login: true,
+                pam: Some(PamCheck {
+                    entitlements: vec!["prod-operate".into()],
+                    location: "global".into(),
+                    duration_secs: 1800,
+                    justification: None,
+                }),
+            },
+        }),
+        synced: true,
+        central: true,
+        writable: true,
+    }
+}
+
+#[cfg(debug_assertions)]
+fn preview_accounts() -> GcloudAccountsView {
+    use lunport_service::desktop_core::cloud::GcloudAccountView;
+    let account = |account: &str, state: &str| GcloudAccountView {
+        account: account.into(),
+        state: state.into(),
+        message: None,
+    };
+    GcloudAccountsView {
+        config_found: true,
+        active: Some("frank@example.com".into()),
+        accounts: vec![
+            account("frank@example.com", "signed_in"),
+            account("ops@example.com", "expired"),
+        ],
+    }
+}
+
+impl ConnectVia {
+    /// The route half of a draft that begins on Google Cloud IAP when the host, or the host a duplicate copies, has a route.
+    pub(super) fn new(edit: &Edit) -> Self {
+        Self {
+            begun: None,
+            latest: None,
+            _library_changes: None,
+            failed: None,
+            iap: match edit {
+                Edit::Host(host) | Edit::Duplicate(host) => host.route.is_some(),
+                _ => false,
+            },
+            fields: None,
+            note: None,
+            accounts: false,
+            prefer_iap: false,
+            _watch: Vec::new(),
+        }
+    }
+
+    /// Whether the saved route is still being read: Save and the choice wait for it.
+    pub(super) fn reading(&self) -> bool {
+        self.begun.is_none() && self.failed.is_none()
+    }
+
+    /// Whether a route can be written now.
+    fn writable(&self) -> bool {
+        self.latest.as_ref().or(self.begun.as_ref()).is_some_and(|route| route.writable)
+    }
+
+    fn unavailable(&self) -> bool {
+        self.latest.as_ref().or(self.begun.as_ref()).is_some_and(|route| !route.available)
+    }
+
+    fn changed_elsewhere(&self) -> bool {
+        self.unavailable()
+            || matches!((&self.begun, &self.latest), (Some(begun), Some(latest)) if begun.route != latest.route)
+    }
+
+    /// The route the draft would save: none for Address.
+    fn draft(&self, cx: &App) -> Result<Option<TransportKind>, String> {
+        match (&self.fields, self.iap) {
+            (Some(fields), true) => fields.kind(cx).map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    /// The sentence for the first bad IAP field; Address has no route to be wrong.
+    pub(super) fn problem(&self, cx: &App) -> Option<String> {
+        match self.draft(cx) {
+            Ok(Some(kind)) => route_problem(&kind),
+            Ok(None) => None,
+            Err(error) => Some(error),
+        }
+    }
+
+    /// The instance a new IAP host takes as its hostname, which Connect via does not show.
+    pub(super) fn instance(&self, cx: &App) -> Option<String> {
+        self.fields.as_ref().filter(|_| self.iap).map(|fields| fields.instance(cx))
+    }
+
+    /// The route half of the save: the route the editor began from (`expected`) and the route to save, none for Address; `None`
+    /// when the draft leaves the route as it is, or the route could not be read, so that the host is saved without touching it.
+    pub(super) fn change(
+        &self,
+        expected: Option<HostTransport>,
+        cx: &App,
+    ) -> Result<Option<RouteChange>, String> {
+        if self.begun.is_none() {
+            return Ok(None);
+        }
+        let kind = self.draft(cx)?;
+        Ok((kind != expected.as_ref().map(|route| route.kind.clone()))
+            .then_some(RouteChange { expected, kind }))
+    }
+
+    /// Whether the route half is an unsaved change. For a saved host, any route that would save differently, a blank IAP route
+    /// included; for a new host, only a route with something typed, as a new host's empty fields are not an edit yet either.
+    pub(super) fn unsaved(&self, expected: Option<HostTransport>, saved: bool, cx: &App) -> bool {
+        if self.begun.is_none() {
+            return false;
+        }
+        if saved {
+            return !matches!(self.change(expected, cx), Ok(None));
+        }
+        match self.draft(cx) {
+            Ok(Some(kind)) => kind != blank_route(),
+            Ok(None) => false,
+            Err(_) => true,
+        }
+    }
+}
+
+impl RecordsEditor {
+    /// The editor's IAP fields, once the route was read.
+    fn route_fields(view: &mut Self) -> Option<&mut IapFields> {
+        view.route.fields.as_mut()
+    }
+
+    /// The saved route a save is checked against: the host's own. A new host, a duplicate included, has none.
+    pub(super) fn expected_route(&self) -> Option<HostTransport> {
+        match &self.edit {
+            Edit::Host(_) => self.route.begun.as_ref().and_then(|begun| begun.route.clone()),
+            _ => None,
+        }
+    }
+
+    /// Reads the saved route of the host, or of the host a duplicate copies, and where it is kept.
+    pub(super) fn read_route(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = match &self.edit {
+            Edit::Host(host) | Edit::Duplicate(host) => Some(host.id.clone()),
+            Edit::NewHost => None,
+            Edit::NewKey | Edit::Key(_) => return,
+        };
+        #[cfg(debug_assertions)]
+        if let (Some(host), true) = (&id, preview_document().is_some_and(|d| d.starts_with("host-iap"))) {
+            let route = preview_route(host);
+            if preview_document().as_deref() == Some("host-iap-changed") {
+                let mut latest = preview_route(host);
+                latest.route = None;
+                self.route.latest = Some(latest);
+            }
+            return self.route_read(Ok(route), window, cx);
+        }
+        let core = self.core.clone();
+        let work = cx
+            .background_executor()
+            .spawn(async move { core.host_route(id.as_deref()) });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = work.await;
+            let _ = cx.update(|window, cx| {
+                view.update(cx, |this, cx| this.route_read(result, window, cx))
+            });
+        })
+        .detach();
+    }
+
+    /// Follow saved routes as the library changes, keeping the draft's original route until Reload.
+    pub(super) fn watch_route(&mut self, cx: &mut Context<Self>) {
+        let Edit::Host(host) = &self.edit else { return };
+        if previewing() {
+            return;
+        }
+        let core = self.core.clone();
+        let id = host.id.clone();
+        let mut changes = core.library_changes();
+        self.route._library_changes = Some(cx.spawn(async move |view, cx| {
+            while changes.changed().await.is_ok() {
+                let core = core.clone();
+                let id = id.clone();
+                let result = cx.background_executor().spawn(async move {
+                    core.host_route(Some(&id))
+                }).await;
+                if let Ok(route) = result
+                    && view.update(cx, |this, cx| {
+                        this.route.latest = Some(route);
+                        cx.notify();
+                    }).is_err()
+                {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn reload_route(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Edit::Host(host) = &self.edit else { return };
+        if self.saving || self.route.unavailable() {
+            return;
+        }
+        let id = host.id.clone();
+        #[cfg(debug_assertions)]
+        if previewing() {
+            self.route = ConnectVia::new(&self.edit);
+            self.route_read(Ok(preview_route(&id)), window, cx);
+            return;
+        }
+        self.saving = true;
+        let core = self.core.clone();
+        let read = cx.background_executor().spawn(async move { core.snapshot() });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = read.await;
+            let _ = view.update_in(cx, |this, window, cx| {
+                this.saving = false;
+                match result {
+                    Ok(snapshot) => {
+                        if let Some(host) = snapshot.hosts.iter().find(|host| host.id == id) {
+                            *this = Self::new(this.core.clone(), this.runtime.clone(),
+                                Edit::Host(Box::new(host.clone())), &snapshot, window, cx);
+                            this.focus_handle(cx).focus(window);
+                        } else {
+                            this.error = Some("This host changed or became unavailable.".into());
+                        }
+                    }
+                    Err(error) => this.error = Some(crate::ai_request::reveal(&error)),
+                }
+                cx.notify();
+            });
+        }).detach();
+        cx.notify();
+    }
+
+    fn route_read(&mut self, result: Result<HostRoute, String>, window: &mut Window, cx: &mut Context<Self>) {
+        match result {
+            Ok(begun) => {
+                // The fields begin as the saved route, or as a duplicate's copy of its source's.
+                let began = begun.route.as_ref().map(|route| route.kind.clone());
+                let fields = IapFields::new(began.as_ref(), window, cx);
+                self.route._watch = fields.watch(Self::route_changed, cx);
+                self.route.iap = began.is_some() || self.route.prefer_iap;
+                self.route.fields = Some(fields);
+                self.route.begun = Some(begun);
+                #[cfg(debug_assertions)]
+                if preview_document().is_some_and(|d| d.starts_with("host-iap")) {
+                    if let Some(fields) = &mut self.route.fields {
+                        fields.offer_accounts(Some(&preview_accounts()), window, cx);
+                        fields.show_found(vec!["prod-operate".into(), "prod-deploy".into()], cx);
+                    }
+                    if let Some(fields) = &self.route.fields {
+                        self.route._watch = fields.watch(Self::route_changed, cx);
+                    }
+                    self.route.accounts = true;
+                    if preview_document().as_deref() == Some("host-iap-options") {
+                        // The route's fields at the top of the drawer, with their options unfolded below them.
+                        self.scroll.set_offset(gpui::point(px(0.), px(-430.)));
+                    }
+                }
+                if self.route.iap {
+                    self.read_accounts(window, cx);
+                }
+                self.route_changed(cx);
+            }
+            Err(error) => self.route.failed = Some(error),
+        }
+        cx.notify();
+    }
+
+    /// Offers gcloud's accounts in the Google account field, read once the route is shown.
+    fn read_accounts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.route.accounts || previewing() {
+            return;
+        }
+        self.route.accounts = true;
+        let core = self.core.clone();
+        let runtime = self.runtime.clone();
+        let work = cx
+            .background_executor()
+            .spawn(async move { core.cloud_accounts(&runtime, false) });
+        cx.spawn_in(window, async move |view, cx| {
+            let Ok(accounts) = work.await else {
+                return;
+            };
+            let _ = cx.update(|window, cx| {
+                view.update(cx, |this, cx| {
+                    if let Some(fields) = &mut this.route.fields {
+                        fields.offer_accounts(Some(&accounts.accounts), window, cx);
+                    }
+                    if let Some(fields) = &this.route.fields {
+                        this.route._watch = fields.watch(Self::route_changed, cx);
+                    }
+                    cx.notify();
+                })
+            });
+        })
+        .detach();
+    }
+
+    /// Looks up the entitlements the route's account may request as the fields name them.
+    fn route_changed(&mut self, cx: &mut Context<Self>) {
+        let core = self.core.clone();
+        if let Some(fields) = self.route.fields.as_mut() {
+            fields.look_up(&core, Self::route_fields, cx);
+        }
+    }
+
+    /// Begins a new host on Google Cloud IAP, as the Google Cloud page's New IAP host does.
+    pub(crate) fn start_on_iap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.route.prefer_iap = true;
+        if self.route.fields.is_some() {
+            self.choose_via(true, window, cx);
+        }
+    }
+
+    /// Chooses Address or Google Cloud IAP.
+    fn choose_via(&mut self, iap: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.route.iap = iap;
+        if iap {
+            self.read_accounts(window, cx);
+            self.route_changed(cx);
+        }
+        cx.notify();
+    }
+
+    /// What the note under Use OS Login username speaks of now.
+    fn note_key(&self, cx: &App) -> Option<NoteKey> {
+        let fields = self.route.fields.as_ref()?;
+        Some((fields.account(cx), fields.project(cx), fields.os_login()))
+    }
+
+    /// Asks OS Login for the POSIX username of the route's account in the route's project and puts it in the Username field, saved
+    /// with the host like any other edit; nothing is written now.
+    fn use_os_login_username(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(fields), Some(key)) = (&self.route.fields, self.note_key(cx)) else {
+            return;
+        };
+        if self.saving {
+            return;
+        }
+        if previewing() {
+            self.error = Some("The preview does not run gcloud or call Google.".into());
+            cx.notify();
+            return;
+        }
+        let project = fields.project(cx);
+        let account = fields.account(cx);
+        let host = match &self.edit {
+            Edit::Host(host) => Some(CloudHost {
+                host: (**host).clone(),
+                route: self.expected_route(),
+                route_storage: None,
+            }),
+            _ => None,
+        };
+        self.saving = true;
+        self.error = None;
+        self.route.note = None;
+        let core = self.core.clone();
+        let work = cx.background_executor().spawn(async move {
+            core.cloud_os_login(&project, account.as_deref(), host.as_ref())
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = work.await;
+            let _ = cx.update(|window, cx| {
+                view.update(cx, |this, cx| {
+                    this.saving = false;
+                    this.os_login_found(result, key, window, cx);
+                    cx.notify();
+                })
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn os_login_found(
+        &mut self,
+        result: Result<OsLoginProfileView, String>,
+        key: NoteKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let profile = match result {
+            Ok(profile) => profile,
+            Err(error) => {
+                self.error = Some(error);
+                return;
+            }
+        };
+        let Some(name) = profile.username else {
+            self.error = Some(format!(
+                "OS Login has no POSIX account for {} in this project; the project may not have OS Login enabled.",
+                profile.account
+            ));
+            return;
+        };
+        if let Fields::Host { user, .. } = &self.fields {
+            user.update(cx, |input, cx| input.set_value(name.clone(), window, cx));
+        }
+        let unregistered = if profile.key_registered == Some(false) {
+            " This key is not registered with OS Login yet; it is registered at the first connection."
+        } else {
+            ""
+        };
+        self.route.note = Some((key, format!("OS Login username: {name}.{unregistered}")));
+    }
+
+    /// Use OS Login username under the Username field while the route uses OS Login, with what its last use learned. Off while
+    /// the host takes its username from its Group, which the field does not decide.
+    pub(super) fn os_login_username(&self, field: Div, cx: &mut Context<Self>) -> Div {
+        let Some(fields) = self.route.fields.as_ref().filter(|f| self.route.iap && f.os_login()) else {
+            return field;
+        };
+        let inherited = self
+            .details
+            .as_ref()
+            .is_some_and(|details| details.inherits(InheritedField::User));
+        let off = self.saving || fields.project(cx).is_empty() || inherited;
+        let theme = cx.theme();
+        let color = if off {
+            ui::mix(theme.primary, gpui::transparent_black(), 0.5)
+        } else {
+            theme.primary
+        };
+        let press = div()
+            .id("use-os-login-username")
+            .text_size(rems(0.75))
+            .text_color(color)
+            .child("Use OS Login username")
+            .when(!off, |press| {
+                press
+                    .cursor_pointer()
+                    .hover(|press| press.underline())
+                    .on_click(cx.listener(|this, _, window, cx| this.use_os_login_username(window, cx)))
+            });
+        let note = if inherited {
+            Some("This host takes its username from its Group; change it there, or stop inheriting it in the host editor.".to_owned())
+        } else {
+            let now = self.note_key(cx);
+            self.route
+                .note
+                .as_ref()
+                .filter(|(key, _)| Some(key) == now.as_ref())
+                .map(|(_, note)| note.clone())
+        };
+        field.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(rems(0.25))
+                .child(press)
+                .children(note.map(|note| ui::hint(note, cx))),
+        )
+    }
+
+    /// What the route lets the editor say above its sections: that the library's writes keep the route as it is, that the route
+    /// could not be read, and what the edited route still needs.
+    pub(super) fn route_status(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let theme = cx.theme();
+        let line = |text: String, color| {
+            div()
+                .flex_none()
+                .text_size(rems(0.875))
+                .line_height(gpui::relative(1.45))
+                .text_color(color)
+                .child(text)
+        };
+        if self.route.begun.is_some() && !self.route.writable() {
+            return Some(line(SYNC_PAUSED.into(), theme.danger));
+        }
+        if let Some(error) = &self.route.failed {
+            return Some(line(crate::ai_request::reveal(error), theme.danger));
+        }
+        let saved = matches!(self.edit, Edit::Host(_));
+        if self.route.unsaved(self.expected_route(), saved, cx) {
+            return self.route.problem(cx).map(|problem| line(problem, theme.muted_foreground));
+        }
+        None
+    }
+
+    pub(super) fn route_notice(&self, cx: &mut Context<Self>) -> Option<Div> {
+        self.route.changed_elsewhere().then(|| {
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(rems(0.75))
+                .p(rems(0.75))
+                .border_1()
+                .border_color(cx.theme().border)
+                .rounded(rems(0.375))
+                .text_size(rems(0.875))
+                .child("This host changed or became unavailable. Your draft and saved revision are retained.")
+                .child(Button::new("reload-host-route")
+                    .outline()
+                    .small()
+                    .label("Reload saved settings")
+                    .disabled(self.saving || self.route.unavailable())
+                    .on_click(cx.listener(|this, _, window, cx| this.reload_route(window, cx))))
+        })
+    }
+
+    /// Whether Save must wait: the route is still being read, a route change cannot be written now, or the IAP route the draft
+    /// would save is not acceptable yet.
+    pub(super) fn route_blocks_save(&self, cx: &App) -> bool {
+        if self.route.reading() || self.route.unavailable() {
+            return true;
+        }
+        let changed = matches!(self.route.change(self.expected_route(), cx), Ok(Some(_)));
+        (changed && !self.route.writable()) || self.route.problem(cx).is_some()
+    }
+
+    /// The bordered Connect via block: what the choice means, the choice itself, and the fields of the one chosen: the hostname
+    /// beside the port, or the IAP route with the instance in the hostname's place.
+    pub(super) fn connect_via(&self, hostname: Div, port: Div, cx: &mut Context<Self>) -> Div {
+        let theme = cx.theme();
+        let (border, muted, input, foreground, quiet) = (
+            theme.border,
+            theme.muted,
+            theme.input,
+            theme.foreground,
+            theme.muted_foreground,
+        );
+        let locked = self.saving || !self.route.writable();
+        let iap = self.route.iap;
+        let description = if !iap {
+            "The hostname or IP address this host is dialed at."
+        } else {
+            let unchanged = matches!(self.route.change(self.expected_route(), cx), Ok(None));
+            let begun = self.route.begun.as_ref();
+            let synced = if unchanged {
+                begun.is_some_and(|begun| begun.synced)
+            } else {
+                begun.is_some_and(|begun| begun.central)
+            };
+            if synced { SYNCED } else { LOCAL }
+        };
+        // The choice, drawn as a row of buttons on the muted ground, the chosen one raised, as the web interface draws a radio group.
+        let choice = |index: u64, label: &'static str, symbol: Option<&'static str>, on: bool, cx: &mut Context<Self>| {
+            div()
+                .id(ElementId::NamedInteger("connect-via".into(), index))
+                .flex_1()
+                .h(rems(1.75))
+                .px(rems(0.5))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(rems(0.375))
+                .border_1()
+                .rounded(rems(0.4))
+                .text_size(rems(0.875))
+                .font_weight(FontWeight::MEDIUM)
+                .whitespace_nowrap()
+                .children(symbol.map(|name| ui::icon(name).size(rems(1.))))
+                .child(label)
+                .when(on, |choice| {
+                    choice
+                        .border_color(input)
+                        .bg(ui::mix(input, gpui::transparent_black(), 0.3))
+                        .text_color(foreground)
+                })
+                .when(!on, |choice| choice.border_color(gpui::transparent_black()).text_color(quiet))
+                .when(locked, |choice| choice.opacity(0.5))
+                .when(!locked, |choice| {
+                    choice
+                        .cursor_pointer()
+                        .when(!on, |choice| choice.hover(move |choice| choice.text_color(foreground)))
+                        .on_click(cx.listener(move |this, _, window, cx| this.choose_via(index == 1, window, cx)))
+                })
+        };
+        let choices = div()
+            .w_full()
+            .flex()
+            .gap(px(2.))
+            .p(px(3.))
+            .rounded(rems(0.5))
+            .bg(muted)
+            .child(choice(0, "Address", None, !iap, cx))
+            .child(choice(1, "Google Cloud IAP", Some("cloud"), iap, cx));
+        let block = div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(rems(1.))
+            .p(rems(1.))
+            .border_1()
+            .border_color(border)
+            .rounded(rems(0.5))
+            .bg(ui::mix(muted, gpui::transparent_black(), 0.2))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(rems(0.5))
+                    .child(
+                        div()
+                            .child(ui::field_label("Connect via"))
+                            .child(ui::hint(description, cx)),
+                    )
+                    .child(choices),
+            );
+        match (&self.route.fields, iap) {
+            (Some(fields), true) => block.children(fields.render(
+                "host-route",
+                port.into_any_element(),
+                locked,
+                Self::route_fields,
+                Self::route_changed,
+                cx,
+            )),
+            // A route still being read shows no fields yet.
+            (None, true) => block,
+            _ => block.child(
+                div()
+                    .grid()
+                    .grid_cols(3)
+                    .gap(rems(1.))
+                    .child(hostname.col_span(2))
+                    .child(port),
+            ),
+        }
+    }
+}

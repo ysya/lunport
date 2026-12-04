@@ -1,37 +1,66 @@
-//! Search the saved library and send a selection to the shared Workspace window.
+//! The library window: browse and search what is saved, edit a host or a key in the drawer over its right edge, and send
+//! everything else to the shared Workspace window.
 use crate::{
     backend::{self, Catalog, Host},
     databases, settings,
-    workspace::{Source, Workspace},
+    workspace::{
+        QuickConnect,
+        Closed, Connect, Edit, GroupEditor, RecordsEditor, Saved, Source, Workspace,
+        pages::{self, LibraryPage},
+    },
 };
 use gpui::{
-    AnyWindowHandle, App, Bounds, Context, DisplayId, Entity, Global, KeyBinding, SharedString,
+    AnyWindowHandle, App, Bounds, Context, DisplayId, Entity, Focusable, Global, KeyBinding, SharedString,
     TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions, actions, div, prelude::*, px,
-    rgb, size,
+    size,
 };
-use gpui_component::{
-    button::Button,
-    input::{Input, InputEvent, InputState},
-};
+use gpui_component::input::{Input, InputEvent, InputState};
 
+mod hosts;
+mod keys;
+// Named apart from the `databases` module of the catalog, which this file uses.
+#[path = "connections/databases.rs"]
+mod database_page;
+pub(crate) use database_page::environment_badge;
+mod render;
 mod smoke;
 pub(crate) use smoke::run as smoke;
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum Open {
     Workspace,
+    /// Quick connect, over the Workspace window.
+    QuickConnect,
+    /// The Keys page of the library window.
+    Keys,
     Host(String, bool),
     Database(String),
     EditHost(String),
+    /// A new host that starts from the settings of the saved host with this id.
+    DuplicateHost(String),
     EditDatabase(String),
     NewHost,
     NewDatabase,
     Key(String),
     NewKey,
+    HostFiles(String),
+    /// A new Group, inside the Group with this id or at the top level.
+    NewGroup(Option<String>),
+    EditGroup(String),
+    /// Importing and exporting hosts and Groups.
+    LibraryFiles,
+    /// Exporting the library's hosts and Groups straight to a file.
+    ExportLibrary,
+    /// The dialog of saved workspaces and exports.
+    SavedWorkspaces,
     Sync,
     Tunnels,
+    /// The record of what AI clients did.
+    Activity,
     DatabasePorts,
     Cloud,
+    /// A new host that begins on Google Cloud IAP.
+    NewIapHost,
 }
 
 struct Windows {
@@ -41,7 +70,10 @@ struct Windows {
 }
 impl Global for Windows {}
 
-actions!(native_connections, [ShowConnections, CloseConnections]);
+actions!(
+    native_connections,
+    [ShowConnections, CloseConnections, ReloadLibrary, DismissEditor]
+);
 
 pub(crate) fn init(source: Source, cx: &mut App) {
     if let Source::Owned { core, .. } = &source {
@@ -58,38 +90,54 @@ pub(crate) fn init(source: Source, cx: &mut App) {
         workspace: None,
         connections: None,
     });
-    let shortcut = if cfg!(target_os = "macos") {
-        "cmd-k"
-    } else {
-        "ctrl-shift-k"
-    };
     let close = if cfg!(target_os = "macos") {
         "cmd-w"
     } else {
         "ctrl-w"
     };
+    let (quick, workspace_quick) = if cfg!(target_os = "macos") {
+        ("cmd-k", "cmd-k")
+    } else {
+        cx.bind_keys([KeyBinding::new("ctrl-k", QuickConnect, Some("WorkspaceWithoutSession"))]);
+        ("ctrl-k", "ctrl-shift-k")
+    };
     cx.bind_keys([
-        KeyBinding::new(shortcut, ShowConnections, Some("Workspace")),
+        KeyBinding::new(quick, QuickConnect, Some("Connections")),
+        KeyBinding::new(workspace_quick, QuickConnect, Some("Workspace")),
+        // The page's search also answers the web interface's shortcut for it.
         KeyBinding::new(
             if cfg!(target_os = "macos") {
-                "cmd-k"
+                "cmd-f"
             } else {
-                "ctrl-k"
+                "ctrl-f"
             },
             ShowConnections,
             Some("Connections"),
         ),
         KeyBinding::new(close, CloseConnections, Some("Connections")),
+        KeyBinding::new("escape", DismissEditor, Some("Connections")),
     ]);
     cx.on_action(|_: &ShowConnections, cx| open(None, cx));
+    cx.on_action(|_: &QuickConnect, cx| quick_connect(None, cx));
     cx.on_window_closed(|cx| sync_focus(cx)).detach();
 }
 
 pub(crate) fn workspace_is_saving(cx: &App) -> bool {
-    cx.try_global::<Windows>()
-        .and_then(|windows| windows.workspace.as_ref())
+    let Some(windows) = cx.try_global::<Windows>() else {
+        return false;
+    };
+    let workspace = windows
+        .workspace
+        .as_ref()
         .and_then(|(_, view)| view.upgrade())
-        .is_some_and(|workspace| workspace.read(cx).saving_other_documents(cx))
+        .is_some_and(|workspace| workspace.read(cx).saving_other_documents(cx));
+    // A page of the library window can be in the middle of a change too.
+    let library = windows
+        .connections
+        .as_ref()
+        .and_then(|(_, view)| view.upgrade())
+        .is_some_and(|view| view.read(cx).saving(cx));
+    workspace || library
 }
 
 pub(crate) fn register_workspace(window: &Window, view: &Entity<Workspace>, cx: &mut App) {
@@ -144,9 +192,80 @@ pub(crate) fn open(display: Option<DisplayId>, cx: &mut App) {
     present(display, None, cx);
 }
 
+/// Shows the library window and opens `action` in it once the library has been read.
+pub(crate) fn open_in_library(action: Open, cx: &mut App) {
+    open(None, cx);
+    when_read(move |view, window, cx| view.launch(action.clone(), window, cx), cx);
+}
+
+/// Shows the library window on its Hosts page, every host listed, with the host `id` chosen and its details open.
+pub(crate) fn show_host_in_library(id: String, cx: &mut App) {
+    open(None, cx);
+    when_read(
+        move |view, window, cx| {
+            view.show(Page::Hosts, window, cx);
+            view.scope = Scope::All;
+            view.selected = Some(id.clone());
+            view.inspected = Some(id.clone());
+            cx.notify();
+        },
+        cx,
+    );
+}
+
+/// Opens the host editor in the library window, as the Google Cloud page's hosts do: on the host with this id, or on a new host
+/// that begins on Google Cloud IAP.
+pub(crate) fn edit_host_in_library(id: Option<String>, cx: &mut App) {
+    open(None, cx);
+    when_read(
+        move |view, window, cx| {
+            let action = id.clone().map_or(Open::NewIapHost, Open::EditHost);
+            view.launch(action, window, cx);
+        },
+        cx,
+    );
+}
+
+/// Runs `then` on the library window once it has read the library, waiting up to ten seconds.
+fn when_read(then: impl Fn(&mut Connections, &mut Window, &mut Context<Connections>) + 'static, cx: &mut App) {
+    cx.spawn(async move |cx| {
+        for _ in 0..400 {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(25))
+                .await;
+            let done = cx.update(|cx| {
+                let Some((handle, view)) = cx.global::<Windows>().connections.clone() else {
+                    return false;
+                };
+                let Some(view) = view.upgrade() else {
+                    return false;
+                };
+                if view.read(cx).entries.is_none() {
+                    return false;
+                }
+                let _ = handle.update(cx, |_, window, cx| view.update(cx, |view, cx| then(view, window, cx)));
+                true
+            });
+            if done.unwrap_or(true) {
+                break;
+            }
+        }
+    })
+    .detach();
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn open_from_shortcut(token: Option<String>, cx: &mut App) {
-    present(None, token, cx);
+    if let Err(error) = show_workspace(Open::QuickConnect, active_display(cx), cx) {
+        eprintln!("{error}");
+        present(None, token, cx);
+        return;
+    }
+    if let Some(token) = token
+        && let Some(handle) = cx.global::<Windows>().workspace.as_ref().map(|(handle, _)| *handle)
+    {
+        let _ = handle.update(cx, |_, window, cx| crate::system::activate_from_portal(token, window, cx));
+    }
 }
 
 fn present(display: Option<DisplayId>, token: Option<String>, cx: &mut App) {
@@ -178,7 +297,7 @@ fn present(display: Option<DisplayId>, token: Option<String>, cx: &mut App) {
         }
         let display = display.or_else(|| active_display(cx));
         let bounds =
-            WindowBounds::Windowed(Bounds::centered(display, size(px(920.), px(680.)), cx));
+            WindowBounds::Windowed(Bounds::centered(display, size(px(1100.), px(720.)), cx));
         if let Some(handle) = new_launcher(display, bounds, None, cx) {
             #[cfg(target_os = "linux")]
             if let Some(token) = token {
@@ -205,10 +324,13 @@ fn new_launcher(
         WindowOptions {
             display_id: display,
             window_bounds: Some(bounds),
-            window_min_size: Some(size(px(640.), px(500.))),
+            window_min_size: Some(size(px(800.), px(560.))),
+            // The top bar takes the title bar's place on macOS, under the window's own buttons.
             titlebar: Some(TitlebarOptions {
                 title: Some("Connections".into()),
-                ..Default::default()
+                appears_transparent: cfg!(target_os = "macos"),
+                traffic_light_position: cfg!(target_os = "macos")
+                    .then(|| gpui::point(px(14.), px(14.))),
             }),
             ..crate::window_options()
         },
@@ -259,6 +381,12 @@ pub(crate) fn restore_wayland_launcher(handle: AnyWindowHandle, cx: &mut App) ->
     true
 }
 
+#[cfg(debug_assertions)]
+pub(crate) fn smoke_quick_connect(cx: &App) -> Option<AnyWindowHandle> {
+    let (handle, view) = cx.global::<Windows>().workspace.as_ref()?;
+    (cx.windows().contains(handle) && view.upgrade()?.read(cx).smoke_palette_open()).then_some(*handle)
+}
+
 #[cfg(all(target_os = "linux", debug_assertions))]
 pub(crate) fn smoke_launcher(
     cx: &mut App,
@@ -274,6 +402,201 @@ pub(crate) fn smoke_launcher(
             .ok()?;
     }
     Some((handle, field.read(cx).value()))
+}
+
+/// Opens one of the Workspace's documents on the preview library, by its name.
+#[cfg(debug_assertions)]
+pub(crate) fn preview(document: &str, cx: &mut App) {
+    // The preview library's second host: in a Group, with a jump host, tags and notes.
+    const HOST: &str = "00000000000000a2";
+    // The Group that host is in.
+    const GROUP: &str = "00000000000000b1";
+    // A page or a selection of Connections itself.
+    let library = |change: fn(&mut Connections)| {
+        move |cx: &mut App| {
+            if let Some(view) = cx
+                .global::<Windows>()
+                .connections
+                .as_ref()
+                .and_then(|(_, view)| view.upgrade())
+            {
+                view.update(cx, |view, cx| {
+                    change(view);
+                    cx.notify();
+                });
+            }
+        }
+    };
+    // A page the library window makes when it is first shown, in the state the document names.
+    let state = document.to_owned();
+    let shown = move |action: Open, cx: &mut App| {
+        cx.defer(move |cx| {
+            let Some((handle, view)) = cx.global::<Windows>().connections.clone() else {
+                return;
+            };
+            let _ = handle.update(cx, |_, window, cx| {
+                view.update(cx, |view, cx| {
+                    let transfer = matches!(action, Open::SavedWorkspaces);
+                    view.launch(action, window, cx);
+                    let page = if transfer {
+                        view.transfer.as_ref().map(|transfer| &transfer.page)
+                    } else {
+                        view.pages.get(&view.page)
+                    };
+                    if let Some(page) = page {
+                        pages::preview(page, &state, window, cx);
+                    }
+                })
+            });
+        })
+    };
+    if database_page::preview(document, cx) {
+        return;
+    }
+    match document {
+        "ai-migration-toast" => return crate::identity::mcp_notice::preview(cx),
+        "details" => {
+            return cx.defer(library(|view| {
+                view.selected = Some(HOST.into());
+                view.inspected = Some(HOST.into());
+            }))
+        }
+        "details-iap" => {
+            return when_read(
+                |view, _, cx| {
+                    use lunport_service::desktop_core::cloud::{HostTransport, TransportKind};
+                    if let Some(entries) = &mut view.entries
+                        && let Some(snapshot) = &mut entries.snapshot
+                        && let Some(host) = snapshot.hosts.iter_mut().find(|host| host.id == HOST)
+                    {
+                        host.route = Some(HostTransport {
+                            host_id: HOST.into(),
+                            kind: TransportKind::GcpIap {
+                                project: "acme-dev-654321".into(),
+                                zone: "asia-east1-b".into(),
+                                instance: "web-1".into(),
+                                interface: "nic0".into(),
+                                account: Some("frank@example.com".into()),
+                                os_login: true,
+                                pam: None,
+                            },
+                        });
+                        view.selected = Some(HOST.into());
+                        view.inspected = Some(HOST.into());
+                        cx.notify();
+                    }
+                },
+                cx,
+            );
+        }
+        "hosts-group" => return cx.defer(library(|view| view.scope = Scope::Group(GROUP.into()))),
+        "hosts-selecting" => {
+            return cx.defer(library(|view| {
+                view.selecting = true;
+                view.checked.insert(HOST.into());
+            }))
+        }
+        "hosts-attention" => return cx.defer(library(|view| view.scope = Scope::NeedsAttention)),
+        // Recent, with connections made up in memory once the library is read: a preview records none.
+        "hosts-recent" | "hosts-recent-empty" => {
+            let made_up = document == "hosts-recent";
+            return when_read(
+                move |view, _, cx| {
+                    view.scope = Scope::Recent;
+                    if let Some(entries) = view.entries.as_mut().filter(|_| made_up) {
+                        for (host, at) in entries.hosts.iter_mut().zip([2_000, 1_000]) {
+                            host.recent = Some(at);
+                        }
+                    }
+                    cx.notify();
+                },
+                cx,
+            );
+        }
+        // The page reads its own state from the rest of the name.
+        activity if activity.starts_with("activity") => return shown(Open::Activity, cx),
+        "collapsed" => return cx.defer(library(|view| view.navigation_collapsed = true)),
+        _ => {}
+    }
+    // The other windows show their own states, and so do the pages that are views of their own, each by the start of the name.
+    if let Some(state) = document.strip_prefix("settings") {
+        return settings::preview(state.trim_start_matches('-'), cx);
+    }
+    if let Some(state) = document.strip_prefix("ask-") {
+        return crate::approval::preview(state, cx);
+    }
+    if document.starts_with("key") {
+        return keys::preview(document, cx);
+    }
+    if document.contains("tunnel") {
+        return shown(Open::Tunnels, cx);
+    }
+    if document.starts_with("cloud") {
+        return shown(Open::Cloud, cx);
+    }
+    if document.starts_with("sync") {
+        return shown(Open::Sync, cx);
+    }
+    if document.starts_with("import-transfer") {
+        return shown(Open::SavedWorkspaces, cx);
+    }
+    if document.starts_with("import") {
+        return shown(Open::LibraryFiles, cx);
+    }
+    // An editor opens in the drawer once the library has been read.
+    let editor = match document {
+        "host" | "host-end" | "host-iap" | "host-iap-options" | "host-iap-changed" => Some(Open::EditHost(HOST.into())),
+        "host-duplicate" => Some(Open::DuplicateHost(HOST.into())),
+        "new-host" => Some(Open::NewHost),
+        "new-iap-host" => Some(Open::NewIapHost),
+        "new-key" => Some(Open::NewKey),
+        "group" => Some(Open::EditGroup(GROUP.into())),
+        "new-group" => Some(Open::NewGroup(None)),
+        _ => None,
+    };
+    if let Some(action) = editor {
+        let end = document.ends_with("-end");
+        when_read(
+            move |view, window, cx| {
+                view.launch(action.clone(), window, cx);
+                if let Some(drawer) = view.drawer.as_ref().filter(|_| end) {
+                    drawer.editor.read(cx).show_end();
+                }
+            },
+            cx,
+        );
+        return;
+    }
+    let action = match document {
+        name if name.starts_with("workspace") => Open::Workspace,
+        _ => {
+            eprintln!("Preview documents: ai-migration-toast, details, collapsed, hosts-group, hosts-selecting, hosts-attention, hosts-recent, hosts-recent-empty; host, host-end, host-iap, host-iap-options, host-duplicate, new-host, new-iap-host, new-key, group, new-group; keys…, key-…, databases, databases-empty, databases-earlier, database, database-server, database-unsupported, database-grant, database-server-grant, database-create-tunnel, ports, new-database…, database-edit…, activity…, tunnels, new-tunnel, cloud…, sync…, import…, settings-…, ask-…, workspace-….");
+            return;
+        }
+    };
+    let state = document.to_owned();
+    cx.defer(move |cx| {
+        if let Err(error) = show_workspace(action, None, cx) {
+            eprintln!("{error}");
+        }
+        // The Workspace shows a state of its own by the name after `workspace-`.
+        if let (Some(state), Some((handle, view))) =
+            (state.strip_prefix("workspace-"), cx.global::<Windows>().workspace.clone())
+        {
+            let _ = handle.update(cx, |_, window, cx| {
+                view.update(cx, |workspace, cx| workspace.preview(state, window, cx))
+            });
+        }
+    });
+}
+
+/// Shows the Workspace window with Quick connect open over it, as the web interface's shortcut does from either window.
+pub(crate) fn quick_connect(display: Option<DisplayId>, cx: &mut App) {
+    let display = display.or_else(|| active_display(cx));
+    if let Err(error) = show_workspace(Open::QuickConnect, display, cx) {
+        eprintln!("{error}");
+        open(display, cx);
+    }
 }
 
 pub(crate) fn open_tray_host(id: String, cx: &mut App) {
@@ -317,64 +640,333 @@ fn show_workspace(action: Open, display: Option<DisplayId>, cx: &mut App) -> Res
         .map_err(|_| "Could not open Workspace.".to_string())
 }
 
+/// A saved host as its card shows it.
+struct HostCard {
+    id: String,
+    name: String,
+    address: String,
+    user: String,
+    group: Option<String>,
+    /// The names of the Groups the host is in, outermost first.
+    path: String,
+    tags: Vec<String>,
+    /// Whether the host has what a connection needs.
+    ready: bool,
+    /// What keeps it from connecting, when something does.
+    readiness: &'static str,
+    /// Whether it is reached through Google Cloud IAP.
+    iap: bool,
+    port: u16,
+    authentication: String,
+    notes: String,
+    /// When the last connection to it opened, in milliseconds since the Unix epoch, when it is one of the recent ones.
+    recent: Option<u64>,
+}
+
+/// A Group as the browse column lists it.
+struct GroupRow {
+    id: String,
+    name: String,
+    parent: Option<String>,
+    /// The names of the Groups it is in and its own, outermost first.
+    path: String,
+    /// The hosts directly in it.
+    hosts: usize,
+}
+
+/// A saved SSH key as its row and its details show it.
+#[derive(Clone)]
+struct KeyCard {
+    id: String,
+    name: String,
+    kind: String,
+    fingerprint: String,
+    public_key: String,
+    available: bool,
+    /// The names of the hosts that sign in with the key.
+    used_by: Vec<String>,
+}
+
 struct Entries {
     catalog: Catalog,
-    keys: Vec<(String, String)>,
-    tags: Vec<(String, Vec<String>)>,
+    hosts: Vec<HostCard>,
+    groups: Vec<GroupRow>,
+    keys: Vec<KeyCard>,
     editable: bool,
+    /// What the status bar says of sync, and what its button offers.
+    sync: Option<(String, &'static str)>,
+    /// The sync status the summary was read from: its Sync now runs a round against it when a round can run.
+    sync_status: Option<lunport_service::desktop_core::sync_ui::Status>,
+    /// The library the cards were read from, which an editor opens on. A library read through another program has none.
+    snapshot: Option<lunport_service::desktop_core::LibrarySnapshot>,
 }
+
+/// The editor open over the window's right edge, and what follows its saving and closing.
+struct Drawer {
+    editor: Entity<RecordsEditor>,
+    _events: [gpui::Subscription; 3],
+}
+
+/// The Group editor open over the middle of the window, and what follows its saving and closing.
+struct GroupDialog {
+    editor: Entity<GroupEditor>,
+    _events: [gpui::Subscription; 2],
+}
+
+/// The saved workspaces dialog over the current page.
+struct SavedWorkspaces {
+    page: LibraryPage,
+    _closed: gpui::Subscription,
+}
+
+/// One summary of sync for the status bar, in the web interface's words.
+fn sync_summary(s: &lunport_service::desktop_core::sync_ui::Status) -> (String, &'static str) {
+    let fixed = |text: &str, action| (text.to_owned(), action);
+    if s.login_pending {
+        fixed("Waiting for browser sign-in…", "Open sync")
+    } else if !s.available || !s.configured {
+        fixed("Local library · Sync is optional", "Set up sync")
+    } else if s.connecting {
+        fixed("Unlocking and connecting this device…", "Open sync")
+    } else if s.phase == "revoked" {
+        fixed("This device’s access was revoked", "Review device access")
+    } else if s.replacement_pending {
+        fixed("Device replacement needs attention", "Review recovery")
+    } else if s.needs_recovery {
+        fixed("Reconnect this device to unlock sync", "Review recovery")
+    } else if s.needs_reconciliation {
+        fixed("Restored history needs review", "Review history")
+    } else if !s.has_session || s.phase == "signed_out" {
+        fixed("Sign in to resume sync", "Sign in")
+    } else if s.phase == "rekey" {
+        fixed("Finishing encryption key rotation…", "Review sync")
+    } else if s.phase == "setup" || s.phase == "backup_required" {
+        fixed("Create your sync password", "Set password")
+    } else if s.phase == "awaiting_approval" {
+        fixed("Unlock your library to sync", "Unlock")
+    } else if s.conflicts > 0 {
+        (
+            format!(
+                "{} sync {} review",
+                s.conflicts,
+                if s.conflicts == 1 { "conflict needs" } else { "conflicts need" }
+            ),
+            "Review conflicts",
+        )
+    } else if s.cooldown_seconds > 0 {
+        fixed("Sync paused by server · Changes saved locally", "View waiting time")
+    } else if s.error.is_some() {
+        fixed("Sync interrupted · Changes saved locally", "Review sync")
+    } else if s.syncing || s.phase == "enrolled" {
+        fixed("Syncing encrypted library…", "Open sync")
+    } else if s.pending > 0 {
+        (format!("{} changes saved, waiting to sync", s.pending), "Sync now")
+    } else if s.automatic_sync {
+        fixed("Automatic encrypted sync", "Sync now")
+    } else {
+        fixed("Encrypted library connected", "Sync now")
+    }
+}
+
 impl Entries {
     fn load(source: &Source) -> Result<Self, String> {
         match source {
             Source::Owned { core, .. } => {
                 let snapshot = core.snapshot()?;
+                // The record of recent connections is optional: without it, Recent is empty.
+                let recent = core.recent_connections().unwrap_or_default();
+                let names: std::collections::HashMap<&str, (&str, Option<&str>)> = snapshot
+                    .groups
+                    .entries
+                    .iter()
+                    .map(|group| {
+                        (
+                            group.group.id.as_str(),
+                            (
+                                group.group.payload.name.as_str(),
+                                group.group.payload.parent_id.as_deref(),
+                            ),
+                        )
+                    })
+                    .collect();
+                let path = |group: Option<&str>| {
+                    let mut names_outward = Vec::new();
+                    let mut next = group;
+                    // A Group names its parent; a damaged chain ends where it would repeat.
+                    while let Some((name, parent)) = next.and_then(|id| names.get(id)) {
+                        if names_outward.len() > names.len() {
+                            break;
+                        }
+                        names_outward.push(*name);
+                        next = *parent;
+                    }
+                    names_outward.reverse();
+                    names_outward.join(" / ")
+                };
+                let hosts = snapshot
+                    .hosts
+                    .iter()
+                    .map(|host| HostCard {
+                        id: host.id.clone(),
+                        name: host.draft.alias.clone(),
+                        address: host.effective_address.clone(),
+                        user: host.draft.user.clone(),
+                        path: path(host.group_id.as_deref()),
+                        group: host.group_id.clone(),
+                        tags: host.details.tags.clone(),
+                        ready: host.ready,
+                        readiness: host.readiness,
+                        iap: host.route.is_some(),
+                        port: host.effective_port,
+                        authentication: host.auth_label.clone(),
+                        notes: host.details.notes.clone(),
+                        recent: recent.get(&host.id).copied(),
+                    })
+                    .collect();
+                let groups = snapshot
+                    .groups
+                    .ordered()
+                    .into_iter()
+                    .map(|(_, group)| GroupRow {
+                        id: group.group.id.clone(),
+                        name: group.group.payload.name.clone(),
+                        parent: group.group.payload.parent_id.clone(),
+                        path: path(Some(group.group.id.as_str())),
+                        hosts: snapshot
+                            .hosts
+                            .iter()
+                            .filter(|host| host.group_id.as_deref() == Some(group.group.id.as_str()))
+                            .count(),
+                    })
+                    .collect();
+                let sync_status = core.sync_status().ok();
                 Ok(Self {
                     catalog: crate::workspace::owned::catalog(&snapshot),
-                    tags: snapshot
-                        .hosts
-                        .iter()
-                        .filter(|host| !host.details.tags.is_empty())
-                        .map(|host| (host.id.clone(), host.details.tags.clone()))
-                        .collect(),
+                    hosts,
+                    groups,
                     editable: !snapshot.account_locked,
-                    keys: snapshot.keys.into_iter().map(|k| (k.id, k.name)).collect(),
+                    sync: sync_status.as_ref().map(sync_summary),
+                    sync_status,
+                    keys: snapshot
+                        .keys
+                        .iter()
+                        .map(|key| KeyCard {
+                            id: key.id.clone(),
+                            name: key.name.clone(),
+                            kind: key.kind.clone(),
+                            fingerprint: key.fingerprint.clone(),
+                            public_key: key.public_key().to_owned(),
+                            available: key.available,
+                            used_by: keys::used_by(&snapshot.hosts, &key.id),
+                        })
+                        .collect(),
+                    snapshot: Some(snapshot),
                 })
             }
-            Source::Backend(path) => Ok(Self {
-                catalog: backend::catalog(path)?,
-                keys: Vec::new(),
-                tags: Vec::new(),
-                editable: false,
-            }),
-            Source::Smoke => Ok(Self {
-                catalog: Catalog {
-                    hosts: vec![Host {
-                        id: "web-1".into(),
-                        name: "web-1".into(),
-                        address: "localhost".into(),
-                    }],
-                    databases: vec![databases::smoke_database()],
-                },
-                keys: Vec::new(),
-                tags: Vec::new(),
-                editable: false,
-            }),
+            Source::Backend(path) => Ok(Self::of_catalog(backend::catalog(path)?)),
+            Source::Smoke => Ok(Self::of_catalog(Catalog {
+                hosts: vec![Host {
+                    id: "web-1".into(),
+                    name: "web-1".into(),
+                    address: "localhost".into(),
+                }],
+                databases: vec![databases::smoke_database()],
+            })),
         }
     }
 
-    fn tags(&self, host_id: &str) -> &[String] {
-        self.tags
-            .iter()
-            .find(|(id, _)| id == host_id)
-            .map_or(&[], |(_, tags)| tags)
+    /// A library read through another program names its hosts and databases only.
+    fn of_catalog(catalog: Catalog) -> Self {
+        Self {
+            hosts: catalog
+                .hosts
+                .iter()
+                .map(|host| HostCard {
+                    id: host.id.clone(),
+                    name: host.name.clone(),
+                    address: host.address.clone(),
+                    user: String::new(),
+                    group: None,
+                    path: String::new(),
+                    tags: Vec::new(),
+                    ready: true,
+                    readiness: "Ready",
+                    iap: false,
+                    port: 22,
+                    authentication: String::new(),
+                    notes: String::new(),
+                    recent: None,
+                })
+                .collect(),
+            catalog,
+            groups: Vec::new(),
+            keys: Vec::new(),
+            editable: false,
+            sync: None,
+            sync_status: None,
+            snapshot: None,
+        }
     }
 
-    /// A host is found by its name, address or tags.
-    fn host_matches(&self, query: &str, host: &Host) -> bool {
+    /// Every tag in use with the number of hosts that carry it, by name.
+    fn tags(&self) -> Vec<(&str, usize)> {
+        let mut counts = std::collections::BTreeMap::new();
+        for tag in self.hosts.iter().flat_map(|host| &host.tags) {
+            *counts.entry(tag.as_str()).or_insert(0) += 1;
+        }
+        counts.into_iter().collect()
+    }
+}
+
+impl HostCard {
+    /// A host is found by its name, address, user, Groups or tags.
+    fn matches(&self, query: &str) -> bool {
         matches_text(
             query,
-            &[&host.name, &host.address, &self.tags(&host.id).join(" ")],
+            &[&self.name, &self.address, &self.user, &self.path, &self.tags.join(" ")],
         )
+    }
+}
+
+/// The library page the window shows.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Page {
+    Hosts,
+    Keys,
+    Activity,
+    Tunnels,
+    Databases,
+    Cloud,
+    Sync,
+    /// Importing hosts and Groups, with the dialog of saved workspaces and exports.
+    LibraryFiles,
+}
+
+/// The hosts the browse column narrows the page to.
+#[derive(Clone, PartialEq, Eq)]
+enum Scope {
+    All,
+    /// The hosts connected to most recently, newest first.
+    Recent,
+    NeedsAttention,
+    Group(String),
+    Ungrouped,
+    Tag(String),
+}
+
+impl Scope {
+    fn holds(&self, host: &HostCard, groups: &[GroupRow]) -> bool {
+        match self {
+            Self::All => true,
+            Self::Recent => host.recent.is_some(),
+            Self::NeedsAttention => !host.ready,
+            Self::Ungrouped => host.group.is_none(),
+            Self::Tag(tag) => host.tags.contains(tag),
+            // A Group lists the hosts directly in it; its subgroups are in the browse column.
+            Self::Group(id) => {
+                groups.iter().any(|group| &group.id == id) && host.group.as_deref() == Some(id.as_str())
+            }
+        }
     }
 }
 
@@ -384,13 +976,53 @@ struct Connections {
     loading: bool,
     pending_refresh: bool,
     error: Option<String>,
+    page: Page,
+    scope: Scope,
+    /// The host whose card is chosen.
+    selected: Option<String>,
+    /// The host whose details the page shows over its right edge.
+    inspected: Option<String>,
+    host_check: Option<hosts::HostCheck>,
+    next_host_check: u64,
+    /// The Groups of the browse column whose subgroups are shown.
+    expanded: std::collections::HashSet<String>,
+    /// Whether the cards are being chosen to organise several hosts at once, and which are.
+    selecting: bool,
+    checked: std::collections::BTreeSet<String>,
+    /// The dialog that moves, tags or deletes hosts, and what went wrong the last time one was applied.
+    organize: Option<hosts::Organize>,
+    organize_error: Option<String>,
+    /// The field that narrows the browse column's Groups and tags.
+    find: Entity<InputState>,
+    navigation_collapsed: bool,
+    groups_open: bool,
+    tags_open: bool,
+    drawer: Option<Drawer>,
+    group: Option<GroupDialog>,
+    transfer: Option<SavedWorkspaces>,
+    /// The terminals installed on this computer that connections can open in.
+    terminals: Vec<lunport_service::desktop_core::system::TerminalInfo>,
+    /// The Keys page's search, chosen key and open dialog.
+    keys: keys::KeysState,
+    /// The pages that are views of their own, each made when it is first shown and kept while the window is open.
+    pages: std::collections::HashMap<Page, LibraryPage>,
+    databases: Option<Entity<database_page::DatabasesPage>>,
+    /// Whether the status bar's Sync now is running a round.
+    syncing: bool,
 }
 
 impl Connections {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Search hosts, databases and SSH keys")
+            InputState::new(window, cx).placeholder("Search name, address, username or tag…")
         });
+        let find = cx.new(|cx| InputState::new(window, cx).placeholder("Find groups or tags…"));
+        cx.subscribe(&find, |_, _, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
         search.update(cx, |input, cx| input.focus(window, cx));
         cx.subscribe_in(&search, window, |view, _, event, w, cx| match event {
             InputEvent::Change => cx.notify(),
@@ -416,6 +1048,7 @@ impl Connections {
         cx.observe_window_activation(window, |view, w, cx| {
             sync_focus(cx);
             if w.is_window_active() {
+                crate::updates::activated(cx);
                 view.refresh(cx);
             }
         })
@@ -427,9 +1060,73 @@ impl Connections {
             loading: false,
             pending_refresh: false,
             error: None,
+            page: Page::Hosts,
+            scope: Scope::All,
+            selected: None,
+            inspected: None,
+            host_check: None,
+            next_host_check: 0,
+            expanded: Default::default(),
+            selecting: false,
+            checked: Default::default(),
+            organize: None,
+            organize_error: None,
+            find,
+            navigation_collapsed: false,
+            groups_open: true,
+            tags_open: true,
+            drawer: None,
+            group: None,
+            transfer: None,
+            terminals: lunport_service::desktop_core::system::detect_terminals(),
+            keys: keys::KeysState::new(window, cx),
+            pages: Default::default(),
+            databases: None,
+            syncing: false,
         };
         view.refresh(cx);
         view
+    }
+
+    /// The status bar's Sync now, as the web interface's: one round against the status the bar shows, then the library is read
+    /// again. A failure is reported as the web interface's "Could not start sync".
+    fn sync_now(
+        &mut self,
+        status: lunport_service::desktop_core::sync_ui::Status,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Source::Owned { core, .. } = &cx.global::<Windows>().source else {
+            return;
+        };
+        let core = core.clone();
+        if self.syncing {
+            return;
+        }
+        self.syncing = true;
+        cx.notify();
+        let work = cx.background_executor().spawn(async move {
+            core.run_sync_action(status, lunport_service::desktop_core::sync_ui::SyncAction::SyncNow)
+                .await
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = work.await;
+            let _ = view.update_in(cx, |view, window, cx| {
+                view.syncing = false;
+                view.refresh(cx);
+                if let Err(error) = result {
+                    let detail = crate::ai_request::reveal(&error);
+                    let _ = window.prompt(
+                        gpui::PromptLevel::Critical,
+                        "Could not start sync",
+                        Some(&detail),
+                        &["OK"],
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -439,7 +1136,6 @@ impl Connections {
         }
         let source = cx.global::<Windows>().source.clone();
         self.loading = true;
-        self.entries = None;
         self.error = None;
         let read = cx
             .background_executor()
@@ -453,8 +1149,37 @@ impl Connections {
                     return;
                 }
                 match result {
-                    Ok(entries) => view.entries = Some(entries),
-                    Err(error) => view.error = Some(error),
+                    Ok(entries) => {
+                        // A Group or tag that is gone leaves the page on every host.
+                        let gone = match &view.scope {
+                            Scope::Group(id) => !entries.groups.iter().any(|group| &group.id == id),
+                            Scope::Tag(tag) => !entries.tags().iter().any(|(name, _)| name == tag),
+                            _ => false,
+                        };
+                        if gone {
+                            view.scope = Scope::All;
+                        }
+                        if view
+                            .selected
+                            .as_ref()
+                            .is_some_and(|id| !entries.hosts.iter().any(|host| &host.id == id))
+                        {
+                            view.selected = None;
+                        }
+                        if view
+                            .inspected
+                            .as_ref()
+                            .is_some_and(|id| !entries.hosts.iter().any(|host| &host.id == id))
+                        {
+                            view.inspected = None;
+                        }
+                        view.checked.retain(|id| entries.hosts.iter().any(|host| &host.id == id));
+                        view.entries = Some(entries);
+                    }
+                    Err(error) => {
+                        view.entries = None;
+                        view.error = Some(error);
+                    }
                 }
                 cx.notify();
             });
@@ -463,7 +1188,215 @@ impl Connections {
         cx.notify();
     }
 
-    fn launch(&self, action: Open, window: &Window, cx: &mut Context<Self>) {
+    /// Opens the editor `action` asks for in the drawer, and gives back an action that is not for the drawer.
+    fn edit(&mut self, action: Open, window: &mut Window, cx: &mut Context<Self>) -> Option<Open> {
+        let Source::Owned { core, runtime } = cx.global::<Windows>().source.clone() else {
+            return Some(action);
+        };
+        let Some(snapshot) = self
+            .entries
+            .as_ref()
+            .filter(|rows| rows.editable)
+            .and_then(|rows| rows.snapshot.as_ref())
+        else {
+            return Some(action);
+        };
+        if let Open::NewGroup(_) | Open::EditGroup(_) = &action {
+            return self.edit_group(action, core, window, cx);
+        }
+        let edit = match &action {
+            Open::NewHost | Open::NewIapHost => Edit::NewHost,
+            Open::NewKey | Open::Key(_) => return self.open_key(action, window, cx),
+            Open::EditHost(id) => match snapshot.hosts.iter().find(|host| &host.id == id) {
+                Some(host) => Edit::Host(Box::new(host.clone())),
+                None => return Some(action),
+            },
+            Open::DuplicateHost(id) => match snapshot.hosts.iter().find(|host| &host.id == id) {
+                Some(host) => Edit::Duplicate(Box::new(host.clone())),
+                None => return Some(action),
+            },
+            _ => return Some(action),
+        };
+        // An editor that is saving keeps the drawer until it has finished.
+        if self
+            .drawer
+            .as_ref()
+            .is_some_and(|drawer| drawer.editor.read(cx).saving())
+        {
+            return None;
+        }
+        let editor = cx.new(|cx| RecordsEditor::new(core, runtime, edit, snapshot, window, cx));
+        if matches!(action, Open::NewIapHost) {
+            editor.update(cx, |editor, cx| editor.start_on_iap(window, cx));
+        }
+        let events = [
+            cx.subscribe_in(&editor, window, |this, _, _: &Saved, window, cx| {
+                this.close_drawer(window, cx);
+                this.refresh(cx);
+            }),
+            cx.subscribe_in(&editor, window, |this, _, _: &Closed, window, cx| {
+                this.close_drawer(window, cx)
+            }),
+            cx.subscribe_in(&editor, window, |this, _, host: &Connect, window, cx| {
+                this.launch(Open::Host(host.0.clone(), false), window, cx)
+            }),
+        ];
+        self.drawer = Some(Drawer {
+            editor,
+            _events: events,
+        });
+        cx.notify();
+        None
+    }
+
+    /// Opens the Group editor `action` asks for, and gives back the action when this window cannot edit it.
+    fn edit_group(
+        &mut self,
+        action: Open,
+        core: std::sync::Arc<lunport_service::desktop_core::DesktopCore>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Open> {
+        if self.group.as_ref().is_some_and(|group| group.editor.read(cx).saving()) {
+            return None;
+        }
+        let Some(snapshot) = self
+            .entries
+            .as_ref()
+            .filter(|rows| rows.editable)
+            .and_then(|rows| rows.snapshot.as_ref())
+        else {
+            return Some(action);
+        };
+        let (original, parent) = match &action {
+            Open::EditGroup(id) => match snapshot.groups.entries.iter().find(|g| &g.group.id == id) {
+                Some(group) => (Some(group.clone()), None),
+                None => return None,
+            },
+            Open::NewGroup(parent) => (None, parent.clone()),
+            _ => return Some(action),
+        };
+        let Some(scope) = original
+            .as_ref()
+            .map(|g| g.group.scope.clone())
+            .or_else(|| snapshot.groups.creation_scope.clone())
+        else {
+            self.error = Some("The current library is unavailable.".into());
+            cx.notify();
+            return None;
+        };
+        let editor = cx.new(|cx| GroupEditor::new(core, snapshot, original, scope, parent.as_deref(), window, cx));
+        let events = [
+            cx.subscribe_in(&editor, window, |this, _, _: &Saved, window, cx| {
+                this.close_group(window, cx);
+                this.refresh(cx);
+            }),
+            cx.subscribe_in(&editor, window, |this, _, _: &Closed, window, cx| this.close_group(window, cx)),
+        ];
+        editor.read(cx).focus_handle(cx).focus(window);
+        self.group = Some(GroupDialog { editor, _events: events });
+        cx.notify();
+        None
+    }
+
+    fn close_group(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.group = None;
+        self.search.update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    fn close_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.drawer = None;
+        self.search.update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Whether one of the window's pages or its editor is in the middle of a change.
+    fn saving(&self, cx: &App) -> bool {
+        self.pages.values().any(|page| page.busy(cx))
+            || self.transfer.as_ref().is_some_and(|transfer| transfer.page.busy(cx))
+            || self.keys.working()
+            || self.databases.as_ref().is_some_and(|page| page.read(cx).saving(cx))
+            || self
+                .drawer
+                .as_ref()
+                .is_some_and(|drawer| drawer.editor.read(cx).saving())
+            || self.group.as_ref().is_some_and(|group| group.editor.read(cx).saving())
+    }
+
+    /// Shows one of the window's pages, making the view of a page that has one the first time.
+    fn show(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        self.page = page;
+        self.selected = None;
+        self.inspected = None;
+        if !self.pages.contains_key(&page)
+            && let Source::Owned { core, runtime } = cx.global::<Windows>().source.clone()
+        {
+            let made = match page {
+                Page::Tunnels => Some(pages::tunnels(core, cx)),
+                Page::Cloud => Some(pages::cloud(core, runtime, None, window, cx)),
+                Page::Sync => Some(pages::sync(core, window, cx)),
+                Page::LibraryFiles => Some(pages::library_files(core, window, cx)),
+                Page::Activity => Some(LibraryPage::idle(settings::activity_page(window, cx))),
+                Page::Hosts | Page::Keys | Page::Databases => None,
+            };
+            if let Some(made) = made {
+                self.pages.insert(page, made);
+            }
+        }
+        if page == Page::Databases && self.databases.is_none() {
+            let (source, connections) = (cx.global::<Windows>().source.clone(), cx.weak_entity());
+            self.databases = Some(cx.new(|cx| database_page::DatabasesPage::new(connections, &source, window, cx)));
+        }
+        cx.notify();
+    }
+
+    /// Shows the page `action` asks for, and gives back an action that is not for one of the window's pages.
+    fn page_of(&mut self, action: Open, window: &mut Window, cx: &mut Context<Self>) -> Option<Open> {
+        let owned = matches!(cx.global::<Windows>().source, Source::Owned { .. });
+        if let (Open::ExportLibrary, Source::Owned { core, .. }) = (&action, cx.global::<Windows>().source.clone()) {
+            pages::export_library(core, window, cx);
+            return None;
+        }
+        if let (Open::SavedWorkspaces, Source::Owned { core, .. }) = (&action, cx.global::<Windows>().source.clone()) {
+            if self.transfer.is_none() {
+                let (page, closed) = pages::saved_workspaces(core, window, cx, |this, import, window, cx| {
+                    this.transfer = None;
+                    if import {
+                        this.show(Page::LibraryFiles, window, cx);
+                    }
+                    cx.notify();
+                });
+                self.transfer = Some(SavedWorkspaces { page, _closed: closed });
+                cx.notify();
+            }
+            return None;
+        }
+        let page = match &action {
+            Open::Tunnels if owned => Page::Tunnels,
+            Open::Cloud if owned => Page::Cloud,
+            Open::Sync if owned => Page::Sync,
+            Open::LibraryFiles if owned => Page::LibraryFiles,
+            Open::Activity if owned => Page::Activity,
+            Open::Keys => Page::Keys,
+            _ => return Some(action),
+        };
+        self.show(page, window, cx);
+        None
+    }
+
+    /// Opens `action`: a host or a key to edit in this window's drawer, a page of the library in this window, anything else in
+    /// the Workspace.
+    fn launch(&mut self, action: Open, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(action) = self.edit(action, window, cx) else {
+            return;
+        };
+        let Some(action) = self.database_action(action, window, cx) else {
+            return;
+        };
+        let Some(action) = self.page_of(action, window, cx) else {
+            return;
+        };
         let display = window.display(cx).map(|d| d.id());
         let view = cx.weak_entity();
         cx.defer(move |cx| {
@@ -480,10 +1413,11 @@ impl Connections {
         self.search.read(cx).value().trim().to_lowercase()
     }
 
+    /// What Enter opens: the first host that matches, else the first database, else the first key.
     fn first(&self, cx: &App) -> Option<Open> {
         let rows = self.entries.as_ref()?;
         let q = self.query(cx);
-        if let Some(host) = rows.catalog.hosts.iter().find(|h| rows.host_matches(&q, h)) {
+        if let Some(host) = rows.hosts.iter().find(|host| host.matches(&q)) {
             return Some(Open::Host(host.id.clone(), false));
         }
         if let Some(db) = rows
@@ -496,20 +1430,8 @@ impl Connections {
         }
         rows.keys
             .iter()
-            .find(|(_, name)| rows.editable && matches_text(&q, &[name]))
-            .map(|(id, _)| Open::Key(id.clone()))
-    }
-
-    fn action(
-        &self,
-        id: impl Into<gpui::ElementId>,
-        label: &'static str,
-        action: Open,
-        cx: &mut Context<Self>,
-    ) -> Button {
-        Button::new(id)
-            .label(label)
-            .on_click(cx.listener(move |this, _, w, cx| this.launch(action.clone(), w, cx)))
+            .find(|key| rows.editable && matches_text(&q, &[&key.name]))
+            .map(|key| Open::Key(key.id.clone()))
     }
 }
 
@@ -519,199 +1441,70 @@ fn matches_text(query: &str, fields: &[&str]) -> bool {
         .all(|word| fields.iter().any(|f| f.to_lowercase().contains(word)))
 }
 
-impl Render for Connections {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = settings::palette(cx);
-        let owned = matches!(cx.global::<Windows>().source, Source::Owned { .. });
-        let q = self.query(cx);
-        let mut bar = div()
-            .flex()
-            .flex_wrap()
-            .gap_2()
-            .child(self.action("workspace", "Workspace", Open::Workspace, cx))
-            .child(
-                Button::new("refresh")
-                    .label("Refresh")
-                    .on_click(cx.listener(|view, _, _, cx| view.refresh(cx))),
-            )
-            .child(
-                Button::new("settings")
-                    .label("Settings")
-                    .on_click(|_, _, cx| settings::open(cx)),
-            );
-        if owned {
-            bar = bar
-                .child(self.action("tunnels", "SSH tunnels", Open::Tunnels, cx))
-                .child(self.action("database-ports", "Cloud SQL ports", Open::DatabasePorts, cx))
-                .child(self.action("cloud", "Google Cloud", Open::Cloud, cx))
-                .child(self.action("sync", "Sync", Open::Sync, cx));
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn host(id: &str, group: Option<&str>, tags: &[&str], ready: bool) -> HostCard {
+        HostCard {
+            id: id.into(),
+            name: id.into(),
+            address: format!("{id}.example.com"),
+            user: "frank".into(),
+            group: group.map(str::to_owned),
+            path: String::new(),
+            tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
+            ready,
+            readiness: if ready { "Ready" } else { "Needs key" },
+            iap: false,
+            port: 22,
+            authentication: "SSH key".into(),
+            notes: String::new(),
+            recent: None,
         }
-        let mut list = div()
-            .id("connections-list")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .gap_2();
-        if let Some(entries) = &self.entries {
-            let mut count = 0;
-            let heading = |label: &'static str| {
-                div()
-                    .pt_3()
-                    .text_sm()
-                    .text_color(rgb(colors.muted))
-                    .child(label)
-            };
-            let row = |name: &str, detail: &str, tags: Option<gpui::Div>| {
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .border_b_1()
-                    .border_color(rgb(colors.border))
-                    .pb_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(div().truncate().child(name.to_owned()))
-                            .when(!detail.is_empty(), |r| {
-                                r.child(
-                                    div()
-                                        .text_sm()
-                                        .truncate()
-                                        .text_color(rgb(colors.muted))
-                                        .child(detail.to_owned()),
-                                )
-                            })
-                            .children(tags),
-                    )
-            };
-            let hosts = entries
-                .catalog
-                .hosts
-                .iter()
-                .filter(|h| entries.host_matches(&q, h));
-            for (index, host) in hosts.enumerate() {
-                if index == 0 {
-                    list = list.child(heading("SSH hosts"));
-                }
-                count += 1;
-                let tags = crate::workspace::owned::tag_row(entries.tags(&host.id), cx);
-                let mut line = row(&host.name, &host.address, tags)
-                    .child(self.action(
-                        SharedString::from(format!("ssh-{}", host.id)),
-                        "SSH",
-                        Open::Host(host.id.clone(), false),
-                        cx,
-                    ))
-                    .child(self.action(
-                        SharedString::from(format!("tmux-{}", host.id)),
-                        "tmux",
-                        Open::Host(host.id.clone(), true),
-                        cx,
-                    ));
-                if entries.editable {
-                    line = line.child(self.action(
-                        SharedString::from(format!("edit-host-{}", host.id)),
-                        "Edit",
-                        Open::EditHost(host.id.clone()),
-                        cx,
-                    ));
-                }
-                list = list.child(line);
-            }
-            for (index, db) in entries
-                .catalog
-                .databases
-                .iter()
-                .filter(|d| matches_text(&q, &[&d.name, &d.kind, &d.target, &d.route]))
-                .enumerate()
-            {
-                if index == 0 {
-                    list = list.child(heading("Databases"));
-                }
-                count += 1;
-                let mut line = row(
-                    &db.name,
-                    &format!("{} · {} · {}", db.kind, db.target, db.route),
-                    None,
-                )
-                .child(self.action(
-                    SharedString::from(format!("open-db-{}", db.id)),
-                    "Open",
-                    Open::Database(db.id.clone()),
-                    cx,
-                ));
-                if entries.editable {
-                    line = line.child(self.action(
-                        SharedString::from(format!("edit-db-{}", db.id)),
-                        "Edit",
-                        Open::EditDatabase(db.id.clone()),
-                        cx,
-                    ));
-                }
-                list = list.child(line);
-            }
-            for (index, (id, name)) in entries
-                .keys
-                .iter()
-                .filter(|(_, n)| matches_text(&q, &[n]))
-                .enumerate()
-            {
-                if index == 0 {
-                    list = list.child(heading("SSH keys"));
-                }
-                count += 1;
-                let mut line = row(name, "", None);
-                if entries.editable {
-                    line = line.child(self.action(
-                        SharedString::from(format!("key-{id}")),
-                        "Edit",
-                        Open::Key(id.clone()),
-                        cx,
-                    ));
-                }
-                list = list.child(line);
-            }
-            if count == 0 {
-                list = list.child(if q.is_empty() {
-                    "No saved connections."
-                } else {
-                    "No matches."
-                });
-            }
-            if entries.editable {
-                bar = bar
-                    .child(self.action("new-host", "Add host", Open::NewHost, cx))
-                    .child(self.action("new-database", "Add database", Open::NewDatabase, cx))
-                    .child(self.action("new-key", "Generate key", Open::NewKey, cx));
-            }
-        }
-        if self.loading {
-            list = list.child("Loading connections…");
-        }
-        if let Some(error) = &self.error {
-            list = list.child(div().text_color(rgb(colors.error)).child(error.clone()));
-        }
-        div()
-            .key_context("Connections")
-            .on_action(cx.listener(|_, _: &CloseConnections, w, cx| {
-                if !crate::system::background(w, cx) {
-                    w.remove_window();
-                }
-            }))
-            .size_full()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_4()
-            .bg(rgb(colors.background))
-            .text_color(rgb(colors.text))
-            .child(div().text_lg().child("Connections"))
-            .child(Input::new(&self.search))
-            .child(bar)
-            .child(list)
+    }
+
+    #[test]
+    fn the_browse_column_narrows_hosts_by_group_tag_and_readiness() {
+        let group = |id: &str, parent: Option<&str>| GroupRow {
+            id: id.into(),
+            name: id.into(),
+            parent: parent.map(str::to_owned),
+            path: id.into(),
+            hosts: 0,
+        };
+        let groups = [
+            group("operations", None),
+            group("europe", Some("operations")),
+            group("development", None),
+        ];
+        let inner = host("web-1", Some("europe"), &["prod"], true);
+        let outer = host("web-2", Some("development"), &[], false);
+        let loose = host("web-3", None, &["prod", "web"], true);
+        assert!(Scope::All.holds(&loose, &groups));
+        // A Group lists the hosts directly in it, not those of its subgroups.
+        assert!(!Scope::Group("operations".into()).holds(&inner, &groups));
+        assert!(Scope::Group("europe".into()).holds(&inner, &groups));
+        assert!(!Scope::Group("operations".into()).holds(&outer, &groups));
+        assert!(Scope::Group("development".into()).holds(&outer, &groups));
+        assert!(!Scope::Group("removed".into()).holds(&inner, &groups));
+        assert!(Scope::Ungrouped.holds(&loose, &groups) && !Scope::Ungrouped.holds(&inner, &groups));
+        assert!(Scope::Tag("web".into()).holds(&loose, &groups) && !Scope::Tag("web".into()).holds(&inner, &groups));
+        assert!(Scope::NeedsAttention.holds(&outer, &groups) && !Scope::NeedsAttention.holds(&inner, &groups));
+        let mut recent = host("web-4", None, &[], true);
+        recent.recent = Some(1);
+        assert!(Scope::Recent.holds(&recent, &groups) && !Scope::Recent.holds(&loose, &groups));
+        assert!(inner.matches("frank example") && !inner.matches("staging"));
+        let entries = Entries {
+            catalog: Catalog { hosts: vec![], databases: vec![] },
+            hosts: vec![inner, outer, loose],
+            groups: Vec::new(),
+            keys: Vec::new(),
+            editable: true,
+            sync: None,
+            sync_status: None,
+            snapshot: None,
+        };
+        assert_eq!(entries.tags(), [("prod", 2), ("web", 1)]);
     }
 }

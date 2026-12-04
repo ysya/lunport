@@ -1,4 +1,4 @@
-// The smoke command loads this document in a nonpersistent WebView.
+// The smoke command loads this document in an isolated persistent WebView.
 (read, marker, oldKey, oldThemeKey) => {
   const probe = () => read(marker, oldKey, oldThemeKey);
   function expect(value, expected) {

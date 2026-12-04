@@ -1,16 +1,12 @@
 //! The human-operated SSH tunnels document. Dropping a tab leaves its running tunnels in the owner.
 use super::{Content, Source, Tab, Workspace};
 use crate::approval::ApprovalView;
-use gpui::{
-    App, Context, Entity, PromptLevel, SharedString, Task, Window, div, prelude::*, px, rgb,
-};
-use gpui_component::{
-    Disableable,
-    button::{Button, ButtonVariants},
-};
+use gpui::{AnyView, App, Context, Entity, PromptLevel, Task, Window, prelude::*};
+use gpui_component::input::InputState;
 use lunport_service::desktop_core::{DesktopCore, terminal::Prompt, tunnels::*};
 use std::{collections::HashMap, sync::Arc, time::Duration};
 mod form;
+mod render;
 mod smoke;
 use form::Form;
 
@@ -37,6 +33,10 @@ impl Change {
 pub(super) struct TunnelDocument {
     core: Arc<DesktopCore>,
     catalog: Option<TunnelCatalog>,
+    /// Whether a sync account is set up, which decides what the page says of where its rules go.
+    connected: bool,
+    /// The field that narrows the rows, made when the page is first drawn.
+    search: Option<Entity<InputState>>,
     form: Option<Form>,
     _kind: Option<gpui::Subscription>,
     approvals: HashMap<String, Entity<ApprovalView>>,
@@ -48,7 +48,7 @@ pub(super) struct TunnelDocument {
 }
 
 impl TunnelDocument {
-    fn new(core: Arc<DesktopCore>, cx: &mut Context<Self>) -> Self {
+    pub(super) fn new(core: Arc<DesktopCore>, cx: &mut Context<Self>) -> Self {
         let poll_core = core.clone();
         let poll = cx.spawn(async move |view, cx| {
             loop {
@@ -56,12 +56,18 @@ impl TunnelDocument {
                     break;
                 };
                 let core = poll_core.clone();
-                let result = cx
+                let (result, connected) = cx
                     .background_executor()
-                    .spawn(async move { core.tunnel_catalog() })
+                    .spawn(async move {
+                        let connected = core
+                            .sync_status()
+                            .is_ok_and(|status| status.available && status.configured);
+                        (core.tunnel_catalog(), connected)
+                    })
                     .await;
                 if view
                     .update(cx, |view, cx| {
+                        view.connected = connected;
                         if !view.busy && view.revision == revision {
                             view.loaded(result, cx);
                         }
@@ -78,6 +84,8 @@ impl TunnelDocument {
         Self {
             core,
             catalog: None,
+            connected: false,
+            search: None,
             form: None,
             _kind: None,
             approvals: Default::default(),
@@ -90,6 +98,15 @@ impl TunnelDocument {
     }
     pub(super) fn saving(&self) -> bool {
         self.busy
+    }
+    /// The page with the editor of a new rule open, for the preview.
+    #[cfg(debug_assertions)]
+    pub(super) fn preview(&mut self, state: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if state == "new-tunnel" {
+            let catalog = self.core.tunnel_catalog();
+            self.loaded(catalog, cx);
+            self.edit(None, window, cx);
+        }
     }
     fn loaded(&mut self, result: Result<TunnelCatalog, String>, cx: &mut Context<Self>) {
         match result {
@@ -124,11 +141,48 @@ impl TunnelDocument {
         cx.notify();
     }
     fn edit(&mut self, original: Option<TunnelRule>, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_form(original, None, window, cx);
+    }
+    /// Opens the editor of a new rule holding `draft`, once the rules have been read; an editor already open is left as it is.
+    fn edit_draft(&mut self, draft: TunnelRule, window: &mut Window, cx: &mut Context<Self>) {
+        if self.form.is_some() {
+            return;
+        }
+        if self.catalog.is_some() {
+            return self.open_form(None, Some(draft), window, cx);
+        }
+        let core = self.core.clone();
+        cx.spawn_in(window, async move |view, cx| {
+            let catalog = cx
+                .background_executor()
+                .spawn(async move { core.tunnel_catalog() })
+                .await;
+            let _ = view.update_in(cx, |view, window, cx| {
+                if view.catalog.is_none() {
+                    view.loaded(catalog, cx);
+                }
+                if view.form.is_none() {
+                    view.open_form(None, Some(draft), window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+    fn open_form(
+        &mut self,
+        original: Option<TunnelRule>,
+        draft: Option<TunnelRule>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(catalog) = &self.catalog else { return };
         if self.busy || !catalog.editable {
             return;
         }
-        let f = Form::new(original, &catalog.hosts, window, cx);
+        let f = match draft {
+            Some(draft) => Form::prefilled(draft, &catalog.hosts, window, cx),
+            None => Form::new(original, &catalog.hosts, window, cx),
+        };
         self._kind = Some(f.watch_kind(cx));
         self.form = Some(f);
         self.error = None;
@@ -166,6 +220,36 @@ impl TunnelDocument {
         .detach();
         cx.notify();
     }
+    /// Closes the editor, asking first when it holds changes that are not saved.
+    fn close_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(form) = &self.form else { return };
+        if self.busy {
+            return;
+        }
+        if form.unchanged(cx) {
+            self.discard(cx);
+            return;
+        }
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            "Discard tunnel changes?",
+            Some("Your unsaved changes will be lost."),
+            &["Keep editing", "Discard"],
+            cx,
+        );
+        cx.spawn(async move |view, cx| {
+            if answer.await.ok() == Some(1) {
+                let _ = view.update(cx, |view, cx| view.discard(cx));
+            }
+        })
+        .detach();
+    }
+    fn discard(&mut self, cx: &mut Context<Self>) {
+        self.form = None;
+        self._kind = None;
+        self.error = None;
+        cx.notify();
+    }
     fn submit(&mut self, cx: &mut Context<Self>) {
         let Some(form) = &self.form else { return };
         match form.read(cx) {
@@ -181,7 +265,13 @@ impl TunnelDocument {
             return;
         }
         self.busy = true;
-        let answer=window.prompt(PromptLevel::Warning,"Delete this saved tunnel?",Some("This removes the rule from its library. Already-running tunnels on other devices can be stopped there."),&["Cancel","Delete tunnel"],cx);
+        let answer=window.prompt(
+            PromptLevel::Warning,
+            &format!("Delete {}?", rule.name),
+            Some("This removes the saved tunnel rule. Already-running tunnels on other devices can be stopped there."),
+            &["Cancel", "Delete tunnel"],
+            cx,
+        );
         cx.spawn_in(window, async move |view, cx| {
             let confirmed = answer.await.ok() == Some(1);
             let _ = view.update(cx, |v, cx| {
@@ -195,125 +285,13 @@ impl TunnelDocument {
         .detach();
         cx.notify();
     }
-    fn row(&self, row: &TunnelRow, catalog: &TunnelCatalog, cx: &mut Context<Self>) -> gpui::Div {
-        let colors = crate::settings::palette(cx);
-        let rule = &row.view.rule;
-        let f = &rule.forward;
-        let active = matches!(
-            row.view.live.phase,
-            TunnelPhase::Running | TunnelPhase::Stopping | TunnelPhase::Connecting
-        );
-        let running = matches!(row.view.live.phase, TunnelPhase::Running);
-        let stopping = matches!(row.view.live.phase, TunnelPhase::Stopping);
-        let host = catalog.hosts.iter().find(|h| h.0 == rule.host_id);
-        let phase = match row.view.live.phase {
-            TunnelPhase::Running => "Running",
-            TunnelPhase::Connecting => "Connecting",
-            TunnelPhase::Stopping => "Stopping",
-            TunnelPhase::Stopped => "Stopped",
-            TunnelPhase::Error => "Failed",
-        };
-        let destination = if f.kind == ForwardKind::Dynamic {
-            "SOCKS5".to_owned()
-        } else {
-            endpoint(&f.target_host, f.target_port)
-        };
-        let port = if running {
-            row.view.live.forwarding.port
-        } else {
-            f.port
-        };
-        let busy = self.busy || row.view.blocked || !catalog.editable;
-        let mut line = div()
-            .flex()
-            .items_center()
-            .flex_wrap()
-            .gap_2()
-            .child(div().flex_1().min_w_0().child(rule.name.clone()))
-            .child(div().text_sm().child(phase));
-        let id = rule.id.clone();
-        if active {
-            let current = row.clone();
-            line = line.child(
-                Button::new(SharedString::from(format!("stop-{id}")))
-                    .label("Stop")
-                    .disabled(self.busy || stopping)
-                    .on_click(
-                        cx.listener(move |v, _, _, cx| v.run(Change::Stop(current.clone()), cx)),
-                    ),
-            );
-        } else {
-            let start = rule.clone();
-            let edit = rule.clone();
-            let delete = rule.clone();
-            line = line
-                .child(
-                    Button::new(SharedString::from(format!("start-{id}")))
-                        .label("Start")
-                        .disabled(busy || host.is_none())
-                        .on_click(
-                            cx.listener(move |v, _, _, cx| v.run(Change::Start(start.clone()), cx)),
-                        ),
-                )
-                .child(
-                    Button::new(SharedString::from(format!("edit-{id}")))
-                        .label("Edit")
-                        .disabled(busy)
-                        .on_click(
-                            cx.listener(move |v, _, w, cx| v.edit(Some(edit.clone()), w, cx)),
-                        ),
-                )
-                .child(
-                    Button::new(SharedString::from(format!("delete-{id}")))
-                        .label("Delete")
-                        .disabled(busy)
-                        .on_click(
-                            cx.listener(move |v, _, w, cx| v.confirm_delete(delete.clone(), w, cx)),
-                        ),
-                );
-        }
-        let kind = match f.kind {
-            ForwardKind::Local => "Local",
-            ForwardKind::Remote => "Remote",
-            ForwardKind::Dynamic => "Dynamic",
-        };
-        let route = format!(
-            "{kind} · {} · {} → {destination}",
-            host.map_or("Unavailable host", |h| h.1.as_str()),
-            endpoint(&f.bind_address, port)
-        );
-        let mut panel = div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .border_b_1()
-            .border_color(rgb(colors.border))
-            .pb_3()
-            .child(line)
-            .child(div().text_sm().child(route));
-        if running {
-            panel = panel.child(format!(
-                "{} active connections",
-                row.view.live.forwarding.connections
-            ));
-        }
-        if row.view.changed {
-            panel = panel.child("The running tunnel uses an earlier saved rule.");
-        }
-        if row.view.removed {
-            panel = panel.child("The saved rule was removed while this tunnel was running.");
-        }
-        if let Some(error) = &row.view.live.forwarding.error {
-            panel = panel.child(div().text_color(rgb(colors.error)).child(error.clone()));
-        }
-        if let Some(view) = row
-            .prompt
-            .as_ref()
-            .and_then(|p| self.approvals.get(prompt_id(p)))
-        {
-            panel = panel.child(view.clone());
-        }
-        panel
+}
+
+/// Opens the Tunnels page's editor on a new rule holding `draft`, as a database's Create tunnel… does. Nothing is saved until the
+/// person saves it.
+pub(crate) fn create_tunnel(page: &AnyView, draft: TunnelRule, window: &mut Window, cx: &mut App) {
+    if let Ok(document) = page.clone().downcast::<TunnelDocument>() {
+        document.update(cx, |document, cx| document.edit_draft(draft, window, cx));
     }
 }
 
@@ -333,76 +311,6 @@ fn endpoint(host: &str, port: u16) -> String {
         format!("[{host}]:{port}")
     } else {
         format!("{host}:{port}")
-    }
-}
-
-impl Render for TunnelDocument {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = crate::settings::palette(cx);
-        let mut panel = div()
-            .id("tunnels-panel")
-            .size_full()
-            .overflow_y_scroll()
-            .p_4();
-        let mut body = div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .max_w(px(780.))
-            .child(div().text_lg().child("SSH tunnels"));
-        if let Some(form) = &self.form {
-            body = body.child(form.render(self.busy, cx)).child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(
-                        Button::new("save-tunnel")
-                            .primary()
-                            .label("Save tunnel")
-                            .disabled(
-                                self.busy || !self.catalog.as_ref().is_some_and(|c| c.editable),
-                            )
-                            .on_click(cx.listener(|v, _, _, cx| v.submit(cx))),
-                    )
-                    .child(
-                        Button::new("cancel-tunnel")
-                            .label("Cancel")
-                            .disabled(self.busy)
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.form = None;
-                                v._kind = None;
-                                v.error = None;
-                                cx.notify();
-                            })),
-                    ),
-            );
-        } else if let Some(catalog) = &self.catalog {
-            if catalog.editable {
-                body = body.child(
-                    Button::new("new-tunnel")
-                        .label("Add tunnel")
-                        .disabled(self.busy || catalog.hosts.is_empty())
-                        .on_click(cx.listener(|v, _, w, cx| v.edit(None, w, cx))),
-                );
-            }
-            if catalog.rows.is_empty() {
-                body = body.child(if catalog.hosts.is_empty() {
-                    "Save an SSH host to create a tunnel."
-                } else {
-                    "No saved tunnels."
-                });
-            }
-            for row in &catalog.rows {
-                body = body.child(self.row(row, catalog, cx));
-            }
-        } else if self.load_error.is_none() {
-            body = body.child("Loading tunnels…");
-        }
-        for error in self.load_error.iter().chain(&self.error) {
-            body = body.child(div().text_color(rgb(colors.error)).child(error.clone()));
-        }
-        panel = panel.child(body);
-        panel
     }
 }
 

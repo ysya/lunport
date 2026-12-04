@@ -1,7 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { listen } from "@tauri-apps/api/event";
-import { confirm, open as chooseFile, save as chooseDestination } from "@tauri-apps/plugin-dialog";
+import { onDragDrop, listen, confirm, openFile as chooseFile, saveFile as chooseDestination } from "@/lib/ipc";
 import { ArrowDownToLine, ArrowUpFromLine, File, Folder, RotateCw, X } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -70,7 +68,7 @@ export function HostFiles({ host, open, onOpenChange }: { host: RecordHostView; 
   useEffect(() => {
     if (!open) return;
     let live = true;
-    const stop = getCurrentWebview().onDragDropEvent((event) => {
+    const stop = onDragDrop((event) => {
       if (!live) return;
       if (event.payload.type === "over") setDragging(true);
       if (event.payload.type === "leave") setDragging(false);

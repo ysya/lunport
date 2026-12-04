@@ -5,13 +5,13 @@ import { McpDatabaseAccess, McpDatabaseAccessRow, databaseAccessMatches } from "
 import { Switch } from "@/components/ui/switch";
 import { hostPayload, hostView, recordOverview } from "./records/fixtures";
 import { elementsOf, text } from "@/components/keychain/test-markup";
-import { tauriInvoke } from "@/lib/ipc";
+import { referenceInvoke } from "@/lib/ipc";
 import { renderHook } from "@/lib/test-ipc";
 import { useSetMcpDatabaseAllowed } from "@/lib/mcp";
 import { databasesKey, type DatabaseView, type SavedDatabase } from "@/lib/databases";
 import type { McpStatus } from "@/bindings/McpStatus";
 
-vi.mock("@/lib/ipc", () => ({ tauriInvoke: vi.fn() }));
+vi.mock("@/lib/ipc", () => ({ referenceInvoke: vi.fn() }));
 vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
 
 const WEB = "0000000000000005";
@@ -51,7 +51,7 @@ function rowText(html: string, name: string) {
   return text("<li" + item);
 }
 
-const invoke = vi.mocked(tauriInvoke);
+const invoke = vi.mocked(referenceInvoke);
 beforeEach(() => invoke.mockReset());
 
 describe("database access in Settings", () => {

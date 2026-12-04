@@ -23,6 +23,7 @@ mod database_routes_tests;
 #[cfg(test)]
 mod postgres_test_cluster;
 pub mod preferences;
+pub mod recent;
 pub mod host_files;
 pub mod human_cli;
 pub mod library_files;
@@ -38,11 +39,12 @@ pub mod system;
 pub use records::{
     host_problem, tags_from_text, AuthKind, ConnectionCheck, DatabaseSummary, DeployOutcome,
     DeploymentPreview, DeploymentResult, EditableHost, HostAuthentication, HostDetails, HostDraft,
-    HostOperation, HostPasswordTarget, HostPasswordValue, InheritedField, InheritedSettings,
-    KeyAlgorithm, KeyDeletion, KeyDestination, KeySummary, LibrarySnapshot, ReviewedDeployment,
+    HostCheckTarget, HostOperation, HostPasswordTarget, HostPasswordValue, InheritedField, InheritedSettings,
+    KeyAlgorithm, KeyAuthority, KeyDeletion, KeyDestination, KeyHolder, KeyState, KeySummary,
+    LibrarySnapshot, ReviewedDeployment,
 };
 #[doc(hidden)]
-pub use records::isolated_hosts_smoke;
+pub use records::{isolated_hosts_smoke, isolated_preview};
 
 pub struct DesktopCore {
     runtime: SyncRuntime,

@@ -7,11 +7,11 @@ import { elementsOf, text, textIn } from "@/components/keychain/test-markup";
 import { Dialog } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { renderHook } from "@/lib/test-ipc";
-import { tauriInvoke } from "@/lib/ipc";
+import { referenceInvoke } from "@/lib/ipc";
 import type { RecordHostView, RecordOverview } from "@/lib/records";
 import { tunnelGrantLine, type PamStatusView } from "@/lib/transports";
 import { tunnelsKey, newTunnel, tunnelRoute, startTunnel, type TunnelView } from "@/lib/tunnels";
-vi.mock("@/lib/ipc", () => ({ tauriInvoke: vi.fn() }));
+vi.mock("@/lib/ipc", () => ({ referenceInvoke: vi.fn() }));
 vi.mock("@/lib/tunnels", async (original) => ({ ...await original<typeof import("@/lib/tunnels")>(), startTunnel: vi.fn() }));
 beforeEach(() => vi.spyOn(Date, "now").mockReturnValue(new Date(2026, 9, 27, 9).getTime()));
 afterEach(() => vi.restoreAllMocks());
@@ -103,7 +103,7 @@ describe("the grant a tunnel's first hop needs", () => {
     return libraryOf([behind], [tunnelTo(behind)]);
   };
 
-  const invoke = vi.mocked(tauriInvoke);
+  const invoke = vi.mocked(referenceInvoke);
   const lastInvoke = (command: string) => invoke.mock.calls.filter(([name]) => name === command).slice(-1)[0]?.[1] as Record<string, unknown>;
   const grantQueries = (client: QueryClient) => client.getQueryCache().findAll({ queryKey: ["gcp", "pam-status"] });
 
@@ -211,7 +211,7 @@ describe("a tunnel draft another page asks to open", () => {
     expect(textIn(tree)).toContain("New tunnel");
     const values = elementsOf(tree, Input).map((input) => (input.props as unknown as { value: unknown }).value);
     expect(values).toEqual(expect.arrayContaining(["Orders", "127.0.0.1", 0, "db.example.com", 5432]));
-    expect(vi.mocked(tauriInvoke).mock.calls.map(([command]) => command)).not.toContain("tunnels_save");
+    expect(vi.mocked(referenceInvoke).mock.calls.map(([command]) => command)).not.toContain("tunnels_save");
   });
 
   it("says once that it took the draft, and nothing without one", () => {

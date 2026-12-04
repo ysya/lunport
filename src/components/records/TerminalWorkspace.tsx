@@ -33,10 +33,7 @@ export function completeTerminalClose(id: string, doNotAskAgain: boolean) {
 /** A tab of the strip: a session, or a table opened from a database session (`document`) with that session's name (`sourceName`). */
 export type WorkspaceTab = SessionTab & { document?: RelationDocument; sourceName?: string };
 
-/**
- * The session tabs the title bar shows. The strip, and the room between and around the tabs, drag the window: Tauri starts a drag
- * only from an element that carries `data-tauri-drag-region` itself, so the containers carry it and the tabs' buttons stay buttons.
- */
+/** The session tabs shown in the title bar. */
 export function SessionTabBar({ tabs, activeId, activate, requestClose, strip, leading, sessionWindow = false }: {
   tabs: WorkspaceTab[];
   activeId: string | null;
@@ -47,9 +44,9 @@ export function SessionTabBar({ tabs, activeId, activate, requestClose, strip, l
   leading?: ReactNode;
   sessionWindow?: boolean;
 }) {
-  return <div className="embedded-tabbar" data-tauri-drag-region>
+  return <div className="embedded-tabbar">
     {leading}
-    <nav ref={strip} className="embedded-tabs" data-tauri-drag-region role="tablist" aria-label="Workspace sessions" onKeyDown={(event) => {
+    <nav ref={strip} className="embedded-tabs" role="tablist" aria-label="Workspace sessions" onKeyDown={(event) => {
       if (isImeKey(event) || !(event.target instanceof Element) || event.target.getAttribute("role") !== "tab") return;
       const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
       const index = buttons.indexOf(event.target as HTMLButtonElement);
@@ -57,7 +54,7 @@ export function SessionTabBar({ tabs, activeId, activate, requestClose, strip, l
       if (next === null) return;
       event.preventDefault(); event.stopPropagation(); buttons[next]?.focus();
     }}>
-      {!sessionWindow && <div className="embedded-tab" data-tauri-drag-region data-active={!activeId} role="presentation">
+      {!sessionWindow && <div className="embedded-tab" data-active={!activeId} role="presentation">
         <button type="button" id="terminal-tab-library" role="tab" aria-selected={!activeId} aria-controls="terminal-library" tabIndex={!activeId ? 0 : -1} onClick={() => activate(null)}><Library className="size-3.5" /><span>Library</span></button>
       </div>}
       {tabs.map((tab) => {
@@ -70,7 +67,7 @@ export function SessionTabBar({ tabs, activeId, activate, requestClose, strip, l
         const label = table ? `${revealHidden(table.schema)}.${name} · ${tab.sourceName}` : `${name}${tmux ? " · tmux" : ""}`;
         // A prod database says so in words as well as by its colour, on its tables' tabs too.
         const prod = database && tab.environment === "prod";
-        return <div key={tab.id} className="embedded-tab" data-tauri-drag-region data-active={activeId === tab.id} data-state={tab.state} data-environment={database ? tab.environment : undefined} role="presentation">
+        return <div key={tab.id} className="embedded-tab" data-active={activeId === tab.id} data-state={tab.state} data-environment={database ? tab.environment : undefined} role="presentation">
         <button type="button" id={`terminal-tab-${tab.id}`} role="tab" title={`${label}\n${tab.address}\n${tab.state}`} aria-label={`${table ? label : name + (tmux ? ", tmux" : "")}${prod ? ", prod" : ""}, ${tab.state}`} aria-selected={activeId === tab.id} aria-controls={`terminal-panel-${table?.sessionId ?? tab.id}`} tabIndex={activeId === tab.id ? 0 : -1} onClick={() => activate(tab.id)}>
           {tab.state === "connecting" ? <LoaderCircle className="size-3.5 motion-safe:animate-spin" /> : tab.state === "error" ? <CircleAlert className="size-3.5 text-destructive" /> : tab.state === "ended" ? <Unplug className="size-3.5" /> : table ? <Table2 className="size-3.5" /> : database ? <Database className="size-3.5" /> : tmux ? <SquareTerminal className="size-3.5" /> : <Terminal className="size-3.5" />}
           {table ? <span className="embedded-tab-document"><span>{name}</span><span>{tab.sourceName}</span></span> : <span>{ordinal ? name.slice(0, -ordinal.length) : name}</span>}

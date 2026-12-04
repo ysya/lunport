@@ -1,12 +1,11 @@
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { listen, type UnlistenFn, referenceInvoke } from "@/lib/ipc";
 import type { AuthRequest } from "@/bindings/AuthRequest";
-import { tauriInvoke } from "@/lib/ipc";
 import { sampleClock, type ClockSample } from "./mcp-flow";
 
 export type AuthenticationSnapshot = { request: AuthRequest; receivedAt: ClockSample };
-export const fetchAuthPending = () => tauriInvoke<AuthRequest[]>("auth_pending");
+export const fetchAuthPending = () => referenceInvoke<AuthRequest[]>("auth_pending");
 export const resolveAuthentication = (requestId: string, value: string | null) =>
-  tauriInvoke<void>("auth_resolve", { requestId, value });
+  referenceInvoke<void>("auth_resolve", { requestId, value });
 
 /** Listener first, then fetch; an event invalidates any older in-flight fetch. */
 export function followAuthentication(

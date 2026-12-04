@@ -35,7 +35,7 @@ pub(in super::super) fn smoke(window: &mut Window, cx: &mut App) {
         };
         hostname.update(cx, |i, cx| i.set_value("web-1.example.com", window, cx));
         assert_eq!(
-            view.prepare(cx).err(),
+            view.prepare(cx).err().as_deref(),
             Some("Enter a valid alias without spaces.")
         );
         alias.update(cx, |i, cx| i.set_value("web-1", window, cx));
@@ -50,7 +50,14 @@ pub(in super::super) fn smoke(window: &mut Window, cx: &mut App) {
             .notes
             .update(cx, |i, cx| i.set_value("Primary web host", window, cx));
         assert!(view.password_visible(cx));
-        let Ok(Save::Host(None, _, details, HostAuthentication::Password, PasswordChange::Keep)) =
+        let Ok(Save::Host(
+            None,
+            _,
+            details,
+            HostAuthentication::Password,
+            PasswordChange::Keep,
+            None,
+        )) =
             view.prepare(cx)
         else {
             panic!("expected a new password host")
@@ -118,7 +125,8 @@ fn saved_host(
         let details = view.details.as_mut().expect("host details");
         assert!(details.unchanged(cx));
         details.inherit.push(InheritedField::User);
-        let Ok(Save::Host(Some(_), draft, details, HostAuthentication::Keep, _)) = view.prepare(cx)
+        let Ok(Save::Host(Some(_), draft, details, HostAuthentication::Keep, _, None)) =
+            view.prepare(cx)
         else {
             panic!("expected the saved host")
         };

@@ -1,5 +1,4 @@
-import { Channel } from "@tauri-apps/api/core";
-import { tauriInvoke } from "./ipc";
+import { Channel, referenceInvoke } from "@/lib/ipc";
 
 export type TerminalHost = { id: string } | { alias: string };
 export type TmuxSessionInfo = { id: string; name: string; created: string; server: string; destroyUnattached: boolean };
@@ -74,7 +73,7 @@ export class EmbeddedTerminal {
     if (this.disposed) return;
     this.tmux = mode === "tmux";
     this.dimensions = { cols, rows };
-    this.opening = tauriInvoke("terminal_open", {
+    this.opening = referenceInvoke("terminal_open", {
       id: this.id, host, cols, rows, output: this.output, ...(this.tmux ? { tmux: true } : {}),
     });
     try {
@@ -85,7 +84,7 @@ export class EmbeddedTerminal {
   async selectTmux(target: TmuxSelection) {
     if (this.disposed || !this.awaitingTmuxSelection) throw new Error("Connect to the host before selecting a tmux session.");
     this.awaitingTmuxSelection = false;
-    await tauriInvoke("terminal_tmux_select", { id: this.id, target });
+    await referenceInvoke("terminal_tmux_select", { id: this.id, target });
   }
   private async acknowledge() {
     if (this.acking || this.disposed) return;
@@ -94,7 +93,7 @@ export class EmbeddedTerminal {
     try {
       while (!this.disposed && this.acknowledged < this.received) {
         const total = this.received;
-        await tauriInvoke("terminal_ack", { id: this.id, total });
+        await referenceInvoke("terminal_ack", { id: this.id, total });
         this.acknowledged = total;
       }
     } catch { /* A final packet can race the broker's normal EOF cleanup. */ }
@@ -107,7 +106,7 @@ export class EmbeddedTerminal {
       const bytes = data.slice(offset, offset + 16 * 1024);
       this.pending += bytes.length;
       this.sent = this.sent.then(async () => {
-        try { if (!this.disposed && this.opened) await tauriInvoke("terminal_write", { id: this.id, data: Array.from(bytes) }); }
+        try { if (!this.disposed && this.opened) await referenceInvoke("terminal_write", { id: this.id, data: Array.from(bytes) }); }
         finally { this.pending -= bytes.length; bytes.fill(0); }
       }).catch((error) => this.fail(error));
     }
@@ -117,7 +116,7 @@ export class EmbeddedTerminal {
     this.dimensions = { cols, rows };
     if (!this.opened) return;
     this.sent = this.sent.then(async () => {
-      if (!this.disposed && this.opened) await tauriInvoke("terminal_resize", { id: this.id, cols, rows });
+      if (!this.disposed && this.opened) await referenceInvoke("terminal_resize", { id: this.id, cols, rows });
     }).catch((error) => this.fail(error));
   }
   private fail(error: unknown) {
@@ -131,7 +130,7 @@ export class EmbeddedTerminal {
     this.opened = false;
     if (this.ackTimer !== null) { clearTimeout(this.ackTimer); this.ackTimer = null; }
     const opening = this.opening;
-    const stop = () => tauriInvoke<void>("terminal_close", { id: this.id }).catch(() => {});
+    const stop = () => referenceInvoke<void>("terminal_close", { id: this.id }).catch(() => {});
     this.closing = (async () => {
       await stop();
       // An open still registering on the native worker must finish and be closed

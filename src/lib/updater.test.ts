@@ -1,4 +1,4 @@
-import type { Channel } from "@tauri-apps/api/core";
+import type { Channel } from "@/lib/ipc";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { toast } from "sonner";
 import { type DownloadEvent, STALL_AFTER_MS } from "@/lib/download-progress";
@@ -27,15 +27,13 @@ function stubBackend(answers: Record<string, unknown> = {}): string[] {
   const replies = { ...DEFAULT_ANSWERS, ...answers };
   const calls: string[] = [];
   vi.stubGlobal("window", {
-    __TAURI_INTERNALS__: {
+    lunportReference: {
       invoke: async (cmd: string, args?: Record<string, unknown>) => {
         calls.push(cmd);
         if (!(cmd in replies)) throw new Error(`unexpected command: ${cmd}`);
         const reply = replies[cmd];
         return typeof reply === "function" ? reply(args) : reply;
       },
-      // The plugin's `downloadAndInstall()` opens a `Channel`, which registers its callback here.
-      transformCallback: () => 1,
     },
   });
   return calls;
@@ -116,7 +114,7 @@ describe("inline checks and channel isolation", () => {
   it("forwards the reviewed install target from Settings to the native dispatcher", () => {
     const queue = vi.fn();
     const calls = stubBackend({ app_settings_updater_action: queue });
-    Reflect.get(window, "__TAURI_INTERNALS__").metadata = { currentWindow: { label: "settings" } };
+    window.lunportReference!.windowLabel = "settings";
     const action = { kind: "install", version: BETA_FOUND.version, channel: "beta" } as const;
 
     runUpdateAction(action);

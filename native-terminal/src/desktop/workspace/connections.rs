@@ -14,6 +14,11 @@ impl Workspace {
             self.focus_tab(self.layout.active, window, cx);
             return;
         }
+        // Quick connect lists what is open as well as the library, so it needs no fresh catalog.
+        if matches!(action, Open::QuickConnect) {
+            self.open_palette(window, cx);
+            return;
+        }
         if matches!(self.library, Library::Loading) {
             if self.pending_connections.len() < 32 {
                 self.pending_connections.push_back(action);
@@ -36,6 +41,17 @@ impl Workspace {
                 self.open_database(&id, window, cx)
             }
             Open::NewHost if editable => self.edit(Edit::NewHost, window, cx),
+            Open::NewGroup(parent) if editable => self.edit_group(None, parent.as_deref(), window, cx),
+            Open::EditGroup(id) if editable => self.edit_group(Some(&id), None, window, cx),
+            Open::LibraryFiles => self.open_library_files(window, cx),
+            Open::ExportLibrary | Open::SavedWorkspaces
+                if matches!(self.source, super::Source::Owned { .. }) =>
+            {
+                crate::connections::open_in_library(action, cx);
+            }
+            Open::HostFiles(id) if self.library.hosts().iter().any(|h| h.id == id) => {
+                self.open_host_files(&id, window, cx)
+            }
             Open::NewDatabase if editable => self.edit_database(None, window, cx),
             Open::EditHost(id) if editable => {
                 if let Some(host) = self
@@ -45,6 +61,18 @@ impl Workspace {
                     .cloned()
                 {
                     self.edit(Edit::Host(Box::new(host)), window, cx);
+                } else {
+                    self.unavailable(cx);
+                }
+            }
+            Open::DuplicateHost(id) if editable => {
+                if let Some(host) = self
+                    .records
+                    .as_ref()
+                    .and_then(|s| s.hosts.iter().find(|h| h.id == id))
+                    .cloned()
+                {
+                    self.edit(Edit::Duplicate(Box::new(host)), window, cx);
                 } else {
                     self.unavailable(cx);
                 }
@@ -70,6 +98,7 @@ impl Workspace {
             Open::Sync => self.open_sync(window, cx),
             Open::Cloud => self.open_cloud(window, cx),
             Open::Tunnels => self.open_tunnels(window, cx),
+            Open::Activity => crate::settings::open(cx),
             Open::DatabasePorts => self.open_database_ports(window, cx),
             _ => self.unavailable(cx),
         }

@@ -25,6 +25,8 @@ pub struct Groups {
     pub entries: Vec<GroupView>,
     pub creation_scope: Option<HostScope>,
     pub members: Vec<(String, String, String)>,
+    /// Whether a new Group in `creation_scope` upgrades the saved format.
+    pub creation_upgrades: bool,
     deletion_token: String,
     order: order::SavedOrder,
 }
@@ -35,10 +37,14 @@ impl Groups {
         rows: &repo::RepositorySnapshot,
         account_keys: Option<&crate::sync::crypto::ChainKeys>,
     ) -> Result<Self, AppError> {
+        let creation_scope = record_library::creation_scope(state).ok();
         Ok(Self {
             order: order::SavedOrder::read(state, account_keys),
             entries: rows.groups.clone(),
-            creation_scope: record_library::creation_scope(state).ok(),
+            creation_upgrades: creation_scope
+                .as_ref()
+                .is_some_and(|scope| record_groups::upgrade_required(state, scope)),
+            creation_scope,
             members: rows
                 .hosts
                 .iter()
@@ -183,6 +189,33 @@ impl DesktopCore {
 mod tests {
     use super::*;
     use crate::sync::testkit::MemKeychain;
+    #[test]
+    fn a_new_group_asks_for_the_format_upgrade_only_while_the_library_needs_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = super::super::tests::open_fixture(
+            dir.path(),
+            std::sync::Arc::new(MemKeychain::default()),
+        )
+        .unwrap();
+        let mut draft = new_group();
+        draft.name = "Operations".into();
+        let upgrades = owner.snapshot().unwrap().groups.creation_upgrades;
+        assert_eq!(
+            owner.save_group(None, &HostScope::Local, &draft, false).is_err(),
+            upgrades
+        );
+        if upgrades {
+            owner
+                .save_group(None, &HostScope::Local, &draft, true)
+                .unwrap();
+        }
+        assert!(!owner.snapshot().unwrap().groups.creation_upgrades);
+        draft.name = "Development".into();
+        owner
+            .save_group(None, &HostScope::Local, &draft, false)
+            .unwrap();
+    }
+
     #[test]
     fn native_group_deletion_requires_the_reviewed_subtree_and_retains_hosts() {
         let dir = tempfile::tempdir().unwrap();

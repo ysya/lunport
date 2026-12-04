@@ -258,7 +258,7 @@ pub(super) fn step(journal: &mut Journal, migrate: impl FnOnce() -> Result<Moved
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(test, ts(export, export_to = "../../src/bindings/", rename = "McpMigration"))]
-pub(crate) struct McpNotice {
+pub struct McpNotice {
     pub updated: Vec<SetupClient>,
     pub failed: Vec<McpFailure>,
 }

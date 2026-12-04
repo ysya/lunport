@@ -2,7 +2,7 @@
 
 Application checks run on pull requests, once per revision. A newer revision cancels
 obsolete checks. Merging does not repeat the same test suites; `Release - Stable`
-runs release-please and builds installers only when a release PR is merged, and
+runs Release Please and stages signed installers after the release PR is merged. The sealed draft is published from the verified tag. The
 `CI - Rust cache` compiles the Rust test build without running it.
 
 | Workflow | When | Responsibility |
@@ -12,7 +12,7 @@ runs release-please and builds installers only when a release PR is merged, and
 | CI - macOS credentials | Every PR (suites for credential/signing/build scripts, the identity files the frozen helpers are pinned to, the identity data the scripts read, `tauri.conf.json` or Rust dependencies); manual | Disposable Keychain authorization, frozen helper transport/recovery, signed universal app and updater |
 | CI - Rust cache | Push to main that changes Rust dependencies or cargo configuration; Mondays and Thursdays; manual | Compiles the Rust test build on the three desktop runners and saves its dependencies for the PR test jobs |
 | CI - Relay | Relay paths; manual | Relay tests, deployed update script and self-host integration |
-| Packages - Linux upgrade | Installer, icon, meaningful Tauri config, upgrade check or identity data changes; manual | DEB/RPM packaging and upgrade from the published 1.14.4 |
+| Packages - Linux upgrade | Installer, icon, package configuration, upgrade check or identity data changes; manual | DEB/RPM packaging and upgrade from the published 1.14.4 |
 | Packages - Windows upgrade (manual) | Explicit dispatch | NSIS/MSI contents and upgrade; supports reuse of verified candidates |
 | Release - Stable | Push to main; manual | Release PR/tag, signed installers and update channels |
 | Release - Beta (manual) | Explicit version and notes | Beta installers and update channel |
@@ -34,9 +34,7 @@ so dispatch scripts and Rust caches continue to work.
   profile, identity, write policy, central sync capability, library entry point,
   build configuration or test changes. Dependency-only Cargo manifest and lockfile
   changes keep the full platform debug suites and macOS credential checks, and skip
-  the extra production and development release builds. Adding Tauri command
-  registrations alone also skips those profile builds; changes elsewhere in
-  `src-tauri/src/lib.rs` still run them.
+  the extra production and development release builds. Changes to the core library entry point run those profile checks.
 - Docs changes run the inexpensive policy/version/workflow check.
 - The Linux upgrade check runs for changes to its script and to the identity data it reads
   (`scripts/identity.mjs`, `scripts/legacy-identity.json`). The Rust tests compare
@@ -61,7 +59,7 @@ warm cache does not hold, compiles no slower.
 
 Every cargo command for the application in `Rust and SSH (macOS)`, `Rust, SSH and PAM (Linux)` and
 `Rust, SSH and native smoke (Windows)` names `--profile ci`; a command without it compiles the whole dependency graph a second
-time for `dev`. The Windows job's debug application, its console helper copy and `scripts/validate-windows-startup.ps1` therefore
+time for `dev`. The Windows job's debug application and its console helper copy therefore
 use `target/ci`. Three builds keep `dev`: the archived 1.2.0 group-order fixture, whose manifest has no such profile and which
 now compiles its dependencies itself; the manual Windows native probe, whose baseline may predate the profile; and the macOS
 credential checks, which compile the tests to run one probe. The release-profile boundary matrix is unaffected.
@@ -143,24 +141,19 @@ node --test scripts/*.test-node.mjs
 
 ## Update endpoints
 
-The Tauri updater tries its endpoints in order. Stable (`plugins.updater.endpoints` in
-`src-tauri/tauri.conf.json`) asks `https://lunport.ysya.dev/update/stable.json`, then
-`https://github.com/ysya/lunport/releases/latest/download/latest.json`. Beta
-(`BETA_ENDPOINTS` in `src-tauri/src/updater_channel.rs`) asks
-`https://lunport.ysya.dev/update/beta.json`, then
-`https://github.com/ysya/lunport/releases/download/updater-beta/latest.json`. The two
-ysya.dev URLs redirect to those GitHub manifests, so releases and `scripts/beta-channel.mjs`
-keep publishing `latest.json` on GitHub only. Installs before 2.0 ask GitHub directly, so the
-GitHub manifests stay where they are. Every update is verified against the updater public
-key in the Tauri configuration, whichever URL served it.
+The native updater checks the configured channel at its original HTTPS endpoint
+and uses GitHub as a fallback. Stable tries
+`https://lunport.ysya.dev/update/stable.json` then
+`https://github.com/ysya/lunport/releases/latest/download/latest.json`.
+Beta tries `https://lunport.ysya.dev/update/beta.json` then
+`https://github.com/ysya/lunport/releases/download/updater-beta/latest.json`.
+The two domain endpoints redirect to those GitHub manifests. Older installs
+that go directly to GitHub use the same manifests and pinned Minisign key.
 
-tauri-plugin-updater (2.10.1) moves on to the next endpoint only after a network error, an
-error status, or a JSON answer that is not an update manifest. Any other successful answer
-ends the check: a body that is not JSON ends it with an error, and `204 No Content` ends it
-with no update. GitHub is therefore the fallback for an outage of the domain (it does not
-resolve, cannot be reached or answers with an error), not for a parked or reused domain,
-whose page answers `200`. Keep `ysya.dev` registered and the `lunport.ysya.dev` redirect
-rules in place: every release from 2.0 asks it first.
+Publishing validates all 17 platform aliases against the nine signed updater
+payloads. The installer kind chooses the correct Windows or Linux payload.
+Stable drafts stay off the update channel while packaging and verification run.
+Keep the domain registered and the redirect rules in place for installed clients.
 
 ## Tray and Keychain regressions
 
@@ -202,15 +195,11 @@ stable Rust channel. The deployed relay workflow follows the same versions.
 change the runtime declared inside another Action. Node 24 Actions require runner
 v2.327.1 or newer; these workflows use GitHub-hosted runners.
 
-Tauri Action v1 uploads to the existing release by **release ID**, bypassing its
-new behavior that edits an existing release's name/body when resolving a tag.
-Stable, Beta and repair workflows retain their existing release metadata. The
-macOS wrapper still verifies the original local archive before upload; v1 adds
-version information to its uploaded name. Updater manifests now use GitHub asset
-API URLs and retain universal macOS entries alongside architecture aliases. The
-shipped Tauri updater downloads with `Accept: application/octet-stream`, and Beta
-promotion accepts these URLs and additional aliases without rewriting signatures.
-Old published releases and their manifests are left intact.
+The platform jobs build the same candidate revision and return artifacts to a
+single signing and manifest job. Published URLs use the release tag. For a
+Stable release, compare the draft's signed assets with the exact candidate
+used in the upgrade tests before promotion. The existing manifests retain the
+format older clients understand.
 
 Workflow artifacts explicitly retain ZIP archiving for the existing `gh run
 download` consumers. Windows candidate provenance checks use the workflow file

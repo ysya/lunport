@@ -10,11 +10,9 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use tauri::{AppHandle, Emitter, Manager};
 
 use crate::error::AppError;
 use crate::fsutil;
-use crate::state::AppState;
 use crate::sync::env::{Clock, Keychain, OsKeychain, SyncEnv, SyncEvents, SystemClock};
 
 /// app data 目錄裡的行程間同步鎖:一個 OS 使用者同時只有一個行程跑同步引擎。
@@ -65,91 +63,10 @@ pub fn wake_implicit() {
     send(Wake::Implicit);
 }
 
-/// 主視窗到前景 / 離開前景(`WindowEvent::Focused`):決定輪詢間隔(`relay::next_poll_delay`);回到前景立刻同步一輪(順便的喚醒:退避期間要等)。
-pub fn window_focused(app: &AppHandle, focused: bool) {
-    let state = app.state::<AppState>();
-    state.sync.set_focused(focused, SystemClock.now_ms());
-    if focused {
-        wake_implicit();
-    }
-}
 
-/// production 的事件:Tauri events + tray。**呼叫端不持有任何鎖**(建立 tray menu 會同步等待主執行緒)。
-struct TauriEvents {
-    app: AppHandle,
-}
 
-#[cfg(all(test, windows))]
-#[path = "engine_windows_tests.rs"]
-mod windows_tests;
 
-impl SyncEvents for TauriEvents {
-    fn status(&self) {
-        if let Ok(Ok(status)) = with_env(&self.app, crate::sync::central::controller::status) {
-            let _ = self.app.emit("central://status", &status);
-        }
-        if let Ok(status) = crate::sync::record_commands::status(&self.app) {
-            let _ = self.app.emit("records://status", &status);
-        }
-        let records = {
-            let state = self.app.state::<AppState>();
-            let core = state.sync.core.lock().unwrap();
-            if core.format == crate::sync::record_runtime::RuntimeFormat::Records { core.records.clone() } else { None }
-        };
-        if let Some(records) = records {
-            if let Err(error) = crate::tray::rebuild_record_tray(&self.app, &records) {
-                crate::diagnostics::tauri_error("tray_update_failed", &error);
-            }
-        }
-    }
 
-    fn wake(&self) {
-        wake();
-    }
-
-    fn wake_implicit(&self) {
-        wake_implicit();
-    }
-}
-
-/// 以 app 的狀態、OS keychain 與系統時鐘組出 `SyncEnv`。
-pub(crate) fn with_env<T>(app: &AppHandle, f: impl FnOnce(&SyncEnv) -> T) -> Result<T, AppError> {
-    let state = app.state::<AppState>();
-    let noninteractive = crate::sync::env::NonInteractiveKeychain(&OsKeychain);
-    let credentials: &dyn Keychain = if state.background_credentials_only.load(Ordering::SeqCst) {
-        &noninteractive
-    } else {
-        &OsKeychain
-    };
-    with_keychain(app, credentials, f)
-}
-/// Central renewal permits only verified no-UI credential updates. Legacy adapters remain read-only.
-pub(crate) fn with_background_account_env<T>(
-    app: &AppHandle,
-    f: impl FnOnce(&SyncEnv) -> T,
-) -> Result<T, AppError> {
-    let credentials = crate::sync::central::credentials::Background(&OsKeychain);
-    with_keychain(app, &credentials, f)
-}
-fn with_keychain<T>(
-    app: &AppHandle,
-    credentials: &dyn Keychain,
-    f: impl FnOnce(&SyncEnv) -> T,
-) -> Result<T, AppError> {
-    let state = app.state::<AppState>();
-    let events = TauriEvents { app: app.clone() };
-    let env = SyncEnv {
-        runtime: &state.sync,
-        ssh_dir: crate::fsutil::ssh_dir()?,
-        state_path: crate::sync::state::state_path()?,
-        home: None,
-        keychain: credentials,
-        events: &events,
-        clock: &SystemClock,
-        platform: std::env::consts::OS,
-    };
-    Ok(f(&env))
-}
 
 /// 背景執行緒的一次等待(每一輪結束時由 `round::next_delay` 與 `round::backoff_window` 決定):`deadline` 之前不跑下一輪,除非被喚醒(`runs_on`)。
 #[derive(Clone, Copy, Debug)]
@@ -294,61 +211,6 @@ fn startup_probe_with_lock(
     (selected, lock)
 }
 
-/// 啟動:取得同步鎖,載入狀態(v2;v1 交給背景執行緒升級),推導帳戶金鑰,開背景執行緒。狀態壞掉不阻擋 app 啟動
-/// (`unreadable_state_outcome`)。拿不到同步鎖的行程只讀一份狀態給 UI 看:不搬狀態檔、不讀 keychain、不開背景
-/// 執行緒、存檔 hook 不動作,`save_blocked` 讓所有會寫狀態的命令一律拒絕。
-pub fn initialize(app: &AppHandle) -> Result<(), AppError> {
-    use crate::sync::record_runtime::{self, StartupProbe};
-    let state = app.state::<AppState>();
-    let mut selected_server = None;
-    let (probe, lock) = startup_probe_with_lock(
-        || {
-            selected_server = None;
-            match crate::sync::central::server_change::load() {
-                Ok(active) => {
-                    let probe = record_runtime::probe_startup(&active.path, &default_device_name());
-                    selected_server = Some(active);
-                    probe
-                }
-                Err(_) => StartupProbe::Blocked {
-                    kind: record_runtime::StartupErrorKind::Io,
-                    reason: "cannot locate sync state".into(),
-                },
-            }
-        },
-        || fsutil::app_data_root()
-            .map_err(|e| engine_lock_error(&e))
-            .and_then(|root| acquire_engine_lock(&root)),
-    );
-    if let Some(active) = selected_server {
-        crate::sync::central::server_change::bind(active);
-    }
-    match lock {
-        Ok(file) => { let _=ENGINE_LOCK.set(file); ENGINE_ACTIVE.store(true,Ordering::SeqCst); }
-        Err(reason) => {
-            let mut core=state.sync.core.lock().unwrap();record_runtime::activate_probe(&mut core,probe)?;
-            core.save_blocked=Some(reason);return Ok(());
-        }
-    }
-    let keys = match &probe {
-        StartupProbe::Records{state:records,..} => {
-            Some(read_startup_account_keys(records,&OsKeychain,state.background_credentials_only.load(Ordering::SeqCst)))
-        },
-        _ => None,
-    };
-    {
-        let mut core=state.sync.core.lock().unwrap();record_runtime::activate_probe(&mut core,probe)?;
-        match keys {
-            Some(Ok(keys))=>core.account_keys=keys,
-            Some(Err(_))=>{if let Some(s)=core.records.as_mut(){s.last_error=Some("The sync code is unavailable in this device's credential store.".into());}},
-            None=>{},
-        }
-    }
-    let(tx,rx)=mpsc::channel();*WAKER.get_or_init(||Mutex::new(None)).lock().unwrap()=Some(tx);
-    let handle = app.clone();
-    spawn_worker(rx, move || with_background_account_env(&handle, background_round).ok().flatten())?;
-    Ok(())
-}
 
 pub(crate) fn default_device_name() -> String {
     std::env::var("COMPUTERNAME")
@@ -358,10 +220,6 @@ pub(crate) fn default_device_name() -> String {
         .unwrap_or_else(|| format!("Lunport on {}", std::env::consts::OS))
 }
 
-/// spawn_blocking 的 JoinHandle 錯誤 → AppError(`sync::migrate` 的 command 共用)。
-pub(crate) fn join_error(e: tauri::Error) -> AppError {
-    AppError::Other(format!("sync task failed: {e}"))
-}
 
 #[cfg(test)]
 mod tests {

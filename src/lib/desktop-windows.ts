@@ -1,10 +1,10 @@
 import { useEffect, useRef } from "react";
-import { listen } from "@tauri-apps/api/event";
-import { getCurrentWindow } from "@tauri-apps/api/window";
+import { listen, desktopWindowLabel, referenceInvoke } from "@/lib/ipc";
 import { toast } from "sonner";
 import { useUiStore, type SettingsCategory } from "@/stores/ui";
-import { tauriInvoke } from "./ipc";
 import { errorMessage } from "./utils";
+
+export { desktopWindowLabel };
 
 export type LibraryPage = "keys" | "import" | "account" | "activity" | "transfer";
 export type ConnectionsAction =
@@ -18,16 +18,11 @@ export type WorkspaceAction =
 type SettingsAction = { kind: "settings"; category: SettingsCategory; database_id?: string };
 type DesktopAction = WorkspaceAction | ConnectionsAction | SettingsAction;
 
-export function desktopWindowLabel(): string | null {
-  try { return getCurrentWindow().label; }
-  catch { return null; }
-}
-
 export function openDesktopWindow(destination: "workspace", action?: WorkspaceAction): Promise<void>;
 export function openDesktopWindow(destination: "connections", action?: ConnectionsAction): Promise<void>;
 export function openDesktopWindow(destination: "settings", action: SettingsAction): Promise<void>;
 export function openDesktopWindow(destination: "workspace" | "connections" | "settings", action?: DesktopAction): Promise<void> {
-  return tauriInvoke("app_open_desktop_window", { destination, action: action ?? null });
+  return referenceInvoke("app_open_desktop_window", { destination, action: action ?? null });
 }
 
 export function showConnections(action?: ConnectionsAction): void {
@@ -71,7 +66,7 @@ export function useSettingsShortcut(enabled = true): void {
   }, [enabled]);
 }
 
-const takeDesktopActions = () => tauriInvoke<DesktopAction[]>("app_take_desktop_actions");
+const takeDesktopActions = () => referenceInvoke<DesktopAction[]>("app_take_desktop_actions");
 
 /** Subscribe before draining so a request sent before the destination finishes mounting still runs. */
 export function useDesktopActions(enabled: boolean, handle: (action: DesktopAction) => void | Promise<void>): void {

@@ -1,16 +1,16 @@
 # Developing Lunport
 
-Lunport uses Tauri 2, Rust, React, TypeScript and Vite, with Tailwind, shadcn/ui, TanStack Query and Zustand. Privileged file access and SSH operations run in Rust; the WebView has no filesystem or shell-execution permission. The Records workspace uses the built-in SSH engine; Legacy retains OpenSSH configuration tooling.
+Lunport uses Rust and GPUI for the desktop. The desktop owns its library and sessions in-process. The React interface is retained as a development reference and uses a synthetic backend in Vite.
 
 ## Local setup
 
-Install Rust through mise or rustup, Node and pnpm. macOS needs Xcode Command Line Tools. Linux needs the Tauri platform dependencies, including `libwebkit2gtk-4.1-dev`, `build-essential`, `libssl-dev` and `librsvg2-dev`.
+Install Rust through mise or rustup, Node and pnpm. macOS needs Xcode Command Line Tools. Linux needs the GPUI text, Wayland and X11 libraries listed in the native workspace CI job. Install `libwebkit2gtk-4.1-dev` to build the one-time preference reader.
 
 With mise, run `mise install` for the project's Rust toolchain. Prefix commands with `mise exec --` when mise is not active in your shell.
 
 ```bash
 pnpm install
-pnpm tauri:dev
+pnpm dev:native
 pnpm build
 pnpm test
 cd src-tauri
@@ -38,11 +38,11 @@ cd src-tauri
 cargo test --locked --profile ci --lib -- --test-threads=2 --skip secrets::tests::round_trip_set_get_delete --skip ssh::engine_tests::login_methods::pam
 ```
 
-The profile builds in `target/ci`, beside the `dev` build in `target/debug` that `pnpm tauri:dev`, `cargo build` and a plain `cargo test` keep using, so its first run compiles the dependencies once more. Level 1 is deliberate: rustc shares a dependency's generic instantiations with an unoptimised crate only up to that level, and at level 2 the central sync tests gained 15% instead of half.
+The profile builds in `target/ci`, beside the `dev` build in `target/debug` that `pnpm dev:native`, `cargo build` and a plain `cargo test` keep using, so its first run compiles the dependencies once more. Level 1 is deliberate: rustc shares a dependency's generic instantiations with an unoptimised crate only up to that level, and at level 2 the central sync tests gained 15% instead of half.
 
 ## Isolated Development profile
 
-`pnpm tauri:dev` runs **Lunport Dev**. `pnpm tauri:build:dev` builds a release-mode Development bundle. The Development profile uses `dev.ysya.lunport.dev`, the `Lunport Development` credential service and a sandbox home under its data directory. It can run beside Production. Writes remain in that sandbox; updater and login integration are disabled. Selected external import sources are read and copied, preserving the originals.
+`pnpm dev:native` runs **Lunport Dev**. `pnpm tauri:build:dev` builds a release-mode Development bundle. The Development profile uses `dev.ysya.lunport.dev`, the `Lunport Development` credential service and a sandbox home under its data directory. It can run beside Production. Writes remain in that sandbox; updater and login integration are disabled. Selected external import sources are read and copied, preserving the originals.
 
 Records connections use the built-in engine. A build whose Tauri configuration disagrees with its compiled profile on the identifier, product name or main binary refuses initialization. Tauri does not embed the publisher, so only the tests compare it with `identity.rs`.
 
@@ -154,7 +154,7 @@ Quit the other Development desktop and run the GPUI workspace from the repositor
 pnpm dev:native
 ```
 
-The GPUI process opens the Development library and owns its Records write lock. Start in **Connections** and search for a host, SSH key or database. Opening a selection creates or reuses **Workspace** on the same display. From Workspace you can create or edit hosts, Groups and databases, import or generate an SSH key, manage local SSH port forwards and review a saved host identity. **Unlock editing** resumes a saved sync account.
+The GPUI process opens the Development library and owns its Records write lock. Start in **Connections**, which lists the library as the web interface does: hosts, keys and databases in the navigation column, and Groups and tags beside the hosts to narrow them. Search the page, or choose a host to see its connection details and connect. A host or an SSH key is edited in a drawer over the window's right edge, which asks before it drops unsaved changes. Opening a session or another editor creates or reuses **Workspace** on the same display. Workspace keeps the sessions and the editors for Groups, databases, local SSH port forwards and saved host identities. Its header's sidebar button lists the library there too, with Group order and **Unlock editing**, which resumes a saved sync account.
 
 The host editor saves tags, notes and jump hosts in order. For a host in a Group, select **Use group default** to take the user, port, authentication or jump hosts from the Group, or clear it to give the host its own value. **Check port** tests whether the saved TCP port answers from this computer without logging in. A host with an IAP route offers **Check through IAP** instead. In the Workspace list, use the arrows beside a Group to move it among the Groups that share its parent. **Sort groups by name** removes the custom order.
 
@@ -168,22 +168,41 @@ Select a host to open a terminal. Verify the host key and answer authentication 
 
 Select **Files** next to a host to browse its folders, upload one local file or download one file. Verify the host key and answer authentication prompts in that tab. Drag a file onto the folder to upload it. An upload asks before replacing a remote file, and a download never replaces a local file. A running transfer shows its progress and can be cancelled; finish or cancel it before closing the tab.
 
-Select a PostgreSQL or Cloud SQL for PostgreSQL database and choose **Open SQL console** to run read-only queries, browse its schema and page through results. The editor colours SQL and completes PostgreSQL keywords as you type. After **Schema** has read the catalog, it also completes schemas, the tables and views of `public` or of a schema you name, and the columns of a table or of its alias in the statement. Enter takes the selected entry and Escape closes the list. Run the selected SQL or the statement at the cursor. **Run all** executes up to 50 statements in order. Select a result to inspect it or cancel a running batch. In **Schema**, choose **Preview** on a table or view to read its first 200 rows while keeping your SQL draft. Select a row number to inspect its fields and copy a full value. Use **Export CSV** or **Export JSON** to save all retained rows of the displayed result. The console follows the saved route, including its SSH host. Cloud SQL requests the read-only lock when opening a tab. If the instance cannot provide the lock, the tab asks before opening a read-only session without that lock. Close the tab to release the database connection.
+Select a PostgreSQL or Cloud SQL for PostgreSQL database and choose **Open SQL console** to run read-only queries, browse its schema and page through results. The editor colours SQL and completes PostgreSQL keywords as you type. After **Schema** has read the catalog, it also completes schemas, the tables and views of `public` or of a schema you name, and the columns of a table or of its alias in the statement. Enter takes the selected entry and Escape closes the list. Run the selected SQL or the statement at the cursor. **Run all** executes up to 50 statements in order. Select a result to inspect it or cancel a running batch. In **Schema**, choose **Preview** on a table or view to read its first 200 rows in a separate tab while keeping your SQL draft. Select a row number to inspect its fields and copy a full value. Use **Export CSV** or **Export JSON** to save all retained rows of the displayed result. The console follows the saved route, including its SSH host. Cloud SQL requests the read-only lock when opening a tab. If the instance cannot provide the lock, the tab asks before opening a read-only session without that lock. Close the tab to release the database connection.
 
 In **Connections**, open **Cloud SQL ports** to start or stop a configured loopback port for an external SQL client. You can copy the connection details, rotate the local password, and review a time-limited unlock for new connections to a production database.
 
-**Settings** opens a separate window. On the first native launch, a short-lived WebView reads installed preferences from the matching profile. Changes made while the reader runs take precedence. New preferences are saved by the Rust owner. Open Settings to change appearance, terminal text size and scrollback, whether a dropped SSH terminal reconnects automatically, tray visibility, close-to-tray and the global quick-connect shortcut. The terminal cursor stops blinking when the system asks for reduced motion. On Linux that is the desktop portal's reduced-motion setting or a disabled GNOME animations setting. **Show tags in host list** shows or hides host tags in Connections and the Workspace list. Choose **Manage AI access and activity** to turn AI access on or off, choose Ask or Auto-log, set the single-file transfer limit, allow hosts, Groups and a database's Direct SQL, and add Lunport to a local AI tool. The same page lists this profile's recorded AI requests and follows new ones while it is open. Search them, or narrow them by result or kind of action. The shortcut opens Connections and focuses its search field. On Wayland, Settings shows the shortcut assigned by the desktop. Connections keeps its search when reopening a minimized launcher on a desktop that supplies no activation token. Close-to-tray requires an active shortcut or a visible system tray. Launch at login and signed application updates use the production profile.
+**Settings** opens a separate window. On the first native launch, a short-lived WebView reads installed preferences from the matching profile. Changes made while the reader runs take precedence. New preferences are saved by the Rust owner. Open Settings to change appearance, terminal text size and scrollback, whether a dropped SSH terminal reconnects automatically, tray visibility, close-to-tray and the global quick-connect shortcut. The terminal cursor stops blinking when the system asks for reduced motion. On Linux that is the desktop portal's reduced-motion setting or a disabled GNOME animations setting. **Show tags in host list** shows or hides host tags in Connections and the Workspace list. Choose **Manage AI access and activity** to turn AI access on or off, choose Ask or Auto-log, set the single-file transfer limit, allow hosts, Groups and a database's Direct SQL, and add Lunport to a local AI tool. The same page lists this profile's recorded AI requests and follows new ones while it is open. Search them, or narrow them by result or kind of action. The shortcut opens Quick connect in Workspace. On Wayland, Settings shows the shortcut assigned by the desktop. Connections keeps its search when reopening a minimized launcher on a desktop that supplies no activation token. Close-to-tray requires an active shortcut or a visible system tray. Launch at login and signed application updates use the production profile.
 
-To build a Development app with the existing Tauri bundler on macOS, run `pnpm bundle:native --debug --bundles=app`. The GPUI app uses the Development bundle identifier and credential store. The production update flow uses the existing signing keys and checks the selected version and signature before offering to install on exit. On macOS, a start that could not finish renaming an app bundle installed under an earlier name opens **Finish the Lunport rename**. **Finish rename…** restarts the app to try again, and the review stays available under About in Settings.
+To build a Development app on macOS, run `pnpm bundle:native --profile development --debug --bundles=app`. The GPUI app uses the Development bundle identifier and credential store. The production update flow uses the existing signing keys and checks the selected version and signature before offering to install on exit. On macOS, a start that could not finish renaming an app bundle installed under an earlier name opens **Finish the Lunport rename**. **Finish rename…** restarts the app to try again, and the review stays available under About in Settings.
 
 The native owner serves local AI tools itself. A tool starts the desktop executable with `--mcp`, which starts the owner in the background when none is running. A request that needs your approval opens an **AI request** window with the full command, paths, SQL or proposed change. A new or changed server key, a credential or a Privileged Access Manager grant on the way opens its own window and names the AI client. Closing a request's window denies it, and the client can never answer for you. A tunnel or database port that an AI client starts appears in the same panels as your own, where you can stop it.
 
-Each profile has one writable owner. Quit the native owner before returning to the regular Development desktop. To run the native terminal and catalog alongside the original Development service, use `pnpm dev:native --service`.
+Each profile has one writable owner. To compare the desktop with the React reference, run `pnpm exec vite` and open `http://localhost:1420/dev-preview.html`.
 
 ```bash
 pnpm dev:native --build-only
 pnpm dev:native --smoke
 ```
+
+To look at the interface without a profile, build the Development executable and start it with `--preview`. It opens Connections on a synthetic library that exists in memory only. Add a document name to open one view of it:
+
+- `host`, `host-end`, `host-iap`, `host-iap-options`, `host-iap-changed`, `host-duplicate`, `new-host`, `new-iap-host`, `new-key`, `group` or `new-group` opens that editor in the Connections drawer (`host-end` shows the last of its sections, `host-iap` the Google Cloud route).
+- `details`, `details-iap`, `collapsed`, `hosts-group`, `hosts-selecting`, `hosts-attention`, `hosts-recent` and `hosts-recent-empty` show those states of the Hosts page.
+- `keys…`, `key-…`, `databases…`, `database…`, `new-database…`, `ports`, `activity…`, `tunnels`, `cloud…`, `sync…` and `import…` open those pages, and the rest of the name picks a state of the page, for example `key-import-paste`, `key-import-paste-long`, `key-import-paste-busy`, `databases-earlier`, `database-grant`, `database-create-tunnel`, `new-database-cloud`, `database-edit-route`, `activity-host`, `cloud-route`, `sync-unlock`, `sync-unavailable`, `import-transfer-exported`, `import-transfer-exported-with-reminder` or `import-consumed`.
+- `settings-<category>` opens Settings on a category, for example `settings-ai`, `settings-ai-migration`, `settings-local-data` or `settings-known-hosts`.
+- `ai-migration-toast` shows the AI tools migration reminder over Connections. `workspace-toast-stack` shows reminders stacked with standard notifications in the Workspace.
+- `ask-<question>` opens a decision window with synthetic data, for example `ask-hostkey-changed`, `ask-grant-ai`, `ask-grant-long`, `ask-password`, `ask-ai-approval`, `ask-credential-permission`, `ask-credential-permission-reminder` or `ask-credential-permission-warning`. `ask-workspace-landing` and `ask-workspace` show the Legacy landing page and the migration panel. `ask-workspace-code` and `ask-workspace-recovery-code` show the source and pending recovery forms with multiline synthetic text.
+- `workspace-<state>` opens the Workspace in that state: `tabs`, `terminal-options`, `split`, `tmux`, `tmux-reconnecting`, `tmux-picker`, `tmux-picker-stale`, `tmux-resume-stale`, `files`, `connecting`, `reconnecting`, `reconnect-attempt`, `disconnected`, `failed`, `missing-key`, `hostkey` and `palette`, `palette-search`, `palette-fuzzy`, `palette-tmux`, `palette-environments`, `palette-database` or `palette-empty` for terminals, and `console-results`, `console-running`, `console-error`, `console-record`, `console-scrolled`, `console-sources`, `console-completion`, `console-completion-edge`, `console-table`, `console-table-columns`, `console-table-loading`, `console-lock` and `console-ended` for the SQL console.
+
+Started with a name it does not know, the preview prints the names it accepts. For example:
+
+```bash
+pnpm dev:native --build-only
+native-terminal/target/debug/lunport-desktop --preview host
+```
+
+The native interface draws the same lucide icons as the web interface. After changing the list in `scripts/native-icons.mjs`, run `node scripts/native-icons.mjs` to write `native-terminal/assets/icons/` again.
 
 The smoke run uses disposable data and real GPUI windows, so the display must be on. It exercises keyboard input, terminal resizing and docking, Connections search and Workspace reuse, host and database forms, SSH tunnels, host files, Sync, an AI request with the AI access page, and Settings.
 
@@ -239,9 +258,9 @@ Stable releases use release-please. A push to `main` opens or updates a release 
 
 For each release, check the README, user guide and installer names against the actual packages and verify both update channels. Published releases and their assets remain intact. Native runtime changes require a failing baseline reproduction, repaired regression checks and full platform validation before publication.
 
-For a beta, run **publish beta** in GitHub Actions with a new `X.Y.Z-N` version, using a numeric suffix. The workflow stamps the version, creates the prerelease, builds the platforms and updates the `updater-beta` manifest. Beta-channel devices can receive Stable releases too.
+For a beta, run **publish beta** in GitHub Actions with a new `X.Y.Z-N` version, using a numeric suffix. Select **Package the native GPUI desktop** to build installers with the native Workspace. The workflow stamps the version, creates the prerelease, builds the platforms and updates the `updater-beta` manifest. Beta-channel devices can receive Stable releases too. The native Linux AppImage uses the host's Vulkan loader and drivers. Install Vulkan support for the host GPU, or a software Vulkan driver when no supported GPU is available.
 
-If a build fails, use **Re-run failed jobs** on that run to keep the same source and inputs. Do not use `build-platform.yml` for a beta: it does not stamp the beta version or update that channel. Use a new version for changed release content; preserve published tags, installers and signatures.
+If a build fails, use **Re-run failed jobs** to keep the same source and inputs. To rebuild Windows installers from an existing GPUI beta tag with the current packaging workflow, select **Recover Windows installers for an existing native GPUI beta** in **Recovery - Release platform**. Run **Recovery - Beta manifest** for the same tag after all installers are available. Use a new version for changed application source.
 
 The **update beta channel** workflow can reconcile the Beta manifest with an existing release. It checks that the release manifest is complete, never moves the channel backwards and leaves an already current channel alone.
 

@@ -60,6 +60,16 @@ describe("setJsonVersion", () => {
 
 // `main` is not exported: the version check and the `::error::` output are only reachable by running the CLI.
 describe("CLI", () => {
+  const lock = `version = 4
+
+[[package]]
+name = "lunport"
+version = "0.16.0"
+
+[[package]]
+name = "serde"
+version = "1.0.0"
+`;
   const script = fileURLToPath(new URL("./set-app-version.mjs", import.meta.url));
   const dirs = [];
 
@@ -71,21 +81,28 @@ describe("CLI", () => {
     const dir = mkdtempSync(join(tmpdir(), "set-app-version-"));
     dirs.push(dir);
     mkdirSync(join(dir, "src-tauri"));
+    mkdirSync(join(dir, "native-terminal"));
     writeFileSync(join(dir, "package.json"), '{"name":"lunport","version":"0.16.0"}\n');
     writeFileSync(join(dir, "src-tauri", "tauri.conf.json"), '{"productName":"Lunport","version":"0.16.0"}\n');
     writeFileSync(join(dir, "src-tauri", "Cargo.toml"), CARGO);
+    writeFileSync(join(dir, "src-tauri", "Cargo.lock"), lock);
+    writeFileSync(join(dir, "native-terminal", "Cargo.lock"), lock);
     return dir;
   }
 
   const run = (cwd, ...args) => spawnSync(process.execPath, [script, ...args], { cwd, encoding: "utf8" });
 
-  it("stamps the version into all three files", () => {
+  it("stamps the application version in both Cargo lockfiles as well as the manifests", () => {
     const dir = workspace();
     const result = run(dir, "0.16.1-1");
     expect(result.status).toBe(0);
     expect(JSON.parse(readFileSync(join(dir, "package.json"), "utf8")).version).toBe("0.16.1-1");
     expect(JSON.parse(readFileSync(join(dir, "src-tauri", "tauri.conf.json"), "utf8")).version).toBe("0.16.1-1");
     expect(readFileSync(join(dir, "src-tauri", "Cargo.toml"), "utf8")).toContain('[package]\nname = "lunport"\nversion = "0.16.1-1"\n');
+    for (const crate of ["src-tauri", "native-terminal"]) {
+      const stamped = readFileSync(join(dir, crate, "Cargo.lock"), "utf8");
+      expect(stamped).toBe(lock.replace('version = "0.16.0"', 'version = "0.16.1-1"'));
+    }
   });
 
   it("rejects anything but X.Y.Z-N before touching a file", () => {

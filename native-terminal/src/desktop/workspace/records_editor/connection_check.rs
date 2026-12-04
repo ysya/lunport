@@ -1,4 +1,5 @@
 //! Whether the saved host can be reached from this computer. Login and trust are checked elsewhere.
+use super::layout::{action, actions};
 use super::*;
 use lunport_service::desktop_core::ConnectionCheck;
 
@@ -10,63 +11,53 @@ pub(super) struct ConnectionChecks {
 }
 
 impl RecordsEditor {
-    pub(super) fn connection_check_controls(
-        &self,
-        form: gpui::Div,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
+    /// The check's explanation, its button and what it last found, added to `form`.
+    pub(super) fn connection_check_controls(&self, form: Div, cx: &mut Context<Self>) -> Div {
         let Edit::Host(host) = &self.edit else {
             return form;
         };
-        let colors = crate::settings::palette(cx);
-        let note = |text: String| div().text_sm().text_color(rgb(colors.muted)).child(text);
+        let (muted, danger) = (cx.theme().muted_foreground, cx.theme().danger);
         let label = if self.check.busy {
             "Checking…"
-        } else if host.iap_route {
+        } else if host.route.is_some() {
             "Check through IAP"
         } else {
             "Check port"
         };
-        let mut section = div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child("Connection check")
-            .child(note(if host.iap_route {
-                "Check whether this computer reaches the instance's port through IAP with its Google sign-in. Login and server identity are verified separately."
-            } else {
-                "Check whether the saved TCP port can be reached from this computer. Login and server identity are verified separately."
-            }.into()))
+        let mut section = form
+            .child(ui::hint(host.check_description(), cx))
             .child(
-                Button::new("check-host-connection")
-                    .label(label)
-                    .disabled(self.check.busy)
-                    .on_click(cx.listener(|view, _, _, cx| view.check_connection(cx))),
+                actions().child(
+                    action("check-host-connection", label)
+                        .disabled(self.check.busy || host.group_error.is_some())
+                        .on_click(cx.listener(|view, _, _, cx| view.check_connection(cx))),
+                ),
             );
         if let Some(found) = &self.check.outcome {
             section = section
                 .child(
                     div()
-                        .when(!found.reachable, |d| d.text_color(rgb(colors.muted)))
+                        .text_size(rems(0.875))
+                        .when(!found.reachable, |d| d.text_color(muted))
                         .child(found.label.clone()),
                 )
-                .child(note(found.summary()));
+                .child(ui::hint(found.summary(), cx));
             if found.via_jump {
-                section = section.child(note(
-                    "Use “Verify server fingerprint…” to check through the configured jump route."
-                        .into(),
+                section = section.child(ui::hint(
+                    "Use “Verify fingerprint” in server identity management to check through the configured jump route.",
+                    cx,
                 ));
             }
         }
         if let Some(error) = &self.check.error {
             section = section.child(
                 div()
-                    .text_sm()
-                    .text_color(rgb(colors.error))
+                    .text_size(rems(0.75))
+                    .text_color(danger)
                     .child(error.clone()),
             );
         }
-        form.child(section)
+        section
     }
 
     pub(super) fn check_connection(&mut self, cx: &mut Context<Self>) {
