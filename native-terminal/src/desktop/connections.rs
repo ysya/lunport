@@ -522,7 +522,7 @@ pub(crate) fn preview(document: &str, cx: &mut App) {
     let action = match document {
         name if name.starts_with("workspace") => Open::Workspace,
         _ => {
-            eprintln!("Preview documents: details, keys, databases, activity, tunnels, new-tunnel, cloud…, sync…, import…, settings…, ask-…, hosts-group, hosts-selecting, hosts-attention, hosts-recent, hosts-recent-empty, collapsed, host, host-end, host-duplicate, new-host, new-key, group, new-group, workspace…, databases-empty, database, database-server, new-database, new-database-postgres, new-database-cloud, new-database-error, database-edit, database-edit-cloud, database-edit-tested, ports.");
+            eprintln!("Preview documents: details, collapsed, hosts-group, hosts-selecting, hosts-attention, hosts-recent, hosts-recent-empty; host, host-end, host-iap, host-iap-options, host-duplicate, new-host, new-iap-host, new-key, group, new-group; keys…, key-…, databases, databases-empty, databases-earlier, database, database-server, database-unsupported, database-grant, database-server-grant, database-create-tunnel, ports, new-database…, database-edit…, activity…, tunnels, new-tunnel, cloud…, sync…, import…, settings-…, ask-…, workspace-….");
             return;
         }
     };

@@ -187,11 +187,12 @@ pnpm dev:native --smoke
 
 To look at the interface without a profile, build the Development executable and start it with `--preview`. It opens Connections on a synthetic library that exists in memory only. Add a document name to open one view of it:
 
-- `host`, `host-end`, `host-duplicate`, `new-host`, `new-key`, `group` or `new-group` opens that editor in the Connections drawer (`host-end` shows the last of its sections).
-- `details`, `collapsed`, `hosts-group`, `hosts-selecting` and `hosts-attention` show those states of the Hosts page; `keys…`, `databases…`, `database…`, `new-database…`, `ports`, `activity…`, `tunnels`, `cloud…`, `sync…` and `import…` open those pages, and the rest of the name picks a state of the page, for example `databases-empty`, `new-database-cloud`, `cloud-route` or `sync-settings`.
-- `settings-<category>` opens Settings on a category, for example `settings-ai` or `settings-known-hosts`.
-- `ask-<question>` opens a decision window with synthetic data, for example `ask-hostkey-changed`, `ask-grant-ai`, `ask-password` or `ask-ai-approval`.
-- `workspace-<state>` opens the Workspace in that state: `tabs`, `split`, `tmux`, `files`, `connecting`, `reconnecting`, `disconnected`, `failed`, `missing-key` and `hostkey` for terminals, and `console-results`, `console-running`, `console-error` and `console-record` for the SQL console.
+- `host`, `host-end`, `host-iap`, `host-iap-options`, `host-duplicate`, `new-host`, `new-iap-host`, `new-key`, `group` or `new-group` opens that editor in the Connections drawer (`host-end` shows the last of its sections, `host-iap` the Google Cloud route).
+- `details`, `collapsed`, `hosts-group`, `hosts-selecting`, `hosts-attention`, `hosts-recent` and `hosts-recent-empty` show those states of the Hosts page.
+- `keys…`, `key-…`, `databases…`, `database…`, `new-database…`, `ports`, `activity…`, `tunnels`, `cloud…`, `sync…` and `import…` open those pages, and the rest of the name picks a state of the page, for example `key-import-paste`, `databases-earlier`, `database-grant`, `database-create-tunnel`, `new-database-cloud`, `activity-host`, `cloud-route`, `sync-unlock` or `import-consumed`.
+- `settings-<category>` opens Settings on a category, for example `settings-ai`, `settings-ai-migration` or `settings-known-hosts`.
+- `ask-<question>` opens a decision window with synthetic data, for example `ask-hostkey-changed`, `ask-grant-ai`, `ask-grant-long`, `ask-password`, `ask-ai-approval` or `ask-credential-permission`.
+- `workspace-<state>` opens the Workspace in that state: `tabs`, `split`, `tmux`, `files`, `connecting`, `reconnecting`, `disconnected`, `failed`, `missing-key`, `hostkey` and `palette`, `palette-search`, `palette-database` or `palette-empty` for terminals, and `console-results`, `console-running`, `console-error`, `console-record`, `console-scrolled`, `console-sources`, `console-completion`, `console-table`, `console-table-columns`, `console-table-loading`, `console-lock` and `console-ended` for the SQL console.
 
 Started with a name it does not know, the preview prints the names it accepts. For example:
 
