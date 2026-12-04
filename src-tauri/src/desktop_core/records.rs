@@ -16,7 +16,7 @@ use crate::sync::{
     records_v3::{HostPayload, HostScope, KeySlotPayload, SyncStateV3, HOST_SCHEMA},
 };
 pub use crate::sync::records_v3::{AuthKind, InheritedField};
-pub use connection_check::ConnectionCheck;
+pub use connection_check::{ConnectionCheck, HostCheckTarget};
 pub use credentials::{HostAuthentication, HostPasswordTarget, HostPasswordValue};
 pub use details::{host_problem, tags_from_text, HostDetails, InheritedSettings};
 pub use key_management::{KeyAlgorithm, KeyDeletion};
@@ -42,10 +42,11 @@ pub struct EditableHost {
     pub details: HostDetails,
     /// What the Group would supply for the settings this host can leave to it.
     pub inherited: Option<InheritedSettings>,
-    /// Whether a Google Cloud IAP route is saved for this host.
-    pub iap_route: bool,
+    pub route: Option<crate::sync::transports::HostTransport>,
     pub effective_address: String,
     pub effective_port: u16,
+    pub effective_user: String,
+    pub group_error: Option<String>,
     pub shared: bool,
     pub group_id: Option<String>,
     pin: Option<crate::sync::records_v3::StoredHostKey>,
@@ -217,10 +218,10 @@ impl DesktopCore {
                 super::groups::Groups::from_snapshot(&state, &records, account_keys.as_ref())?;
             let invocation =
                 central_local::invocation(&state).map(|i| i.with_generation(generation));
-            let routed: std::collections::BTreeSet<String> =
+            let mut routes: std::collections::HashMap<_, _> =
                 crate::sync::transports::view(&state)
                     .into_iter()
-                    .map(|route| route.host_id)
+                    .map(|route| (route.host_id.clone(), route))
                     .collect();
             let hosts = records
                 .hosts
@@ -231,7 +232,7 @@ impl DesktopCore {
                     EditableHost {
                         details: HostDetails::of(&payload),
                         inherited,
-                        iap_route: routed.contains(&row.host.id),
+                        route: routes.remove(&row.host.id),
                         id: row.host.id,
                         ready: row.group_error.is_none()
                             && row.readiness == repo::HostReadiness::Ready,
@@ -242,6 +243,7 @@ impl DesktopCore {
                             repo::HostReadiness::KeyConflict(_) => "Key conflict",
                             repo::HostReadiness::NeedsReview => "Needs review",
                         },
+                        group_error: row.group_error,
                         password_auth: row.effective_payload.auth == AuthKind::Password,
                         generation,
                         invocation: invocation.clone(),
@@ -262,6 +264,7 @@ impl DesktopCore {
                             port: payload.port,
                         },
                         effective_address: row.effective_payload.hostname,
+                        effective_user: row.effective_payload.user,
                         revision: row.revision,
                     }
                 })

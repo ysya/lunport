@@ -460,6 +460,34 @@ pub(crate) fn preview(document: &str, cx: &mut App) {
                 view.inspected = Some(HOST.into());
             }))
         }
+        "details-iap" => {
+            return when_read(
+                |view, _, cx| {
+                    use lunport_service::desktop_core::cloud::{HostTransport, TransportKind};
+                    if let Some(entries) = &mut view.entries
+                        && let Some(snapshot) = &mut entries.snapshot
+                        && let Some(host) = snapshot.hosts.iter_mut().find(|host| host.id == HOST)
+                    {
+                        host.route = Some(HostTransport {
+                            host_id: HOST.into(),
+                            kind: TransportKind::GcpIap {
+                                project: "acme-dev-654321".into(),
+                                zone: "asia-east1-b".into(),
+                                instance: "web-1".into(),
+                                interface: "nic0".into(),
+                                account: Some("frank@example.com".into()),
+                                os_login: true,
+                                pam: None,
+                            },
+                        });
+                        view.selected = Some(HOST.into());
+                        view.inspected = Some(HOST.into());
+                        cx.notify();
+                    }
+                },
+                cx,
+            );
+        }
         "hosts-group" => return cx.defer(library(|view| view.scope = Scope::Group(GROUP.into()))),
         "hosts-selecting" => {
             return cx.defer(library(|view| {
@@ -787,7 +815,7 @@ impl Entries {
                         tags: host.details.tags.clone(),
                         ready: host.ready,
                         readiness: host.readiness,
-                        iap: host.iap_route,
+                        iap: host.route.is_some(),
                         port: host.effective_port,
                         authentication: host.auth_label.clone(),
                         notes: host.details.notes.clone(),
@@ -953,6 +981,8 @@ struct Connections {
     selected: Option<String>,
     /// The host whose details the page shows over its right edge.
     inspected: Option<String>,
+    host_check: Option<hosts::HostCheck>,
+    next_host_check: u64,
     /// The Groups of the browse column whose subgroups are shown.
     expanded: std::collections::HashSet<String>,
     /// Whether the cards are being chosen to organise several hosts at once, and which are.
@@ -1032,6 +1062,8 @@ impl Connections {
             scope: Scope::All,
             selected: None,
             inspected: None,
+            host_check: None,
+            next_host_check: 0,
             expanded: Default::default(),
             selecting: false,
             checked: Default::default(),

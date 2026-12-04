@@ -39,7 +39,7 @@ pub mod system;
 pub use records::{
     host_problem, tags_from_text, AuthKind, ConnectionCheck, DatabaseSummary, DeployOutcome,
     DeploymentPreview, DeploymentResult, EditableHost, HostAuthentication, HostDetails, HostDraft,
-    HostOperation, HostPasswordTarget, HostPasswordValue, InheritedField, InheritedSettings,
+    HostCheckTarget, HostOperation, HostPasswordTarget, HostPasswordValue, InheritedField, InheritedSettings,
     KeyAlgorithm, KeyAuthority, KeyDeletion, KeyDestination, KeyHolder, KeyState, KeySummary,
     LibrarySnapshot, ReviewedDeployment,
 };

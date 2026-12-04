@@ -19,24 +19,17 @@ impl RecordsEditor {
         let (muted, danger) = (cx.theme().muted_foreground, cx.theme().danger);
         let label = if self.check.busy {
             "Checking…"
-        } else if host.iap_route {
+        } else if host.route.is_some() {
             "Check through IAP"
         } else {
             "Check port"
         };
         let mut section = form
-            .child(ui::hint(
-                if host.iap_route {
-                    "Check whether this computer reaches the instance's port through IAP with its Google sign-in. Login and server identity are verified separately."
-                } else {
-                    "Check whether the saved TCP port can be reached from this computer. Login and server identity are verified separately."
-                },
-                cx,
-            ))
+            .child(ui::hint(host.check_description(), cx))
             .child(
                 actions().child(
                     action("check-host-connection", label)
-                        .disabled(self.check.busy)
+                        .disabled(self.check.busy || host.group_error.is_some())
                         .on_click(cx.listener(|view, _, _, cx| view.check_connection(cx))),
                 ),
             );
@@ -51,7 +44,7 @@ impl RecordsEditor {
                 .child(ui::hint(found.summary(), cx));
             if found.via_jump {
                 section = section.child(ui::hint(
-                    "Use “Verify server fingerprint…” to check through the configured jump route.",
+                    "Use “Verify fingerprint” in server identity management to check through the configured jump route.",
                     cx,
                 ));
             }

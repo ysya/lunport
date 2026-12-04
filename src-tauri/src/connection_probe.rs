@@ -52,7 +52,14 @@ fn elapsed(start: Instant) -> u64 {
 /// The address a saved host is dialed at, read from the active library.
 pub(crate) fn saved_target(env: &crate::sync::env::SyncEnv, id: &str) -> Result<Target, AppError> {
     let state = record_runtime::snapshot(env)?.0;
-    let view = repo::get_host(&state, id).map_err(|e| AppError::Other(e.to_string()))?;
+    target_in_state(&state, id)
+}
+
+pub(crate) fn target_in_state(
+    state: &crate::sync::records_v3::SyncStateV3,
+    id: &str,
+) -> Result<Target, AppError> {
+    let view = repo::get_host(state, id).map_err(|e| AppError::Other(e.to_string()))?;
     if view.group_error.is_some() {
         return Err(AppError::Other(
             "Review the host’s group settings before checking its address.".into(),

@@ -334,7 +334,7 @@ fn the_host_editor_saves_a_route_with_the_host_and_removes_it_with_address() {
         .unwrap();
     let host = owner.snapshot().unwrap().hosts.remove(0);
     assert_eq!(host.draft.hostname, "web-1");
-    assert!(host.iap_route);
+    assert!(host.route.is_some());
     let saved = owner.host_route(Some(&host.id)).unwrap();
     assert_eq!(saved.route.as_ref().map(|r| r.kind.clone()), Some(route.clone()));
     assert!(saved.writable);
@@ -373,5 +373,5 @@ fn the_host_editor_saves_a_route_with_the_host_and_removes_it_with_address() {
         )
         .unwrap();
     assert!(owner.host_route(Some(&host.id)).unwrap().route.is_none());
-    assert!(!owner.snapshot().unwrap().hosts[0].iap_route);
+    assert!(owner.snapshot().unwrap().hosts[0].route.is_none());
 }

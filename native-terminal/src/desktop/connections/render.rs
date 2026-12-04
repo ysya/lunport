@@ -12,6 +12,8 @@ use gpui_component::{
 /// The width of the details that open over the page's right edge.
 const DETAILS_WIDTH: f32 = 400.;
 
+use lunport_service::desktop_core::cloud::TransportKind;
+
 impl Connections {
     fn navigation(&self, entries: Option<&Entries>, owned: bool, cx: &mut Context<Self>) -> Div {
         let theme = cx.theme();
@@ -248,6 +250,14 @@ impl Connections {
             theme.primary,
             theme.danger,
         );
+        let details = self.inspected_host();
+        let route = details.and_then(|host| host.route.as_ref()).map(|route| &route.kind);
+        let address = match route {
+            Some(TransportKind::GcpIap { project, instance, .. }) => format!("{project} / {instance}"),
+            None => host.address.clone(),
+        };
+        let user = details.map_or(host.user.as_str(), |host| host.effective_user.as_str());
+        let reveal = crate::ai_request::reveal;
         let family = ui::mono(cx);
         let field = |name: &'static str, value: String, mono: bool| {
             div()
@@ -353,7 +363,7 @@ impl Connections {
                     .font_family(ui::mono(cx))
                     .text_size(rems(0.8))
                     .text_color(muted)
-                    .child(host.address.clone()),
+                    .child(reveal(&address)),
             )
             .child(buttons);
         if !host.ready {
@@ -372,24 +382,28 @@ impl Connections {
                     ),
             );
         }
-        body = body.child(
-            section("Connection")
-                .child(field("Address", host.address.clone(), true))
-                .child(field(
-                    "Username",
-                    if host.user.is_empty() { "Terminal default".into() } else { host.user.clone() },
-                    true,
-                ))
-                .child(field("Port", host.port.to_string(), true))
-                .child(field(
-                    "Group",
-                    if host.path.is_empty() { "Ungrouped".into() } else { host.path.clone() },
-                    false,
-                )),
+        let connection = match route {
+            Some(TransportKind::GcpIap { project, zone, instance, account, os_login, pam, .. }) => {
+                let checks = [os_login.then_some("OS Login"), pam.as_ref().map(|_| "PAM grant")]
+                    .into_iter().flatten().collect::<Vec<_>>().join(" · ");
+                section("Connection")
+                    .child(field("Connect via", "Google Cloud IAP".into(), false))
+                    .child(field("Instance", reveal(&format!("{instance} · {zone}")), true))
+                    .child(field("Project", reveal(project), true))
+                    .child(field("Google account", reveal(account.as_deref().unwrap_or("gcloud's active account")), false))
+                    .children((!checks.is_empty()).then(|| field("Checks", checks, false)))
+            }
+            None => section("Connection").child(field("Address", reveal(&host.address), true)),
+        };
+        body = body.child(connection
+            .child(field("Username", if user.is_empty() { "Terminal default".into() } else { reveal(user) }, true))
+            .child(field("Port", host.port.to_string(), true))
+            .child(field("Group", if host.path.is_empty() { "Ungrouped".into() } else { reveal(&host.path) }, false))
         );
         if !host.authentication.is_empty() {
             body = body.child(section("Authentication").child(field("Method", host.authentication.clone(), false)));
         }
+        body = body.children(self.host_connection_check(section("Connection check"), cx));
         if !host.tags.is_empty() {
             body = body.child(
                 section("Tags").child(
@@ -591,6 +605,7 @@ impl Connections {
 
 impl Render for Connections {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.forget_other_host_check();
         let owned = matches!(cx.global::<Windows>().source, Source::Owned { .. });
         let query = self.query(cx);
         let theme = cx.theme();

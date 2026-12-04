@@ -10,7 +10,7 @@ use gpui_component::{
     menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
     select::{Select, SelectState},
 };
-use lunport_service::desktop_core::HostAuthentication;
+use lunport_service::desktop_core::{ConnectionCheck, EditableHost, HostAuthentication, HostCheckTarget};
 
 /// The name the cards and Group rows share, so that their own actions appear while the pointer is over them.
 const CARD: &str = "host-card";
@@ -34,6 +34,121 @@ pub(super) struct Organize {
     /// The Groups the move dialog offers after Ungrouped, in its order.
     groups: Vec<String>,
     busy: bool,
+}
+
+pub(super) struct HostCheck {
+    target: HostCheckTarget,
+    generation: u64,
+    busy: bool,
+    outcome: Option<ConnectionCheck>,
+    error: Option<String>,
+}
+
+impl Connections {
+    pub(super) fn inspected_host(&self) -> Option<&EditableHost> {
+        let id = self.inspected.as_ref().filter(|_| self.page == Page::Hosts)?;
+        self.entries.as_ref()?.snapshot.as_ref()?.hosts.iter().find(|host| &host.id == id)
+    }
+
+    pub(super) fn forget_other_host_check(&mut self) {
+        if let Some(check) = &self.host_check
+            && !self.inspected_host().is_some_and(|host| host.check_target() == check.target)
+        {
+            self.host_check = None;
+        }
+    }
+
+    pub(super) fn host_connection_check(&self, section: Div, cx: &mut Context<Self>) -> Option<Div> {
+        let host = self.inspected_host()?;
+        let check = self.host_check.as_ref();
+        let busy = check.is_some_and(|check| check.busy);
+        let label = if busy {
+            "Checking…"
+        } else if host.route.is_some() {
+            "Check through IAP"
+        } else {
+            "Check port"
+        };
+        let mut section = section
+            .child(ui::hint(host.check_description(), cx))
+            .child(div().child(
+                ui::small_button("details-check-host", busy.then_some("loader-circle"), label)
+                    .outline()
+                    .disabled(busy || host.group_error.is_some())
+                    .on_click(cx.listener(|this, _, _, cx| this.check_inspected_host(cx))),
+            ));
+        if let Some(check) = check {
+            if let Some(found) = &check.outcome {
+                let theme = cx.theme();
+                let tone = if found.reachable { theme.primary } else { theme.muted_foreground };
+                section = section.child(div().flex().flex_col().gap(rems(0.25))
+                    .child(ui::hint(crate::ai_request::reveal(&found.label), cx).text_color(tone))
+                    .child(ui::hint(found.summary(), cx))
+                    .children(found.via_jump.then(|| ui::hint(
+                        "Use “Verify fingerprint” in server identity management to check through the configured jump route.",
+                        cx,
+                    ))));
+            }
+            if let Some(error) = &check.error {
+                section = section.child(
+                    ui::hint(crate::ai_request::reveal(error), cx).text_color(cx.theme().danger)
+                );
+            }
+        }
+        Some(section)
+    }
+
+    fn check_inspected_host(&mut self, cx: &mut Context<Self>) {
+        let Some(host) = self.inspected_host().filter(|host| host.group_error.is_none()).cloned() else {
+            return;
+        };
+        let Source::Owned { core, runtime } = cx.global::<Windows>().source.clone() else {
+            return;
+        };
+        self.forget_other_host_check();
+        if self.host_check.as_ref().is_some_and(|check| check.busy) {
+            return;
+        }
+        let generation = self.next_host_check;
+        self.next_host_check = self.next_host_check.wrapping_add(1);
+        let outcome = self.host_check.take().and_then(|check| check.outcome);
+        self.host_check = Some(HostCheck {
+            target: host.check_target(),
+            generation,
+            busy: true,
+            outcome,
+            error: None,
+        });
+        let work = cx.background_executor().spawn(async move {
+            #[cfg(debug_assertions)]
+            if std::env::args_os().nth(1).is_some_and(|flag| flag == "--preview") {
+                return Ok(ConnectionCheck {
+                    label: if host.route.is_some() { "Reachable through IAP · 12 ms" } else { "Port reachable · 12 ms" }.into(),
+                    reachable: true,
+                    checked_at_ms: 0,
+                    elapsed_ms: 12,
+                    via_jump: false,
+                });
+            }
+            core.check_host_connection(&runtime, &host)
+        });
+        cx.spawn(async move |view, cx| {
+            let result = work.await;
+            let _ = view.update(cx, |this, cx| {
+                this.forget_other_host_check();
+                let Some(check) = this.host_check.as_mut().filter(|check| check.generation == generation) else {
+                    return;
+                };
+                check.busy = false;
+                match result {
+                    Ok(found) => check.outcome = Some(found),
+                    Err(error) => check.error = Some(error),
+                }
+                cx.notify();
+            });
+        }).detach();
+        cx.notify();
+    }
 }
 
 impl Connections {

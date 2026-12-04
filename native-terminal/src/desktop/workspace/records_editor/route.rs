@@ -110,7 +110,7 @@ impl ConnectVia {
             _library_changes: None,
             failed: None,
             iap: match edit {
-                Edit::Host(host) | Edit::Duplicate(host) => host.iap_route,
+                Edit::Host(host) | Edit::Duplicate(host) => host.route.is_some(),
                 _ => false,
             },
             fields: None,
