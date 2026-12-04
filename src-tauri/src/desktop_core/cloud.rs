@@ -41,6 +41,8 @@ pub struct CloudLibrary {
 
 /// What the host editor's Connect via begins from: the host's saved route, where it is kept, and whether a route can be written now.
 pub struct HostRoute {
+    /// Whether the saved host still exists. A new host has no record to read.
+    pub available: bool,
     /// The route as the library has it, the `expected` of the save that changes it; none for a host without one.
     pub route: Option<HostTransport>,
     /// Whether the saved route is the library's, so that it syncs wherever the host does.
@@ -128,6 +130,7 @@ impl DesktopCore {
         let central = transports::central_library(&state);
         let route = host_id.and_then(|id| transports::get(&state, id));
         Ok(HostRoute {
+            available: host_id.is_none_or(|id| record_repository::get_host(&state, id).is_ok()),
             synced: route.is_some() && host_id.is_some_and(|id| transports::synced(&state, id)),
             route,
             central,

@@ -2,7 +2,7 @@
 //! IAP route saved with it. The route is saved with the host, in the same write, against the route the draft began from.
 use super::super::cloud::{IapFields, blank_route};
 use super::*;
-use gpui::{ElementId, FontWeight, Subscription, px};
+use gpui::{ElementId, FontWeight, Subscription, Task, px};
 use lunport_service::desktop_core::cloud::{
     CloudHost, GcloudAccountsView, HostRoute, HostTransport, OsLoginProfileView, RouteChange,
     TransportKind, route_problem,
@@ -24,6 +24,8 @@ pub(super) struct ConnectVia {
     prefer_iap: bool,
     /// The host's saved route as it was read, where it is kept, and whether a route can be written; none until it is read.
     begun: Option<HostRoute>,
+    latest: Option<HostRoute>,
+    _library_changes: Option<Task<()>>,
     /// Why the saved route could not be read. The route is then left as it is.
     failed: Option<String>,
     /// Whether Google Cloud IAP is chosen rather than Address.
@@ -57,6 +59,7 @@ fn previewing() -> bool {
 fn preview_route(host: &str) -> HostRoute {
     use lunport_service::desktop_core::cloud::PamCheck;
     HostRoute {
+        available: true,
         route: Some(HostTransport {
             host_id: host.into(),
             kind: TransportKind::GcpIap {
@@ -103,6 +106,8 @@ impl ConnectVia {
     pub(super) fn new(edit: &Edit) -> Self {
         Self {
             begun: None,
+            latest: None,
+            _library_changes: None,
             failed: None,
             iap: match edit {
                 Edit::Host(host) | Edit::Duplicate(host) => host.iap_route,
@@ -123,7 +128,16 @@ impl ConnectVia {
 
     /// Whether a route can be written now.
     fn writable(&self) -> bool {
-        self.begun.as_ref().is_some_and(|begun| begun.writable)
+        self.latest.as_ref().or(self.begun.as_ref()).is_some_and(|route| route.writable)
+    }
+
+    fn unavailable(&self) -> bool {
+        self.latest.as_ref().or(self.begun.as_ref()).is_some_and(|route| !route.available)
+    }
+
+    fn changed_elsewhere(&self) -> bool {
+        self.unavailable()
+            || matches!((&self.begun, &self.latest), (Some(begun), Some(latest)) if begun.route != latest.route)
     }
 
     /// The route the draft would save: none for Address.
@@ -204,6 +218,11 @@ impl RecordsEditor {
         #[cfg(debug_assertions)]
         if let (Some(host), true) = (&id, preview_document().is_some_and(|d| d.starts_with("host-iap"))) {
             let route = preview_route(host);
+            if preview_document().as_deref() == Some("host-iap-changed") {
+                let mut latest = preview_route(host);
+                latest.route = None;
+                self.route.latest = Some(latest);
+            }
             return self.route_read(Ok(route), window, cx);
         }
         let core = self.core.clone();
@@ -217,6 +236,71 @@ impl RecordsEditor {
             });
         })
         .detach();
+    }
+
+    /// Follow saved routes as the library changes, keeping the draft's original route until Reload.
+    pub(super) fn watch_route(&mut self, cx: &mut Context<Self>) {
+        let Edit::Host(host) = &self.edit else { return };
+        if previewing() {
+            return;
+        }
+        let core = self.core.clone();
+        let id = host.id.clone();
+        let mut changes = core.library_changes();
+        self.route._library_changes = Some(cx.spawn(async move |view, cx| {
+            while changes.changed().await.is_ok() {
+                let core = core.clone();
+                let id = id.clone();
+                let result = cx.background_executor().spawn(async move {
+                    core.host_route(Some(&id))
+                }).await;
+                if let Ok(route) = result
+                    && view.update(cx, |this, cx| {
+                        this.route.latest = Some(route);
+                        cx.notify();
+                    }).is_err()
+                {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn reload_route(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Edit::Host(host) = &self.edit else { return };
+        if self.saving || self.route.unavailable() {
+            return;
+        }
+        let id = host.id.clone();
+        #[cfg(debug_assertions)]
+        if previewing() {
+            self.route = ConnectVia::new(&self.edit);
+            self.route_read(Ok(preview_route(&id)), window, cx);
+            return;
+        }
+        self.saving = true;
+        let core = self.core.clone();
+        let read = cx.background_executor().spawn(async move { core.snapshot() });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = read.await;
+            let _ = view.update_in(cx, |this, window, cx| {
+                this.saving = false;
+                match result {
+                    Ok(snapshot) => {
+                        if let Some(host) = snapshot.hosts.iter().find(|host| host.id == id) {
+                            *this = Self::new(this.core.clone(), this.runtime.clone(),
+                                Edit::Host(Box::new(host.clone())), &snapshot, window, cx);
+                            this.focus_handle(cx).focus(window);
+                        } else {
+                            this.error = Some("This host changed or became unavailable.".into());
+                        }
+                    }
+                    Err(error) => this.error = Some(crate::ai_request::reveal(&error)),
+                }
+                cx.notify();
+            });
+        }).detach();
+        cx.notify();
     }
 
     fn route_read(&mut self, result: Result<HostRoute, String>, window: &mut Window, cx: &mut Context<Self>) {
@@ -457,7 +541,7 @@ impl RecordsEditor {
             return Some(line(SYNC_PAUSED.into(), theme.danger));
         }
         if let Some(error) = &self.route.failed {
-            return Some(line(format!("The IAP route could not be read: {error}"), theme.danger));
+            return Some(line(crate::ai_request::reveal(error), theme.danger));
         }
         let saved = matches!(self.edit, Edit::Host(_));
         if self.route.unsaved(self.expected_route(), saved, cx) {
@@ -466,10 +550,32 @@ impl RecordsEditor {
         None
     }
 
+    pub(super) fn route_notice(&self, cx: &mut Context<Self>) -> Option<Div> {
+        self.route.changed_elsewhere().then(|| {
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(rems(0.75))
+                .p(rems(0.75))
+                .border_1()
+                .border_color(cx.theme().border)
+                .rounded(rems(0.375))
+                .text_size(rems(0.875))
+                .child("This host changed or became unavailable. Your draft and saved revision are retained.")
+                .child(Button::new("reload-host-route")
+                    .outline()
+                    .small()
+                    .label("Reload saved settings")
+                    .disabled(self.saving || self.route.unavailable())
+                    .on_click(cx.listener(|this, _, window, cx| this.reload_route(window, cx))))
+        })
+    }
+
     /// Whether Save must wait: the route is still being read, a route change cannot be written now, or the IAP route the draft
     /// would save is not acceptable yet.
     pub(super) fn route_blocks_save(&self, cx: &App) -> bool {
-        if self.route.reading() {
+        if self.route.reading() || self.route.unavailable() {
             return true;
         }
         let changed = matches!(self.route.change(self.expected_route(), cx), Ok(Some(_)));

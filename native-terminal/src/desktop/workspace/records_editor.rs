@@ -265,6 +265,7 @@ impl RecordsEditor {
             error: None,
             scroll: gpui::ScrollHandle::new(),
         };
+        editor.watch_route(cx);
         editor.read_route(window, cx);
         editor
     }

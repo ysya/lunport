@@ -81,6 +81,7 @@ impl RecordsEditor {
         let mut body = body
             .children(copied)
             .children(self.route_status(cx))
+            .children(self.route_notice(cx))
             .child(connection.child(reach))
             .child(authentication)
             .child(self.jump_controls(ui::form_box("Advanced SSH settings", cx), cx))
