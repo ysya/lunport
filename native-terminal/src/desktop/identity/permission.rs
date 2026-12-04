@@ -55,7 +55,6 @@ impl Global for Sheet {}
 
 /// Asks at the start of a desktop that shows its windows, when saved items wait for the person's permission and they have not put
 /// them off. A start hidden for a client waits for a start that shows a window.
-#[cfg(target_os = "macos")]
 pub(crate) fn ask(core: Arc<DesktopCore>, hidden: bool, cx: &mut App) {
     if hidden {
         return;

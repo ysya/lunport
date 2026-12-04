@@ -1,11 +1,11 @@
 //! A blocked profile opens only its migration window, before creating a Records owner. The window is laid out as the web
 //! interface's page for a move that has not finished: the product's mark over the title, what happened, and the ways on.
-//! Saved credentials that wait for the person's permission once the app is open are asked for in a sheet of their own.
-#[cfg(any(target_os = "macos", debug_assertions))]
+//! Saved credentials that wait for the person's permission once the app is open (macOS only) are asked for in a sheet of their own.
+#[cfg(target_os = "macos")]
 mod permission;
 #[cfg(target_os = "macos")]
 pub(crate) use permission::{ask as ask_credential_permission, restart};
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, target_os = "macos"))]
 pub(crate) use permission::preview as preview_credential_permission;
 use crate::ai_request::reveal;
 use crate::ui;
