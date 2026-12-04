@@ -71,12 +71,27 @@ foreach ($baseline in $baselineVersions) {
     $msiDir = Join-Path $work 'msi'
     Install-Package 'msiexec.exe' ('/i "{0}" /qn /norestart INSTALLDIR="{1}"' -f $oldMsi, $msiDir)
     $oldProduct = @(Get-MsiRegistration)
-    if ($oldProduct.Count -ne 1) { throw 'The baseline MSI registration is incorrect.' }
+    if ($oldProduct.Count -ne 1 -or -not $oldProduct[0].InstallLocation) {
+        throw 'The baseline MSI did not register its installation directory.'
+    }
+    # AppSearch can select the path remembered by a previous installer.
+    $oldDirectory = (Resolve-Path -LiteralPath $oldProduct[0].InstallLocation).Path.TrimEnd('\')
+    $oldExecutable = Join-Path $oldDirectory 'lunport.exe'
+    $oldHash = (Get-FileHash -LiteralPath $oldExecutable -Algorithm SHA256).Hash
+    Write-Output "Baseline MSI directory: $oldDirectory"
     Install-Package 'msiexec.exe' ('/i "{0}" /passive /norestart' -f $newMsi) @(0, 3010)
     $newProduct = @(Get-MsiRegistration)
     if ($newProduct.Count -ne 1 -or $newProduct[0].PSChildName -eq $oldProduct[0].PSChildName) {
         throw 'MSI did not replace the product registration.'
     }
-    Confirm-Desktop $msiDir
+    if (-not $newProduct[0].InstallLocation) { throw 'The candidate MSI did not register its installation directory.' }
+    $newDirectory = (Resolve-Path -LiteralPath $newProduct[0].InstallLocation).Path.TrimEnd('\')
+    Write-Output "Candidate MSI directory: $newDirectory"
+    if ($newDirectory -ne $oldDirectory) { throw 'MSI moved the existing installation.' }
+    $newExecutable = Join-Path $newDirectory 'lunport.exe'
+    if ((Get-FileHash -LiteralPath $newExecutable -Algorithm SHA256).Hash -eq $oldHash) {
+        throw 'MSI did not replace the installed desktop.'
+    }
+    Confirm-Desktop $newDirectory
     Install-Package 'msiexec.exe' ('/x {0} /qn /norestart' -f $newProduct[0].PSChildName) @(0, 3010)
 }
