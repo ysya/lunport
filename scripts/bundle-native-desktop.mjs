@@ -4,6 +4,8 @@ import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { nativeAppImageExclusions, nativeLinuxPackages } from "./native-linux-bundle.mjs";
+import { staticWindowsRuntime, windowsRuntimeImports } from "./native-windows-bundle.mjs";
+import { BINARIES, bundledName, hostTriple } from "./windows-console-helper.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 let args = process.argv.slice(2);
@@ -27,7 +29,8 @@ if (verifyMac && (process.env.GITHUB_ACTIONS !== "true" || process.env.RUNNER_OS
     !process.env.APPLE_SIGNING_IDENTITY || target !== "universal-apple-darwin")) {
   throw new Error("The production macOS bundle requires the prepared universal signing runner.");
 }
-if (process.platform === "win32" && target && !execFileSync("rustc", ["-vV"], { encoding: "utf8" }).split("\n").includes("host: " + target)) {
+const windowsHost = process.platform === "win32" ? hostTriple(execFileSync("rustc", ["-vV"], { encoding: "utf8" })) : undefined;
+if (windowsHost && target && windowsHost !== target) {
   throw new Error("Build the Windows bundle on a runner matching its console helper architecture.");
 }
 const json = path => JSON.parse(readFileSync(join(root, path), "utf8"));
@@ -44,8 +47,9 @@ const profile = debug ? "debug" : "release";
 const binaryPath = join(stage, ...(target ? [target] : []), profile, bin + (process.platform === "win32" ? ".exe" : ""));
 
 function build(triple) {
+  const cargoEnv = triple?.endsWith("-windows-msvc") ? staticWindowsRuntime(env) : env;
   const result = spawnSync("cargo", ["build", ...cargoFlags, ...(triple ? ["--target", triple] : []),
-    "--message-format=json-render-diagnostics"], { cwd: root, env, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, stdio: ["inherit", "pipe", "inherit"] });
+    "--message-format=json-render-diagnostics"], { cwd: root, env: cargoEnv, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, stdio: ["inherit", "pipe", "inherit"] });
   if (result.error) throw result.error;
   if (result.status !== 0) process.exit(result.status ?? 1);
   const artifact = result.stdout.split("\n").filter(line => line.startsWith("{")).map(line => JSON.parse(line)).find(message =>
@@ -58,7 +62,8 @@ if (target === "universal-apple-darwin") {
   const executables = ["aarch64-apple-darwin", "x86_64-apple-darwin"].map(build);
   execFileSync("lipo", ["-create", ...executables, "-output", binaryPath], { stdio: "inherit" });
 } else {
-  copyFileSync(build(target), binaryPath);
+  // An explicit target confines the static CRT flag to applications, leaving host proc macros alone.
+  copyFileSync(build(target ?? windowsHost), binaryPath);
 }
 
 const pnpm = process.env.npm_execpath;
@@ -80,11 +85,18 @@ if (process.platform === "linux") {
   bundleArgs.push("--config", JSON.stringify({ bundle: { linux: nativeLinuxPackages(files, architecture) } }));
   env.LINUXDEPLOY_EXCLUDED_LIBRARIES = nativeAppImageExclusions(env.LINUXDEPLOY_EXCLUDED_LIBRARIES);
 }
-if (process.platform === "win32") {
+if (windowsHost) {
   const identity = JSON.parse(execFileSync(process.execPath, ["scripts/identity.mjs"], { cwd: root, encoding: "utf8" }));
   const name = identity[production ? "production" : "development"].consoleHelper;
   if (!name) throw new Error("Missing console helper identity.");
   execFileSync(process.execPath, ["scripts/windows-console-helper.mjs", "--root", root], { cwd: root, env, stdio: "inherit" });
+  if (production && process.env.GITHUB_ACTIONS === "true" && windowsHost.endsWith("-windows-msvc")) {
+    for (const executable of [binaryPath, join(root, BINARIES, bundledName(name, windowsHost))]) {
+      const dump = execFileSync("llvm-objdump.exe", ["-p", executable], { encoding: "utf8" });
+      const imports = windowsRuntimeImports(dump);
+      if (imports.length) throw new Error(`Native Windows bundle requires a Visual C++ redistributable: ${imports.join(", ")}`);
+    }
+  }
   bundleArgs.push("--config", JSON.stringify({bundle:{externalBin:[`binaries/${name}`]}}));
 }
 const isJs = /\.[cm]?js$/i.test(pnpm);

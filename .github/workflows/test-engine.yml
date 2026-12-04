@@ -52,8 +52,8 @@ jobs:
       # scripts/legacy-identity.json each hold, for both profiles.
       - name: Identity values in scripts and installers
         run: node --test scripts/identity.test-node.mjs scripts/windows-console-helper.test-node.mjs scripts/legacy-identity.test-node.mjs
-      - name: Verify native Linux package metadata
-        run: node --test scripts/native-linux-bundle.test-node.mjs
+      - name: Verify native package dependencies
+        run: node --test scripts/native-linux-bundle.test-node.mjs scripts/native-windows-bundle.test-node.mjs
       - name: Select checks and verify version consistency
         id: select
         env:
