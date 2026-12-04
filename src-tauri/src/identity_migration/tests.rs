@@ -908,6 +908,15 @@ fn credentials_are_pending_wherever_they_may_still_be_under_the_old_name() {
 }
 
 #[test]
+fn later_in_the_permission_sheet_changes_nothing_while_this_start_is_blocked() {
+    let computer = Computer::new().with_old_data();
+    let blocked = Report::busy(&computer.roots.data, "sync.lock");
+    // A blocked start's window has no sheet: Later reaches neither the journal nor the lock beside it.
+    assert!(with_test_last(Some((Entry::Desktop, blocked)), put_off_credentials).is_ok());
+    assert!(!computer.roots.data.new.exists());
+}
+
+#[test]
 fn clients_reach_the_data_root_only_once_it_is_in_place() {
     let computer = Computer::new().with_old_data();
     let busy = Report::busy(&computer.roots.data, "ipc/lock");

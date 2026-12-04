@@ -7,7 +7,9 @@
 //! `ConflictChoice`), and a migration that stops part way resumes from its journal (`journal`). The window's side is in `commands`.
 
 pub(crate) mod commands;
-pub use commands::{apply_folder_action, identity_migration_status, review_credentials, FolderAction, MigrationState, MigrationStatus};
+pub use commands::{
+    apply_folder_action, identity_migration_status, put_off_credentials, review_credentials, FolderAction, MigrationState, MigrationStatus,
+};
 mod credentials;
 #[cfg(target_os = "macos")]
 mod credentials_adopt;

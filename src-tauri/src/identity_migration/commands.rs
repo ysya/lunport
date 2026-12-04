@@ -230,15 +230,19 @@ pub async fn identity_migration_adopt_credentials(app: tauri::AppHandle) -> Resu
 /// blocked, whose window has no such sheet.
 #[tauri::command]
 pub async fn identity_migration_put_off_credentials() -> Result<(), AppError> {
+    tauri::async_runtime::spawn_blocking(put_off_credentials)
+        .await
+        .map_err(|_| AppError::Other("Later could not be remembered.".into()))?
+}
+
+/// Later in either desktop's sheet (`identity_migration_put_off_credentials`), on the calling thread: it may wait a few seconds for
+/// the migration's lock. Nothing while this start is blocked, whose window has no such sheet.
+pub fn put_off_credentials() -> Result<(), AppError> {
     if super::blocks_startup() {
         return Ok(());
     }
-    tauri::async_runtime::spawn_blocking(|| {
-        let roots = Roots::current().ok_or_else(|| AppError::Other("The data folder cannot be found.".into()))?;
-        super::credentials::put_off_in(&roots, std::time::Duration::from_secs(5))
-    })
-    .await
-    .map_err(|_| AppError::Other("Later could not be remembered.".into()))?
+    let roots = Roots::current().ok_or_else(|| AppError::Other("The data folder cannot be found.".into()))?;
+    super::credentials::put_off_in(&roots, std::time::Duration::from_secs(5))
 }
 
 /// The adopt run with this computer's helpers, and why it stopped early, if it did. Only macOS Production has items that wait for the
