@@ -425,11 +425,21 @@ pub(crate) fn search_field(state: &gpui::Entity<gpui_component::input::InputStat
         .prefix(icon("search").text_color(cx.theme().muted_foreground))
 }
 
-/// A layer over the whole window, wherever in the window the view that shows it is drawn. What is behind it waits, dimmed
-/// further than the web interface dims it, which blurs it as well. A press on the dimmed part calls `dismiss`.
+/// A layer over the whole window, wherever in the window the view that shows it is drawn.
+/// A press on the dimmed part calls `dismiss`.
 pub(crate) fn layer(
     id: impl Into<ElementId>,
     window: &Window,
+    dismiss: impl Fn(&mut Window, &mut App) + 'static,
+    content: impl IntoElement,
+) -> impl IntoElement {
+    layer_with_scrim(id, window, 0.2, dismiss, content)
+}
+
+pub(crate) fn layer_with_scrim(
+    id: impl Into<ElementId>,
+    window: &Window,
+    opacity: f32,
     dismiss: impl Fn(&mut Window, &mut App) + 'static,
     content: impl IntoElement,
 ) -> impl IntoElement {
@@ -445,7 +455,7 @@ pub(crate) fn layer(
                     .relative()
                     .w(size.width)
                     .h(size.height)
-                    .bg(gpui::hsla(0., 0., 0., 0.2))
+                    .bg(gpui::hsla(0., 0., 0., opacity))
                     .on_click(move |_, window, cx| dismiss(window, cx))
                     .child(content),
             ),

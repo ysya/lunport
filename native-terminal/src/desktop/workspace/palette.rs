@@ -762,9 +762,10 @@ impl Workspace {
         // The web interface's command dialog stands a third of the way down the window, not in its middle.
         let top = window.viewport_size().height / 3.;
         Some(
-            ui::layer(
+            ui::layer_with_scrim(
                 "palette-layer",
                 window,
+                0.1,
                 move |window, cx| {
                     let _ = view.update(cx, |this, cx| this.close_palette(window, cx));
                 },
