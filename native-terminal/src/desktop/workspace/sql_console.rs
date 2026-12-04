@@ -266,6 +266,9 @@ impl SqlConsole {
         self.opened = None;
         self.approval = None;
         self.results.clear();
+        // Results, the other view's included, name rows the session kept, which go with it; so does the table they showed.
+        self.stash = None;
+        self.table = None;
         self.cancel_request = None;
         self.schema = None;
         self.schema_error = None;
@@ -375,6 +378,9 @@ impl SqlConsole {
         self.phase = Phase::Closed;
         self.cancel_request = None;
         self.results.clear();
+        // Results, the other view's included, name rows the session kept, which go with it; so does the table they showed.
+        self.stash = None;
+        self.table = None;
         self.prompt_task = None;
         self.approval = None;
         self.connection_info = None;
@@ -415,12 +421,20 @@ impl SqlConsole {
                 return;
             }
         };
-        let name = match format {
-            ExportFormat::Csv => "result.csv",
-            ExportFormat::Json => "result.json",
+        // The file is named after the database and the result, as the web console names it; a name holding a path separator would
+        // make the default a path into another folder.
+        let database = self.record.as_ref().map_or("Database", |record| record.database.name.as_str());
+        let extension = match format {
+            ExportFormat::Csv => "csv",
+            ExportFormat::Json => "json",
         };
+        let name = format!(
+            "{}-result-{}.{extension}",
+            database.replace(['/', '\\', ':'], "-"),
+            self.selected + 1
+        );
         let directory = std::env::home_dir().unwrap_or_else(|| ".".into());
-        let destination = cx.prompt_for_new_path(&directory, Some(name));
+        let destination = cx.prompt_for_new_path(&directory, Some(&name));
         cx.spawn(async move |view, cx| {
             let selection = destination
                 .await
@@ -449,7 +463,7 @@ impl SqlConsole {
                 let answer = job.await.map_err(|e| e.to_string()).and_then(|r| r);
                 let _ = view.update(cx, |this, cx| {
                     if this.displayed(generation, result) {
-                        this.status = answer.map_or_else(|e| e, |_| "Result exported.".to_owned());
+                        this.status = answer.err().unwrap_or_default();
                         cx.notify();
                     }
                 });

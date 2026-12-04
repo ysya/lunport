@@ -608,7 +608,8 @@ impl SqlConsole {
                             "Refresh schema",
                         )
                         .size(rems(1.866667))
-                        .text_color(muted)
+                        // Dimmed while the session is not open, as a disabled web button is.
+                        .text_color(if ready { muted } else { muted.opacity(0.5) })
                         .disabled(!ready)
                         .on_click(move |_, _, cx| {
                             refresh.update(cx, |this, cx| this.read_schema(cx));

@@ -254,8 +254,9 @@ pub(in super::super) fn preview_database(
 
 /// Opens a console tab in the state `state` names: `console`, `console-results`, `console-error`, `console-running`,
 /// `console-record`, `console-scrolled` (a long, wide result scrolled down and sideways), `console-sources` (a second console open,
-/// still connecting), `console-table` (the orders table shown in place of the editor), `console-table-columns` (its columns) or
-/// `console-completion`.
+/// still connecting), `console-table` (the orders table shown in place of the editor), `console-table-columns` (its columns),
+/// `console-table-loading` (its rows still being read), `console-lock` (the read-only lock turned down, with the choice to open
+/// without it), `console-ended` (the session ended, with Reconnect) or `console-completion`.
 pub(in super::super) fn preview(
     workspace: &mut Workspace,
     state: &str,
@@ -314,11 +315,35 @@ pub(in super::super) fn preview(
                 tab.answer(Ok(rows()));
                 view.results = vec![tab];
             }
+            "console-table-loading" => {
+                view.stash = Some((vec![answered(DRAFT)], 0));
+                view.table = Some(TablePreview {
+                    schema: "public".into(),
+                    relation: "orders".into(),
+                    columns: false,
+                });
+                let sql = lunport_service::desktop_core::sql::table_preview_sql("public", "orders");
+                view.results = vec![ResultTab::pending(sql.into(), None)];
+                view.phase = Phase::Running;
+                view.cancel_request = Some(watch::channel(0).0);
+            }
+            "console-lock" => {
+                // The instance turned down the read-only lock, and the console asks whether to open without it.
+                view.phase = Phase::LockConfirmation;
+                view.opened = None;
+                view.schema = None;
+                view.status = "This instance does not support Cloud SQL's read-only lock.".into();
+            }
+            "console-ended" => {
+                view.results = vec![answered(DRAFT)];
+                view.phase = Phase::Closed;
+                view.opened = None;
+                view.status = "The connection ended. Reconnect to go on.".into();
+            }
             "console-running" => {
                 view.results = vec![answered(DRAFT), ResultTab::pending(FAILING.into(), None)];
                 view.phase = Phase::Running;
                 view.cancel_request = Some(watch::channel(0).0);
-                view.status = "Running 2 of 2…".into();
             }
             _ => {}
         }

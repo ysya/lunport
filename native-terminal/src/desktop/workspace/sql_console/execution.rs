@@ -312,7 +312,8 @@ impl SqlConsole {
         self.phase = Phase::Running;
         self.selected = 0;
         self.reset_grid_scroll();
-        self.status = format!("Running 1 of {}…", statements.len());
+        // A run says how it goes in its result tabs and the spinner; the notice of the last Run goes, as the web console's does.
+        self.status.clear();
         self.results = statements
             .iter()
             .map(|(start, sql)| ResultTab::pending(sql.clone(), *start))
@@ -325,7 +326,6 @@ impl SqlConsole {
         // A table's rows are kept apart from the SQL editor's, so reading a table again discards only that table's results.
         let for_table = self.table.is_some();
         let document = if for_table { format!("{}:table", self.tab_id) } else { self.tab_id.clone() };
-        let count = statements.len();
         let generation = self.generation;
         let fixture = self.fixture.clone();
         let job = self.runtime.spawn(async move {
@@ -350,7 +350,6 @@ impl SqlConsole {
             .await;
         });
         cx.spawn_in(window, async move |view, cx| {
-            let mut completed = 0;
             while let Ok(event) = events.recv().await {
                 let current = view.update_in(cx, |this, window, cx| {
                     if this.generation != generation || this.phase != Phase::Running {
@@ -359,7 +358,6 @@ impl SqlConsole {
                     match event {
                         batch::Event::CancelError(error) => this.status = error,
                         batch::Event::Answer(index, answer) => {
-                            completed = index + 1;
                             // The view the run belongs to may have gone out of sight; its results then go to the stash.
                             let shown = this.table.is_some() == for_table;
                             let (tabs, selected) = if shown {
@@ -376,8 +374,6 @@ impl SqlConsole {
                                 if shown && this.editor.read(cx).focus_handle(cx).is_focused(window) {
                                     this.place_error(index, window, cx);
                                 }
-                            } else if completed < count {
-                                this.status = format!("Running {} of {count}…", completed + 1);
                             }
                         }
                     }
@@ -395,11 +391,9 @@ impl SqlConsole {
                 }
                 this.phase = Phase::Ready;
                 this.cancel_request = None;
-                this.status = match outcome {
-                    Err(e) => e.to_string(),
-                    Ok(()) if completed < count => format!("Stopped · {completed} of {count} statements ran"),
-                    Ok(()) => String::new(),
-                };
+                if let Err(e) = outcome {
+                    this.status = e.to_string();
+                }
                 cx.notify();
             });
         })
@@ -433,7 +427,6 @@ impl SqlConsole {
     pub(super) fn cancel(&mut self, cx: &mut Context<Self>) {
         if let Some(request) = &self.cancel_request {
             request.send_modify(|count| *count = count.saturating_add(1));
-            self.status = "Canceling…".into();
             cx.notify();
         }
     }
