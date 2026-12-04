@@ -211,13 +211,14 @@ impl LibraryFiles {
 
     /// Opens the dialog of saved workspaces and exports, reading the saved workspaces afresh as the web interface does each time
     /// it opens.
+    /// A page made just now is still reading its lists: the dialog opens over that reading rather than waiting for it.
     pub(super) fn open_transfer(&mut self, cx: &mut Context<Self>) {
-        if self.busy {
-            return;
+        if !self.transfer {
+            self.transfer_message = None;
         }
         self.transfer = true;
-        self.transfer_message = None;
         self.refresh(cx);
+        cx.notify();
     }
 
     /// Asks for the file to import and puts its path in the source field.
@@ -1092,8 +1093,9 @@ impl LibraryFiles {
                 }];
             }
             "transfer" => {
+                // Opened as the Hosts menu opens it, over a page that has only just started reading its lists.
+                self.open_transfer(cx);
                 self.loaded = true;
-                self.transfer = true;
                 self.workspaces = vec![
                     workspace("original", false, None, 21, 4),
                     workspace(&"1".repeat(32), true, Some("https://sync.example.com"), 2, 2),
