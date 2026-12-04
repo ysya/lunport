@@ -9,6 +9,10 @@ scratch="$(mktemp -d "${RUNNER_TEMP:?}/lunport-native-upgrade.XXXXXX")"
 mount=''
 cleanup() {
   if [[ -n "$mount" ]]; then hdiutil detach "$mount" -force || true; fi
+  if [[ "$platform" == Linux ]]; then
+    # RPM installs into a disposable root owned by root.
+    sudo chown -hR -- "$(id -u):$(id -g)" "$scratch"
+  fi
   rm -rf "$scratch"
 }
 trap cleanup EXIT
