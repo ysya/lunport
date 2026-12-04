@@ -311,6 +311,7 @@ impl SqlConsole {
         }
         self.phase = Phase::Running;
         self.selected = 0;
+        self.reset_grid_scroll();
         self.status = format!("Running 1 of {}…", statements.len());
         self.results = statements
             .iter()

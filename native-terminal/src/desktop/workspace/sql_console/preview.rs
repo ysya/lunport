@@ -129,8 +129,51 @@ fn rows() -> ConsoleRun {
     }
 }
 
+/// A result too long and too wide for the grid: 60 orders under twelve columns.
+fn many_rows() -> ConsoleRun {
+    let customers = ["Acme Retail", "Globex", "Initech", "Umbrella", "Hooli", "Stark Industries"];
+    let names = [
+        "id", "customer", "total", "currency", "status", "channel", "region", "shipped_at", "delivered_at", "carrier",
+        "tracking", "note",
+    ];
+    let columns = names
+        .iter()
+        .map(|name| ConsoleColumn {
+            name: (*name).into(),
+            type_name: if *name == "id" { "int8" } else { "text" }.into(),
+        })
+        .collect();
+    let first_page = (1..=60u32)
+        .map(|id| {
+            let text = |value: String| Some(value);
+            vec![
+                text(id.to_string()),
+                text(customers[id as usize % customers.len()].into()),
+                text(format!("{}.{:02}", 20 + id * 7, id % 100)),
+                text("EUR".into()),
+                text(if id % 3 == 0 { "delivered" } else { "shipped" }.into()),
+                text(if id % 2 == 0 { "web" } else { "store" }.into()),
+                text("eu-west".into()),
+                text(format!("2027-01-{:02} 09:{:02}:00+00", 1 + id % 28, id % 60)),
+                (id % 3 == 0).then(|| format!("2027-02-{:02} 14:00:00+00", 1 + id % 28)),
+                text("Parcel Express".into()),
+                text(format!("PX-{:08}", id * 7919)),
+                text("Leave at the front desk".into()),
+            ]
+        })
+        .collect();
+    ConsoleRun::Rows {
+        result_id: 2,
+        columns,
+        row_count: 60,
+        truncated: None,
+        elapsed_ms: 18,
+        first_page,
+    }
+}
+
 /// Opens a console tab in the state `state` names: `console`, `console-results`, `console-error`, `console-running`,
-/// `console-record` or `console-completion`.
+/// `console-record`, `console-scrolled` (a long, wide result scrolled down and sideways) or `console-completion`.
 pub(in super::super) fn preview(
     workspace: &mut Workspace,
     state: &str,
@@ -188,6 +231,13 @@ pub(in super::super) fn preview(
         };
         match state.as_str() {
             "console-results" => view.results = vec![answered(DRAFT)],
+            "console-scrolled" => {
+                let mut tab = ResultTab::pending(DRAFT.into(), Some(0));
+                tab.answer(Ok(many_rows()));
+                view.results = vec![tab];
+                view.grid_scroll.set_offset(gpui::point(gpui::px(-240.), gpui::px(0.)));
+                view.grid_rows_scroll.set_offset(gpui::point(gpui::px(0.), gpui::px(-300.)));
+            }
             "console-record" => {
                 view.results = vec![answered(DRAFT)];
                 if let Some(grid) = view.grid_mut() {

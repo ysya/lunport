@@ -134,6 +134,9 @@ impl SqlConsole {
                     .child(said)
             }))
             .on_click(cx.listener(move |this, _, _, cx| {
+                if this.selected != index {
+                    this.reset_grid_scroll();
+                }
                 this.selected = index;
                 cx.notify();
             }))
@@ -230,9 +233,9 @@ impl SqlConsole {
 
     fn grid_view(&self, grid: &Grid, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        let (muted, border, mono) = (theme.muted_foreground, theme.border, ui::mono(cx));
+        let (muted, border, mono, ground) = (theme.muted_foreground, theme.border, ui::mono(cx), theme.background);
         let (head, hover, chosen) = (theme.muted, theme.muted, theme.accent);
-        let line = ui::mix(border, gpui::transparent_black(), 0.6);
+        let line = border.opacity(0.6);
         let shown: Vec<usize> = (grid.first_column..(grid.first_column + COLUMNS).min(grid.columns.len())).collect();
         let widths: Vec<f32> = shown
             .iter()
@@ -249,25 +252,35 @@ impl SqlConsole {
         let last = grid.offset as usize + grid.rows.len();
         let number = (last.max(1).to_string().len() as f32 * 0.48 + 1.333333).max(2.533333);
         let total = number + widths.iter().sum::<f32>();
+        // The row numbers stay at the grid's left edge while its columns scroll sideways, as the web grid's sticky column does: each
+        // is drawn last in its row, over the cells, moved right by as much as the grid has scrolled.
+        // The offset is clamped to the grid's width once it has been laid out.
+        let (offset, most) = (self.grid_scroll.offset().x, self.grid_scroll.max_offset().width);
+        let scrolled = if most > px(0.) { (-offset).clamp(px(0.), most) } else { (-offset).max(px(0.)) };
+        let number_cell = |cell: Div| {
+            cell.absolute()
+                .top_0()
+                .bottom_0()
+                .left(scrolled)
+                .w(rems(number))
+                .px(rems(0.666667))
+                .flex()
+                .items_center()
+                .justify_end()
+                .text_color(muted)
+                .font_weight(FontWeight::MEDIUM)
+        };
         let heading = div()
             .flex_none()
+            .relative()
             .flex()
             .bg(head)
             .border_b_1()
             .border_color(border)
             .text_size(rems(0.833333))
+            .line_height(rems(1.25))
             .font_weight(FontWeight::SEMIBOLD)
-            .child(
-                div()
-                    .w(rems(number))
-                    .flex_none()
-                    .px(rems(0.666667))
-                    .py(rems(0.4))
-                    .flex()
-                    .justify_end()
-                    .text_color(muted)
-                    .child("#"),
-            )
+            .child(div().w(rems(number)).flex_none())
             .children(shown.iter().zip(&widths).map(|(&column, &width)| {
                 div()
                     .w(rems(width))
@@ -276,16 +289,20 @@ impl SqlConsole {
                     .py(rems(0.4))
                     .truncate()
                     .child(format::line(&grid.columns[column].name, GRID_CHARS))
-            }));
+            }))
+            .child(number_cell(div()).bg(head).child("#"));
         let displayed = (grid.result_id, grid.offset);
         let rows = grid.rows.iter().enumerate().map(|(index, row)| {
             let selected = grid.selected_row == Some(index);
             div()
                 .id(ElementId::NamedInteger("sql-row".into(), index as u64))
+                .group("sql-row")
                 .flex_none()
+                .relative()
                 .flex()
                 .border_b_1()
                 .border_color(line)
+                .line_height(rems(1.2))
                 .when(selected, |row| row.bg(chosen))
                 .when(!selected, |row| row.hover(move |row| row.bg(hover)))
                 .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
@@ -303,19 +320,7 @@ impl SqlConsole {
                     }
                     cx.notify();
                 }))
-                .child(
-                    div()
-                        .w(rems(number))
-                        .flex_none()
-                        .px(rems(0.666667))
-                        .py(rems(0.266667))
-                        .flex()
-                        .justify_end()
-                        .text_size(rems(0.8))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(muted)
-                        .child(format::count(grid.offset as u64 + index as u64 + 1)),
-                )
+                .child(div().w(rems(number)).flex_none())
                 .children(shown.iter().zip(&widths).map(|(&column, &width)| {
                     let cell = div()
                         .w(rems(width))
@@ -330,13 +335,34 @@ impl SqlConsole {
                         Some(text) => cell.child(format::line(text, GRID_CHARS)),
                     }
                 }))
+                .child(
+                    number_cell(div())
+                        .text_size(rems(0.8))
+                        .when(selected, |cell| cell.bg(chosen))
+                        .when(!selected, |cell| cell.bg(ground).group_hover("sql-row", move |cell| cell.bg(hover)))
+                        .child(format::count(grid.offset as u64 + index as u64 + 1)),
+                )
         });
-        div()
+        let mut grid_area = div()
             .id("sql-grid")
             .flex_1()
             .min_w_0()
             .min_h_0()
             .overflow_x_scroll()
+            .track_scroll(&self.grid_scroll);
+        // A vertical wheel turn scrolls the rows only, and a sideways one the columns only.
+        grid_area.style().restrict_scroll_to_axis = Some(true);
+        let mut row_area = div()
+            .id("sql-grid-rows")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.grid_rows_scroll)
+            .flex()
+            .flex_col()
+            .children(rows);
+        row_area.style().restrict_scroll_to_axis = Some(true);
+        grid_area
             .child(
                 div()
                     .w(rems(total))
@@ -344,18 +370,15 @@ impl SqlConsole {
                     .flex()
                     .flex_col()
                     .child(heading)
-                    .child(
-                        div()
-                            .id("sql-grid-rows")
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .flex()
-                            .flex_col()
-                            .children(rows),
-                    ),
+                    .child(row_area),
             )
             .into_any_element()
+    }
+
+    /// Brings a new result's grid back to its first row and column.
+    pub(super) fn reset_grid_scroll(&self) {
+        self.grid_scroll.set_offset(gpui::Point::default());
+        self.grid_rows_scroll.set_offset(gpui::Point::default());
     }
 
     fn pager(&self, grid: &Grid, truncated: Option<Truncation>, cx: &mut Context<Self>) -> Div {

@@ -105,6 +105,9 @@ pub(super) struct SqlConsole {
     source_open: bool,
     open_task: Option<tokio::task::AbortHandle>,
     generation: u64,
+    /// Where the result grid has scrolled to: its columns sideways, its rows under the column names.
+    grid_scroll: gpui::ScrollHandle,
+    grid_rows_scroll: gpui::ScrollHandle,
 }
 
 impl SqlConsole {
@@ -179,6 +182,8 @@ impl SqlConsole {
             source_open: true,
             open_task: None,
             generation: 0,
+            grid_scroll: gpui::ScrollHandle::new(),
+            grid_rows_scroll: gpui::ScrollHandle::new(),
         }
     }
 
@@ -483,6 +488,8 @@ impl SqlConsole {
                 let Some(grid) = self.grid_mut() else { return };
                 grid.offset = offset;
                 grid.rows = rows;
+                self.reset_grid_scroll();
+                let Some(grid) = self.grid_mut() else { return };
                 grid.selected_row = None;
                 grid.details = false;
                 grid.expanded = None;
