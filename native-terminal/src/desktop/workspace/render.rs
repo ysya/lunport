@@ -207,7 +207,7 @@ impl Workspace {
             // The web interface's shortcut is Control K until a session is open, whose terminal keeps it.
             let shortcut = if cfg!(target_os = "macos") {
                 "⌘ K"
-            } else if self.tabs.is_empty() {
+            } else if !self.has_active_session() {
                 "Ctrl K"
             } else {
                 "Ctrl Shift K"
@@ -510,7 +510,18 @@ impl Render for Workspace {
         div()
             .track_focus(&self.focus)
             .tab_group()
-            .key_context("Workspace")
+            .key_context({
+                #[cfg(feature = "owned-core")]
+                {
+                    if self.palette.is_none() && !self.has_active_session() {
+                        "Workspace WorkspaceWithoutSession"
+                    } else {
+                        "Workspace"
+                    }
+                }
+                #[cfg(not(feature = "owned-core"))]
+                "Workspace"
+            })
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 let key = &event.keystroke;
                 if key.key == "tab"
@@ -534,7 +545,11 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &NextTab, window, cx| this.cycle(false, window, cx)))
             .on_action(cx.listener(|_this, _: &QuickConnect, _window, _cx| {
                 #[cfg(feature = "owned-core")]
-                _this.open_palette(_window, _cx);
+                if _this.palette.is_some() {
+                    _this.close_palette(_window, _cx);
+                } else {
+                    _this.open_palette(_window, _cx);
+                }
             }))
             .on_action(
                 cx.listener(|this, _: &PreviousTab, window, cx| this.cycle(true, window, cx)),

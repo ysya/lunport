@@ -96,6 +96,13 @@ pub(super) fn effective_user(host: &lunport_service::desktop_core::EditableHost)
 }
 
 impl Workspace {
+    pub(super) fn has_active_session(&self) -> bool {
+        self.tab(self.layout.active).is_some_and(|tab| matches!(
+            tab.content,
+            Content::Shell(_) | Content::Tmux(_) | Content::Database(_) | Content::Console(_) | Content::ConsoleTable { .. }
+        ))
+    }
+
     /// Opens the palette over the window, or puts the keyboard back in it when it is open.
     pub(crate) fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(palette) = &self.palette {
@@ -432,6 +439,14 @@ impl Workspace {
     /// The keys the palette answers before its search field sees them.
     fn palette_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = &event.keystroke;
+        let command_key = key.modifiers.control && !key.modifiers.platform && !key.modifiers.alt && !key.modifiers.shift;
+        let direction = match key.key.as_str() {
+            "up" => Some(false),
+            "down" => Some(true),
+            "k" | "p" if command_key => Some(false),
+            "j" | "n" if command_key => Some(true),
+            _ => None,
+        };
         let count = self.palette_rows(cx).len();
         let Some(palette) = self.palette.as_mut() else {
             return;
@@ -441,12 +456,15 @@ impl Workspace {
                 cx.stop_propagation();
                 self.close_palette(window, cx);
             }
-            "up" | "down" if count > 0 => {
+            _ if let Some(down) = direction => {
                 cx.stop_propagation();
-                palette.chosen = if key.key == "up" {
-                    (palette.chosen + count - 1) % count
-                } else {
+                if count == 0 {
+                    return;
+                }
+                palette.chosen = if down {
                     (palette.chosen + 1) % count
+                } else {
+                    (palette.chosen + count - 1) % count
                 };
                 // The list's children are the groups' headings and rows: the row's place counts the headings before it.
                 let chosen = palette.chosen;

@@ -95,21 +95,15 @@ pub(crate) fn init(source: Source, cx: &mut App) {
     } else {
         "ctrl-w"
     };
-    // Quick connect answers the web interface's shortcut in both windows. Elsewhere than macOS, a terminal keeps Control K for
-    // its shell, so there it is Control Shift K.
-    let quick = if cfg!(target_os = "macos") { "cmd-k" } else { "ctrl-k" };
+    let (quick, workspace_quick) = if cfg!(target_os = "macos") {
+        ("cmd-k", "cmd-k")
+    } else {
+        cx.bind_keys([KeyBinding::new("ctrl-k", QuickConnect, Some("WorkspaceWithoutSession"))]);
+        ("ctrl-k", "ctrl-shift-k")
+    };
     cx.bind_keys([
-        KeyBinding::new(quick, QuickConnect, Some("Workspace && !Terminal")),
         KeyBinding::new(quick, QuickConnect, Some("Connections")),
-        KeyBinding::new(
-            if cfg!(target_os = "macos") {
-                "cmd-k"
-            } else {
-                "ctrl-shift-k"
-            },
-            QuickConnect,
-            Some("Workspace"),
-        ),
+        KeyBinding::new(workspace_quick, QuickConnect, Some("Workspace")),
         // The page's search also answers the web interface's shortcut for it.
         KeyBinding::new(
             if cfg!(target_os = "macos") {
