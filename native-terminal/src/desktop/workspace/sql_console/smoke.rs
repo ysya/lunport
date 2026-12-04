@@ -47,6 +47,10 @@ impl Fixture {
                         "SELECT 20;" => "20",
                         "SELECT 3;" => "3",
                         "SELECT 2" => "2",
+                        #[cfg(debug_assertions)]
+                        statement if statement == lunport_service::desktop_core::sql::table_preview_sql("public", "orders") => {
+                            return Ok(super::preview::rows());
+                        }
                         other => return Err(format!("Unexpected fixture statement {other}")),
                     };
                     Ok(ConsoleRun::Rows {
@@ -323,11 +327,26 @@ async fn exercise(
     })
     .unwrap();
     complete(document, editor, cx).await;
-    cx.update(|window, cx| {
-        document.update(cx, |view, cx| view.browse("public", SLOW_TABLE, window, cx));
-    })
-    .unwrap();
+    let table = cx.update(|window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            let table = workspace.open_console_table(id, "public", SLOW_TABLE, window, cx).unwrap();
+            assert_ne!(table, id);
+            assert_eq!(workspace.layout.active, table);
+            table
+        }).unwrap()
+    }).unwrap();
     until(|_| fixture.sleeping.load(Ordering::Acquire), cx).await;
+    cx.update(|window, cx| {
+        workspace.update(cx, |workspace, cx| workspace.select(id, window, cx)).unwrap();
+    }).unwrap();
+    next_frame(cx).await;
+    cx.update(|window, cx| {
+        window.dispatch_keystroke(gpui::Keystroke::parse("escape").unwrap(), cx);
+        assert!(fixture.sleeping.load(Ordering::Acquire));
+        assert_eq!(document.read(cx).results.len(), 2);
+        workspace.update(cx, |workspace, cx| workspace.select(table, window, cx)).unwrap();
+    }).unwrap();
+    next_frame(cx).await;
     press("escape", cx).await;
     until(|cx| document.read(cx).phase == Phase::Ready, cx).await;
     document.read_with(cx, |view, _| {
@@ -335,12 +354,17 @@ async fn exercise(
     }).unwrap();
     cx.update(|window, cx| {
         workspace.update(cx, |workspace, cx| {
+            assert_eq!(workspace.layout.active, table);
+            let reopened = workspace.open_console_table(id, "public", SLOW_TABLE, window, cx).unwrap();
+            assert_eq!(reopened, table);
+            workspace.close(table, window, cx);
+            assert!(workspace.tab(table).is_none());
             assert_eq!(workspace.layout.active, id);
             assert!(matches!(workspace.tab(id).map(|t| &t.content), Some(Content::Console(v)) if v.entity_id() == document.entity_id()));
             workspace.close(id, window, cx);
         }).unwrap();
         println!("Verified SQL keyboard selection, current statement, Run all results and Escape cancellation in the active document.");
-        println!("Verified Escape cancels the table load in the active document.");
+        println!("Verified table tabs keep SQL results separate, reuse an open table, and scope Escape to the tab loading rows.");
         println!("Verified schema-aware completion, its Enter and Escape keys and the PostgreSQL grammar in the SQL editor.");
         crate::connections::smoke(window, cx, crate::workspace::records_editor::smoke);
     }).unwrap();

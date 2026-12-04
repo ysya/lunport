@@ -389,7 +389,7 @@ impl Workspace {
             #[cfg(feature = "owned-core")]
             Some(Content::DatabaseEditor(view)) => filled(view.clone()),
             #[cfg(feature = "owned-core")]
-            Some(Content::Console(view)) => filled(view.clone()),
+            Some(Content::Console(view) | Content::ConsoleTable { view, .. }) => filled(view.clone()),
             Some(Content::Database(key)) => {
                 #[cfg(feature = "owned-core")]
                 use gpui_component::button::ButtonVariants as _;

@@ -86,7 +86,7 @@ fn column_width(name: &str, values: impl Iterator<Item = usize>) -> f32 {
 impl SqlConsole {
     /// What a result is called in its tab and its messages: a table's one result is its preview.
     fn result_title(&self, index: usize) -> String {
-        if self.table.is_some() { "Preview".into() } else { format!("Result {}", index + 1) }
+        if self.table_id.is_some() { "Preview".into() } else { format!("Result {}", index + 1) }
     }
 
     /// The lines a run said along the way: each command's tag, and why a statement failed or was canceled.
@@ -186,7 +186,7 @@ impl SqlConsole {
                 .child(text)
         };
         // A table's preview shows its rows without the tabs, unless the run said something.
-        let previewing = self.table.is_some();
+        let previewing = self.table_id.is_some();
         let section = section.when(!previewing || !self.messages().is_empty(), |section| section.child(tabs));
         if self.selected == messages_tab {
             return section.child(
@@ -410,7 +410,7 @@ impl SqlConsole {
             .border_color(theme.border)
             .text_size(rems(0.8))
             .text_color(theme.muted_foreground);
-        let previewing = self.table.is_some();
+        let previewing = self.table_id.is_some();
         pager = if previewing {
             let rows = if grid.count == 1 { "row" } else { "rows" };
             pager

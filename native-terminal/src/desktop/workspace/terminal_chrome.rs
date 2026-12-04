@@ -198,6 +198,8 @@ impl Workspace {
             #[cfg(feature = "owned-core")]
             Content::Console(_) | Content::DatabaseEditor(_) | Content::DatabasePorts(_) => (None, "database"),
             #[cfg(feature = "owned-core")]
+            Content::ConsoleTable { .. } => (None, "table-2"),
+            #[cfg(feature = "owned-core")]
             Content::HostFiles(_) => (None, "folder"),
             #[cfg(feature = "owned-core")]
             _ => (None, "file-text"),
@@ -234,6 +236,13 @@ impl Workspace {
             let id = tab.id;
             let chosen = self.layout.active == id;
             let (state, kind) = self.tab_state(&tab.content, cx);
+            #[cfg(feature = "owned-core")]
+            let source = match &tab.content {
+                Content::ConsoleTable { owner, .. } => self.tab(*owner).map(|tab| tab.name.clone()),
+                _ => None,
+            };
+            #[cfg(not(feature = "owned-core"))]
+            let source: Option<String> = None;
             let group = SharedString::from(format!("session-tab-{id}"));
             let close_colour = if chosen { theme.muted_foreground } else { gpui::transparent_black() };
             strip = strip.child(
@@ -265,7 +274,9 @@ impl Workspace {
                             .text_size(rems(0.8))
                             .hover(|tab| tab.text_color(theme.foreground))
                             .child(state_icon(("tab-state", id), state, kind, 0.875, theme.danger))
-                            .child(div().truncate().child(Self::tab_label(tab, cx)))
+                            .child(div().min_w_0().flex().flex_col()
+                                .child(div().truncate().child(Self::tab_label(tab, cx)))
+                                .children(source.map(|name| div().truncate().text_size(rems(0.7)).text_color(theme.muted_foreground).child(name))))
                             .on_click(cx.listener(move |this, _, window, cx| this.select(id, window, cx))),
                     )
                     .child(

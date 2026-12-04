@@ -189,7 +189,7 @@ impl SqlConsole {
 
     pub(super) fn console_element(&self, cx: &mut Context<Self>) -> gpui::Div {
         div()
-            .key_context(if self.running_here() && self.table.is_none() {
+            .key_context(if self.running_here() && self.table_id.is_none() {
                 "RunningSqlConsole"
             } else {
                 "SqlConsole"
@@ -207,7 +207,7 @@ impl SqlConsole {
     }
 
     pub(super) fn running_here(&self) -> bool {
-        self.phase == Phase::Running && self.run_in_table == self.table.is_some()
+        self.phase == Phase::Running && self.run_table == self.table_id
     }
 
     /// The table pane can cancel a load it owns. Menus consume Escape before this bubbling key handler.
@@ -356,9 +356,9 @@ impl SqlConsole {
         let core = self.core.clone();
         let id = self.id.clone();
         // A table's rows are kept apart from the SQL editor's, so reading a table again discards only that table's results.
-        let for_table = self.table.is_some();
-        self.run_in_table = for_table;
-        let document = if for_table { format!("{}:table", self.tab_id) } else { self.tab_id.clone() };
+        let run_table = self.table_id;
+        self.run_table = run_table;
+        let document = self.document_key(run_table);
         let generation = self.generation;
         let fixture = self.fixture.clone();
         let job = self.runtime.spawn(async move {
@@ -391,11 +391,13 @@ impl SqlConsole {
                     match event {
                         batch::Event::CancelError(error) => this.status = error,
                         batch::Event::Answer(index, answer) => {
-                            // The view the run belongs to may have gone out of sight; its results then go to the stash.
-                            let shown = this.table.is_some() == for_table;
+                            if run_table.is_some_and(|id| !this.tables.contains_key(&id)) {
+                                return true;
+                            }
+                            let shown = this.table_id == run_table;
                             let (tabs, selected) = if shown {
                                 (&mut this.results, &mut this.selected)
-                            } else if let Some((tabs, selected)) = this.stash.as_mut() {
+                            } else if let Some((tabs, selected)) = this.stash.get_mut(&run_table) {
                                 (tabs, selected)
                             } else {
                                 return true;
@@ -424,6 +426,9 @@ impl SqlConsole {
                 }
                 this.phase = Phase::Ready;
                 this.cancel_request = None;
+                if let Some(id) = run_table.filter(|id| !this.tables.contains_key(id)) {
+                    this.release_table_results(id);
+                }
                 if let Err(e) = outcome {
                     this.status = e.to_string();
                 }

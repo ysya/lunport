@@ -1,6 +1,6 @@
 //! A direct PostgreSQL console backed by the workspace's owned session, laid out as the web interface's database console: the
 //! database's explorer beside a toolbar, the SQL editor and the results of the last run.
-use gpui::{Context, Entity, FocusHandle, Window, div, prelude::*, relative, rems};
+use gpui::{App, Context, Entity, FocusHandle, Focusable, Window, div, prelude::*, relative, rems};
 use gpui_component::{
     ActiveTheme, RopeExt,
     input::{InputEvent, InputState},
@@ -13,7 +13,7 @@ use lunport_service::desktop_core::{
         ports::DatabaseEnvironment,
     },
 };
-use std::{collections::HashSet, sync::Arc};
+use std::{collections::{HashMap, HashSet}, sync::Arc};
 use tokio::{runtime::Handle, sync::watch};
 
 mod batch;
@@ -70,12 +70,15 @@ struct Record {
     via: Option<String>,
 }
 
-/// The table a console shows in place of its SQL editor, as the web workspace shows a table in a tab of its own: its rows, or
-/// its columns.
+/// A table opened alongside the SQL editor. It shares the editor's connection and owns its results.
 pub(super) struct TablePreview {
     pub(super) schema: String,
     pub(super) relation: String,
     pub(super) columns: bool,
+}
+
+pub(super) fn table_label(relation: &str) -> String {
+    format::line(relation, 200)
 }
 
 pub(super) struct Closed;
@@ -104,7 +107,7 @@ pub(super) struct SqlConsole {
     results: Vec<ResultTab>,
     selected: usize,
     cancel_request: Option<watch::Sender<u64>>,
-    run_in_table: bool,
+    run_table: Option<usize>,
     table_focus: FocusHandle,
     schema: Option<SchemaTree>,
     schema_error: Option<String>,
@@ -118,11 +121,10 @@ pub(super) struct SqlConsole {
     explorer_scroll: gpui::ScrollHandle,
     /// The Workspace the console is a tab of, which lists its other consoles.
     workspace: Option<gpui::WeakEntity<super::Workspace>>,
-    /// The table shown in place of the SQL editor, if one is.
-    table: Option<TablePreview>,
-    /// The results of the view not in sight, with the one selected: the SQL editor's while a table shows, and the last table's
-    /// while the SQL editor shows.
-    stash: Option<(Vec<ResultTab>, usize)>,
+    tables: HashMap<usize, TablePreview>,
+    table_id: Option<usize>,
+    /// The results and selection of each document out of sight. None names the SQL editor.
+    stash: HashMap<Option<usize>, (Vec<ResultTab>, usize)>,
     open_task: Option<tokio::task::AbortHandle>,
     generation: u64,
     /// Where the result grid has scrolled to: its columns sideways, its rows under the column names.
@@ -198,7 +200,7 @@ impl SqlConsole {
             results: Vec::new(),
             selected: 0,
             cancel_request: None,
-            run_in_table: false,
+            run_table: None,
             table_focus: cx.focus_handle(),
             schema: None,
             schema_error: None,
@@ -208,8 +210,9 @@ impl SqlConsole {
             explorer_watch: Vec::new(),
             explorer_scroll: gpui::ScrollHandle::new(),
             workspace: None,
-            table: None,
-            stash: None,
+            tables: HashMap::new(),
+            table_id: None,
+            stash: HashMap::new(),
             open_task: None,
             generation: 0,
             grid_scroll: gpui::ScrollHandle::new(),
@@ -281,9 +284,10 @@ impl SqlConsole {
         self.opened = None;
         self.approval = None;
         self.results.clear();
-        // Results, the other view's included, name rows the session kept, which go with it; so does the table they showed.
-        self.stash = None;
-        self.table = None;
+        // Each document's results belong to the connection that just ended.
+        self.stash.clear();
+        self.selected = 0;
+        self.reset_grid_scroll();
         self.cancel_request = None;
         self.schema = None;
         self.schema_error = None;
@@ -393,9 +397,10 @@ impl SqlConsole {
         self.phase = Phase::Closed;
         self.cancel_request = None;
         self.results.clear();
-        // Results, the other view's included, name rows the session kept, which go with it; so does the table they showed.
-        self.stash = None;
-        self.table = None;
+        // Each document's results belong to the connection that just ended.
+        self.stash.clear();
+        self.selected = 0;
+        self.reset_grid_scroll();
         self.prompt_task = None;
         self.approval = None;
         self.connection_info = None;
@@ -546,46 +551,69 @@ impl SqlConsole {
         cx.notify();
     }
 
-    /// Shows the SQL editor in place of a table, with the editor's results, and gives the editor the focus.
-    pub(super) fn show_sql_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.table.take().is_some() {
-            let table = (std::mem::take(&mut self.results), self.selected);
-            (self.results, self.selected) = self.stash.replace(table).unwrap_or_default();
-            self.reset_grid_scroll();
-        }
-        self.editor.update(cx, |editor, cx| editor.focus(window, cx));
-        cx.notify();
+    fn table(&self) -> Option<&TablePreview> {
+        self.tables.get(&self.table_id?)
     }
 
-    /// Shows `relation` in place of the SQL editor and reads its first rows, as a press on a table of the explorer asks. The table
-    /// already in sight keeps the rows it read until Refresh data.
-    fn browse(&mut self, schema: &str, relation: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.phase != Phase::Ready {
-            return;
-        }
-        if self
-            .table
-            .as_ref()
-            .is_some_and(|table| table.schema == schema && table.relation == relation)
-        {
-            cx.notify();
-            return;
-        }
-        if self.table.is_none() {
-            self.stash = Some((std::mem::take(&mut self.results), self.selected));
-        }
-        self.table = Some(TablePreview {
+    pub(super) fn find_table(&self, schema: &str, relation: &str) -> Option<usize> {
+        self.tables.iter().find_map(|(id, table)| {
+            (table.schema == schema && table.relation == relation).then_some(*id)
+        })
+    }
+
+    pub(super) fn add_table(&mut self, id: usize, schema: &str, relation: &str) {
+        self.tables.insert(id, TablePreview {
             schema: schema.to_owned(),
             relation: relation.to_owned(),
             columns: false,
         });
-        self.table_focus.focus(window);
-        self.refresh_table(window, cx);
+    }
+
+    pub(super) fn focus_document(&self, table: bool, window: &mut Window, cx: &App) {
+        if table {
+            self.table_focus.focus(window);
+        } else {
+            self.editor.read(cx).focus_handle(cx).focus(window);
+        }
+    }
+
+    pub(super) fn close_table(&mut self, id: usize, cx: &mut Context<Self>) {
+        self.tables.remove(&id);
+        self.stash.remove(&Some(id));
+        if self.phase == Phase::Running && self.run_table == Some(id) {
+            // The result may arrive after the request to cancel; release it when the run settles.
+            self.cancel(cx);
+        } else {
+            self.release_table_results(id);
+        }
+        cx.notify();
+    }
+
+    fn document_key(&self, id: Option<usize>) -> String {
+        id.map_or_else(|| self.tab_id.clone(), |id| format!("{}:table-{id}", self.tab_id))
+    }
+
+    fn release_table_results(&self, id: usize) {
+        self.core.sql().discard_document(&self.id, &self.document_key(Some(id)));
+    }
+
+    /// Match the Workspace's tab selection before laying out the console.
+    fn show_document(&mut self, id: Option<usize>) {
+        if self.table_id == id {
+            return;
+        }
+        let results = (std::mem::take(&mut self.results), self.selected);
+        if self.table_id.is_none_or(|old| self.tables.contains_key(&old)) {
+            self.stash.insert(self.table_id, results);
+        }
+        self.table_id = id;
+        (self.results, self.selected) = self.stash.remove(&id).unwrap_or_default();
+        self.reset_grid_scroll();
     }
 
     /// Reads the first rows of the table in sight again.
     fn refresh_table(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(table) = &self.table else { return };
+        let Some(table) = self.table() else { return };
         let sql = lunport_service::desktop_core::sql::table_preview_sql(&table.schema, &table.relation);
         self.start_batch(vec![(None, sql.into())], window, cx);
     }
@@ -602,6 +630,25 @@ impl Drop for SqlConsole {
 
 impl Render for SqlConsole {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let table = self.workspace.as_ref().and_then(gpui::WeakEntity::upgrade).and_then(|workspace| {
+            let active = workspace.read(cx).layout.active;
+            self.tables.contains_key(&active).then_some(active)
+        });
+        self.show_document(table);
+        // A table first selected while the connection is busy reads once it is visible and idle.
+        if let Some(table) = table
+            && self.phase == Phase::Ready
+            && self.results.is_empty()
+        {
+            let console = cx.weak_entity();
+            window.defer(cx, move |window, cx| {
+                let _ = console.update(cx, |this, cx| {
+                    if this.table_id == Some(table) && this.results.is_empty() {
+                        this.refresh_table(window, cx);
+                    }
+                });
+            });
+        }
         let theme = cx.theme();
         let (background, border) = (theme.background, theme.border);
         let mut main = div()
@@ -616,7 +663,7 @@ impl Render for SqlConsole {
         if let Some(approval) = self.approval.clone() {
             // A question the connection asks stands where the editor and its results are, until it is answered.
             main = main.child(div().flex_1().min_h_0().child(approval));
-        } else if let Some(table) = &self.table {
+        } else if let Some(table) = self.table() {
             main = main
                 .track_focus(&self.table_focus)
                 .on_key_down(cx.listener(Self::table_key_down))

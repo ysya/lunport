@@ -153,7 +153,7 @@ impl Workspace {
         .detach();
         // The consoles share one explorer, which lists every console-capable database: a press on one opens its console here, as
         // the library window does, or shows its tab.
-        cx.subscribe_in(&view, window, |this, _, request: &ExplorerRequest, window, cx| match request {
+        cx.subscribe_in(&view, window, move |this, _, request: &ExplorerRequest, window, cx| match request {
             ExplorerRequest::Open(database) => {
                 #[cfg(debug_assertions)]
                 if this.previewing {
@@ -162,7 +162,10 @@ impl Workspace {
                 }
                 this.open_console(database, window, cx);
             }
-            ExplorerRequest::Show(tab) => this.select(*tab, window, cx),
+            ExplorerRequest::Query => this.select(id, window, cx),
+            ExplorerRequest::Table { schema, relation } => {
+                this.open_console_table(id, schema, relation, window, cx);
+            }
         })
         .detach();
         // Another console's explorer draws this console's schema, so a change to it draws the Workspace again.
@@ -179,6 +182,35 @@ impl Workspace {
             content: Content::Console(view),
         });
         self.select(id, window, cx);
+    }
+
+    pub(super) fn open_console_table(
+        &mut self,
+        owner: usize,
+        schema: &str,
+        relation: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        let Content::Console(view) = &self.tab(owner)?.content else { return None };
+        let view = view.clone();
+        if let Some(id) = view.read(cx).find_table(schema, relation) {
+            self.select(id, window, cx);
+            return Some(id);
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        view.update(cx, |console, _| console.add_table(id, schema, relation));
+        let after = self.tabs.iter().rposition(|tab| {
+            tab.id == owner || matches!(&tab.content, Content::ConsoleTable { owner: source, .. } if *source == owner)
+        })?;
+        self.tabs.insert(after + 1, Tab {
+            id,
+            name: super::sql_console::table_label(relation),
+            content: Content::ConsoleTable { owner, view },
+        });
+        self.select(id, window, cx);
+        Some(id)
     }
 
     /// A host or key editor as a tab shows it: as wide as the drawer it opens in from the library window, with its own way to

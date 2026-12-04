@@ -174,6 +174,8 @@ enum Content {
     #[cfg(feature = "owned-core")]
     Console(Entity<sql_console::SqlConsole>),
     #[cfg(feature = "owned-core")]
+    ConsoleTable { owner: usize, view: Entity<sql_console::SqlConsole> },
+    #[cfg(feature = "owned-core")]
     DatabaseEditor(Entity<database_editor::DatabaseEditor>),
     #[cfg(feature = "owned-core")]
     DatabasePorts(Entity<database_ports::PortsDocument>),
@@ -396,6 +398,10 @@ impl Workspace {
         match self.tab(id).map(|t| &t.content) {
             #[cfg(feature = "owned-core")]
             Some(Content::Sync(view)) => view.read(cx).focus_handle(cx).focus(window),
+            #[cfg(feature = "owned-core")]
+            Some(Content::Console(view)) => view.read(cx).focus_document(false, window, cx),
+            #[cfg(feature = "owned-core")]
+            Some(Content::ConsoleTable { view, .. }) => view.read(cx).focus_document(true, window, cx),
             #[cfg(feature = "owned-core")]
             Some(Content::Files(view)) => view.read(cx).focus.focus(window),
             #[cfg(feature = "owned-core")]
@@ -834,8 +840,31 @@ impl Workspace {
     }
 
     fn close(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(feature = "owned-core")]
+        let owner = match self.tab(id).map(|tab| &tab.content) {
+            Some(Content::ConsoleTable { owner, view }) => {
+                view.update(cx, |console, cx| console.close_table(id, cx));
+                (self.layout.active == id).then_some(*owner)
+            }
+            Some(Content::Console(_)) => {
+                self.tabs.retain(|tab| {
+                    if matches!(&tab.content, Content::ConsoleTable { owner, .. } if *owner == id) {
+                        self.layout.close(tab.id);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                None
+            }
+            _ => None,
+        };
         self.tabs.retain(|tab| tab.id != id);
         self.layout.close(id);
+        #[cfg(feature = "owned-core")]
+        if let Some(owner) = owner {
+            self.layout.select(owner);
+        }
         self.focus_tab(self.layout.active, window, cx);
         cx.notify();
     }

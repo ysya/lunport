@@ -74,7 +74,7 @@ fn schema() -> SchemaTree {
     }
 }
 
-fn rows() -> ConsoleRun {
+pub(super) fn rows() -> ConsoleRun {
     let text = |value: &str| Some(value.to_owned());
     let column = |name: &str, type_name: &str| ConsoleColumn {
         name: name.into(),
@@ -254,7 +254,7 @@ pub(in super::super) fn preview_database(
 
 /// Opens a console tab in the state `state` names: `console`, `console-results`, `console-error`, `console-running`,
 /// `console-record`, `console-scrolled` (a long, wide result scrolled down and sideways), `console-sources` (a second console open,
-/// still connecting), `console-table` (the orders table shown in place of the editor), `console-table-columns` (its columns),
+/// still connecting), `console-table` (the orders table in its own tab), `console-table-columns` (its columns),
 /// `console-table-loading` (its rows still being read), `console-lock` (the read-only lock turned down, with the choice to open
 /// without it), `console-ended` (the session ended, with Reconnect) or `console-completion`.
 pub(in super::super) fn preview(
@@ -302,31 +302,8 @@ pub(in super::super) fn preview(
                 view.results = vec![answered(DRAFT), failed];
                 view.selected = 1;
             }
-            "console-table" | "console-table-columns" => {
-                // The SQL editor's results wait aside while the table shows.
-                view.stash = Some((vec![answered(DRAFT)], 0));
-                view.table = Some(TablePreview {
-                    schema: "public".into(),
-                    relation: "orders".into(),
-                    columns: state == "console-table-columns",
-                });
-                let sql = lunport_service::desktop_core::sql::table_preview_sql("public", "orders");
-                let mut tab = ResultTab::pending(sql.into(), None);
-                tab.answer(Ok(rows()));
-                view.results = vec![tab];
-            }
-            "console-table-loading" => {
-                view.stash = Some((vec![answered(DRAFT)], 0));
-                view.table = Some(TablePreview {
-                    schema: "public".into(),
-                    relation: "orders".into(),
-                    columns: false,
-                });
-                let sql = lunport_service::desktop_core::sql::table_preview_sql("public", "orders");
-                view.results = vec![ResultTab::pending(sql.into(), None)];
-                view.phase = Phase::Running;
-                view.cancel_request = Some(watch::channel(0).0);
-                view.run_in_table = true;
+            "console-table" | "console-table-columns" | "console-table-loading" => {
+                view.results = vec![answered(DRAFT)];
             }
             "console-lock" => {
                 // The instance turned down the read-only lock, and the console asks whether to open without it.
@@ -350,8 +327,22 @@ pub(in super::super) fn preview(
         }
     });
     workspace.attach_console(id, name, document.clone(), window, cx);
-    if document.read(cx).table.is_some() {
-        document.read(cx).table_focus.focus(window);
+    if matches!(state.as_str(), "console-table" | "console-table-columns" | "console-table-loading")
+        && let Some(table) = workspace.open_console_table(id, "public", "orders", window, cx)
+    {
+        document.update(cx, |view, _| {
+            let sql = lunport_service::desktop_core::sql::table_preview_sql("public", "orders");
+            let mut result = ResultTab::pending(sql.into(), None);
+            if state == "console-table-loading" {
+                view.phase = Phase::Running;
+                view.cancel_request = Some(watch::channel(0).0);
+                view.run_table = Some(table);
+            } else {
+                result.answer(Ok(rows()));
+            }
+            view.tables.get_mut(&table).expect("created table").columns = state == "console-table-columns";
+            view.stash.insert(Some(table), (vec![result], 0));
+        });
     }
     if state == "console-sources" {
         // A second console, still connecting, whose database the first console's explorer shows open beneath its own.

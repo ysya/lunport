@@ -250,7 +250,7 @@ pub(super) fn tree_row(
     let (primary, sidebar) = (theme.sidebar_primary, theme.sidebar);
     let name = |text: &str| div().flex_1().min_w_0().truncate().child(format::line(text, NAME_CHARS));
     let id = |kind: &'static str| ElementId::NamedInteger(kind.into(), index as u64);
-    let (console, shower, me) = (owner.console.clone(), me.clone(), me.clone());
+    let (console, me) = (owner.console.clone(), me.clone());
     let redraw = move |cx: &mut App| {
         let _ = me.update(cx, |_, cx| cx.notify());
     };
@@ -290,7 +290,6 @@ pub(super) fn tree_row(
             // The table the console in sight shows is marked, as the web explorer marks the table of the active tab.
             let active = owner.tab.is_none()
                 && owner.table.as_ref().is_some_and(|(s, r)| s == &schema && r == &relation);
-            let tab = owner.tab;
             let browse = console.clone();
             let toggle = (console.clone(), redraw.clone());
             div()
@@ -330,14 +329,12 @@ pub(super) fn tree_row(
                         .when(owner.ready, |row| row.cursor_pointer())
                         .child(ui::icon("table-2").size(rems(0.875)).flex_none())
                         .child(name(label))
-                        .on_click(move |_, window, cx| {
-                            if browse.read(cx).phase != Phase::Ready {
-                                return;
-                            }
-                            if let Some(tab) = tab {
-                                let _ = shower.update(cx, |_, cx| cx.emit(ExplorerRequest::Show(tab)));
-                            }
-                            browse.update(cx, |this, cx| this.browse(&schema, &relation, window, cx));
+                        .on_click(move |_, _, cx| {
+                            browse.update(cx, |this, cx| {
+                                if this.phase == Phase::Ready {
+                                    cx.emit(ExplorerRequest::Table { schema: schema.clone(), relation: relation.clone() });
+                                }
+                            });
                         }),
                 )
                 .into_any_element()

@@ -417,6 +417,13 @@ impl SqlService {
             .await
     }
 
+    /// Release a closed document's results without closing the shared console connection.
+    pub fn discard_document(&self, id: &str, document: &str) {
+        if let Ok(session) = self.consoles.get(id) {
+            session.connection.discard_document(Some(document));
+        }
+    }
+
     pub async fn schema(&self, id: &str) -> Result<SchemaTree, String> {
         read_schema(&self.consoles.get(id)?.connection).await
     }

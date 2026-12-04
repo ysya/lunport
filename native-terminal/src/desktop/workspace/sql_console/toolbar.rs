@@ -168,7 +168,7 @@ impl SqlConsole {
             let button = table_button(id, None, label);
             let button = if table.columns == columns { button } else { button.ghost() };
             button.on_click(cx.listener(move |this, _, _, cx| {
-                if let Some(table) = this.table.as_mut() {
+                if let Some(table) = this.table_id.and_then(|id| this.tables.get_mut(&id)) {
                     table.columns = columns;
                 }
                 cx.notify();
@@ -200,7 +200,7 @@ impl SqlConsole {
         .child(
             table_button("show-sql-editor", Some("code"), "SQL editor")
                 .custom(outlined(cx))
-                .on_click(cx.listener(|this, _, window, cx| this.show_sql_editor(window, cx))),
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(ExplorerRequest::Query))),
         )
     }
 
@@ -219,7 +219,7 @@ impl SqlConsole {
             .border_b_1()
             .border_color(theme.border);
         let (primary_foreground, foreground, muted) = (theme.primary_foreground, theme.foreground, theme.muted_foreground);
-        let mut bar = if let Some(table) = &self.table {
+        let mut bar = if let Some(table) = self.table() {
             self.table_controls(table, bar, cx)
         } else {
             bar.child(

@@ -69,8 +69,10 @@ impl Explorer {
 pub(in crate::workspace) enum ExplorerRequest {
     /// Open a console of the saved database with this id, in a tab of its own.
     Open(String),
-    /// Show the tab with this id.
-    Show(usize),
+    /// Show this console's SQL editor.
+    Query,
+    /// Open a table of this console in a tab of its own.
+    Table { schema: String, relation: String },
 }
 
 impl gpui::EventEmitter<ExplorerRequest> for SqlConsole {}
@@ -231,7 +233,7 @@ impl SqlConsole {
             let view = if tab.is_none() { self } else { console.read(cx) };
             let owner = Owner {
                 ready: view.phase == Phase::Ready,
-                table: view.table.as_ref().map(|table| (table.schema.clone(), table.relation.clone())),
+                table: view.table().map(|table| (table.schema.clone(), table.relation.clone())),
                 console: console.clone(),
                 tab,
             };
@@ -571,7 +573,7 @@ impl SqlConsole {
                     return div().into_any_element();
                 };
                 let ready = owner.ready;
-                let (console, tab, shower, redraw) = (owner.console.clone(), owner.tab, me.clone(), me.clone());
+                let (console, redraw) = (owner.console.clone(), me.clone());
                 let refresh = owner.console.clone();
                 div()
                     .size_full()
@@ -594,12 +596,7 @@ impl SqlConsole {
                             .hover(move |row| row.bg(hover))
                             .child(ui::icon("square-terminal").size(rems(0.875)).flex_none())
                             .child("SQL Console")
-                            .on_click(move |_, window, cx| {
-                                if let Some(tab) = tab {
-                                    let _ = shower.update(cx, |_, cx| cx.emit(ExplorerRequest::Show(tab)));
-                                }
-                                console.update(cx, |this, cx| this.show_sql_editor(window, cx));
-                            }),
+                            .on_click(move |_, _, cx| console.update(cx, |_, cx| cx.emit(ExplorerRequest::Query))),
                     )
                     .child(
                         ui::icon_button(
