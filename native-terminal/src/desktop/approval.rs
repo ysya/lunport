@@ -32,6 +32,10 @@ type Answer = Box<dyn Fn(&Prompt, Option<String>) -> Result<(), String>>;
 /// The longest grant the form lets a person ask for, in minutes, and the longest justification.
 const MAX_GRANT_MINUTES: u32 = 480;
 const MAX_JUSTIFICATION_CHARS: usize = 512;
+/// The justification's rows: two to start with, as the web form's field has, growing with what is typed up to a limit past
+/// which it scrolls.
+const JUSTIFICATION_ROWS: usize = 2;
+const JUSTIFICATION_MAX_ROWS: usize = 8;
 
 pub struct ApprovalView {
     prompt: Prompt,
@@ -42,6 +46,8 @@ pub struct ApprovalView {
     arming: bool,
     armed: bool,
     sent: bool,
+    /// Whether an answer that could not be handed over was cleared, which ends the question in this window.
+    abandoned: bool,
     error: Option<String>,
     /// When an authentication question stops waiting for its answer.
     deadline: Option<Instant>,
@@ -76,6 +82,7 @@ impl ApprovalView {
             arming: false,
             armed: false,
             sent: false,
+            abandoned: false,
             error: None,
             deadline,
             shown: false,
@@ -95,7 +102,7 @@ impl ApprovalView {
     }
 
     fn submit(&mut self, accept: bool, cx: &mut Context<Self>) {
-        if self.sent || (accept && (!self.armed || self.expired())) {
+        if self.sent || (accept && (!self.armed || self.abandoned || self.expired())) {
             return;
         }
         let value = if !accept {
@@ -109,23 +116,18 @@ impl ApprovalView {
                     };
                     let value = input.read(cx).value().to_string();
                     if let Some(grant) = &r.grant {
+                        // As Request stays off, Enter does nothing until both fields are acceptable.
                         let minutes = self
                             .minutes
                             .as_ref()
-                            .and_then(|m| m.read(cx).value().trim().parse::<u32>().ok());
+                            .and_then(|m| whole_minutes(&m.read(cx).value()));
                         let max = grant_max_minutes(grant.max_minutes);
-                        let Some(minutes) = minutes.filter(|n| (1..=max).contains(n)) else {
-                            self.error = Some(format!("Enter a duration of 1–{max} minutes."));
-                            cx.notify();
-                            return;
-                        };
-                        if !justification_acceptable(&value) {
-                            self.error = Some(
-                                "Enter a one-line justification of up to 512 characters.".into(),
-                            );
-                            cx.notify();
+                        if !minutes.is_some_and(|n| (1..=max).contains(&n))
+                            || !justification_acceptable(&value)
+                        {
                             return;
                         }
+                        let minutes = minutes.unwrap_or_default();
                         Some(format!("{minutes}\n{}", value.trim()))
                     } else {
                         Some(value)
@@ -133,16 +135,59 @@ impl ApprovalView {
                 }
             }
         };
+        let question = matches!(self.prompt, Prompt::Authentication(_));
+        if question {
+            // Only the current input is handed over, and it is cleared first: an answer that fails is gone, not offered again.
+            self.input = None;
+            self.minutes = None;
+        }
         match (self.answer)(&self.prompt, value) {
             Ok(()) => {
                 self.sent = true;
-                self.input = None;
-                self.minutes = None;
                 self.error = None;
+            }
+            // The error never repeats what was typed.
+            Err(_) if question => {
+                self.abandoned = true;
+                self.error = Some(
+                    "Could not submit this question. Input was cleared; start a fresh connection request.".into(),
+                );
             }
             Err(e) => self.error = Some(e),
         }
         cx.notify();
+    }
+
+    /// Redraws the view as the justification changes, keeping it to the one line of at most 512 characters the broker accepts.
+    fn watch_justification(
+        &mut self,
+        input: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self._watch.push(cx.subscribe_in(
+            input,
+            window,
+            |_, input, event: &InputEvent, window, cx| {
+                if let InputEvent::Change = event {
+                    let value = input.read(cx).value().to_string();
+                    let line = one_line(&value);
+                    if line != value {
+                        input.update(cx, |input, cx| {
+                            input.set_value(line.clone(), window, cx);
+                            // Setting the text puts the caret first; it goes back after what was typed.
+                            let end = line.encode_utf16().count() as u32;
+                            input.set_cursor_position(
+                                gpui_component::input::Position::new(0, end),
+                                window,
+                                cx,
+                            );
+                        });
+                    }
+                    cx.notify();
+                }
+            },
+        ));
     }
 
     /// Redraws the view as a field changes, and answers with Enter.
@@ -215,6 +260,33 @@ fn justification_acceptable(value: &str) -> bool {
     !value.trim().is_empty()
         && value.chars().count() <= MAX_JUSTIFICATION_CHARS
         && !value.chars().any(char::is_control)
+}
+
+/// A justification typed or pasted over several lines, as the one line the broker accepts, cut at the field's 512 characters.
+fn one_line(text: &str) -> String {
+    let mut line = String::with_capacity(text.len());
+    let mut breaking = false;
+    for c in text.chars() {
+        if c == '\r' || c == '\n' {
+            if !breaking {
+                line.push(' ');
+            }
+            breaking = true;
+        } else {
+            line.push(c);
+            breaking = false;
+        }
+    }
+    line.chars().take(MAX_JUSTIFICATION_CHARS).collect()
+}
+
+/// A duration as the form takes it: whole minutes, written as digits only.
+fn whole_minutes(text: &str) -> Option<u32> {
+    let text = text.trim();
+    if text.is_empty() || !text.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
 }
 
 /// Which window the person agrees in.
@@ -435,15 +507,14 @@ fn decision_layout(id: &'static str, parts: Decision, cx: &App) -> gpui::Statefu
         .text_color(theme.foreground)
         .child(header)
         .child(body)
-        // The question above scrolls when it is longer than the window, so a line marks where it ends.
+        // The answer stays in view under the question, which scrolls when it is longer than the window.
         .children(parts.response.map(|response| {
             div()
                 .flex_none()
-                .border_t_1()
-                .border_color(theme.border)
-                .pt(rems(0.85))
                 .px(rems(DECISION_INSET))
                 .pb(rems(0.85))
+                .text_size(rems(0.75))
+                .line_height(rems(1.))
                 .child(response)
         }))
         .child(
@@ -484,6 +555,27 @@ fn exact(text: impl Into<SharedString>, color: Hsla, cx: &App) -> Div {
         .font_family(ui::mono(cx))
         .text_color(color)
         .child(text.into())
+}
+
+/// The text size of the windows' fields. The web interface's question windows are narrower than its medium breakpoint, so their
+/// fields keep the base size rather than the smaller one of wide forms.
+const FIELD_TEXT: f32 = 1.;
+
+/// The justification's field, set as the web form's text area: it wraps, and Enter answers instead of starting a new line.
+fn justification_field(input: &Entity<InputState>, cx: &mut Context<ApprovalView>) -> Div {
+    div()
+        .capture_action(cx.listener(|this, _: &gpui_component::input::Enter, _, cx| {
+            cx.stop_propagation();
+            this.submit(true, cx);
+        }))
+        .child(
+            Input::new(input)
+                .text_size(rems(FIELD_TEXT))
+                .line_height(rems(1.5))
+                .px(rems(0.625))
+                .py(rems(0.5))
+                .rounded(rems(0.5)),
+        )
 }
 
 /// A form's label, as the web interface's `Label` sets it.
@@ -678,24 +770,38 @@ impl ApprovalView {
             self.input = None;
             self.minutes = None;
         }
-        let inactive = expired || self.sent;
+        let inactive = expired || self.sent || self.abandoned;
         let grant = r.grant.as_ref();
         if !inactive && self.input.is_none() {
-            let initial = grant
-                .and_then(|g| {
-                    g.suggested
-                        .as_ref()
-                        .and_then(|s| s.justification.clone())
-                        .or_else(|| g.justification.clone())
-                })
-                .unwrap_or_default();
-            let masked = !r.echo && grant.is_none();
-            let input = cx.new(|cx| {
-                InputState::new(window, cx)
-                    .masked(masked && !self.shown)
-                    .default_value(initial)
-            });
-            self.watch(&input, window, cx);
+            let input = if let Some(grant) = grant {
+                // The justification wraps, so that a long one is read whole before it is sent; it stays one line.
+                let initial = grant
+                    .suggested
+                    .as_ref()
+                    .and_then(|s| s.justification.clone())
+                    .or_else(|| grant.justification.clone())
+                    .map(|text| one_line(&text))
+                    .unwrap_or_default();
+                let input = cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .auto_grow(JUSTIFICATION_ROWS, JUSTIFICATION_MAX_ROWS)
+                        .default_value(initial)
+                });
+                // The form opens on the justification, as the web form does; focus moves once this frame is drawn.
+                let focused = input.clone();
+                cx.defer_in(window, move |_, window, cx| {
+                    focused.update(cx, |input, cx| input.focus(window, cx))
+                });
+                self.watch_justification(&input, window, cx);
+                input
+            } else {
+                let masked = !r.echo;
+                let input = cx.new(|cx| {
+                    InputState::new(window, cx).masked(masked && !self.shown)
+                });
+                self.watch(&input, window, cx);
+                input
+            };
             self.input = Some(input);
         }
         if let Some(grant) = grant.filter(|_| !inactive && self.minutes.is_none()) {
@@ -829,6 +935,8 @@ impl ApprovalView {
                 },
                 muted,
             ))
+        } else if self.abandoned {
+            Some(small("This answer was abandoned. Previous input was cleared. Start a fresh connection request to retry.", danger))
         } else {
             None
         };
@@ -840,7 +948,7 @@ impl ApprovalView {
             let justification = input.read(cx).value().to_string();
             let length = minutes.read(cx).value().trim().to_owned();
             let max = grant_max_minutes(grant.max_minutes);
-            ready = length.parse::<u32>().is_ok_and(|n| (1..=max).contains(&n))
+            ready = whole_minutes(&length).is_some_and(|n| (1..=max).contains(&n))
                 && justification_acceptable(&justification);
             let suggested = grant.suggested.as_ref();
             let suggested_by = r.ai.as_ref().map(|ai| format!("Suggested by {}", reveal(&ai.client)));
@@ -859,7 +967,7 @@ impl ApprovalView {
                         .flex_col()
                         .gap(rems(0.25))
                         .child(label("Justification"))
-                        .child(Input::new(input).h(rems(2.)).text_size(rems(0.875)))
+                        .child(justification_field(input, cx))
                         .when(justification_suggested, |field| {
                             field.child(small(suggested_by.clone().unwrap_or_default(), muted))
                         })
@@ -874,7 +982,7 @@ impl ApprovalView {
                                     .hover(|link| link.underline())
                                     .on_click(cx.listener(move |_, _, window, cx| {
                                         input.update(cx, |input, cx| {
-                                            input.set_value(remembered.clone(), window, cx)
+                                            input.set_value(one_line(&remembered), window, cx)
                                         });
                                         cx.notify();
                                     }))
@@ -888,7 +996,7 @@ impl ApprovalView {
                         .flex_col()
                         .gap(rems(0.25))
                         .child(label("Duration (minutes)"))
-                        .child(Input::new(minutes).w(rems(7.)).h(rems(2.)).text_size(rems(0.875)))
+                        .child(Input::new(minutes).w(rems(7.)).h(rems(2.)).text_size(rems(FIELD_TEXT)))
                         .when(minutes_suggested, |field| {
                             field.child(small(suggested_by.clone().unwrap_or_default(), muted))
                         })
@@ -913,13 +1021,13 @@ impl ApprovalView {
             let label_text = answer_label(&r.kind);
             let field = if !r.echo {
                 copy_guard(div().flex_1().min_w_0())
-                    .child(Input::new(input).h(rems(2.)).text_size(rems(0.875)))
+                    .child(Input::new(input).h(rems(2.)).text_size(rems(FIELD_TEXT)))
                     .into_any_element()
             } else {
                 Input::new(input)
                     .flex_1()
                     .h(rems(2.))
-                    .text_size(rems(0.875))
+                    .text_size(rems(FIELD_TEXT))
                     .into_any_element()
             };
             let shown = self.shown;
@@ -1133,12 +1241,27 @@ pub(crate) fn preview(state: &str, cx: &mut App) {
             false,
             json!({ "remaining_ms": if state == "password" { 90_000 } else { 0 } }),
         ),
+        // An answer that could not be handed over: the input is gone and the question ends here.
         "password-retry" => {
             error = Some(
                 "Could not submit this question. Input was cleared; start a fresh connection request.".to_owned(),
             );
             question("password", password, false, json!({}))
         }
+        // The grant form with a justification long enough to wrap.
+        "grant-long" => question(
+            "grant",
+            "No active Privileged Access Manager grant for prod-ssh-access on acme-prod-123456.",
+            true,
+            json!({
+                "grant": {
+                    "project": "acme-prod-123456", "entitlement": "prod-ssh-access", "minutes": 60,
+                    "justification": "Rotate the web-1 TLS certificate after the renewal job failed overnight, then confirm that the load balancer serves the new chain to every region",
+                    "max_minutes": null, "suggested": null,
+                },
+                "remaining_ms": 300_000,
+            }),
+        ),
         "authentication" => question(
             "interactive",
             "Verification code from your authenticator app: ",
@@ -1201,7 +1324,13 @@ pub(crate) fn preview(state: &str, cx: &mut App) {
         None,
         prompt,
         |_, _| Ok(()),
-        move |view| view.error = error,
+        move |view| {
+            // A window in the background is seldom redrawn, so the preview's buttons start as they are once the question has
+            // been on screen for a moment.
+            view.armed = true;
+            view.abandoned = error.is_some();
+            view.error = error;
+        },
         cx,
     ) {
         // In front of the library window, so that it is drawn as it changes.
@@ -1209,5 +1338,32 @@ pub(crate) fn preview(state: &str, cx: &mut App) {
             let _ = handle.update(cx, |_, window, _| window.activate_window());
         }
         Err(error) => eprintln!("Could not open the preview of {state}: {error}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_justification_stays_one_line_of_at_most_512_characters() {
+        assert_eq!(
+            one_line("Rotate\r\n\nthe certificate\non web-1"),
+            "Rotate the certificate on web-1"
+        );
+        assert_eq!(one_line(&"a".repeat(600)).chars().count(), MAX_JUSTIFICATION_CHARS);
+        assert!(justification_acceptable(&one_line("Investigate\nthe failed deploy")));
+        assert!(!justification_acceptable("   "));
+    }
+
+    #[test]
+    fn a_duration_is_whole_minutes_written_as_digits() {
+        assert_eq!(whole_minutes(" 60 "), Some(60));
+        assert_eq!(whole_minutes("1.5"), None);
+        assert_eq!(whole_minutes("-5"), None);
+        assert_eq!(whole_minutes("+5"), None);
+        assert_eq!(whole_minutes(""), None);
+        assert_eq!(grant_max_minutes(Some(120)), 120);
+        assert_eq!(grant_max_minutes(None), MAX_GRANT_MINUTES);
     }
 }
