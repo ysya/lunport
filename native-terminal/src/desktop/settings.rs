@@ -568,8 +568,8 @@ fn on_choice<T: Clone + PartialEq + 'static>(
 
 struct SettingsView {
     focus: FocusHandle,
-    #[cfg(all(debug_assertions, feature = "owned-core"))]
     content_scroll: gpui::ScrollHandle,
+    previous_pane: Option<Category>,
     search: Entity<InputState>,
     /// Empties the search at the next frame, after a result or a category was chosen.
     clear_search: bool,
@@ -661,8 +661,8 @@ impl SettingsView {
         crate::updates::watch(cx);
         Self {
             focus,
-            #[cfg(all(debug_assertions, feature = "owned-core"))]
             content_scroll: gpui::ScrollHandle::new(),
+            previous_pane: None,
             search,
             clear_search: false,
             show_theme_credits: false,
@@ -893,6 +893,11 @@ impl Render for SettingsView {
         let current = if current.available() { current } else { Category::first() };
         let query = self.search.read(cx).value().trim().to_owned();
         let searching = !query.is_empty();
+        let previous_pane =
+            std::mem::replace(&mut self.previous_pane, (!searching).then_some(current));
+        if !searching && previous_pane != Some(current) {
+            self.content_scroll.set_offset(gpui::Point::default());
+        }
         let (title, description): (SharedString, SharedString) = if searching {
             (
                 "Search results".into(),
@@ -951,6 +956,7 @@ impl Render for SettingsView {
             .flex()
             .flex_col()
             .overflow_y_scroll()
+            .track_scroll(&self.content_scroll)
             .pt(rems(1.3))
             .px(rems(1.5))
             .pb(rems(1.5))
@@ -967,8 +973,6 @@ impl Render for SettingsView {
                     .children(notice.map(|notice| ui::alert(notice, None, cx)))
                     .child(content),
             );
-        #[cfg(all(debug_assertions, feature = "owned-core"))]
-        let body = body.track_scroll(&self.content_scroll);
         div()
             .size_full()
             .flex()
