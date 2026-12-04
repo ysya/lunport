@@ -7,14 +7,14 @@ use gpui::{
     SharedString, Subscription, Window, div, prelude::*, relative, rems,
 };
 use gpui_component::{
-    ActiveTheme, IndexPath,
+    ActiveTheme, Disableable, IndexPath,
     button::ButtonVariants,
     input::{InputEvent, InputState},
     select::{Select, SelectEvent, SelectItem, SelectState},
 };
 use lunport_service::desktop_core::activity::{RecordedTime, recorded_time};
 use lunport_service::mcp::{ApprovalMode, McpAuditEntry, McpReview, McpStopKind, McpWindow};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// How many entries the page shows at first, and how many more each time it is asked.
@@ -23,6 +23,8 @@ const PAGE: usize = 100;
 const REFRESH: Duration = Duration::from_secs(2);
 /// The width of an entry's detail labels, the widest of which is "Recorded outcome".
 const DETAIL_LABEL: f32 = 6.8;
+/// Why an entry's host cannot be shown.
+const HOST_GONE: &str = "This host is no longer in your library.";
 
 /// What became of a request; Unknown is counted under All only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -553,6 +555,8 @@ pub(super) struct Activity {
     actions: Picker<usize>,
     /// The clients and hosts the filters offer now.
     offered: (Vec<String>, Vec<(String, String)>),
+    /// The library's hosts by id, with their names: an entry whose host is among them links to it.
+    library: HashMap<String, String>,
     /// A preview's entries, which the log does not replace.
     fixed: bool,
     _subscriptions: Vec<Subscription>,
@@ -640,6 +644,7 @@ impl Activity {
             hosts,
             actions,
             offered: Default::default(),
+            library: HashMap::new(),
             fixed: false,
             _subscriptions: subscriptions,
         };
@@ -661,13 +666,24 @@ impl Activity {
         };
         self.busy = true;
         let since = self.revision;
-        let read = cx
-            .background_executor()
-            .spawn(async move { core.saved_ai_activity(since) });
+        // The library's hosts are read with the log, so that a host removed meanwhile is no longer linked.
+        let read = cx.background_executor().spawn(async move {
+            let hosts = core.snapshot().ok().map(|snapshot| {
+                snapshot
+                    .hosts
+                    .into_iter()
+                    .map(|host| (host.id, host.draft.alias))
+                    .collect::<HashMap<_, _>>()
+            });
+            (core.saved_ai_activity(since), hosts)
+        });
         cx.spawn(async move |view, cx| {
-            let log = read.await;
+            let (log, hosts) = read.await;
             let _ = view.update(cx, |this, cx| {
                 this.busy = false;
+                if let Some(hosts) = hosts {
+                    this.library = hosts;
+                }
                 match log {
                     Ok(log) => {
                         this.load_error = None;
@@ -698,8 +714,11 @@ impl Activity {
                 hosts.push((key, label));
             }
         };
+        // A host still in the library goes by its name there, which may have changed since the entry was recorded.
         for entry in self.entries.iter().filter(|entry| names_host(entry)) {
-            add(host_key(entry), shown(&entry.alias));
+            let key = host_key(entry);
+            let label = shown(self.library.get(&key).unwrap_or(&entry.alias));
+            add(key, label);
         }
         if let Some(chosen) = self.filters.host.clone() {
             let label = shown(chosen.trim_start_matches("alias:"));
@@ -868,10 +887,17 @@ impl Activity {
                     .gap(rems(0.25))
                     .child(
                         div()
+                            .flex()
+                            .flex_wrap()
                             .text_size(rems(0.875))
                             .line_height(relative(1.43))
                             .font_weight(FontWeight::MEDIUM)
-                            .child(format!("{before}{host}")),
+                            .child(before)
+                            .child(match self.library_host(entry) {
+                                Some(host_id) => host_link(id("activity-host-link"), host, host_id, cx)
+                                    .into_any_element(),
+                                None => div().child(host).into_any_element(),
+                            }),
                     )
                     .when(!entry.command.is_empty(), |column| {
                         column.child(small(shown(&entry.command)).truncate().font_family(mono))
@@ -1037,12 +1063,26 @@ impl Activity {
             .line_height(relative(1.5))
             .child(grid)
             .child(attribution(entry, cx));
+        let mut buttons = div().flex().flex_wrap().gap(rems(0.5));
+        if names_host(entry) {
+            let show = ui::small_button(
+                ElementId::Name(format!("activity-host-{key}").into()),
+                Some("server"),
+                "Show host",
+            )
+            .outline();
+            buttons = buttons.child(match self.library_host(entry) {
+                Some(id) => show
+                    .on_click(move |_, _, cx| crate::connections::show_host_in_library(id.clone(), cx))
+                    .into_any_element(),
+                None => show.disabled(true).tooltip(HOST_GONE).into_any_element(),
+            });
+        }
         if !entry.command.is_empty() {
             let copied = self.copied.as_deref() == Some(key);
             let copy = entry.command.clone();
             let key = key.to_owned();
-            details = details.child(
-                div().flex().flex_wrap().gap(rems(0.5)).child(
+            buttons = buttons.child(
                     ui::small_button(
                         ElementId::Name(format!("activity-copy-{key}").into()),
                         Some(if copied { "check" } else { "copy" }),
@@ -1061,10 +1101,20 @@ impl Activity {
                         this.copied = Some(key.clone());
                         cx.notify();
                     })),
-                ),
             );
         }
+        if names_host(entry) || !entry.command.is_empty() {
+            details = details.child(buttons);
+        }
         details
+    }
+
+    /// The id of the entry's host when the host is still in the library.
+    fn library_host(&self, entry: &McpAuditEntry) -> Option<String> {
+        entry
+            .host_id
+            .clone()
+            .filter(|id| self.library.contains_key(id))
     }
 }
 
@@ -1116,6 +1166,22 @@ fn attribution(entry: &McpAuditEntry, cx: &Context<Activity>) -> Div {
                 &client
             }
         ))
+}
+
+/// An entry's host in its title, which shows that host's details in the library window: underlined in the primary colour under
+/// the pointer. The click is not one on the entry, which would open or close it.
+fn host_link(element: ElementId, host: String, id: String, cx: &App) -> gpui::Stateful<Div> {
+    let primary = cx.theme().primary;
+    div()
+        .id(element)
+        .cursor_pointer()
+        .rounded(rems(0.2))
+        .hover(move |link| link.text_color(primary).underline())
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            crate::connections::show_host_in_library(id.clone(), cx);
+        })
+        .child(host)
 }
 
 /// A badge in the colour of what became of a request: a faint ground and line of that colour, or a plain line without one.
@@ -1302,7 +1368,7 @@ impl Render for Activity {
                 "Commands, file transfers, tunnels, databases, host and route changes and server key checks that AI clients ask Lunport for appear here with their results.",
                 ui::button("activity-set-up", None, "Set up AI access")
                     .outline()
-                    .on_click(|_, _, cx| crate::settings::open(cx))
+                    .on_click(|_, _, cx| crate::settings::open_ai_access(cx))
                     .into_any_element(),
                 cx,
             ));
@@ -1413,7 +1479,8 @@ impl Render for Activity {
     }
 }
 
-/// The page with synthetic entries, for the preview: `activity-entries`, `activity-expanded` and `activity-filtered`.
+/// The page with synthetic entries, for the preview: `activity-entries`, `activity-expanded`, `activity-host` (an entry whose host
+/// is in the library, opened), `activity-host-gone` (one whose host is no longer there) and `activity-filtered`.
 #[cfg(debug_assertions)]
 mod preview {
     use super::*;
@@ -1426,13 +1493,30 @@ mod preview {
         args.next()
     }
 
+    /// The hosts of the preview library, which a preview does not read.
+    const WEB_1: &str = "00000000000000a1";
+    const WEB_2: &str = "00000000000000a2";
+
     pub(super) fn apply(panel: &mut Activity, state: &str) {
         panel.fixed = true;
         panel.revision = Some(0);
         panel.entries = entries();
+        panel.library = HashMap::from([
+            (WEB_1.to_owned(), "web-1".to_owned()),
+            (WEB_2.to_owned(), "web-2".to_owned()),
+        ]);
         match state {
             "activity-expanded" => {
                 panel.expanded.insert("preview-uptime#1".into());
+            }
+            // The newest entry opened, whose host is in the library: its title links to it and Show host opens it.
+            "activity-host" => {
+                panel.expanded.insert("preview-tunnel#1".into());
+            }
+            // A host the library no longer has: its title is not a link and Show host is unavailable.
+            "activity-host-gone" => {
+                panel.filters.kind = Some(Kind::NotRun);
+                panel.expanded.insert("preview-host#1".into());
             }
             "activity-filtered" => {
                 panel.filters.kind = Some(Kind::NotRun);
@@ -1452,7 +1536,12 @@ mod preview {
             McpAuditEntry {
                 client: "mcp".into(),
                 id: id.into(),
-                host_id: (!alias.is_empty()).then(|| "00000000000000a2".into()),
+                host_id: match alias {
+                    "" => None,
+                    "web-1" => Some(WEB_1.into()),
+                    "web-2" => Some(WEB_2.into()),
+                    _ => Some("00000000000000a9".into()),
+                },
                 alias: alias.into(),
                 command: command.into(),
                 outcome: outcome.into(),

@@ -194,6 +194,21 @@ pub(crate) fn open_in_library(action: Open, cx: &mut App) {
     when_read(move |view, window, cx| view.launch(action.clone(), window, cx), cx);
 }
 
+/// Shows the library window on its Hosts page, every host listed, with the host `id` chosen and its details open.
+pub(crate) fn show_host_in_library(id: String, cx: &mut App) {
+    open(None, cx);
+    when_read(
+        move |view, window, cx| {
+            view.show(Page::Hosts, window, cx);
+            view.scope = Scope::All;
+            view.selected = Some(id.clone());
+            view.inspected = Some(id.clone());
+            cx.notify();
+        },
+        cx,
+    );
+}
+
 /// Runs `then` on the library window once it has read the library, waiting up to ten seconds.
 fn when_read(then: impl Fn(&mut Connections, &mut Window, &mut Context<Connections>) + 'static, cx: &mut App) {
     cx.spawn(async move |cx| {
