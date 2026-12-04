@@ -1308,7 +1308,7 @@ pub(crate) fn preview(state: &str, cx: &mut App) {
         sheet if sheet.starts_with("credential-permission") => {
             return crate::identity::preview_credential_permission(sheet, cx);
         }
-        "workspace" => return crate::migration::preview(cx),
+        "workspace" | "workspace-landing" => return crate::migration::preview(state.ends_with("-landing"), cx),
         #[cfg(target_os = "macos")]
         "installation" => return crate::installation::preview(cx),
         _ => {

@@ -2,14 +2,14 @@
 mod smoke;
 use crate::ui;
 use gpui::{
-    App, Application, Bounds, Context, Entity, FontWeight, Global, PromptLevel, SharedString,
+    App, Application, Bounds, Context, Div, Entity, FontWeight, Global, SharedString,
     Window, WindowBounds, WindowOptions, div, prelude::*, px, relative, rems, size,
 };
 use gpui_component::{
     ActiveTheme, Disableable,
     button::{Button, ButtonVariants},
     checkbox::Checkbox,
-    input::{Input, InputState},
+    input::{Input, InputEvent, InputState},
 };
 use lunport_service::desktop_core::{
     DesktopCore,
@@ -17,6 +17,8 @@ use lunport_service::desktop_core::{
 };
 pub(crate) use smoke::smoke;
 use std::sync::Arc;
+
+const WINDOW_TITLE: &str = "Move to the records workspace";
 
 struct GateWindow(Option<gpui::AnyWindowHandle>);
 impl Global for GateWindow {}
@@ -45,13 +47,13 @@ pub(crate) fn run(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(gpui::TitlebarOptions {
-                    title: Some("Review saved workspace".into()),
+                    title: Some(WINDOW_TITLE.into()),
                     ..Default::default()
                 }),
                 ..crate::window_options()
             },
             |window, cx| {
-                window.set_window_title("Review saved workspace");
+                window.set_window_title(WINDOW_TITLE);
                 let view = cx.new(|cx| Migration::new(gate, handle, host, window, cx));
                 let weak = view.downgrade();
                 window.on_window_should_close(cx, move |_, cx| {
@@ -82,6 +84,9 @@ struct Migration {
     status: Option<Status>,
     review: Option<Review>,
     compatible: bool,
+    panel: bool,
+    source_details: bool,
+    pending_error: bool,
     code: Option<Entity<InputState>>,
     error: Option<String>,
     receipt: Option<MigrationReceipt>,
@@ -95,6 +100,7 @@ struct Migration {
 enum Job {
     Status,
     Refresh,
+    Pending,
     Preview(Option<RecoveryCode>),
     Confirm(Review, String),
     Resume(PendingMigration, Option<RecoveryCode>),
@@ -110,7 +116,7 @@ enum ResultView {
 impl Job {
     fn run(self, gate: &RecordsMigration) -> Result<ResultView, String> {
         match self {
-            Job::Status => gate.status().map(ResultView::Status),
+            Job::Status | Job::Pending => gate.status().map(ResultView::Status),
             Job::Refresh => gate.refresh().map(ResultView::Status),
             Job::Preview(words) => gate.preview(words).map(ResultView::Review),
             Job::Confirm(review, token) => {
@@ -144,6 +150,9 @@ impl Migration {
             status: None,
             review: None,
             compatible: false,
+            panel: false,
+            source_details: false,
+            pending_error: false,
             error: None,
             receipt: None,
             code: None,
@@ -171,8 +180,14 @@ impl Migration {
         if self.busy || (self.preview && writes) {
             return;
         }
+        let refreshing = matches!(job, Job::Refresh);
+        let pending = matches!(job, Job::Pending);
         self.busy = true;
-        self.error = None;
+        if pending {
+            self.pending_error = false;
+        } else {
+            self.error = None;
+        }
         let gate = self.gate.clone();
         let task = cx.background_executor().spawn(async move {
             let result = job.run(&gate);
@@ -191,12 +206,14 @@ impl Migration {
                     v.status = Some(status);
                 }
                 match result {
+                    Err(_) if pending => v.pending_error = true,
                     Err(e) => v.error = Some(e),
                     Ok(ResultView::Status(status)) => {
                         v.status = Some(status);
-                        v.review = None;
-                        v.compatible = false;
-                        v.code = None;
+                        v.pending_error = false;
+                        if refreshing {
+                            v.clear_draft();
+                        }
                     }
                     Ok(ResultView::Review(review)) => {
                         v.review = Some(review);
@@ -240,58 +257,31 @@ impl Migration {
         cx.notify();
     }
 
-    fn approve(
-        &mut self,
-        journal: Option<PendingMigration>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.busy {
+    fn clear_draft(&mut self) {
+        self.review = None;
+        self.compatible = false;
+        self.source_details = false;
+        self.code = None;
+        self.receipt = None;
+    }
+
+    fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.preview || !self.compatible
+            || !self.review.as_ref().is_some_and(|review| review.preview().can_confirm)
+        {
             return;
         }
-        let detail = if let Some(entry) = &journal {
-            format!(
-                "Continue the saved {} migration for {} hosts and {} keys.",
-                entry.phase, entry.host_count, entry.key_count
-            )
-        } else if let Some(review) = &self.review {
-            if !self.compatible || !review.preview().can_confirm {
-                return;
-            }
-            format!(
-                "Migrate {} hosts and {} keys from the reviewed source. Confirm that older clients have stopped or support Records.",
-                review.preview().host_count,
-                review.preview().key_count
-            )
-        } else {
-            return;
-        };
-        let words = self.take_code(cx);
-        let token = self.review.as_ref().map(|r| r.token().to_owned());
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            "Continue workspace migration?",
-            Some(&detail),
-            &["Cancel", "Continue"],
-            cx,
-        );
-        self.busy = true;
-        cx.spawn_in(window, async move |view, cx| {
-            let yes = answer.await.ok() == Some(1);
-            let _ = view.update_in(cx, |v, window, cx| {
-                v.busy = false;
-                if yes {
-                    if let Some(journal) = journal {
-                        v.start(Job::Resume(journal, words), window, cx);
-                    } else if let (Some(review), Some(token)) = (v.review.take(), token) {
-                        v.start(Job::Confirm(review, token), window, cx);
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+        if let Some(review) = self.review.take() {
+            let token = review.token().to_owned();
+            self.start(Job::Confirm(review, token), window, cx);
+        }
+    }
+
+    fn resume(&mut self, journal: PendingMigration, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.busy && !self.preview {
+            let words = self.take_code(cx);
+            self.start(Job::Resume(journal, words), window, cx);
+        }
     }
 }
 
@@ -317,220 +307,198 @@ fn muted(text: impl Into<SharedString>, cx: &App) -> gpui::Div {
         .child(text.into())
 }
 
-// Laid out with the library's page blocks: the page's header over what the review found, a notice for a preview or a receipt,
-// and the window's own actions in the bar at its foot.
-impl Render for Migration {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let busy = self.busy;
-        let intro = self
-            .status
-            .as_ref()
-            .filter(|s| s.can_preview() && self.review.is_none())
-            .map(|_| SharedString::from("Review the saved OpenSSH workspace before copying hosts and keys into the library. The original OpenSSH files stay in place."));
-        let mut form = ui::page("workspace-migration")
-            .child(ui::page_header("Review saved workspace", None, intro, None, cx));
-        if busy {
-            form = form.child(muted("Working…", cx));
+impl Migration {
+    fn landing(&self, cx: &mut Context<Self>) -> Div {
+        let pending = self.status.as_ref().is_some_and(|status| !status.pending.is_empty());
+        let open = if pending { "Review pending migrations" } else { "Preview migration" };
+        let ready = self.status.as_ref().is_some_and(Status::ready);
+        div().size_full().flex().items_center().justify_center().p(rems(1.5))
+            .child(div().max_w(rems(31.)).flex().flex_col().items_center().gap(rems(1.))
+                .child(div().text_size(rems(1.55)).font_weight(FontWeight::SEMIBOLD).child("Your existing workspace"))
+                .child(muted("Lunport now keeps hosts, keys and Groups in its own library. Review the saved OpenSSH workspace and copy the hosts and keys you still use; the original files stay where they are.", cx).text_center())
+                .child(if ready {
+                    button("open-library", "Open library", self.busy, cx, |view, window, cx| view.start(Job::Enter, window, cx)).primary()
+                } else {
+                    button("open-review", open, self.busy, cx, |view, _, cx| {
+                        view.panel = true;
+                        cx.notify();
+                    }).primary()
+                })
+                .child(button("retry-workspace", "Retry", self.busy, cx, |view, window, cx| view.start(Job::Refresh, window, cx)).outline())
+                .children(self.status.as_ref().and_then(|status| status.reason.as_deref())
+                    .map(|reason| muted(crate::ai_request::reveal(reason), cx).text_center()))
+                .children(self.error.as_ref().map(|error| ui::alert(crate::ai_request::reveal(error), None, cx))))
+    }
+
+    fn source_code(&mut self, label: &'static str, hint: &'static str, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let input = self.code.get_or_insert_with(|| {
+            let input = cx.new(|cx| InputState::new(window, cx).masked(true));
+            cx.subscribe(&input, |_, _, event, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }).detach();
+            input
+        });
+        ui::field(label, ui::field_size(Input::new(input).disabled(self.busy)).h(rems(4.))).child(ui::hint(hint, cx))
+    }
+
+    fn review_fields(&self, review: &Review, cx: &mut Context<Self>) -> Div {
+        let p = review.preview();
+        let mut section = ui::section("Migration preview", None, None, cx)
+            .child(div().text_size(rems(0.875)).child(format!(
+                "{} hosts · {} keys · {} selected spaces",
+                p.host_count, p.key_count, p.selected_space_ids.len()
+            )))
+            .child(ui::hint(format!("Saved source: {} · Account format {}", crate::ai_request::reveal(&p.source_kind), p.account_schema), cx));
+        if !p.diagnostics.is_empty() {
+            section = section.child(div().text_size(rems(0.875)).font_weight(FontWeight::MEDIUM).child("Preview notes"));
+            for note in &p.diagnostics {
+                let fragments = std::iter::once(crate::ai_request::reveal(&note.code).replace('_', " "))
+                    .chain(note.host_id.as_ref().map(|id| format!("Host {}", crate::ai_request::reveal(id))))
+                    .chain(note.space_id.as_ref().map(|id| format!("Space {}", crate::ai_request::reveal(id))))
+                    .collect::<Vec<_>>();
+                section = section.child(ui::hint(fragments.join(" · "), cx));
+            }
         }
-        if let Some(e) = &self.error {
-            form = form.child(ui::alert(e.escape_debug().to_string(), None, cx).flex_none());
+        section
+            .when(!p.can_confirm, |section| section.child(ui::hint(
+                "This preview cannot be confirmed. Resolve the listed issues and preview again.", cx,
+            ).text_color(cx.theme().danger)))
+            .child(ui::hint("Migration uses saved settings. Save any edits before confirming. Existing sources are retained for recovery.", cx))
+            .child(Checkbox::new("migration-compatibility")
+                .disabled(self.busy || !p.can_confirm)
+                .checked(self.compatible)
+                .label("I have saved my edits. The old apps are stopped or all participating devices use a compatible version.")
+                .on_click(cx.listener(|view, checked, _, cx| {
+                    view.compatible = *checked;
+                    cx.notify();
+                })))
+            .child(button("migration-source-details", "Reviewed source details", false, cx, |view, _, cx| {
+                view.source_details = !view.source_details;
+                cx.notify();
+            }).ghost())
+            .when(self.source_details, |section| {
+                section.child(muted(format!("Digest {}", p.source_digest), cx).font_family(ui::mono(cx)))
+                    .children(p.selected_space_ids.iter().map(|id| muted(format!("Space {id}"), cx).font_family(ui::mono(cx))))
+            })
+            .child(ui::action_bar("", div()
+                .child(button("back", "Cancel preview", self.busy, cx, |view, _, cx| {
+                    view.clear_draft();
+                    cx.notify();
+                }).outline())
+                .child(button("confirm", "Confirm migration", self.busy || !p.can_confirm || !self.compatible, cx, Self::confirm).primary()), cx))
+    }
+
+    fn pending_migrations(&self, cx: &mut Context<Self>) -> Div {
+        let refresh = button("refresh-pending", "Refresh pending migrations", self.busy, cx, |view, window, cx| {
+            view.start(Job::Pending, window, cx);
+        }).outline();
+        let mut section = ui::section("Pending migrations", None, Some(refresh.into_any_element()), cx);
+        if self.pending_error {
+            return section.child(ui::alert("Pending migrations could not be read.", None, cx));
+        }
+        let Some(status) = &self.status else {
+            return section.child(muted("Loading pending migrations…", cx));
+        };
+        if status.pending.is_empty() {
+            return section.child(muted("No pending migrations.", cx));
+        }
+        let mut list = ui::table(cx).flex_none();
+        for (index, item) in status.pending.iter().enumerate() {
+            let journal = item.clone();
+            list = list.child(ui::table_row(
+                SharedString::from(format!("pending-{}", item.migration_id)),
+                index + 1 == status.pending.len(),
+                cx,
+            )
+            .child(ui::cell().flex_1().flex().flex_col()
+                .child(div().text_size(rems(0.75)).font_family(ui::mono(cx)).child(crate::ai_request::reveal(&item.migration_id)))
+                .child(ui::hint(format!("{} · {} hosts · {} keys", crate::ai_request::reveal(&item.phase), item.host_count, item.key_count), cx))
+            )
+            .child(ui::cell().flex_none().child(button(
+                SharedString::from(format!("resume-{}", item.migration_id)),
+                "Resume migration", self.busy || item.phase == "invalid", cx,
+                move |view, window, cx| view.resume(journal.clone(), window, cx),
+            ).outline())));
+        }
+        section = section.child(list);
+        section
+    }
+}
+
+impl Render for Migration {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (background, foreground) = (cx.theme().background, cx.theme().foreground);
+        let root = div().size_full().bg(background).text_color(foreground);
+        if !self.panel {
+            return root.child(self.landing(cx));
+        }
+        let busy = self.busy;
+        let complete = self.receipt.as_ref().is_some_and(|receipt| receipt.complete);
+        let current = if self.receipt.is_some() { 2 } else if self.review.is_some() { 1 } else { 0 };
+        let close = button("close-migration", "Close migration", busy, cx, |view, _, cx| {
+            view.clear_draft();
+            view.panel = false;
+            view.error = None;
+            cx.notify();
+        }).outline();
+        let mut form = ui::page("workspace-migration")
+            .child(ui::page_header(WINDOW_TITLE, None,
+                Some("Preview the saved workspace and review its hosts and keys before starting migration. The preview is read-only.".into()),
+                Some(div().child(close)), cx))
+            .child(ui::workflow_steps(&["Saved workspace", "Review", "Finish"], current, complete, cx));
+        if let Some(error) = &self.error {
+            form = form.child(ui::alert(crate::ai_request::reveal(error), None, cx).flex_none());
         }
         if let Some(receipt) = &self.receipt {
-            form = form.child(ui::notice(cx).flex_none().child(format!(
-                "Migration {} · {}",
-                receipt.migration_id, receipt.phase
-            )));
-        }
-        if let Some(s) = &self.status {
-            if let Some(reason) = &s.reason {
-                form = form.child(muted(reason.escape_debug().to_string(), cx));
+            let mut result = ui::notice(cx).flex_none()
+                .child(div().font_weight(FontWeight::MEDIUM).child(if complete { "Migration completed" } else { "Migration pending" }))
+                .child(ui::hint(format!("{} · {}", crate::ai_request::reveal(&receipt.phase), crate::ai_request::reveal(&receipt.migration_id)), cx));
+            if !complete {
+                result = result.child(ui::hint("Migration progress is retained when this panel closes. Resume this operation to continue; closing does not undo completed steps.", cx));
+                if let Some(journal) = self.status.as_ref().and_then(|status| {
+                    status.pending.iter().find(|item| item.migration_id == receipt.migration_id && item.phase != "invalid")
+                }).cloned() {
+                    result = result.child(div().child(button("resume-receipt", "Resume migration", busy, cx,
+                        move |view, window, cx| view.resume(journal.clone(), window, cx)).primary()));
+                }
             }
-            if let Some(review) = &self.review {
-                let p = review.preview();
-                let mut summary = ui::notice(cx)
-                    .flex_none()
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(format!(
-                                "{} hosts · {} keys · {} spaces",
-                                p.host_count,
-                                p.key_count,
-                                p.selected_space_ids.len()
-                            )),
-                    )
-                    .child(
-                        div()
-                            .text_size(rems(0.75))
-                            .font_family(ui::mono(cx))
-                            .text_color(cx.theme().muted_foreground)
-                            .child(format!(
-                                "Source {} · account schema {} · SHA256 {}",
-                                p.source_kind, p.account_schema, p.source_digest
-                            )),
-                    );
-                for d in &p.diagnostics {
-                    summary = summary.child(
-                        div().text_size(rems(0.75)).font_family(ui::mono(cx)).child(format!(
-                            "{} {} {}",
-                            d.code.escape_debug(),
-                            d.host_id.as_deref().unwrap_or("").escape_debug(),
-                            d.space_id.as_deref().unwrap_or("").escape_debug()
-                        )),
-                    );
-                }
-                form = form.child(summary);
-                let mut actions = div().flex_none().flex().flex_wrap().items_center().gap(rems(0.5));
-                if p.can_confirm {
-                    form = form.child(
-                        div().flex_none().child(
-                            Checkbox::new("migration-compatibility")
-                                .disabled(busy)
-                                .checked(self.compatible)
-                                .label("Older clients have stopped or support the Records format")
-                                .on_click(cx.listener(|v, checked, _, cx| {
-                                    v.compatible = *checked;
-                                    cx.notify();
-                                })),
-                        ),
-                    );
-                    actions = actions.child(
-                        button(
-                            "confirm",
-                            "Confirm migration…",
-                            busy || !self.compatible,
-                            cx,
-                            |v, w, cx| v.approve(None, w, cx),
-                        )
-                        .primary(),
-                    );
-                }
-                form = form.child(actions.child(
-                    button("back", "Discard preview", busy, cx, |v, _, cx| {
-                        v.review = None;
-                        v.compatible = false;
-                        v.code = None;
+            form = form.child(result);
+        }
+        if let Some(review) = &self.review {
+            form = form.child(self.review_fields(review, cx));
+        } else if self.receipt.is_none() && self.status.as_ref().is_some_and(Status::can_preview) {
+            form = form.child(ui::section("Saved workspace", None, None, cx)
+                .child(self.source_code("Sync code (optional)", "Leave this blank to preview the stored account. Supply a code for an older account or if the stored code is unavailable.", window, cx))
+                .child(ui::action_bar("", div()
+                    .child(button("clear-code", "Clear code", busy, cx, |view, _, cx| {
+                        view.clear_draft();
+                        view.error = None;
                         cx.notify();
-                    })
-                    .outline(),
-                ));
-            } else {
-                if s.can_preview() {
-                    form = form.child(
-                        div().flex_none().flex().child(
-                            button("preview", "Preview saved workspace", busy, cx, |v, w, cx| {
-                                let words = v.take_code(cx);
-                                v.start(Job::Preview(words), w, cx);
-                            })
-                            .primary(),
-                        ),
-                    );
-                }
-                if !s.pending.is_empty() {
-                    let mut list = ui::table(cx).flex_none();
-                    let last = s.pending.len() - 1;
-                    for (index, item) in s.pending.iter().enumerate() {
-                        let journal = item.clone();
-                        list = list.child(
-                            ui::table_row(
-                                SharedString::from(format!("pending-{}", item.migration_id)),
-                                index == last,
-                                cx,
-                            )
-                            .child(ui::cell().flex_1().child(format!(
-                                "{} · {} · {} hosts · {} keys",
-                                item.migration_id, item.phase, item.host_count, item.key_count
-                            )))
-                            .child(
-                                ui::cell().flex_none().child(
-                                    button(
-                                        SharedString::from(format!("resume-{}", item.migration_id)),
-                                        "Resume migration…",
-                                        busy || item.phase == "invalid",
-                                        cx,
-                                        move |v, w, cx| v.approve(Some(journal.clone()), w, cx),
-                                    )
-                                    .outline(),
-                                ),
-                            ),
-                        );
-                    }
-                    form = form.child(list);
-                }
-                if s.can_preview() || !s.pending.is_empty() {
-                    if let Some(input) = &self.code {
-                        form = form.child(
-                            ui::field(
-                                "Sync recovery code",
-                                ui::field_size(Input::new(input).disabled(busy)),
-                            )
-                            .flex_none()
-                            .max_w(rems(28.)),
-                        );
-                    } else {
-                        form = form.child(
-                            div().flex_none().flex().child(
-                                button(
-                                    "use-code",
-                                    "Enter an existing sync code…",
-                                    busy,
-                                    cx,
-                                    |v, w, cx| {
-                                        let input = cx.new(|cx| InputState::new(w, cx).masked(true));
-                                        input.update(cx, |input, cx| input.focus(w, cx));
-                                        v.code = Some(input);
-                                        cx.notify();
-                                    },
-                                )
-                                .outline(),
-                            ),
-                        );
-                    }
-                }
-                if s.ready() {
-                    form = form.child(
-                        div().flex_none().flex().child(
-                            button("open-library", "Open library", busy, cx, |v, w, cx| {
-                                v.start(Job::Enter, w, cx)
-                            })
-                            .primary(),
-                        ),
-                    );
-                }
-            }
+                    }).outline())
+                    .child(button("preview", if busy { "Preparing preview…" } else { "Preview migration" }, busy, cx, |view, window, cx| {
+                        let words = view.take_code(cx);
+                        view.start(Job::Preview(words), window, cx);
+                    }).primary()), cx)));
         }
-        let bar = ui::action_bar(
-            "",
-            div()
-                .child(
-                    button("refresh", "Recheck saved workspace", busy, cx, |v, w, cx| {
-                        v.start(Job::Refresh, w, cx)
-                    })
-                    .outline(),
-                )
-                .child(
-                    button("leave", "Close", busy, cx, |_, window, _| window.remove_window())
-                        .outline(),
-                ),
-            cx,
-        )
-        .px(rems(ui::PAGE_INSET));
-        let theme = cx.theme();
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(theme.background)
-            .text_color(theme.foreground)
-            .child(div().flex_1().min_h_0().child(form))
-            .child(bar)
+        if self.status.as_ref().is_some_and(|status| !status.pending.is_empty()) {
+            form = form.child(self.source_code("Migration recovery code (optional)", "Supply the original sync code if this device no longer has the staged account key. It is used only for the selected resume operation.", window, cx))
+                .child(button("clear-recovery", "Clear recovery code", busy || self.code.as_ref().is_none_or(|input| input.read(cx).value().is_empty()), cx,
+                    |view, _, cx| { view.code = None; cx.notify(); }).outline());
+        }
+        form = form.child(self.pending_migrations(cx));
+        if self.status.as_ref().is_some_and(Status::ready) {
+            form = form.child(div().child(button("open-library", "Open library", busy, cx, |view, window, cx| view.start(Job::Enter, window, cx)).primary()));
+        }
+        root.child(form)
     }
 }
 
 /// The review of a saved workspace on a disposable copy, as the preview shows it. What it is asked to migrate is that copy, never
 /// the profile's own files.
 #[cfg(debug_assertions)]
-pub(crate) fn preview(cx: &mut App) {
+pub(crate) fn preview(landing: bool, cx: &mut App) {
     let opened = lunport_service::desktop_core::startup::isolated_migration_smoke().and_then(
         |(gate, directory, _)| {
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -542,16 +510,17 @@ pub(crate) fn preview(cx: &mut App) {
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     titlebar: Some(gpui::TitlebarOptions {
-                        title: Some("Review saved workspace".into()),
+                        title: Some(WINDOW_TITLE.into()),
                         ..Default::default()
                     }),
                     ..crate::window_options()
                 },
                 |window, cx| {
-                    window.set_window_title("Review saved workspace");
+                    window.set_window_title(WINDOW_TITLE);
                     let view = cx.new(|cx| {
                         let mut view = Migration::new(gate, handle, false, window, cx);
                         view.preview = true;
+                        view.panel = !landing;
                         // The copy and its runtime last as long as the window.
                         view._keep = vec![Box::new(directory), Box::new(runtime)];
                         view

@@ -563,3 +563,59 @@ pub(crate) fn drawer(id: impl Into<ElementId>, content: impl IntoElement, cx: &A
         .on_click(|_, _, cx| cx.stop_propagation())
         .child(content)
 }
+
+/// The steps of a workflow, the current one marked and those behind it checked. Progress only describes: each step's own
+/// action moves it on.
+pub(crate) fn workflow_steps(steps: &[&'static str], current: usize, complete: bool, cx: &App) -> Div {
+    let theme = cx.theme();
+    let count = steps.len();
+    div()
+        .flex()
+        .gap(rems(1.))
+        .pt(rems(0.25))
+        .pb(rems(0.5))
+        .children(steps.iter().enumerate().map(|(index, step)| {
+            let done = complete || index < current;
+            let now = !complete && index == current;
+            let number = div()
+                .size(rems(1.7))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .border_1()
+                .rounded_full()
+                .text_size(rems(0.75))
+                .map(|number| {
+                    if now {
+                        number
+                            .border_color(theme.primary)
+                            .bg(theme.primary)
+                            .text_color(theme.primary_foreground)
+                            .child((index + 1).to_string())
+                    } else if done {
+                        number
+                            .border_color(mix(theme.primary, theme.border, 0.3))
+                            .bg(mix(theme.primary, theme.group_box, 0.06))
+                            .text_color(theme.primary)
+                            .child(icon("check").size(rems(0.875)))
+                    } else {
+                        number.border_color(theme.border).child((index + 1).to_string())
+                    }
+                });
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(rems(0.55))
+                .text_size(rems(0.8))
+                .text_color(if now { theme.foreground } else { theme.muted_foreground })
+                .when(now, |step| step.font_weight(FontWeight::MEDIUM))
+                .child(number)
+                .child(div().flex_none().child(*step))
+                .when(index + 1 < count, |step| {
+                    step.child(div().h(px(1.)).min_w(rems(0.5)).flex_1().ml(rems(0.3)).bg(theme.border))
+                })
+        }))
+}

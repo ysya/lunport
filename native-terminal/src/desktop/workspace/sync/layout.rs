@@ -2,8 +2,8 @@
 //! the workflow page's column, a disclosure, a bordered box, the steps of a workflow, a review list and the bar of a form's actions.
 use crate::ui;
 use gpui::{
-    AnyElement, App, Div, ElementId, FontWeight, SharedString, Stateful, Window, div, prelude::*,
-    px, relative, rems,
+    AnyElement, App, Div, ElementId, SharedString, Stateful, Window, div, prelude::*,
+    relative, rems,
 };
 use gpui_component::ActiveTheme;
 
@@ -113,61 +113,7 @@ pub(in crate::workspace) fn disclosure(
         .child(label.into())
 }
 
-/// The steps of a workflow, the current one marked and those behind it checked. Progress only describes: each step's own
-/// action moves it on.
-pub(in crate::workspace) fn workflow_steps(steps: &[&'static str], current: usize, complete: bool, cx: &App) -> Div {
-    let theme = cx.theme();
-    let count = steps.len();
-    div()
-        .flex()
-        .gap(rems(1.))
-        .pt(rems(0.25))
-        .pb(rems(0.5))
-        .children(steps.iter().enumerate().map(|(index, step)| {
-            let done = complete || index < current;
-            let now = !complete && index == current;
-            let number = div()
-                .size(rems(1.7))
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .border_1()
-                .rounded_full()
-                .text_size(rems(0.75))
-                .map(|number| {
-                    if now {
-                        number
-                            .border_color(theme.primary)
-                            .bg(theme.primary)
-                            .text_color(theme.primary_foreground)
-                            .child((index + 1).to_string())
-                    } else if done {
-                        number
-                            .border_color(ui::mix(theme.primary, theme.border, 0.3))
-                            .bg(ui::mix(theme.primary, theme.group_box, 0.06))
-                            .text_color(theme.primary)
-                            .child(ui::icon("check").size(rems(0.875)))
-                    } else {
-                        number.border_color(theme.border).child((index + 1).to_string())
-                    }
-                });
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .gap(rems(0.55))
-                .text_size(rems(0.8))
-                .text_color(if now { theme.foreground } else { theme.muted_foreground })
-                .when(now, |step| step.font_weight(FontWeight::MEDIUM))
-                .child(number)
-                .child(div().flex_none().child(*step))
-                .when(index + 1 < count, |step| {
-                    step.child(div().h(px(1.)).min_w(rems(0.5)).flex_1().ml(rems(0.3)).bg(theme.border))
-                })
-        }))
-}
+pub(in crate::workspace) use crate::ui::workflow_steps;
 
 /// A list of what a review shows, between two rules. Its rows are [`review_row`]s.
 pub(in crate::workspace) fn review_list(rows: Vec<AnyElement>, cx: &App) -> Div {
