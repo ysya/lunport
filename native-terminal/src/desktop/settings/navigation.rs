@@ -105,6 +105,7 @@ const ENTRIES: &[Entry] = &[
     Entry { category: Category::Connections, title: "Terminal", detail: "Default terminal and new tab connections" },
     Entry { category: Category::Connections, title: "In-app terminal", detail: "SSH sessions, terminal font text size, blink cursor, search, keyboard shortcuts and colors" },
     Entry { category: Category::Connections, title: "Known hosts", detail: "Server identities, trusted host fingerprints and OpenSSH known_hosts" },
+    Entry { category: Category::LocalData, title: "Library & workspace tools", detail: "Local hosts, Groups and keys, import or export settings, saved workspaces and automatic Sync" },
     Entry { category: Category::LocalData, title: "Preferences transfer", detail: "Export settings to JSON or import and replace preferences" },
     Entry { category: Category::Ai, title: "MCP access", detail: "Enable AI access and local approval broker status" },
     Entry { category: Category::Ai, title: "AI operation approval", detail: "Ask and Auto-log command and file transfer review" },
@@ -152,6 +153,15 @@ mod tests {
         } else {
             // A build without the library's owner hides the category, and its sections with it.
             assert!(logs.is_empty());
+        }
+        let workspaces: Vec<_> = search("local data saved workspaces")
+            .iter()
+            .map(|entry| entry.title)
+            .collect();
+        if Category::LocalData.available() {
+            assert_eq!(workspaces, ["Library & workspace tools"]);
+        } else {
+            assert!(workspaces.is_empty());
         }
         let terminal = search("connections terminal");
         assert!(terminal.iter().all(|entry| entry.category == Category::Connections));

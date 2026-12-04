@@ -4,7 +4,10 @@ mod activity;
 mod ai_access;
 mod known_hosts;
 use super::{Choices, Settings, choices, frame, navigation::Category, preferences};
-use crate::ui;
+use crate::{
+    connections::{self, Open},
+    ui,
+};
 use gpui::{
     AnyElement, Context, Div, Entity, PathPromptOptions, PromptLevel, Window, div, prelude::*,
     relative, rems,
@@ -439,13 +442,52 @@ impl Tools {
     fn local_data_pane(&mut self, cx: &mut Context<Self>) -> Div {
         let busy = self.busy;
         let button = |id: &'static str, label: &'static str| {
-            ui::small_button(id, None, label).h(rems(1.75)).disabled(busy)
+            ui::small_button(id, None, label)
+                .h(rems(1.75))
+                .disabled(busy)
         };
-        frame::pane().child(
-            frame::section(
+        let open = |id: &'static str, label: &'static str, action: Open| {
+            ui::small_button(id, None, label)
+                .h(rems(1.75))
+                .outline()
+                .on_click(move |_, _, cx| connections::open_in_library(action.clone(), cx))
+        };
+        frame::pane()
+            .child(
+                frame::section(
+                    "Library & workspace tools",
+                    Some("Use the library locally without an account. Signing in and unlocking enables automatic encrypted sync, including saved SSH passwords and all managed SSH keys. Import copies settings and leaves the source files in place."),
+                    true,
+                    cx,
+                )
+                .child(frame::group(
+                    [
+                        frame::row(
+                            "Import hosts and Groups",
+                            Some("Review SSH configuration, host exports or saved workspaces before adding settings.".into()),
+                            open("open-import", "Open import…", Open::LibraryFiles),
+                            cx,
+                        ),
+                        frame::row(
+                            "Automatic sync",
+                            Some("Manage your account, devices and self-hosted server in the Sync workspace.".into()),
+                            open("open-sync", "Open sync", Open::Sync),
+                            cx,
+                        ),
+                        frame::row(
+                            "Host and Group settings",
+                            Some("Export this library or choose a retained workspace. Passwords, SSH private keys and account credentials are excluded.".into()),
+                            open("open-saved-workspaces", "Export / saved workspaces…", Open::SavedWorkspaces),
+                            cx,
+                        ),
+                    ],
+                    cx,
+                )),
+            )
+            .child(frame::section(
                 "Preferences transfer",
                 Some("Preferences only — your SSH config, keys, and hosts are never included."),
-                true,
+                false,
                 cx,
             )
             .child(frame::group(
@@ -467,8 +509,7 @@ impl Tools {
                 ],
                 cx,
             ))
-            .children(self.status_of(Category::LocalData, cx)),
-        )
+            .children(self.status_of(Category::LocalData, cx)))
     }
 
     fn ai_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
