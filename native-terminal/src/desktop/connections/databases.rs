@@ -35,6 +35,9 @@ use std::{
 };
 use tokio::runtime::Handle;
 
+#[path = "databases/grants.rs"]
+mod grants;
+
 /// The share of the table's width its Database and Connection columns take; the actions have the rest.
 const DATABASE: f32 = 0.45;
 const CONNECTION: f32 = 0.36;
@@ -67,6 +70,9 @@ pub(super) struct DatabasesPage {
     error: Option<String>,
     /// What the details say of what was last copied from them.
     notice: Option<String>,
+    /// The grants of the shown database, read again every minute by `grant_reads`.
+    grants: Option<grants::GrantRead>,
+    grant_reads: gpui::Task<()>,
     #[cfg(debug_assertions)]
     preview: Preview,
     _subscriptions: Vec<Subscription>,
@@ -82,6 +88,8 @@ struct Preview {
     editor: Option<&'static str>,
     /// A MySQL server a later version saved, listed after the library's databases.
     unsupported: bool,
+    /// Synthetic grant states in place of what Google would answer.
+    grants: bool,
 }
 
 /// The id of the MySQL server the preview lists beside the library's databases.
@@ -255,6 +263,8 @@ impl DatabasesPage {
             busy: false,
             error: None,
             notice: None,
+            grants: None,
+            grant_reads: gpui::Task::ready(()),
             #[cfg(debug_assertions)]
             preview: Preview::default(),
             _subscriptions: subscriptions,
@@ -282,6 +292,7 @@ impl DatabasesPage {
         }
         self.selected = id.clone();
         self.read = None;
+        self.read_grants(id.clone(), cx);
         if let (Some(id), Some((core, _))) = (id, &self.core) {
             self.read = Some(Selection {
                 id: id.clone(),
@@ -566,6 +577,11 @@ impl DatabasesPage {
             }
             "database" => self.select(Some(ORDERS.into()), cx),
             "database-server" => self.select(Some(WAREHOUSE.into()), cx),
+            "database-grant" | "database-server-grant" => {
+                self.preview.grants = true;
+                let id = if state == "database-grant" { ORDERS } else { WAREHOUSE };
+                self.select(Some(id.into()), cx);
+            }
             "database-create-tunnel" => {
                 self.select(Some(WAREHOUSE.into()), cx);
                 // The port panel reads the databases after the page opens; Create tunnel… is pressed once Warehouse is listed.
@@ -660,12 +676,14 @@ impl Connections {
 /// The Databases page in the state `document` names, once the library has been read; false for a document of another page.
 #[cfg(debug_assertions)]
 pub(super) fn preview(document: &str, cx: &mut App) -> bool {
-    const DOCUMENTS: [&str; 14] = [
+    const DOCUMENTS: [&str; 16] = [
         "databases",
         "databases-empty",
         "database-unsupported",
         "database",
         "database-server",
+        "database-grant",
+        "database-server-grant",
         "database-create-tunnel",
         "ports",
         "new-database",
@@ -681,8 +699,8 @@ pub(super) fn preview(document: &str, cx: &mut App) -> bool {
     }
     let state = document.to_owned();
     cx.spawn(async move |cx| {
-        // The library can take a while to read on a busy computer; the preview waits for it up to half a minute.
-        for _ in 0..1200 {
+        // The library can take minutes to read on a busy computer; the preview waits for it however long that takes.
+        loop {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(25))
                 .await;
@@ -913,7 +931,7 @@ enum PartState {
 /// The way to a Cloud SQL instance part by part, as its card draws it: Lunport, the host it is reached through, the instance's
 /// address once a start fetched it, and Cloud SQL. A running database has gone the whole way; a starting one is at its step's part,
 /// and one that failed failed there.
-fn route_parts(database: &SavedDatabase, live: &DatabaseLive, alias: Option<&str>) -> Vec<(String, PartState)> {
+fn route_parts(database: &SavedDatabase, live: &DatabaseLive, alias: Option<&str>, iap: bool) -> Vec<(String, PartState)> {
     let step_at = |step: DatabaseStep| match step {
         DatabaseStep::Grant => 0,
         DatabaseStep::Connect => 1,
@@ -921,6 +939,9 @@ fn route_parts(database: &SavedDatabase, live: &DatabaseLive, alias: Option<&str
     };
     let through = route_host(database).is_some();
     let mut parts = vec![("Lunport".to_owned(), 0)];
+    if through && iap {
+        parts.push(("IAP".to_owned(), 1));
+    }
     if through {
         parts.push((alias.unwrap_or(HOST_UNAVAILABLE).to_owned(), 1));
     }
@@ -1605,6 +1626,7 @@ impl DatabasesPage {
                         .child(ui::hint(tls_description(server.tls), cx)),
                 );
         }
+        connection = connection.children(self.grants_section(&database.id, cx));
         if let Some(url) = server_url(database) {
             let copied = database.clone();
             connection = connection.child(
@@ -1700,7 +1722,12 @@ impl DatabasesPage {
         let ports = self.ports.as_ref().map(|ports| ports.read(cx));
         let ports_busy = ports.is_some_and(|ports| ports.busy());
         let has_row = ports.is_some_and(|ports| ports.row(&id).is_some());
-        let mut parts = vec![self.ai_access(view, library, cx).into_any_element()];
+        let mut parts: Vec<AnyElement> = self
+            .grants_section(&id, cx)
+            .map(IntoElement::into_any_element)
+            .into_iter()
+            .collect();
+        parts.push(self.ai_access(view, library, cx).into_any_element());
         let banner = || {
             div()
                 .flex()
@@ -1774,7 +1801,7 @@ impl DatabasesPage {
         let url = ports.and_then(|ports| ports.url(&id)).cloned();
         let notice = ports.and_then(|ports| ports.notice()).filter(|(_, failed)| !failed).map(|(notice, _)| notice.to_owned());
         let mut route = div().text_size(rems(0.75));
-        for (index, (label, state)) in route_parts(database, live, alias).into_iter().enumerate() {
+        for (index, (label, state)) in route_parts(database, live, alias, self.iap(&id)).into_iter().enumerate() {
             if index > 0 {
                 route = route.child(" → ");
             }

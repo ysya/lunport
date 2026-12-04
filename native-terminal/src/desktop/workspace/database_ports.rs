@@ -42,6 +42,10 @@ enum Outcome {
     Copy(String, String),
 }
 
+/// The titles of the windows that put a start's questions, and a grant request's, to the person.
+const PORT_WINDOW: &str = "Cloud SQL port verification";
+const GRANT_WINDOW: &str = "Database grant verification";
+
 /// What the clipboard is left holding once a password was copied, as the web interface's toasts say.
 const CLEAR_CLIPBOARD: &str = "clear your clipboard when done";
 
@@ -53,6 +57,7 @@ struct Pending {
 }
 impl Pending {
     fn open(
+        title: &'static str,
         db: &str,
         approval: &Arc<SqlApprovals>,
         prompt: Prompt,
@@ -65,7 +70,7 @@ impl Pending {
         };
         let respond = approval.clone();
         let window = crate::approval::open_window(
-            "Cloud SQL port verification",
+            title,
             Some(target),
             prompt.clone(),
             move |p, value| match &panel {
@@ -244,9 +249,24 @@ impl PortsDocument {
         }
     }
 
+    /// Asks for a grant database `id` needs, its own or with `route` that of the host it is reached through, with the
+    /// Request-a-grant window this panel owns. The task ends once the grant is active, or with the sentence of why not.
+    pub(crate) fn request_grant(
+        &mut self,
+        id: &str,
+        route: bool,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(), String>> {
+        let routes = self.routes(id.to_owned(), GRANT_WINDOW, cx);
+        let (core, id) = (self.core.clone(), id.to_owned());
+        cx.background_executor()
+            .spawn(async move { core.request_database_grant(&id, route, &routes) })
+    }
+
     fn routes(
         &mut self,
         id: String,
+        title: &'static str,
         cx: &mut Context<Self>,
     ) -> lunport_service::desktop_core::sql::SqlRoutes {
         let ticket = self.next_prompt;
@@ -272,7 +292,7 @@ impl PortsDocument {
                             }
                             if let Some(p) = prompt {
                                 if let Some(pending) =
-                                    Pending::open(&id, &approval, p, Some(v.panel.clone()), cx)
+                                    Pending::open(title, &id, &approval, p, Some(v.panel.clone()), cx)
                                 {
                                     v.prompts.insert(ticket, pending);
                                 }
@@ -285,7 +305,7 @@ impl PortsDocument {
                                 .upgrade()
                                 .is_some_and(|core| core.sql().port_is_ready(&id))
                         {
-                            independent = Pending::open(&id, &approval, p, None, cx);
+                            independent = Pending::open(title, &id, &approval, p, None, cx);
                         } else {
                             let _ = approval.answer(&p, None);
                         }
@@ -322,7 +342,7 @@ impl PortsDocument {
         let db = &row.view.database;
         let name = db.name.escape_debug().to_string();
         let (work, question) = match action {
-            Action::Start => (Work::Start(self.routes(db.id.clone(), cx)), None),
+            Action::Start => (Work::Start(self.routes(db.id.clone(), PORT_WINDOW, cx)), None),
             Action::Stop => {
                 let connections = row.view.live.connections;
                 if connections > 0 && !self.stopping.contains(&db.id) {

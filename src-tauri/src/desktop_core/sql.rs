@@ -62,6 +62,7 @@ pub enum SqlRequest {
     WithoutLock,
 }
 
+pub mod grants;
 pub mod ports;
 mod target;
 pub(super) use target::{DraftRoute, RouteAttempt};
@@ -126,6 +127,8 @@ impl SqlApprovals {
 pub struct SqlRoutes {
     factory: Arc<RouteFactory>,
     target: Arc<Mutex<Option<ApprovalTarget>>>,
+    /// The way grant requests reach the person, through the same windows as the routes' other questions.
+    grants: Option<super::database_routes::DatabaseRoutes>,
 }
 
 impl SqlRoutes {
@@ -133,6 +136,7 @@ impl SqlRoutes {
         Self {
             factory,
             target: Arc::default(),
+            grants: None,
         }
     }
 }
@@ -143,9 +147,12 @@ impl DesktopCore {
         notify: Arc<dyn Fn(Option<Prompt>) + Send + Sync>,
     ) -> (SqlApprovals, SqlRoutes) {
         let (approvals, factory) = self.database_interaction(notify);
-        let routes = SqlRoutes::new(Arc::new(move |attempt, library, secrets, logins, owner| {
-            factory.upstream(attempt, library, secrets, logins, owner)
-        }));
+        let grants = factory.clone();
+        let mut routes =
+            SqlRoutes::new(Arc::new(move |attempt, library, secrets, logins, owner| {
+                factory.upstream(attempt, library, secrets, logins, owner)
+            }));
+        routes.grants = Some(grants);
         (
             SqlApprovals {
                 approvals,
