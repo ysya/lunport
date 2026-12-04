@@ -7,6 +7,8 @@ mod preferences;
 pub(crate) use preferences::external_terminal;
 #[cfg(feature = "owned-core")]
 mod tools;
+#[cfg(feature = "owned-core")]
+pub(crate) use tools::migration_card;
 
 use super::paint::TerminalStyle;
 use crate::ui;

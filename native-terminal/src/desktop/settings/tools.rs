@@ -2,6 +2,7 @@
 //! access, Diagnostics, and the installation's own state in About.
 mod activity;
 mod ai_access;
+pub(crate) use ai_access::migration_card;
 mod known_hosts;
 use super::{Choices, Settings, choices, frame, navigation::Category, preferences};
 use crate::{

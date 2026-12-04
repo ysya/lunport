@@ -207,6 +207,7 @@ fn run() -> Result<(), String> {
         if let Source::Owned { core, .. } = &source {
             if let Some(listener) = listener {
                 listener.attach(host, cx);
+                identity::mcp_notice::load(cx);
             }
             system::init(core.clone(), cx);
             if !hidden {

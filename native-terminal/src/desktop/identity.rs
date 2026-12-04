@@ -3,6 +3,7 @@
 //! Saved credentials that wait for the person's permission once the app is open (macOS only) are asked for in a sheet of their own.
 #[cfg(target_os = "macos")]
 mod permission;
+pub(crate) mod mcp_notice;
 #[cfg(target_os = "macos")]
 pub(crate) use permission::{ask as ask_credential_permission, reopen as reopen_credential_permission, restart};
 #[cfg(all(debug_assertions, target_os = "macos"))]

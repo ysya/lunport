@@ -4,7 +4,7 @@ use super::Settings;
 use super::activity::{entry_time, result, shown, title};
 use crate::ui;
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, Div, ElementId, Entity, FontWeight, Hsla,
+    AnyElement, App, ClickEvent, ClipboardItem, Context, Div, ElementId, Entity, FontWeight, Hsla,
     SharedString, Subscription, Window, div, prelude::*, relative, rems,
 };
 use gpui_component::{
@@ -303,7 +303,113 @@ pub(super) struct AiAccess {
     _subscriptions: Vec<Subscription>,
 }
 
-/// Names in a sentence: "A", "A and B", "A, B and C".
+//// The notice of what the move to the new program did to the AI tools' MCP settings: the clients it updated, which need a
+/// restart, what it could not update and why, and the setups it cannot reach, which are added again by hand.
+pub(crate) fn migration_card(
+    notice: &McpNotice,
+    dismiss: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    open_settings: bool,
+    cx: &App,
+) -> Div {
+    let theme = cx.theme();
+    let foreground = theme.foreground;
+    let names: Vec<&str> = notice.updated.iter().map(|client| client.name()).collect();
+    let unchecked: Vec<&str> = notice
+        .failed
+        .iter()
+        .filter(|failed| failed.client.is_none())
+        .map(|failed| failed.reason.as_str())
+        .collect();
+    let clients: Vec<(SetupClient, &str)> = notice
+        .failed
+        .iter()
+        .filter_map(|failed| failed.client.map(|client| (client, failed.reason.as_str())))
+        .collect();
+    let title = if !clients.is_empty() {
+        "Some AI tools still start the earlier program"
+    } else if !unchecked.is_empty() {
+        "Lunport could not check your AI tools"
+    } else {
+        "Add Lunport to Cursor and VS Code again"
+    };
+    let line = |text: String| div().child(text);
+    let mut card = div()
+        .relative()
+        .flex()
+        .flex_col()
+        .gap(rems(0.375))
+        .p(rems(1.))
+        .border_1()
+        .border_color(theme.border)
+        .rounded(rems(0.5))
+        .bg(theme.popover)
+        .shadow_lg()
+        .text_size(rems(0.75))
+        .line_height(relative(1.5))
+        .text_color(theme.muted_foreground)
+        .child(
+            div()
+                .absolute()
+                .top(rems(0.5))
+                .right(rems(0.5))
+                .child(
+                    ui::icon_button("ai-migration-dismiss", "close", "Dismiss")
+                        .on_click(dismiss),
+                ),
+        )
+        .child(
+            div()
+                .pr(rems(1.5))
+                .text_size(rems(0.875))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(foreground)
+                .child(title),
+        );
+    if !names.is_empty() {
+        card = card.child(line(format!(
+            "Lunport updated {} to start the new program. Restart {}: a session that is already running keeps the earlier program until it restarts.",
+            listed(&names),
+            if names.len() == 1 { "it" } else { "them" }
+        )));
+    }
+    for reason in unchecked {
+        card = card.child(line(shown(reason)));
+    }
+    if !clients.is_empty() {
+        card = card
+            .child(line("Lunport could not update these:".into()))
+            .child(div().pl(rems(1.)).flex().flex_col().gap(rems(0.25)).children(
+                clients.into_iter().map(|(client, reason)| {
+                    div()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(foreground)
+                                .child(format!("• {}:", client.name())),
+                        )
+                        .child(shown(reason))
+                        .flex()
+                        .flex_wrap()
+                        .gap(rems(0.25))
+                }),
+            ));
+    }
+    if !notice.failed.is_empty() {
+        card = card.child(line("Lunport checks them again the next time it starts.".into()));
+    }
+    card.child(line("Cursor and VS Code keep the setup they installed from a link, which still starts the earlier program. In Settings → AI access, choose Cursor or VS Code and add Lunport again.".into()))
+        .child(line("Export or copy MCP configurations you made earlier again, too.".into()))
+        .when(open_settings, |card| {
+            card.child(div().pt(rems(0.25)).child(
+                ui::small_button("migration-ai-access", None, "Open AI access")
+                    .outline()
+                    .on_click(|_, _, cx| crate::settings::open_ai_access(cx)),
+            ))
+        })
+}
+
+
+// Names in a sentence: "A", "A and B", "A, B and C".
 fn listed(names: &[&str]) -> String {
     match names {
         [] => String::new(),
@@ -339,7 +445,6 @@ impl AiAccess {
         let mut page = Self::blank(core, window, cx);
         page.reload(window, cx);
         page.inspect_clients(cx);
-        page.read_migration(cx);
         if page
             .rows
             .as_ref()
@@ -433,21 +538,6 @@ impl AiAccess {
         }
     }
 
-    /// Reads what the move to the new program did to the AI tools' MCP settings.
-    fn read_migration(&mut self, cx: &mut Context<Self>) {
-        let read = cx
-            .background_executor()
-            .spawn(async { migration::mcp_notice() });
-        cx.spawn(async move |view, cx| {
-            let notice = read.await;
-            let _ = view.update(cx, |this, cx| {
-                this.migration = notice;
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
     /// Closes the MCP settings notice, here and for later starts. A dismissal that cannot be recorded still holds in this window.
     fn dismiss_migration(&mut self, cx: &mut Context<Self>) {
         let Some(notice) = &self.migration else {
@@ -467,99 +557,6 @@ impl AiAccess {
                 }
             })
             .detach();
-    }
-
-    /// The notice of what the move to the new program did to the AI tools' MCP settings: the clients it updated, which need a
-    /// restart, what it could not update and why, and the setups it cannot reach, which are added again by hand.
-    fn migration_notice(&self, notice: &McpNotice, cx: &mut Context<Self>) -> Div {
-        let theme = cx.theme();
-        let foreground = theme.foreground;
-        let names: Vec<&str> = notice.updated.iter().map(|client| client.name()).collect();
-        let unchecked: Vec<&str> = notice
-            .failed
-            .iter()
-            .filter(|failed| failed.client.is_none())
-            .map(|failed| failed.reason.as_str())
-            .collect();
-        let clients: Vec<(SetupClient, &str)> = notice
-            .failed
-            .iter()
-            .filter_map(|failed| failed.client.map(|client| (client, failed.reason.as_str())))
-            .collect();
-        let title = if !clients.is_empty() {
-            "Some AI tools still start the earlier program"
-        } else if !unchecked.is_empty() {
-            "Lunport could not check your AI tools"
-        } else {
-            "Add Lunport to Cursor and VS Code again"
-        };
-        let line = |text: String| div().child(text);
-        let mut card = div()
-            .relative()
-            .flex()
-            .flex_col()
-            .gap(rems(0.375))
-            .p(rems(1.))
-            .border_1()
-            .border_color(theme.border)
-            .rounded(rems(0.5))
-            .bg(theme.popover)
-            .shadow_lg()
-            .text_size(rems(0.75))
-            .line_height(relative(1.5))
-            .text_color(theme.muted_foreground)
-            .child(
-                div()
-                    .absolute()
-                    .top(rems(0.5))
-                    .right(rems(0.5))
-                    .child(
-                        ui::icon_button("ai-migration-dismiss", "close", "Dismiss")
-                            .on_click(cx.listener(|this, _, _, cx| this.dismiss_migration(cx))),
-                    ),
-            )
-            .child(
-                div()
-                    .pr(rems(1.5))
-                    .text_size(rems(0.875))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(foreground)
-                    .child(title),
-            );
-        if !names.is_empty() {
-            card = card.child(line(format!(
-                "Lunport updated {} to start the new program. Restart {}: a session that is already running keeps the earlier program until it restarts.",
-                listed(&names),
-                if names.len() == 1 { "it" } else { "them" }
-            )));
-        }
-        for reason in unchecked {
-            card = card.child(line(shown(reason)));
-        }
-        if !clients.is_empty() {
-            card = card
-                .child(line("Lunport could not update these:".into()))
-                .child(div().pl(rems(1.)).flex().flex_col().gap(rems(0.25)).children(
-                    clients.into_iter().map(|(client, reason)| {
-                        div()
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(foreground)
-                                    .child(format!("• {}:", client.name())),
-                            )
-                            .child(shown(reason))
-                            .flex()
-                            .flex_wrap()
-                            .gap(rems(0.25))
-                    }),
-                ));
-        }
-        if !notice.failed.is_empty() {
-            card = card.child(line("Lunport checks them again the next time it starts.".into()));
-        }
-        card.child(line("Cursor and VS Code keep the setup they installed from a link, which still starts the earlier program. In Settings → AI access, choose Cursor or VS Code and add Lunport again.".into()))
-            .child(line("Export or copy MCP configurations you made earlier again, too.".into()))
     }
 
     /// Lists `view` in the resource access card, with the search that suits it.
@@ -2453,7 +2450,14 @@ impl Render for AiAccess {
             .migration
             .clone()
             .filter(|notice| shows_notice(Some(notice), self.migration_seen.as_deref()))
-            .map(|notice| self.migration_notice(&notice, cx));
+            .map(|notice| {
+                migration_card(
+                    &notice,
+                    cx.listener(|this, _, _, cx| this.dismiss_migration(cx)),
+                    false,
+                    cx,
+                )
+            });
         div()
             .min_w_0()
             .flex()
