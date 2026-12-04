@@ -1,49 +1,35 @@
 import { vi } from "vitest";
 
-/**
- * A fake Tauri event bus for tests: `listen()` registers its handler through `transformCallback` and the
- * `plugin:event|listen` command, so both are captured here and `emit` calls the handler the way the webview
- * would. Every command is recorded in `commands`, in the order it was invoked; `answer` gives the result of a
- * command other than `plugin:event|listen` (`undefined` without it). `failListen` makes the backend refuse to
- * register a listener; `failUnlisten` makes releasing one fail. It stubs `window`: the test calls
- * `vi.unstubAllGlobals()` after it. Only `*.test.ts` files import this module.
- */
+/** Record commands and deliver synthetic events to the listeners registered by the test. */
 export function stubEventBus({
   failListen = false,
   failUnlisten = false,
   answer,
 }: { failListen?: boolean; failUnlisten?: boolean; answer?: (cmd: string) => unknown } = {}) {
-  const callbacks = new Map<number, (event: unknown) => void>();
-  const handlers = new Map<string, (event: unknown) => void>();
+  const handlers = new Map<string, (payload: unknown) => void>();
   const commands: string[] = [];
-  let nextId = 1;
   vi.stubGlobal("window", {
-    __TAURI_INTERNALS__: {
-      transformCallback: (callback: (event: unknown) => void) => {
-        const id = nextId++;
-        callbacks.set(id, callback);
-        return id;
+    lunportReference: {
+      async invoke(command: string) {
+        commands.push(command);
+        return answer?.(command);
       },
-      invoke: async (cmd: string, args: { event?: string; handler?: number }) => {
-        commands.push(cmd);
-        if (cmd === "plugin:event|listen" && args.event && args.handler) {
-          if (failListen) throw new Error("the event plugin refused the listener");
-          handlers.set(args.event, callbacks.get(args.handler)!);
-          return nextId++;
-        }
-        return answer?.(cmd);
-      },
-    },
-    __TAURI_EVENT_PLUGIN_INTERNALS__: {
-      unregisterListener: () => {
-        if (failUnlisten) throw new Error("the listener is already gone");
+      async listen<T>(event: string, handler: (event: { event: string; payload: T }) => void) {
+        commands.push(`listen:${event}`);
+        if (failListen) throw new Error("the fixture refused the listener");
+        handlers.set(event, (payload) => handler({ event, payload: payload as T }));
+        return () => {
+          if (failUnlisten) throw new Error("the listener is already gone");
+          handlers.delete(event);
+        };
       },
     },
   });
-  const emit = (event: string, payload: unknown) => {
+  const delivery = (event: string, payload: unknown) => {
     const handler = handlers.get(event);
     if (!handler) throw new Error(`nobody listens to ${event}`);
-    handler({ event, id: 0, payload });
+    return () => handler(payload);
   };
-  return { emit, handlers, commands };
+  const emit = (event: string, payload: unknown) => delivery(event, payload)();
+  return { emit, delivery, commands };
 }

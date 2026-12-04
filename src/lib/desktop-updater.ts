@@ -1,8 +1,7 @@
 import { useEffect } from "react";
-import { listen } from "@tauri-apps/api/event";
+import { listen, referenceInvoke } from "@/lib/ipc";
 import { toast } from "sonner";
 import { desktopWindowLabel, useWindowActions } from "./desktop-windows";
-import { tauriInvoke } from "./ipc";
 import type { UpdateChannel } from "./settings-logic";
 import { checkForUpdates, installAvailableUpdate, restartAfterUpdate, useUpdaterState, type UpdaterState } from "./updater";
 import { errorMessage } from "./utils";
@@ -14,7 +13,7 @@ type UpdateAction =
   | { kind: "restart" };
 const actionEvent = "app://settings-updater-action";
 const stateEvent = "app://settings-updater-state";
-const takeActions = () => tauriInvoke<UpdateAction[]>("app_take_settings_updater_actions");
+const takeActions = () => referenceInvoke<UpdateAction[]>("app_take_settings_updater_actions");
 
 async function runUpdate(action: UpdateAction): Promise<void> {
   switch (action.kind) {
@@ -35,7 +34,7 @@ export function runUpdateAction(action: UpdateAction): void {
     void runUpdate(action);
     return;
   }
-  void tauriInvoke("app_settings_updater_action", { action }).catch((error: unknown) => {
+  void referenceInvoke("app_settings_updater_action", { action }).catch((error: unknown) => {
     toast.error("Could not perform the update action", { description: errorMessage(error) });
   });
 }
@@ -51,7 +50,7 @@ export function usePublishUpdaterState(enabled: boolean): void {
   useEffect(() => {
     if (!enabled) return;
     const publish = (snapshot: UpdaterState) => {
-      void tauriInvoke("app_publish_settings_updater_state", { snapshot }).catch((error: unknown) => {
+      void referenceInvoke("app_publish_settings_updater_state", { snapshot }).catch((error: unknown) => {
         console.warn("[updater] could not share update status:", error);
       });
     };
@@ -68,7 +67,7 @@ export function useReadUpdaterState(): void {
     const read = async () => {
       const request = ++revision;
       try {
-        const state = await tauriInvoke<UpdaterState | null>("app_read_settings_updater_state");
+        const state = await referenceInvoke<UpdaterState | null>("app_read_settings_updater_state");
         if (!disposed && request === revision && state) useUpdaterState.setState(state, true);
       } catch (error) {
         if (!disposed) console.warn("[updater] could not read update status:", error);

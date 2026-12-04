@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { queryOptions, useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
-import { listen } from "@tauri-apps/api/event";
+import { listen } from "@/lib/ipc";
 import { newerCentralStatus } from "./central-status";
 import { centralStatus, centralStatusKey, type CentralStatus } from "./central-sync";
 

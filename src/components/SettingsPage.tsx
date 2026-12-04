@@ -17,16 +17,11 @@ import {
   TerminalSquare,
 } from "lucide-react";
 
-import {
-  disable as autostartDisable,
-  enable as autostartEnable,
-  isEnabled as autostartIsEnabled,
-} from "@tauri-apps/plugin-autostart";
+import { autostartDisable, autostartEnable, autostartIsEnabled, referenceInvoke } from "@/lib/ipc";
 
 import { useUiStore, type SettingsCategory } from "@/stores/ui";
 import { useSettingsStore } from "@/stores/settings";
 import { usePlatform, useTerminals, useIsDevelopment } from "@/lib/queries";
-import { tauriInvoke } from "@/lib/ipc";
 import { useUpdaterState, updateInProgress } from "@/lib/updater";
 import { UpdatesPane } from "@/components/UpdatesPane";
 import { AboutPane } from "@/components/AboutPane";
@@ -285,8 +280,8 @@ export function SettingsPage({ recordOverview, onOpenImport, onOpenDataTools, on
         }}>
         {onCloseWindow ? <>
           <h1 id="settings-page-title" className="sr-only">Settings</h1>
-          {platform.data === "macos" && <div className="settings-window-drag-region" data-tauri-drag-region aria-hidden="true" />}
-        </> : <header className="settings-page-header" data-tauri-drag-region>
+          {platform.data === "macos" && <div className="settings-window-drag-region" aria-hidden="true" />}
+        </> : <header className="settings-page-header">
           <Button variant="ghost" size="sm" aria-label="Back to workspace" onClick={closeInline}><ArrowLeft className="size-4" />Back</Button>
           <h1 id="settings-page-title">Settings</h1>
           <p>Records library</p>
@@ -367,13 +362,13 @@ function GeneralPane() {
 
   const onTray = (visible: boolean) => {
     setTrayVisible(visible);
-    tauriInvoke<void>("tray_set_visible", { visible }).catch((e) =>
+    referenceInvoke<void>("tray_set_visible", { visible }).catch((e) =>
       toast.error("Could not update menu bar icon", { description: String(e) }),
     );
   };
   const onCloseToTray = (enabled: boolean) => {
     setCloseToTray(enabled);
-    tauriInvoke<void>("app_set_close_to_tray", { enabled }).catch((e) =>
+    referenceInvoke<void>("app_set_close_to_tray", { enabled }).catch((e) =>
       toast.error("Could not update close behavior", { description: String(e) }),
     );
   };
@@ -566,7 +561,7 @@ function DiagnosticsPane() {
             description="Local startup and error logs. Hosts, credentials and sync codes are excluded."
           >
             <Button type="button" variant="secondary" size="sm" className="h-7"
-              onClick={() => tauriInvoke<void>("app_open_diagnostics").catch(() => toast.error("Could not open diagnostic logs"))}>
+              onClick={() => referenceInvoke<void>("app_open_diagnostics").catch(() => toast.error("Could not open diagnostic logs"))}>
               Open logs
             </Button>
           </SettingsRow>

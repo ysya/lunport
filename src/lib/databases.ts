@@ -1,5 +1,5 @@
 import { queryOptions, type QueryClient } from "@tanstack/react-query";
-import { tauriInvoke } from "./ipc";
+import { referenceInvoke } from "./ipc";
 import { firstHop, grantHeld, isProjectId, pamStatusOptions, transportFor, tunnelGrantLine, type PamCheck, type PamStatusView } from "./transports";
 import type { RecordOverview } from "./records";
 import { revealHidden } from "./reveal-hidden";
@@ -24,32 +24,32 @@ export type { SavedDatabase, DatabaseView, DatabaseLive, DatabasePhase, Database
 export type { DatabaseKind, TlsMode, TlsState, PasswordState, ParsedDatabaseUrl, ConnectionTest, EarlierConnectionsStatus };
 
 export const databasesKey = ["databases"] as const;
-export const listDatabases = () => tauriInvoke<DatabaseView[]>("databases_list");
+export const listDatabases = () => referenceInvoke<DatabaseView[]>("databases_list");
 /** The saved databases and what this device runs for them, read when the page opens and every 1.5 seconds while it stays open. */
 export const databasesQuery = queryOptions({ queryKey: databasesKey, queryFn: listDatabases, refetchInterval: 1500 });
 /** Saves the database (a new one when its id is empty) and answers it as the list shows it from then on: pass that as the next `expected`. */
-export const saveDatabase = (database: SavedDatabase, expected: SavedDatabase | null) => tauriInvoke<SavedDatabase>("databases_save", { database, expected });
-export const deleteDatabase = (expected: SavedDatabase) => tauriInvoke<void>("databases_delete", { expected });
+export const saveDatabase = (database: SavedDatabase, expected: SavedDatabase | null) => referenceInvoke<SavedDatabase>("databases_save", { database, expected });
+export const deleteDatabase = (expected: SavedDatabase) => referenceInvoke<void>("databases_delete", { expected });
 /** Offers the database on its local port. */
-export const startDatabase = (id: string) => tauriInvoke<void>("databases_start", { id });
+export const startDatabase = (id: string) => referenceInvoke<void>("databases_start", { id });
 /** Closes the database's local port and its connections. */
-export const stopDatabase = (id: string) => tauriInvoke<void>("databases_stop", { id });
+export const stopDatabase = (id: string) => referenceInvoke<void>("databases_stop", { id });
 /** Opens the Request-a-grant window for the grant the database needs and answers when the grant is active, or fails with the sentence of why not. */
-export const requestDatabaseGrant = (id: string) => tauriInvoke<void>("databases_request_grant", { id });
+export const requestDatabaseGrant = (id: string) => referenceInvoke<void>("databases_request_grant", { id });
 /** Opens the Request-a-grant window for the grant the host the database is reached through needs, and answers when the grant is active, or fails with the sentence of why not. */
-export const requestRouteGrant = (id: string) => tauriInvoke<void>("databases_request_route_grant", { id });
+export const requestRouteGrant = (id: string) => referenceInvoke<void>("databases_request_route_grant", { id });
 /** The password apps sign in to the database's local port with; the first ask makes it, so it is there before the database starts. */
-export const databasePassword = (id: string) => tauriInvoke<string>("databases_port_password", { id });
+export const databasePassword = (id: string) => referenceInvoke<string>("databases_port_password", { id });
 /** Replaces the port's password and answers the new one. Connections that are open go on; new ones need it. */
-export const rotateDatabasePassword = (id: string) => tauriInvoke<string>("databases_rotate_port_password", { id });
+export const rotateDatabasePassword = (id: string) => referenceInvoke<string>("databases_rotate_port_password", { id });
 /** How this computer confirms an unlock: "system" asks for Touch ID or the Mac's password itself; "dialog" needs the page's own confirmation first. */
-export const unlockMethod = () => tauriInvoke<UnlockMethod>("os_unlock_method");
+export const unlockMethod = () => referenceInvoke<UnlockMethod>("os_unlock_method");
 /** Unlocks writes on a running prod database's local port for 15 minutes and answers when they lock again, in milliseconds since the Unix epoch. Pass `confirmedInApp` once the page's own dialog was confirmed; where the system asks, it is not enough. */
-export const unlockDatabaseWrites = (id: string, confirmedInApp: boolean) => tauriInvoke<number>("databases_unlock_writes", { id, confirmedInApp });
+export const unlockDatabaseWrites = (id: string, confirmedInApp: boolean) => referenceInvoke<number>("databases_unlock_writes", { id, confirmedInApp });
 /** Locks writes on the database's local port again before the 15 minutes are up. */
-export const lockDatabaseWrites = (id: string) => tauriInvoke<void>("databases_lock_writes", { id });
+export const lockDatabaseWrites = (id: string) => referenceInvoke<void>("databases_lock_writes", { id });
 /** Closes the database's idle locked connections, so that their apps connect again (unlocked while writes are), and answers how many it closed. */
-export const reconnectLockedConnections = (id: string) => tauriInvoke<number>("databases_reconnect_locked", { id });
+export const reconnectLockedConnections = (id: string) => referenceInvoke<number>("databases_reconnect_locked", { id });
 
 /**
  * A database as the New database and Edit database dialog holds it while it is filled in. A new one has no environment until the person
@@ -97,7 +97,7 @@ export function parseConnectionName(text: string): { project: string; region: st
 export const databaseInstancesQuery = (account: string | null, project: string) =>
   queryOptions({
     queryKey: ["gcp", "sql-instances", account, project],
-    queryFn: () => tauriInvoke<InstanceSummary[]>("databases_list_instances", { account, project }),
+    queryFn: () => referenceInvoke<InstanceSummary[]>("databases_list_instances", { account, project }),
     enabled: isProjectId(project),
     staleTime: 60_000,
     retry: false,
@@ -121,7 +121,7 @@ export const databasePamStatusKey = (id: string) => ["gcp", "pam-status", "datab
 export const databasePamStatusQuery = (id: string) =>
   queryOptions({
     queryKey: databasePamStatusKey(id),
-    queryFn: () => tauriInvoke<PamStatusView>("databases_pam_status", { id }),
+    queryFn: () => referenceInvoke<PamStatusView>("databases_pam_status", { id }),
     ...pamStatusOptions,
   });
 
@@ -427,20 +427,20 @@ export function serverUrl(d: SavedDatabase): string {
 }
 
 /** Reads a pasted PostgreSQL connection URL into the editor's fields, the password it carried among them. Nothing is saved and nothing connects. */
-export const parseDatabaseUrl = (text: string) => tauriInvoke<ParsedDatabaseUrl>("databases_parse_url", { text });
+export const parseDatabaseUrl = (text: string) => referenceInvoke<ParsedDatabaseUrl>("databases_parse_url", { text });
 /**
  * Tests the draft `database` as it is filled in: reaches the server, negotiates TLS, signs in and closes, saving and remembering nothing.
  * The draft must carry an environment, since the backend takes it as a saved database. Without `password` it signs in with the one this
  * device holds for the saved database, or with none. `testId` names the test for `cancelDatabaseTest`.
  */
 export const testDatabase = (testId: string, database: SavedDatabase, password: string | null) =>
-  tauriInvoke<ConnectionTest>("databases_test", { testId, database, password });
+  referenceInvoke<ConnectionTest>("databases_test", { testId, database, password });
 /** Cancels the connection test `testId`; it then fails with "The test was cancelled." */
-export const cancelDatabaseTest = (testId: string) => tauriInvoke<void>("databases_cancel_test", { testId });
+export const cancelDatabaseTest = (testId: string) => referenceInvoke<void>("databases_cancel_test", { testId });
 /** The query key of the password state of a saved server, under the databases' key so that every change the page makes reads it again. */
 export const loginStateKey = (id: string) => [...databasesKey, "login", id] as const;
 /** Whether this device has a password to sign in to the saved server with, and whether it still belongs to the server the record names. */
-export const loginState = (id: string) => tauriInvoke<PasswordState>("databases_login_state", { id });
+export const loginState = (id: string) => referenceInvoke<PasswordState>("databases_login_state", { id });
 /**
  * What became of the PostgreSQL connections an earlier version kept on this device, in this run of Lunport: read when the Databases
  * page opens, and every three seconds while something waits, so that the page's notice goes once they are imported. Under the databases'
@@ -448,7 +448,7 @@ export const loginState = (id: string) => tauriInvoke<PasswordState>("databases_
  */
 export const earlierConnectionsQuery = queryOptions({
   queryKey: [...databasesKey, "earlier-connections"] as const,
-  queryFn: () => tauriInvoke<EarlierConnectionsStatus>("databases_earlier_connections"),
+  queryFn: () => referenceInvoke<EarlierConnectionsStatus>("databases_earlier_connections"),
   refetchInterval: (query) => (query.state.data ?? "none") === "none" ? false : 3000,
 });
 /** What the Databases page says while connections of an earlier version wait to be imported; nothing when none waits. */
@@ -460,6 +460,6 @@ export const earlierConnectionsNotice = (status: EarlierConnectionsStatus | unde
 export const databasesSyncHint = (account: boolean): string =>
   account ? "Databases sync · Local ports start separately on each device" : "Databases sync when you connect an account";
 /** Keeps the password the saved server is signed in to with: in the keychain with `save`, else in memory until Lunport quits. */
-export const setLogin = (id: string, password: string, save: boolean) => tauriInvoke<void>("databases_set_login", { id, password, save });
+export const setLogin = (id: string, password: string, save: boolean) => referenceInvoke<void>("databases_set_login", { id, password, save });
 /** Lets go of the password the saved server is signed in to with, remembered or saved. */
-export const forgetLogin = (id: string) => tauriInvoke<void>("databases_forget_login", { id });
+export const forgetLogin = (id: string) => referenceInvoke<void>("databases_forget_login", { id });

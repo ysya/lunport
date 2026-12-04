@@ -9,7 +9,8 @@ import { resolveAuthentication, followAuthentication } from "./authentication";
 const eventSource = vi.hoisted(() => ({
   handler: null as null | ((event: { payload: AuthRequest[] }) => void),
 }));
-vi.mock("@tauri-apps/api/event", () => ({
+vi.mock("@/lib/ipc", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/lib/ipc")>(),
   listen: async (_name: string, handler: typeof eventSource.handler) => {
     eventSource.handler = handler;
     return () => { eventSource.handler = null; };

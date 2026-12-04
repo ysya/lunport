@@ -7,7 +7,7 @@ import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { CommandItem } from "@/components/ui/command";
 import { buttonsIn, buttonTag, DISABLED, elementsOf, text, textIn } from "@/components/keychain/test-markup";
-import { tauriInvoke } from "@/lib/ipc";
+import { referenceInvoke } from "@/lib/ipc";
 import { renderHook } from "@/lib/test-ipc";
 import { loginStateKey, newServerDatabase, type DatabaseDraft, type ParsedDatabaseUrl, type PasswordState, type SavedDatabase } from "@/lib/databases";
 import { hostPayload, hostView, recordOverview } from "./fixtures";
@@ -30,9 +30,9 @@ import {
   type ServerEditorState,
 } from "./server-database-editor";
 
-vi.mock("@/lib/ipc", () => ({ tauriInvoke: vi.fn() }));
-beforeEach(() => vi.mocked(tauriInvoke).mockReset());
-const invoke = vi.mocked(tauriInvoke);
+vi.mock("@/lib/ipc", () => ({ referenceInvoke: vi.fn() }));
+beforeEach(() => vi.mocked(referenceInvoke).mockReset());
+const invoke = vi.mocked(referenceInvoke);
 
 /*
  * There is no DOM here, so the editor is drawn two ways: as static markup (its words and the state of its controls), and as the element

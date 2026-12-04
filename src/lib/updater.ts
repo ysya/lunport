@@ -1,6 +1,4 @@
-import { Channel } from "@tauri-apps/api/core";
-import { check } from "@tauri-apps/plugin-updater";
-import { relaunch } from "@tauri-apps/plugin-process";
+import { Channel, checkStableFixture, relaunch, referenceInvoke } from "@/lib/ipc";
 import { create } from "zustand";
 
 import type { UpdateDownloadEvent } from "@/bindings/UpdateDownloadEvent";
@@ -11,7 +9,6 @@ import {
   createDownloadTracker,
   progressView,
 } from "@/lib/download-progress";
-import { tauriInvoke } from "@/lib/ipc";
 import {
   normalizeUpdateChannel,
   type UpdateChannel,
@@ -88,7 +85,7 @@ useSettingsStore.subscribe((state, previous) => {
 });
 
 async function checkStable(): Promise<FoundUpdate | null> {
-  const update = await check();
+  const update = await checkStableFixture();
   return update
     ? {
         version: update.version,
@@ -99,14 +96,14 @@ async function checkStable(): Promise<FoundUpdate | null> {
     : null;
 }
 async function checkBeta(): Promise<FoundUpdate | null> {
-  const info = await tauriInvoke<UpdateInfo | null>("updater_check_beta");
+  const info = await referenceInvoke<UpdateInfo | null>("updater_check_beta");
   if (!info) return null;
   return {
     ...info,
     install: (onEvent) => {
       const channel = new Channel<UpdateDownloadEvent>();
       channel.onmessage = onEvent;
-      return tauriInvoke<void>("updater_install_beta", { onEvent: channel });
+      return referenceInvoke<void>("updater_install_beta", { onEvent: channel });
     },
   };
 }

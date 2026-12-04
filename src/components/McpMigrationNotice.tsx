@@ -5,7 +5,7 @@ import { toast } from "sonner";
 import type { McpMigration } from "@/bindings/McpMigration";
 import type { McpMigrationFailure } from "@/bindings/McpMigrationFailure";
 import type { SetupClient } from "@/bindings/SetupClient";
-import { tauriInvoke } from "@/lib/ipc";
+import { referenceInvoke } from "@/lib/ipc";
 import { mcpSetupClients } from "@/lib/mcp-setup";
 import { showSettings } from "@/lib/desktop-windows";
 import { Button } from "@/components/ui/button";
@@ -123,8 +123,8 @@ export function mcpNoticeHost(remember: (seen: Failing) => Promise<unknown>, sho
  * start may have moved, or failed to move, what this one could not.
  */
 export function McpMigrationToast() {
-  const moved = useQuery({ queryKey: mcpMigrationKey, queryFn: () => tauriInvoke<McpMigration | null>("identity_migration_mcp_settings"), staleTime: Infinity, retry: false, refetchOnWindowFocus: "always" });
-  const [host] = useState(() => mcpNoticeHost(seen => tauriInvoke<void>("identity_migration_dismiss_mcp_settings", { failed: seen })));
+  const moved = useQuery({ queryKey: mcpMigrationKey, queryFn: () => referenceInvoke<McpMigration | null>("identity_migration_mcp_settings"), staleTime: Infinity, retry: false, refetchOnWindowFocus: "always" });
+  const [host] = useState(() => mcpNoticeHost(seen => referenceInvoke<void>("identity_migration_dismiss_mcp_settings", { failed: seen })));
   useEffect(() => host.update(moved.data), [host, moved.data]);
   return null;
 }

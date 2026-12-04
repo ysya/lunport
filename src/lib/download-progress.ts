@@ -1,14 +1,7 @@
-import type { DownloadEvent as PluginDownloadEvent } from "@tauri-apps/plugin-updater";
-
 import type { UpdateDownloadEvent } from "@/bindings/UpdateDownloadEvent";
 
-/**
- * A download event from either update channel: Stable's from the updater plugin, Beta's from the backend's
- * `updater_install_beta`, which sends the plugin's shape (updater_channel.rs). `Started` comes with the first
- * chunk, so until then nothing has arrived. An unknown size is null from the backend; the plugin's type
- * leaves it out.
- */
-export type DownloadEvent = PluginDownloadEvent | UpdateDownloadEvent;
+// The stable updater fixture can omit the size while the beta fixture reports an unknown size as null.
+export type DownloadEvent = UpdateDownloadEvent | { event: "Started"; data: { contentLength?: number } };
 
 /** The speed is the average over about this long: it follows a change within seconds without jumping per chunk. */
 export const SPEED_WINDOW_MS = 3_000;

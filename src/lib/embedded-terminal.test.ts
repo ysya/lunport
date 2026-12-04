@@ -1,7 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({ invoke: vi.fn(), channels: [] as { onmessage: (value: ArrayBuffer) => void }[] }));
-vi.mock("./ipc", () => ({ tauriInvoke: mocks.invoke }));
-vi.mock("@tauri-apps/api/core", () => ({ Channel: class { onmessage = () => {}; constructor() { mocks.channels.push(this); } } }));
+vi.mock("./ipc", () => ({
+  referenceInvoke: mocks.invoke,
+  Channel: class {
+    onmessage = () => {};
+    constructor() { mocks.channels.push(this); }
+  },
+}));
 import { EmbeddedTerminal } from "./embedded-terminal";
 const packet = (type: number, bytes: Uint8Array) => mocks.channels[0].onmessage(Uint8Array.from([type, ...bytes]).buffer);
 const event = (value: unknown) => packet(1, new TextEncoder().encode(JSON.stringify(value)));

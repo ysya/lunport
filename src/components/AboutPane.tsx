@@ -1,6 +1,5 @@
 import { useEffect, useState } from "react";
-import { getName, getVersion } from "@tauri-apps/api/app";
-import { openUrl } from "@tauri-apps/plugin-opener";
+import { getName, getVersion, openUrl } from "@/lib/ipc";
 import { ExternalLink } from "lucide-react";
 import { toast } from "sonner";
 import product from "@/brand/product.json";

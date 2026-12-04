@@ -24,7 +24,7 @@ const model = {
   calls: [] as string[],
 };
 Object.assign(window, {
-  __TAURI_INTERNALS__: {
+  lunportReference: {
     invoke(command: string) {
       model.calls.push(command);
       if (model.defer && command.startsWith("records_key_")) {

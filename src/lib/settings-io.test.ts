@@ -64,7 +64,7 @@ function stubWindow(): () => string | null {
       setItem: (key: string, value: string) => { stored.set(key, value); },
       removeItem: (key: string) => { stored.delete(key); },
     },
-    __TAURI_INTERNALS__: {
+    lunportReference: {
       invoke: async (cmd: string, args: { json?: string }) => {
         if (cmd === "settings_export") {
           file = args.json ?? null;

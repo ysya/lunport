@@ -5,7 +5,7 @@ import ghosttyWasm from "@wterm/ghostty/ghostty-vt.wasm?url";
 import "@wterm/dom/css";
 import "./terminal.css";
 import { ArrowDown, ArrowUp, Check, CircleAlert, Copy, KeyRound, LoaderCircle, Minus, MoreHorizontal, Plus, RotateCw, Search, Type, Unplug, X } from "lucide-react";
-import { writeText } from "@tauri-apps/plugin-clipboard-manager";
+import { writeText } from "@/lib/ipc";
 import { Button } from "@/components/ui/button";
 import { TerminalSession, type TerminalStatus } from "@/lib/terminal-session";
 import { RECONNECT_TERMINAL_OUTPUT } from "@/lib/terminal-reconnect";

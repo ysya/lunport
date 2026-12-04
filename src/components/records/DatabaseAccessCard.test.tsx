@@ -7,7 +7,7 @@ import { AlertDialog, AlertDialogAction, AlertDialogCancel } from "@/components/
 import { Button } from "@/components/ui/button";
 import { DISABLED, buttonTag, elementsOf, text, textIn } from "@/components/keychain/test-markup";
 import { copyText } from "@/lib/clipboard";
-import { tauriInvoke } from "@/lib/ipc";
+import { referenceInvoke } from "@/lib/ipc";
 import { renderHook } from "@/lib/test-ipc";
 import { useNow } from "@/lib/use-now";
 import {
@@ -27,7 +27,7 @@ import {
 } from "@/lib/databases";
 import { DatabaseAccessCard, DatabaseAccessView, beginUnlock, copyPassword, rotatePassword, type DatabaseAccessViewProps } from "./DatabaseAccessCard";
 
-vi.mock("@/lib/ipc", () => ({ tauriInvoke: vi.fn() }));
+vi.mock("@/lib/ipc", () => ({ referenceInvoke: vi.fn() }));
 vi.mock("@/lib/clipboard", () => ({ copyText: vi.fn() }));
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 vi.mock("@/lib/use-now", () => ({ useNow: vi.fn() }));
@@ -84,7 +84,7 @@ function view(patch: Partial<DatabaseView> = {}, database: Partial<SavedDatabase
 /** A running prod database whose writes lock again `left` milliseconds after 10:00. */
 const writable = (left: number) => view({ live: live("running", { writable_until_ms: AT + left }) });
 
-const invoke = vi.mocked(tauriInvoke);
+const invoke = vi.mocked(referenceInvoke);
 const copy = vi.mocked(copyText);
 const calls = () => invoke.mock.calls;
 /** The backend answers each command with its reply, or fails with it when it is an error; a command it was not told about fails. */

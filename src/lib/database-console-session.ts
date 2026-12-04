@@ -1,4 +1,4 @@
-import { Channel } from "@tauri-apps/api/core";
+import { Channel } from "@/lib/ipc";
 import type { ConsoleEvent } from "@/bindings/ConsoleEvent";
 import type { ConsoleOpened } from "@/bindings/ConsoleOpened";
 import type { ConsoleRun } from "@/bindings/ConsoleRun";

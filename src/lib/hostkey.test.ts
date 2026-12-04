@@ -143,11 +143,12 @@ describe("following the pending list", () => {
     const lists: HostKeyRequest[][] = [];
     const stop = followPending((list) => lists.push(list));
     await vi.waitFor(() => expect(lists).toEqual([[request()]]));
-    expect(bus.commands).toEqual(["plugin:event|listen", "hostkey_pending"]);
+    expect(bus.commands).toEqual([`listen:${HOSTKEY_EVENT}`, "hostkey_pending"]);
     bus.emit(HOSTKEY_EVENT, []);
     expect(lists).toEqual([[request()], []]);
+    const inFlight = bus.delivery(HOSTKEY_EVENT, [request()]);
     stop();
-    bus.emit(HOSTKEY_EVENT, [request()]);
+    inFlight();
     expect(lists, "nothing after it stopped").toEqual([[request()], []]);
   });
 });

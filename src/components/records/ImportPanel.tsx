@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { open } from "@tauri-apps/plugin-dialog";
+import { openFile } from "@/lib/ipc";
 import { Button } from "@/components/ui/button";
 import { PageHeader } from "@/components/app/PageHeader";
 import { ActionBar, FormSection, WorkflowSteps } from "@/components/app/Workflow";
@@ -234,7 +234,7 @@ export function RecordsImportPanel() {
     });
   const chooseFile = () =>
     run(async () => {
-      const path = await open({
+      const path = await openFile({
         multiple: false,
         directory: false,
         title: "Choose SSH configuration or Lunport hosts",

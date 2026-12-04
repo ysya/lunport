@@ -35,7 +35,7 @@ import { useTerminalStore } from "@/stores/terminals";
 import "@/index.css";
 
 const fixtureInstalled = import.meta.hot?.data.interfaceFixtureInstalled === true;
-if (!import.meta.env.DEV || ("__TAURI_INTERNALS__" in window && !fixtureInstalled)) throw new Error("Interface fixtures require a development browser.");
+if (!import.meta.env.DEV || ("lunportReference" in window && !fixtureInstalled)) throw new Error("Interface fixtures require a development browser.");
 
 // Reload the complete fake backend on entry edits; component edits keep normal HMR.
 if (fixtureInstalled) window.location.reload();
@@ -245,14 +245,11 @@ else {
     { name: "total", type_name: "numeric", primary_key: false }, { name: "shipped_at", type_name: "timestamptz", primary_key: false },
     { name: "metadata", type_name: "jsonb", primary_key: false },
   ] }] }] };
-  let callbackId = 1;
-  const callbacks = new Map<number, unknown>();
-  Object.defineProperty(window, "__TAURI_INTERNALS__", {
-    value: {
-      metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } },
-      transformCallback: (callback: unknown) => { const id = callbackId++; callbacks.set(id, callback); return id; },
-      unregisterCallback: (id: number) => callbacks.delete(id),
-      invoke: async (command: string, args: Record<string, unknown> = {}) => {
+  Object.assign(window, {
+    lunportReference: {
+      windowLabel: "main",
+      listen: async () => () => {},
+      async invoke(command, args = {}) {
         if (scenario === "terminal-missing-key" && command === "terminal_open") {
           const output = args.output as { onmessage: (buffer: ArrayBuffer) => void };
           const send = (event: object) => {
@@ -459,8 +456,7 @@ else {
         if (command === "app_is_development") return true;
         if (command === "app_home_dir") return "/fixture";
         if (command === "connect_list_terminals") return [{ id: "fixture", label: "Example terminal with a long display name", supports_new_tab: true }];
-        if (command === "plugin:event|listen") return callbackId++;
-        if (command === "plugin:event|unlisten" || ["tray_set_visible", "app_set_close_to_tray", "config_set_backup_retention", "app_set_global_hotkey"].includes(command)) return;
+        if (["tray_set_visible", "app_set_close_to_tray", "config_set_backup_retention", "app_set_global_hotkey"].includes(command)) return;
         if (command === "app_take_quick_connect" || command === "plugin:autostart|is_enabled") return false;
         if (command === "records_import_pending" || command === "records_migration_pending") return [];
         if (command === "plugin:dialog|open") return String((args.options as { title?: string } | undefined)?.title ?? "").includes("private key") ? "/fixture/id_work" : "/fixture/config";
@@ -504,9 +500,8 @@ else {
         }
         throw new Error(`Interface preview does not run native operation: ${command}`);
       },
-    }
-  });
-  Object.defineProperty(window, "__TAURI_EVENT_PLUGIN_INTERNALS__", { value: { unregisterListener: () => { } } });
+    },
+  } satisfies Pick<Window, "lunportReference">);
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   client.setQueryData(recordsStatusKey, { format: "records", blocked_reason: null, overview });
   function Preview() {

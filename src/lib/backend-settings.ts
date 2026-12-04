@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react";
 
-import { tauriInvoke } from "@/lib/ipc";
+import { referenceInvoke } from "@/lib/ipc";
 import { useIsDevelopment } from "@/lib/queries";
 import { checkForUpdates } from "@/lib/updater";
 import { SETTINGS_STORAGE_KEY, useSettingsStore } from "@/stores/settings";
@@ -26,10 +26,10 @@ export function pushBackendSettings(): void {
   const warn = (cmd: string) => (e: unknown) =>
     console.warn(`[settings] backend sync: ${cmd} failed:`, e);
 
-  tauriInvoke<void>("tray_set_visible", { visible: trayVisible }).catch(
+  referenceInvoke<void>("tray_set_visible", { visible: trayVisible }).catch(
     warn("tray_set_visible"),
   );
-  tauriInvoke<void>("app_set_close_to_tray", { enabled: closeToTray }).catch(
+  referenceInvoke<void>("app_set_close_to_tray", { enabled: closeToTray }).catch(
     warn("app_set_close_to_tray"),
   );
 }

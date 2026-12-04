@@ -4,7 +4,7 @@ import { useState } from "react";
 import { RadioGroup } from "radix-ui";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { buttonTag, buttonsIn, DISABLED, elementsOf, text, textIn } from "@/components/keychain/test-markup";
-import { tauriInvoke } from "@/lib/ipc";
+import { referenceInvoke } from "@/lib/ipc";
 import type { RecordHostView, RecordOverview } from "@/lib/records";
 import {
   gcloudAccountsKey,
@@ -28,7 +28,7 @@ import {
   type Via,
 } from "./route";
 
-vi.mock("@/lib/ipc", () => ({ tauriInvoke: vi.fn() }));
+vi.mock("@/lib/ipc", () => ({ referenceInvoke: vi.fn() }));
 // The editor's draft is its first state: a test sets it to draw the editor as a press left it (as markup.test.tsx does).
 vi.mock("react", async (original) => {
   const actual = await original<typeof import("react")>();
@@ -126,8 +126,8 @@ const accounts: GcloudAccountsView = {
 let gcloud: GcloudAccountsView | Error = accounts;
 beforeEach(() => {
   gcloud = accounts;
-  vi.mocked(tauriInvoke).mockReset();
-  vi.mocked(tauriInvoke).mockImplementation(async (command: string) => {
+  vi.mocked(referenceInvoke).mockReset();
+  vi.mocked(referenceInvoke).mockImplementation(async (command: string) => {
     if (command === "gcp_accounts") {
       if (gcloud instanceof Error) throw gcloud;
       return gcloud;
@@ -137,9 +137,9 @@ beforeEach(() => {
     throw new Error(`unexpected command ${command}`);
   });
 });
-const invoked = (command: string) => vi.mocked(tauriInvoke).mock.calls.some(([name]) => name === command);
+const invoked = (command: string) => vi.mocked(referenceInvoke).mock.calls.some(([name]) => name === command);
 const lastInvoke = (command: string) =>
-  vi.mocked(tauriInvoke).mock.calls.filter(([name]) => name === command).slice(-1)[0]?.[1] as Record<string, unknown>;
+  vi.mocked(referenceInvoke).mock.calls.filter(([name]) => name === command).slice(-1)[0]?.[1] as Record<string, unknown>;
 
 /** The Google account field and what follows it, as the editor draws it once `gcp_accounts` answered (or failed). */
 async function accountField(host: RecordHostView): Promise<string> {

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { getVersion } from "@tauri-apps/api/app";
+import { getVersion } from "@/lib/ipc";
 import {
   ArrowDownToLine,
   Check,

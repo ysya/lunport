@@ -1,5 +1,5 @@
 import { queryOptions } from "@tanstack/react-query";
-import { tauriInvoke } from "./ipc";
+import { referenceInvoke } from "./ipc";
 import type { RecordOverview } from "./records";
 import type { HostTransport } from "@/bindings/HostTransport";
 import type { TransportKind } from "@/bindings/TransportKind";
@@ -44,8 +44,8 @@ export type {
 export const pamPlaceholder = "prod-operate, prod-admin";
 
 export const fetchOsLoginProfile = (account: string | null, project: string, keyId: string | null) =>
-  tauriInvoke<OsLoginProfileView>("transports_oslogin_profile", { account, project, keyId });
-export const fetchPamStatus = (hostId: string) => tauriInvoke<PamStatusView>("transports_pam_status", { hostId });
+  referenceInvoke<OsLoginProfileView>("transports_oslogin_profile", { account, project, keyId });
+export const fetchPamStatus = (hostId: string) => referenceInvoke<PamStatusView>("transports_pam_status", { hostId });
 /**
  * How a grant read is kept wherever it shows (a host's, a database's): read every minute while it stays shown, and when the window
  * becomes visible again after background polling stopped. Not retried (the next minute reads it again), and read even when the webview
@@ -66,14 +66,14 @@ export const pamStatusQuery = (hostId: string) =>
   });
 /** Requests a grant for the host's route and waits for it: on `entitlement`, which the route must list, else on the first it lists. */
 export const requestPamGrant = (hostId: string, justification: string, durationSecs: number, entitlement?: string) =>
-  tauriInvoke<PamStatusView>("transports_pam_request", {
+  referenceInvoke<PamStatusView>("transports_pam_request", {
     hostId,
     justification,
     durationSecs,
     ...(entitlement === undefined ? {} : { entitlement }),
   });
 /** The Google accounts gcloud holds credentials for on this computer and whether each sign-in works. */
-export const listGcloudAccounts = () => tauriInvoke<GcloudAccountsView>("gcp_accounts");
+export const listGcloudAccounts = () => referenceInvoke<GcloudAccountsView>("gcp_accounts");
 /** The query key of `listGcloudAccounts`, shared by every view of gcloud's accounts. */
 export const gcloudAccountsKey = ["gcp", "accounts"] as const;
 /**
@@ -94,22 +94,22 @@ export const gcloudAccountsQuery = queryOptions({
 export const gcloudCliKey = ["gcp", "cli"] as const;
 export const gcloudCliQuery = queryOptions({
   queryKey: gcloudCliKey,
-  queryFn: () => tauriInvoke<GcloudCliView>("gcp_cli_status"),
+  queryFn: () => referenceInvoke<GcloudCliView>("gcp_cli_status"),
   retry: false,
   staleTime: Infinity,
   networkMode: "always",
 });
 /** Looks for gcloud again: the Accounts tab's Check again. */
-export const locateGcloudAgain = () => tauriInvoke<GcloudCliView>("gcp_cli_locate_again");
+export const locateGcloudAgain = () => referenceInvoke<GcloudCliView>("gcp_cli_locate_again");
 /** Runs one account action with gcloud, once the person confirmed it. */
-export const runAccountAction = (action: AccountAction) => tauriInvoke<AccountActionView>("gcp_account_action", { action });
+export const runAccountAction = (action: AccountAction) => referenceInvoke<AccountActionView>("gcp_account_action", { action });
 /** Stops the account action that is running, if one is. */
-export const cancelAccountAction = () => tauriInvoke<void>("gcp_account_cancel");
+export const cancelAccountAction = () => referenceInvoke<void>("gcp_account_cancel");
 /** The event that carries the sign-in page's address while gcloud waits for the browser. */
 export const SIGN_IN_URL_EVENT = "gcp://sign-in-url";
 
 /** The Access tab's overview: the places Lunport looks and every entitlement it found or a route names, read now. */
-export const listPamOverview = () => tauriInvoke<PamOverview>("gcp_pam_overview");
+export const listPamOverview = () => referenceInvoke<PamOverview>("gcp_pam_overview");
 export const pamOverviewKey = ["gcp", "pam-overview"] as const;
 /** The Access tab's overview: read when the tab shows, and kept as a grant read is (`pamStatusOptions`). */
 export const pamOverviewQuery = queryOptions({
@@ -119,17 +119,17 @@ export const pamOverviewQuery = queryOptions({
 });
 /** Requests a grant on the entitlement `name` as `account` (none: gcloud's active account) and waits for it, or for its approver. */
 export const requestEntitlementGrant = (account: string | null, name: string, justification: string, durationSecs: number) =>
-  tauriInvoke<PamStatusView>("gcp_pam_request", { account, name, justification, durationSecs });
+  referenceInvoke<PamStatusView>("gcp_pam_request", { account, name, justification, durationSecs });
 /** Adds a search scope; the answer is the overview with it. */
 export const savePamScope = (parent: string, location: string, account: string | null) =>
-  tauriInvoke<RecordOverview>("gcp_pam_scope_save", { parent, location, account });
+  referenceInvoke<RecordOverview>("gcp_pam_scope_save", { parent, location, account });
 /** Removes a search scope; the answer is the overview without it. */
-export const removePamScope = (id: string) => tauriInvoke<RecordOverview>("gcp_pam_scope_remove", { id });
+export const removePamScope = (id: string) => referenceInvoke<RecordOverview>("gcp_pam_scope_remove", { id });
 /** The entitlement ids the account may request in the project's location, for the host editor's suggestions. */
 export const pamSuggestionsQuery = (account: string | null, project: string, location: string) =>
   queryOptions({
     queryKey: ["gcp", "pam-suggestions", account, project, location],
-    queryFn: () => tauriInvoke<string[]>("gcp_pam_suggestions", { account, project, location }),
+    queryFn: () => referenceInvoke<string[]>("gcp_pam_suggestions", { account, project, location }),
     staleTime: 5 * 60_000,
     retry: false,
     refetchOnWindowFocus: false,
@@ -167,7 +167,7 @@ export function upTo(seconds: number): string {
 }
 
 /** Check through IAP: whether this computer reaches the host's instance through its route. It attempts no SSH. */
-export const probeIap = (hostId: string) => tauriInvoke<IapProbeView>("transports_iap_probe", { hostId });
+export const probeIap = (hostId: string) => referenceInvoke<IapProbeView>("transports_iap_probe", { hostId });
 
 const hhmm = (ms: number) => {
   const at = new Date(ms);

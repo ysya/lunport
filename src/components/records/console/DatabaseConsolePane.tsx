@@ -1,7 +1,7 @@
 import "./database-console.css";
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type MutableRefObject, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { save } from "@tauri-apps/plugin-dialog";
+import { saveFile } from "@/lib/ipc";
 import type { EditorView } from "@codemirror/view";
 import { Code, LoaderCircle, PanelLeftClose, PanelLeftOpen, Play, RotateCw, Square } from "lucide-react";
 import type { DatabaseEnvironment } from "@/bindings/DatabaseEnvironment";
@@ -406,7 +406,7 @@ export function DatabaseConsolePane({ tab, active, workspace }: { tab: DatabaseT
     try {
       // A name holding a path separator would make the default a path into another folder.
       const name = (database?.name ?? tab.name).replace(/[/\\:]/g, "-");
-      const path = await save({ defaultPath: `${name}-result-${index + 1}.${format}`, filters: [{ name: format.toUpperCase(), extensions: [format] }] });
+      const path = await saveFile({ defaultPath: `${name}-result-${index + 1}.${format}`, filters: [{ name: format.toUpperCase(), extensions: [format] }] });
       if (!path) return;
       await exportResult(tab.id, resultId, format, path);
       setNotice(null);

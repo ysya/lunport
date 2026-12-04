@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { getCurrentWindow } from "@tauri-apps/api/window";
+import { closeReferenceWindow } from "@/lib/ipc";
 import { toast } from "sonner";
 import { SettingsPage } from "@/components/SettingsPage";
 import { Toaster } from "@/components/ui/sonner";
@@ -12,7 +12,7 @@ import { errorMessage } from "@/lib/utils";
 import { useUiStore } from "@/stores/ui";
 
 function closeSettingsWindow() {
-  void getCurrentWindow().close().catch((error: unknown) => {
+  void closeReferenceWindow().catch((error: unknown) => {
     toast.error("Could not close Settings", { description: errorMessage(error) });
   });
 }

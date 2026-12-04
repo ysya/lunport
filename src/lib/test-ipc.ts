@@ -7,11 +7,11 @@ import { vi } from "vitest";
  * Test helpers for the code that reaches the backend through TanStack Query hooks. Only `*.test.ts(x)` files import this module.
  */
 
-/** Stub the backend: every command, the plugins' too, ends in `window.__TAURI_INTERNALS__.invoke`. */
+/** Route reference commands to test data and record their original arguments. */
 export function stubBackend(reply: (cmd: string, args: unknown) => Promise<unknown>): Array<[string, unknown]> {
   const calls: Array<[string, unknown]> = [];
   vi.stubGlobal("window", {
-    __TAURI_INTERNALS__: {
+    lunportReference: {
       invoke: (cmd: string, args: unknown) => {
         calls.push([cmd, args]);
         return reply(cmd, args);

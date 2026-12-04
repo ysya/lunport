@@ -5,7 +5,7 @@ import { toast } from "sonner";
 import type { SetupOverview } from "@/bindings/SetupOverview";
 import type { SetupResult } from "@/bindings/SetupResult";
 import type { SetupClient } from "@/bindings/SetupClient";
-import { tauriInvoke } from "@/lib/ipc";
+import { referenceInvoke } from "@/lib/ipc";
 import { copyText } from "@/lib/clipboard";
 import { usePlatform } from "@/lib/queries";
 import { mcpSetupClients, mcpSetupConfig, mcpSetupCommand, type McpSetupClient, type McpSetupFormat } from "@/lib/mcp-setup";
@@ -34,7 +34,7 @@ export function setupAction(state: string | undefined, client: McpSetupClient): 
 export function McpClientSetup({ fallbackExecutable, connectionNote }: { fallbackExecutable?: string; connectionNote?: string }) {
   const queryClient = useQueryClient();
   const platform = usePlatform();
-  const setup = useQuery({ queryKey: mcpSetupKey, queryFn: () => tauriInvoke<SetupOverview>("mcp_setup_overview"), staleTime: 10_000 });
+  const setup = useQuery({ queryKey: mcpSetupKey, queryFn: () => referenceInvoke<SetupOverview>("mcp_setup_overview"), staleTime: 10_000 });
   const [selected, setSelected] = useState<McpSetupClient>("codex");
   const [format, setFormat] = useState<McpSetupFormat>("json");
   const [manual, setManual] = useState(false);
@@ -44,7 +44,7 @@ export function McpClientSetup({ fallbackExecutable, connectionNote }: { fallbac
   const executable = setup.data?.executable ?? fallbackExecutable ?? "";
   const external = selected === "cursor" || selected === "vscode";
   const add = useMutation({
-    mutationFn: (client: SetupClient) => tauriInvoke<SetupResult>("mcp_setup_add", { client }),
+    mutationFn: (client: SetupClient) => referenceInvoke<SetupResult>("mcp_setup_add", { client }),
     onSuccess: result => {
       setBackup(result.backup_path);
       void queryClient.invalidateQueries({ queryKey: mcpSetupKey });
@@ -52,7 +52,7 @@ export function McpClientSetup({ fallbackExecutable, connectionNote }: { fallbac
     },
   });
   const exportConfig = useMutation({
-    mutationFn: () => tauriInvoke<string | null>("mcp_setup_export", { format }),
+    mutationFn: () => referenceInvoke<string | null>("mcp_setup_export", { format }),
     onSuccess: path => { if (path) toast.success("MCP configuration exported"); },
   });
   const copy = async (text: string, label: string) => {

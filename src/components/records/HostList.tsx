@@ -221,7 +221,7 @@ export function RecordHostList({
   };
   const orderEnabled = !!reorder && !reordering && !overview.group_order?.blocked && !collectionSearch.trim();
   const startGroupDrag = (event: PointerEvent<HTMLDivElement>, id: string, siblings: string[]) => {
-    // Pointer gestures work alongside Tauri's native Windows file-drop handling.
+    // Pointer gestures work alongside Windows file-drop handling.
     if (!orderEnabled || event.button !== 0 || !(event.target instanceof Element) ||
       !event.target.closest(".library-group-card > button:first-child")) return;
     cleanupGroupDrag.current?.();
