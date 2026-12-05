@@ -8,4 +8,6 @@ A popup submenu can show a right-aligned hint before its chevron. Lunport uses t
 
 A dropdown can start open so the terminal options can be exercised directly in a preview.
 
+Popup menus and select option lists use the same compact, low-opacity shadow.
+
 Notifications use a compact stack that the application places in its lower-right corner. The existing notification entities still handle dismissal and expiry.

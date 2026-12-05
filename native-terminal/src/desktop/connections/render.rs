@@ -603,6 +603,26 @@ impl Connections {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BrowseLayout {
+    Sidebar,
+    Closed,
+    Overlay,
+}
+
+impl BrowseLayout {
+    fn for_page(width: gpui::Pixels, rem: gpui::Pixels, open: bool) -> Self {
+        // Leave room for the search and page actions after taking out the Browse column.
+        if width >= rem * (ui::COLLECTIONS_WIDTH + 32.) {
+            Self::Sidebar
+        } else if open {
+            Self::Overlay
+        } else {
+            Self::Closed
+        }
+    }
+}
+
 impl Render for Connections {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.forget_other_host_check();
@@ -613,10 +633,20 @@ impl Render for Connections {
         let entries = self.entries.as_ref();
         let rem = window.rem_size();
         let hosts = self.page == Page::Hosts;
-        // What is left for the page once the columns beside it have their widths.
-        let page_width = window.viewport_size().width
-            - rem * if self.navigation_collapsed { ui::NAVIGATION_RAIL } else { ui::NAVIGATION_WIDTH }
-            - if hosts && entries.is_some() { rem * ui::COLLECTIONS_WIDTH } else { px(0.) };
+        let content_width = window.viewport_size().width
+            - rem * if self.navigation_collapsed { ui::NAVIGATION_RAIL } else { ui::NAVIGATION_WIDTH };
+        let browse_layout = BrowseLayout::for_page(content_width, rem, self.compact_browse_open);
+        let compact = browse_layout != BrowseLayout::Sidebar;
+        if !compact {
+            self.compact_browse_open = false;
+        } else if browse_layout == BrowseLayout::Closed
+            && hosts
+            && self.find.read(cx).focus_handle(cx).is_focused(window)
+        {
+            self.search.update(cx, |input, cx| input.focus(window, cx));
+        }
+        let page_width = content_width
+            - if hosts && entries.is_some() && !compact { rem * ui::COLLECTIONS_WIDTH } else { px(0.) };
         let mut page = div().relative().flex_1().min_w_0().h_full().flex().flex_col();
         if let Some(error) = &self.error {
             page = page.child(
@@ -637,7 +667,7 @@ impl Render for Connections {
             Some(rows) => {
                 page = page.child(div().flex_1().min_h_0().child(match self.page {
                     Page::Keys => self.keys_page(rows, window, cx),
-                    _ => self.hosts_page(rows, &query, page_width, window, cx),
+                    _ => self.hosts_page(rows, &query, page_width, hosts && compact, window, cx),
                 }));
                 let chosen = self
                     .inspected
@@ -658,9 +688,35 @@ impl Render for Connections {
             }
             None => {}
         }
-        let mut content = div().flex_1().min_h_0().flex();
+        let mut content = div().relative().flex_1().min_h_0().flex();
+        let mut compact_browse = None;
         if let Some(rows) = entries.filter(|_| hosts) {
-            content = content.child(self.collections(rows, cx));
+            match browse_layout {
+                BrowseLayout::Sidebar => content = content.child(self.collections(rows, false, cx)),
+                BrowseLayout::Closed => {}
+                BrowseLayout::Overlay => {
+                    compact_browse = Some(
+                        div()
+                            .id("compact-browse")
+                            .absolute()
+                            .inset_0()
+                            .occlude()
+                            .bg(gpui::hsla(0., 0., 0., 0.2))
+                            .on_click(cx.listener(|this, _, window, cx| this.close_browse(window, cx)))
+                            .child(
+                                div()
+                                    .id("compact-browse-panel")
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .bottom_0()
+                                    .w(rems(ui::COLLECTIONS_WIDTH))
+                                    .on_click(|_, _, cx| cx.stop_propagation())
+                                    .child(self.collections(rows, true, cx)),
+                            ),
+                    );
+                }
+            }
         }
         // The editor's drawer covers the window's right edge. The rest waits behind it, dimmed further than the web interface
         // dims it, which blurs it as well.
@@ -745,6 +801,7 @@ impl Render for Connections {
                         .editor
                         .clone()
                         .update(cx, |editor, cx| editor.request_close(window, cx)),
+                    None if this.compact_browse_open => this.close_browse(window, cx),
                     None => cx.propagate(),
                 }
             }))
@@ -767,7 +824,7 @@ impl Render for Connections {
                     .flex()
                     .flex_col()
                     .child(self.title_bar(owned, cx))
-                    .child(content.child(page))
+                    .child(content.child(page).children(compact_browse))
                     .child(self.status_bar(entries, owned, cx)),
             )
             .children(drawer)
@@ -775,5 +832,18 @@ impl Render for Connections {
             .children(self.organize_dialog(window, cx))
             .children(self.transfer.iter().map(|transfer| transfer.page.view.clone()))
             .children(crate::identity::mcp_notice::render(window, cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn browse_leaves_room_for_search_at_narrow_window_widths() {
+        let rem = px(16.);
+        assert_eq!(BrowseLayout::for_page(px(600.), rem, false), BrowseLayout::Closed);
+        assert_eq!(BrowseLayout::for_page(px(600.), rem, true), BrowseLayout::Overlay);
+        assert_eq!(BrowseLayout::for_page(px(850.), rem, true), BrowseLayout::Sidebar);
     }
 }

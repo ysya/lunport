@@ -1,6 +1,6 @@
 //! The editor of a saved host or SSH key, laid out as the web interface lays its editors out: a header, sections that scroll, and
 //! the action bar. It fills what holds it, a drawer of the library window or a tab of the Workspace.
-use super::choices::{Choices, choices};
+use super::choices::{Choice, Choices, choices};
 use crate::ui;
 use gpui::{
     App, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, SharedString, Stateful,
@@ -10,7 +10,7 @@ use gpui_component::{
     ActiveTheme, Disableable, IndexPath, Sizable,
     button::{Button, ButtonVariants},
     input::{Input, InputState},
-    select::{SearchableVec, Select, SelectItem, SelectState},
+    select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState},
 };
 use lunport_service::desktop_core::{
     DesktopCore, EditableHost, HostAuthentication, HostDetails, HostDraft, HostPasswordTarget,
@@ -19,7 +19,7 @@ use lunport_service::desktop_core::{
 use lunport_service::desktop_core::{
     LibrarySnapshot,
     cloud::{RouteChange, TransportKind},
-    groups::GroupView,
+    groups::{GroupView, HostGroupDestination},
 };
 use std::sync::Arc;
 
@@ -40,7 +40,7 @@ use ssh_actions::SshActions;
 
 #[derive(Clone)]
 pub(crate) enum Edit {
-    NewHost,
+    NewHost(Option<String>),
     Host(Box<EditableHost>),
     /// A new host that starts from this saved host's settings.
     Duplicate(Box<EditableHost>),
@@ -99,6 +99,8 @@ pub(crate) struct Saved;
 pub(crate) struct Closed;
 /// The person asked for a terminal on the saved host with this id.
 pub(crate) struct Connect(pub String);
+/// A committed new host needs a fresh Workspace catalog before connecting.
+pub(crate) struct CreatedConnection(pub String);
 
 pub(crate) struct RecordsEditor {
     core: Arc<DesktopCore>,
@@ -109,6 +111,8 @@ pub(crate) struct RecordsEditor {
     check: ConnectionChecks,
     key_destination: KeyDestination,
     group: Option<Choices<Option<GroupView>>>,
+    _group_selection: Option<gpui::Subscription>,
+    connect_after_save: bool,
     password: PasswordEditor,
     key_options: Option<KeyOptions>,
     ssh: SshActions,
@@ -124,6 +128,7 @@ pub(crate) struct RecordsEditor {
 impl EventEmitter<Saved> for RecordsEditor {}
 impl EventEmitter<Closed> for RecordsEditor {}
 impl EventEmitter<Connect> for RecordsEditor {}
+impl EventEmitter<CreatedConnection> for RecordsEditor {}
 
 impl RecordsEditor {
     pub(crate) fn new(
@@ -134,33 +139,48 @@ impl RecordsEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let group = match &edit {
-            Edit::Host(host) => {
-                let mut options = vec![("No Group".to_owned(), None)];
-                let mut selected = None;
-                for group in &snapshot.groups.entries {
-                    if group.group_error.is_some() {
-                        continue;
-                    }
-                    if Some(&group.group.id) == host.group_id.as_ref() {
-                        selected = Some(group.clone());
-                    }
-                    let scope = match group.group.scope {
-                        lunport_service::desktop_core::groups::HostScope::Local => "On this device",
-                        _ => "Shared",
-                    };
-                    options.push((
-                        format!("{} · {scope}", group.group.payload.name),
-                        Some(group.clone()),
-                    ));
-                }
-                Some(choices(options, Some(&selected), window, cx))
-            }
+        let group_id = match &edit {
+            Edit::NewHost(id) => Some(id.as_ref()),
+            Edit::Host(host) => Some(host.group_id.as_ref()),
             _ => None,
         };
+        let creating = matches!(&edit, Edit::NewHost(_));
+        let group = group_id.map(|group_id| {
+            use lunport_service::desktop_core::groups::HostScope;
+            let mut options = vec![("No Group".to_owned(), None)];
+            let mut selected = None;
+            for group in &snapshot.groups.entries {
+                let writable = || {
+                    let unique = snapshot.groups.entries.iter()
+                        .filter(|entry| entry.group.id == group.group.id)
+                        .count() == 1;
+                    unique && (!snapshot.shared_writes_blocked || group.group.scope == HostScope::Local)
+                };
+                if group.group_error.is_some() || (creating && !writable()) {
+                    continue;
+                }
+                if Some(&group.group.id) == group_id {
+                    selected = Some(group.clone());
+                }
+                let scope = match group.group.scope {
+                    HostScope::Local => "On this device",
+                    _ => "Shared",
+                };
+                options.push((
+                    format!("{} · {scope}", group.group.payload.name),
+                    Some(group.clone()),
+                ));
+            }
+            let initial = if creating && group_id.is_some() && selected.is_none() {
+                None
+            } else {
+                Some(&selected)
+            };
+            choices(options, initial, window, cx)
+        });
         let keys = snapshot.keys.clone();
         let fields = match &edit {
-            Edit::NewHost | Edit::Host(_) | Edit::Duplicate(_) => {
+            Edit::NewHost(_) | Edit::Host(_) | Edit::Duplicate(_) => {
                 let original = match &edit {
                     Edit::Host(host) | Edit::Duplicate(host) => Some(&host.draft),
                     _ => None,
@@ -245,7 +265,30 @@ impl RecordsEditor {
         let key_options = matches!(edit, Edit::NewKey).then(|| KeyOptions::new(window, cx));
         let ssh = SshActions::new(&edit, snapshot, window, cx);
         let password = PasswordEditor::new(&edit, core.clone(), cx);
-        let details = DetailFields::new(&edit, snapshot, window, cx);
+        let mut details = DetailFields::new(&edit, snapshot, window, cx);
+        let group_selection = if creating {
+            if let Some(fields) = &mut details {
+                let selected = group.as_ref()
+                    .and_then(|field| field.read(cx).selected_value());
+                fields.select_creation_group(selected.and_then(Option::as_ref));
+            }
+            group.as_ref().map(|field| {
+                cx.subscribe_in(
+                    field,
+                    window,
+                    |this, _, event: &SelectEvent<Vec<Choice<Option<GroupView>>>>, _, cx| {
+                        let SelectEvent::Confirm(selected) = event;
+                        let selected = selected.as_ref().and_then(Option::as_ref);
+                        if let Some(details) = &mut this.details {
+                            details.select_creation_group(selected);
+                        }
+                        cx.notify();
+                    },
+                )
+            })
+        } else {
+            None
+        };
         let route = ConnectVia::new(&edit);
         let mut editor = Self {
             route,
@@ -261,6 +304,8 @@ impl RecordsEditor {
             fields,
             key_destination: snapshot.key_destination.clone(),
             group,
+            _group_selection: group_selection,
+            connect_after_save: false,
             saving: false,
             error: None,
             scroll: gpui::ScrollHandle::new(),
@@ -363,7 +408,7 @@ impl RecordsEditor {
         }
     }
 
-    fn submit(&mut self, cx: &mut Context<Self>) {
+    fn submit(&mut self, connect: bool, cx: &mut Context<Self>) {
         if self.saving {
             return;
         }
@@ -383,19 +428,24 @@ impl RecordsEditor {
                 return;
             }
         };
+        if self.password.retry.is_none() {
+            self.connect_after_save = connect && matches!(&self.edit, Edit::NewHost(_));
+        }
+        let connect = self.connect_after_save;
         self.saving = true;
         self.error = None;
         let core = self.core.clone();
         let pending = cx
             .background_executor()
-            .spawn(async move { job.save(&core) });
+            .spawn(async move { job.save(&core, connect) });
         cx.spawn(async move |view, cx| {
             let result = pending.await;
             let _ = view.update(cx, |this, cx| {
                 this.saving = false;
                 match result {
-                    Ok(None) => cx.emit(Saved),
-                    Ok(Some(target)) => {
+                    Ok(SaveOutcome::Saved) => cx.emit(Saved),
+                    Ok(SaveOutcome::Connect(id)) => cx.emit(CreatedConnection(id)),
+                    Ok(SaveOutcome::PasswordRetry(target)) => {
                         this.password.retry = Some(target);
                         this.error =
                             Some("Host saved. Retry or discard the password change.".into());
@@ -432,7 +482,7 @@ impl RecordsEditor {
                     .as_ref()
                     .map(|fields| fields.read(cx))
                     .unwrap_or_default();
-                // A setting left to the Group keeps the host's own saved value.
+                // A hidden setting uses its saved own value, or the new-host defaults.
                 let own = |field| {
                     base.as_ref()
                         .filter(|_| details.inherit.contains(&field))
@@ -448,10 +498,12 @@ impl RecordsEditor {
                     },
                     user: match own(InheritedField::User) {
                         Some(saved) => saved.user.clone(),
+                        None if details.inherit.contains(&InheritedField::User) => String::new(),
                         None => user.read(cx).value().to_string(),
                     },
                     port: match own(InheritedField::Port) {
                         Some(saved) => saved.port,
+                        None if details.inherit.contains(&InheritedField::Port) => 22,
                         None => port.read(cx).value().trim().parse().unwrap_or(0),
                     },
                 };
@@ -486,6 +538,28 @@ impl RecordsEditor {
                         change,
                         route.and_then(|route| route.kind),
                     ),
+                    Edit::NewHost(_) => {
+                        let group = self.group.as_ref()
+                            .and_then(|field| field.read(cx).selected_value())
+                            .ok_or("Choose an available Group or No Group.")?;
+                        let destination = match group {
+                            Some(group) => Some(Box::new(
+                                self.details.as_ref()
+                                    .and_then(|fields| fields.creation_destination(group))
+                                    .ok_or("The destination Group is unavailable. Reopen the editor.")?
+                                    .clone(),
+                            )),
+                            None => None,
+                        };
+                        Save::Create(
+                            draft,
+                            details,
+                            auth,
+                            change,
+                            route,
+                            destination,
+                        )
+                    }
                     _ => Save::Host(original, draft, details, auth, change, route),
                 })
             }
@@ -516,6 +590,14 @@ impl RecordsEditor {
 }
 
 enum Save {
+    Create(
+        HostDraft,
+        HostDetails,
+        HostAuthentication,
+        PasswordChange,
+        Option<RouteChange>,
+        Option<Box<HostGroupDestination>>,
+    ),
     Host(
         Option<Box<EditableHost>>,
         HostDraft,
@@ -543,9 +625,36 @@ enum Save {
     RenameKey(Box<KeySummary>, String),
 }
 
+enum SaveOutcome {
+    Saved,
+    Connect(String),
+    PasswordRetry(HostPasswordTarget),
+}
+
+impl SaveOutcome {
+    fn apply_password(
+        core: &DesktopCore,
+        target: HostPasswordTarget,
+        change: PasswordChange,
+        connect: bool,
+    ) -> Self {
+        let outcome = if connect {
+            Self::Connect(target.host_id().to_owned())
+        } else {
+            Self::Saved
+        };
+        change.apply(core, target).map_or(outcome, Self::PasswordRetry)
+    }
+}
+
 impl Save {
-    fn save(self, core: &DesktopCore) -> Result<Option<HostPasswordTarget>, String> {
+    fn save(self, core: &DesktopCore, connect: bool) -> Result<SaveOutcome, String> {
         match self {
+            Self::Create(draft, details, auth, change, route, group) => {
+                let target =
+                    core.create_editor_host(&draft, &details, auth, route.as_ref(), group.as_deref())?;
+                Ok(SaveOutcome::apply_password(core, target, change, connect))
+            }
             Self::Host(original, draft, details, auth, change, route) => {
                 let target = core.save_host_with_route(
                     original.as_deref(),
@@ -554,17 +663,17 @@ impl Save {
                     auth,
                     route.as_ref(),
                 )?;
-                Ok(change.apply(core, target))
+                Ok(SaveOutcome::apply_password(core, target, change, false))
             }
             Self::Duplicate(source, draft, details, auth, change, route) => {
                 let target = core.duplicate_host(&source, &draft, &details, auth, route)?;
-                Ok(change.apply(core, target))
+                Ok(SaveOutcome::apply_password(core, target, change, false))
             }
-            Self::Retry(target, change) => Ok(change.apply(core, target)),
+            Self::Retry(target, change) => Ok(SaveOutcome::apply_password(core, target, change, connect)),
             Self::GenerateKey(name, target, algorithm, comment, passphrase) => core
                 .generate_selected_key(&name, &target, algorithm, &comment, passphrase)
-                .map(|_| None),
-            Self::RenameKey(key, name) => core.rename_key(&key, &name).map(|_| None),
+                .map(|_| SaveOutcome::Saved),
+            Self::RenameKey(key, name) => core.rename_key(&key, &name).map(|_| SaveOutcome::Saved),
         }
     }
 }

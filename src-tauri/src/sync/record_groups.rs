@@ -93,6 +93,13 @@ pub fn resolve_effective(
     host: &HostRecord,
 ) -> Result<EffectiveHost, RepositoryError> {
     let path = ancestor_path(s, &host.scope, host.payload.group_id.as_deref())?;
+    resolve_with_path(host, &path)
+}
+
+pub(crate) fn resolve_with_path(
+    host: &HostRecord,
+    path: &[GroupRecord],
+) -> Result<EffectiveHost, RepositoryError> {
     let mut p = host.payload.clone();
     let mut inherited_from = BTreeMap::new();
     for field in &host.payload.inherit {

@@ -24,6 +24,7 @@ use self::windows as platform;
 
 const MAX_RESULT: usize = 4 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(15);
+const WINDOWS_FIXTURE_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn page(marker: &str) -> String {
     format!(
@@ -164,7 +165,7 @@ pub fn smoke_preferences_part(part: &str, directory: &Path) -> Result<(), String
     if part == "clean" {
         #[cfg(target_os = "macos")]
         {
-            start_watchdog();
+            start_watchdog(true);
             platform::clean_fixture(&directory)?;
         }
         return Ok(());
@@ -201,9 +202,18 @@ pub fn smoke_preferences_part(part: &str, directory: &Path) -> Result<(), String
 
 // A crashed WebView or an unavailable display must not hang the importing owner.
 // Only the disposable reader process calls this watchdog.
-fn start_watchdog() {
-    std::thread::spawn(|| {
-        std::thread::sleep(TIMEOUT);
+fn start_watchdog(isolated_fixture: bool) {
+    let windows_fixture = cfg!(windows) && isolated_fixture;
+    let timeout = if windows_fixture {
+        WINDOWS_FIXTURE_TIMEOUT
+    } else {
+        TIMEOUT
+    };
+    std::thread::spawn(move || {
+        std::thread::sleep(timeout);
+        if windows_fixture {
+            eprintln!("The isolated WebView2 fixture timed out during startup, settings access, or shutdown.");
+        }
         std::process::exit(1);
     });
 }
@@ -252,7 +262,7 @@ fn run(origin: &str, fixture: Option<Fixture<'_>>) -> Result<serde_json::Value, 
         format!("({reader})({args})")
     };
     let script = format!("JSON.stringify({reads_settings})");
-    start_watchdog();
+    start_watchdog(fixture.is_some());
     if !installed {
         serve_development_page(&url, &document)?;
     }

@@ -14,7 +14,8 @@
     "src/menu/dropdown_menu.rs",
     "src/menu/popup_menu.rs",
     "src/notification.rs",
-    "src/root.rs"
+    "src/root.rs",
+    "src/select.rs"
   ],
   "omitted_packaging_files": [
     "Cargo.lock"

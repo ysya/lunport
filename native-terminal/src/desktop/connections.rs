@@ -5,7 +5,7 @@ use crate::{
     databases, settings,
     workspace::{
         QuickConnect,
-        Closed, Connect, Edit, GroupEditor, RecordsEditor, Saved, Source, Workspace,
+        Closed, Connect, CreatedConnection, Edit, GroupEditor, RecordsEditor, Saved, Source, Workspace,
         pages::{self, LibraryPage},
     },
 };
@@ -34,12 +34,17 @@ pub(crate) enum Open {
     /// The Keys page of the library window.
     Keys,
     Host(String, bool),
+    /// A new host has been committed. Read the current library before opening it.
+    ConnectCreatedHost(String),
+    /// The pending connection after a new host requested a fresh library read.
+    ConnectReadyHost(String),
     Database(String),
     EditHost(String),
     /// A new host that starts from the settings of the saved host with this id.
     DuplicateHost(String),
     EditDatabase(String),
     NewHost,
+    NewHostInGroup(String),
     NewDatabase,
     Key(String),
     NewKey,
@@ -283,7 +288,11 @@ fn present(display: Option<DisplayId>, token: Option<String>, cx: &mut App) {
                 .update(cx, |_, w, cx| {
                     view.update(cx, |v, cx| {
                         crate::system::reveal(w, cx);
-                        v.search.update(cx, |input, cx| input.focus(w, cx));
+                        if v.compact_browse_open {
+                            v.close_browse(w, cx);
+                        } else {
+                            v.search.update(cx, |input, cx| input.focus(w, cx));
+                        }
                         #[cfg(target_os = "linux")]
                         if let Some(token) = token.as_ref() {
                             crate::system::activate_from_portal(token.clone(), w, cx);
@@ -704,7 +713,7 @@ struct Entries {
 /// The editor open over the window's right edge, and what follows its saving and closing.
 struct Drawer {
     editor: Entity<RecordsEditor>,
-    _events: [gpui::Subscription; 3],
+    _events: [gpui::Subscription; 4],
 }
 
 /// The Group editor open over the middle of the window, and what follows its saving and closing.
@@ -908,6 +917,19 @@ impl Entries {
         }
     }
 
+    fn visible_hosts(&self, scope: &Scope, query: &str) -> Vec<(usize, &HostCard)> {
+        let mut shown: Vec<_> = self
+            .hosts
+            .iter()
+            .enumerate()
+            .filter(|(_, host)| scope.holds(host, &self.groups) && host.matches(query))
+            .collect();
+        if *scope == Scope::Recent {
+            shown.sort_by(|(_, a), (_, b)| b.recent.cmp(&a.recent).then_with(|| a.name.cmp(&b.name)));
+        }
+        shown
+    }
+
     /// Every tag in use with the number of hosts that carry it, by name.
     fn tags(&self) -> Vec<(&str, usize)> {
         let mut counts = std::collections::BTreeMap::new();
@@ -995,6 +1017,7 @@ struct Connections {
     /// The field that narrows the browse column's Groups and tags.
     find: Entity<InputState>,
     navigation_collapsed: bool,
+    compact_browse_open: bool,
     groups_open: bool,
     tags_open: bool,
     drawer: Option<Drawer>,
@@ -1027,7 +1050,7 @@ impl Connections {
         cx.subscribe_in(&search, window, |view, _, event, w, cx| match event {
             InputEvent::Change => cx.notify(),
             InputEvent::PressEnter { .. } => {
-                if let Some(action) = view.first(cx) {
+                if let Some(action) = view.search_action(cx) {
                     view.launch(action, w, cx);
                 }
             }
@@ -1073,6 +1096,7 @@ impl Connections {
             organize_error: None,
             find,
             navigation_collapsed: false,
+            compact_browse_open: false,
             groups_open: true,
             tags_open: true,
             drawer: None,
@@ -1205,7 +1229,8 @@ impl Connections {
             return self.edit_group(action, core, window, cx);
         }
         let edit = match &action {
-            Open::NewHost | Open::NewIapHost => Edit::NewHost,
+            Open::NewHost | Open::NewIapHost => Edit::NewHost(None),
+            Open::NewHostInGroup(id) => Edit::NewHost(Some(id.clone())),
             Open::NewKey | Open::Key(_) => return self.open_key(action, window, cx),
             Open::EditHost(id) => match snapshot.hosts.iter().find(|host| &host.id == id) {
                 Some(host) => Edit::Host(Box::new(host.clone())),
@@ -1239,6 +1264,11 @@ impl Connections {
             }),
             cx.subscribe_in(&editor, window, |this, _, host: &Connect, window, cx| {
                 this.launch(Open::Host(host.0.clone(), false), window, cx)
+            }),
+            cx.subscribe_in(&editor, window, |this, _, host: &CreatedConnection, window, cx| {
+                this.close_drawer(window, cx);
+                this.refresh(cx);
+                this.launch(Open::ConnectCreatedHost(host.0.clone()), window, cx);
             }),
         ];
         self.drawer = Some(Drawer {
@@ -1327,6 +1357,7 @@ impl Connections {
     /// Shows one of the window's pages, making the view of a page that has one the first time.
     fn show(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         self.page = page;
+        self.compact_browse_open = false;
         self.selected = None;
         self.inspected = None;
         if !self.pages.contains_key(&page)
@@ -1413,25 +1444,36 @@ impl Connections {
         self.search.read(cx).value().trim().to_lowercase()
     }
 
-    /// What Enter opens: the first host that matches, else the first database, else the first key.
-    fn first(&self, cx: &App) -> Option<Open> {
-        let rows = self.entries.as_ref()?;
-        let q = self.query(cx);
-        if let Some(host) = rows.hosts.iter().find(|host| host.matches(&q)) {
-            return Some(Open::Host(host.id.clone(), false));
-        }
-        if let Some(db) = rows
-            .catalog
-            .databases
-            .iter()
-            .find(|d| matches_text(&q, &[&d.name, &d.kind, &d.target, &d.route]))
+    fn search_action(&self, cx: &App) -> Option<Open> {
+        if self.page != Page::Hosts
+            || self.selecting
+            || self.compact_browse_open
+            || self.drawer.is_some()
+            || self.group.is_some()
+            || self.transfer.is_some()
+            || self.organize.is_some()
         {
-            return Some(Open::Database(db.id.clone()));
+            return None;
         }
-        rows.keys
-            .iter()
-            .find(|key| rows.editable && matches_text(&q, &[&key.name]))
-            .map(|key| Open::Key(key.id.clone()))
+        let rows = self.entries.as_ref()?;
+        let visible = rows.visible_hosts(&self.scope, &self.query(cx));
+        host_search_action(&visible, self.selected.as_deref(), rows.editable)
+    }
+}
+
+fn host_search_action(visible: &[(usize, &HostCard)], selected: Option<&str>, editable: bool) -> Option<Open> {
+    let (_, host) = visible
+        .iter()
+        .find(|(_, host)| Some(host.id.as_str()) == selected)
+        .or_else(|| visible.first())?;
+    Some(open_host_action(&host.id, host.ready, editable, false))
+}
+
+fn open_host_action(id: &str, ready: bool, editable: bool, tmux: bool) -> Open {
+    if !ready && editable {
+        Open::EditHost(id.to_owned())
+    } else {
+        Open::Host(id.to_owned(), tmux)
     }
 }
 
@@ -1506,5 +1548,41 @@ mod tests {
             snapshot: None,
         };
         assert_eq!(entries.tags(), [("prod", 2), ("web", 1)]);
+    }
+
+    #[test]
+    fn host_search_uses_the_selected_visible_row_or_the_first_result() {
+        let mut outside = host("web-1", None, &[], true);
+        outside.recent = Some(3);
+        let mut older = host("web-2", None, &["prod"], false);
+        older.recent = Some(1);
+        let mut newer = host("web-3", None, &["prod"], true);
+        newer.recent = Some(2);
+        let mut entries = Entries::of_catalog(Catalog { hosts: vec![], databases: vec![] });
+        entries.editable = true;
+        entries.hosts = vec![outside, older, newer];
+
+        let recent = entries.visible_hosts(&Scope::Recent, "prod");
+        assert_eq!(
+            recent.iter().map(|(_, host)| host.id.as_str()).collect::<Vec<_>>(),
+            ["web-3", "web-2"],
+        );
+        assert!(matches!(
+            host_search_action(&recent, Some("web-1"), true),
+            Some(Open::Host(id, false)) if id == "web-3"
+        ));
+        assert!(matches!(
+            host_search_action(&recent, Some("web-2"), true),
+            Some(Open::EditHost(id)) if id == "web-2"
+        ));
+
+        let tagged = entries.visible_hosts(&Scope::Tag("prod".into()), "web");
+        assert!(matches!(
+            host_search_action(&tagged, Some("web-1"), false),
+            Some(Open::Host(id, false)) if id == "web-2"
+        ));
+
+        let empty = entries.visible_hosts(&Scope::Group("missing".into()), "web");
+        assert!(host_search_action(&empty, Some("web-1"), true).is_none());
     }
 }

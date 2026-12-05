@@ -31,6 +31,9 @@ pub(super) struct DetailFields {
     pub(super) inherit: Vec<InheritedField>,
     saved: HostDetails,
     inherited: Option<InheritedSettings>,
+    creation_groups: Option<lunport_service::desktop_core::groups::Groups>,
+    creation_destination: Option<HostGroupDestination>,
+    inheritance_overrides: Vec<(InheritedField, bool)>,
     /// Whether the host can leave settings to a Group or the app defaults.
     inheritable: bool,
     grouped: bool,
@@ -49,7 +52,7 @@ impl DetailFields {
     ) -> Option<Self> {
         // A copy starts from the details of the host it copies, but is a host of its own.
         let (host, own) = match edit {
-            Edit::NewHost => (None, false),
+            Edit::NewHost(_) => (None, false),
             Edit::Host(host) => (Some(host), true),
             Edit::Duplicate(host) => (Some(host), false),
             _ => return None,
@@ -93,6 +96,9 @@ impl DetailFields {
             next_jump,
             inherit: saved.inherit.clone(),
             inherited: host.and_then(|h| h.inherited.clone()),
+            creation_groups: matches!(edit, Edit::NewHost(_)).then(|| snapshot.groups.clone()),
+            creation_destination: None,
+            inheritance_overrides: Vec::new(),
             inheritable: host.is_some_and(|h| h.group_id.is_some() || !saved.inherit.is_empty()),
             grouped: host.is_some_and(|h| h.group_id.is_some()),
             host_id: host.filter(|_| own).map(|h| h.id.clone()),
@@ -107,6 +113,47 @@ impl DetailFields {
         };
         details.offer_jumps(window, cx);
         Some(details)
+    }
+
+    pub(super) fn creation_destination(&self, group: &GroupView) -> Option<&HostGroupDestination> {
+        self.creation_destination
+            .as_ref()
+            .filter(|destination| destination.group() == group)
+    }
+
+    pub(super) fn select_creation_group(&mut self, group: Option<&GroupView>) {
+        self.inheritable = group.is_some();
+        self.grouped = group.is_some();
+        self.creation_destination = group.and_then(|group| {
+            self.creation_groups.as_ref()?.host_destination(group)
+        });
+        self.inherited = self.creation_destination.as_ref()
+            .and_then(HostGroupDestination::defaults)
+            .cloned();
+        self.inherit = self
+            .inherited
+            .as_ref()
+            .map(InheritedSettings::configured_fields)
+            .unwrap_or_default();
+        if self.grouped {
+            for &(field, enabled) in &self.inheritance_overrides {
+                self.inherit.retain(|current| *current != field);
+                if enabled {
+                    self.inherit.push(field);
+                }
+            }
+        }
+    }
+
+    fn set_inheritance(&mut self, field: InheritedField, enabled: bool, creating: bool) {
+        self.inherit.retain(|current| *current != field);
+        if enabled {
+            self.inherit.push(field);
+        }
+        if creating {
+            self.inheritance_overrides.retain(|(current, _)| *current != field);
+            self.inheritance_overrides.push((field, enabled));
+        }
     }
 
     /// The hosts that can still be added: every other saved host that is not in the list yet.
@@ -222,10 +269,7 @@ impl RecordsEditor {
             .disabled(self.saving)
             .on_click(cx.listener(move |view, checked: &bool, _, cx| {
                 if let Some(details) = &mut view.details {
-                    details.inherit.retain(|listed| *listed != field);
-                    if *checked {
-                        details.inherit.push(field);
-                    }
+                    details.set_inheritance(field, *checked, matches!(&view.edit, Edit::NewHost(_)));
                 }
                 cx.notify();
             }));

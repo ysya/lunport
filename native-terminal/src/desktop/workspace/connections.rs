@@ -19,6 +19,16 @@ impl Workspace {
             self.open_palette(window, cx);
             return;
         }
+        if let Open::ConnectCreatedHost(id) = action {
+            if self.pending_connections.len() < 32 {
+                self.pending_connections.push_back(Open::ConnectReadyHost(id));
+                self.refresh(cx);
+            } else {
+                self.notice = Some("Wait for the workspace to finish loading.".into());
+                cx.notify();
+            }
+            return;
+        }
         if matches!(self.library, Library::Loading) {
             if self.pending_connections.len() < 32 {
                 self.pending_connections.push_back(action);
@@ -37,10 +47,32 @@ impl Workspace {
                     self.open_shell(&id, window, cx);
                 }
             }
+            Open::ConnectReadyHost(id) => {
+                let host = self.records.as_ref()
+                    .filter(|snapshot| !snapshot.account_locked)
+                    .and_then(|snapshot| snapshot.hosts.iter().find(|host| host.id == id));
+                match host {
+                    Some(host) if host.ready => self.open_shell(&id, window, cx),
+                    Some(host) => {
+                        self.notice = Some(format!(
+                            "{} · {}. Open this host's connection details in Connections.",
+                            host.draft.alias, host.readiness,
+                        ));
+                        cx.notify();
+                    }
+                    None => {
+                        self.notice = Some(
+                            "The new host could not be loaded. Check the host in Connections.".into(),
+                        );
+                        cx.notify();
+                    }
+                }
+            }
             Open::Database(id) if self.library.databases().iter().any(|db| db.id == id) => {
                 self.open_database(&id, window, cx)
             }
-            Open::NewHost if editable => self.edit(Edit::NewHost, window, cx),
+            Open::NewHost if editable => self.edit(Edit::NewHost(None), window, cx),
+            Open::NewHostInGroup(id) if editable => self.edit(Edit::NewHost(Some(id)), window, cx),
             Open::NewGroup(parent) if editable => self.edit_group(None, parent.as_deref(), window, cx),
             Open::EditGroup(id) if editable => self.edit_group(Some(&id), None, window, cx),
             Open::LibraryFiles => self.open_library_files(window, cx),

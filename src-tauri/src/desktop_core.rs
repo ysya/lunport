@@ -28,6 +28,7 @@ pub mod host_files;
 pub mod human_cli;
 pub mod library_files;
 mod records;
+pub use records::key_repair;
 pub mod sql;
 pub mod startup;
 pub mod workspace_change;
@@ -44,7 +45,7 @@ pub use records::{
     LibrarySnapshot, ReviewedDeployment,
 };
 #[doc(hidden)]
-pub use records::{isolated_hosts_smoke, isolated_preview};
+pub use records::{isolated_hosts_smoke, isolated_mutable_hosts_smoke, isolated_preview};
 
 pub struct DesktopCore {
     runtime: SyncRuntime,

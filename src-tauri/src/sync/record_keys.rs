@@ -36,9 +36,20 @@ pub fn import_local(
 pub fn import_local_scoped(
     env: &SyncEnv,
     name: &str,
+    private: Zeroizing<String>,
+    origin: EntryOrigin,
+    invocation: Option<&super::record_import::central_local::Invocation>,
+) -> Result<LocalKeyReceipt, AppError> {
+    import_scoped(env, name, private, origin, invocation, None)
+}
+
+fn import_scoped(
+    env: &SyncEnv,
+    name: &str,
     mut private: Zeroizing<String>,
     origin: EntryOrigin,
     invocation: Option<&super::record_import::central_local::Invocation>,
+    expected: Option<&KeySlotPayload>,
 ) -> Result<LocalKeyReceipt, AppError> {
     check_key_destination(env, invocation)?;
     if !crate::sync::slot_rules::valid_slot_name(name) {
@@ -67,6 +78,10 @@ pub fn import_local_scoped(
         .public_key()
         .fingerprint(ssh_key::HashAlg::Sha256)
         .to_string();
+    if let Some(expected) = expected {
+        crate::sync::records_v3::key_material_matches(expected, &public_key, &fingerprint)
+            .map_err(|_| AppError::Other("The selected private key does not match the expected fingerprint.".into()))?;
+    }
     drop(key);
     let entry = VaultEntry {
         private_key: std::mem::take(&mut *private),
@@ -102,6 +117,25 @@ pub fn import_local_file_scoped(
     path: &std::path::Path,
     invocation: Option<&super::record_import::central_local::Invocation>,
 ) -> Result<LocalKeyReceipt, AppError> {
+    import_file_scoped(env, name, path, invocation, None)
+}
+
+pub(crate) fn import_matching_file(
+    env: &SyncEnv,
+    path: &std::path::Path,
+    invocation: Option<&super::record_import::central_local::Invocation>,
+    expected: &KeySlotPayload,
+) -> Result<LocalKeyReceipt, AppError> {
+    import_file_scoped(env, &expected.name, path, invocation, Some(expected))
+}
+
+fn import_file_scoped(
+    env: &SyncEnv,
+    name: &str,
+    path: &std::path::Path,
+    invocation: Option<&super::record_import::central_local::Invocation>,
+    expected: Option<&KeySlotPayload>,
+) -> Result<LocalKeyReceipt, AppError> {
     check_key_destination(env, invocation)?;
     if !crate::sync::slot_rules::valid_slot_name(name) {
         return Err(AppError::Other("local key name is not valid".into()));
@@ -111,12 +145,13 @@ pub fn import_local_file_scoped(
     let text = std::str::from_utf8(&bytes).map_err(|_| {
         AppError::Other("selected file is not readable OpenSSH private key material".into())
     })?;
-    import_local_scoped(
+    import_scoped(
         env,
         name,
         Zeroizing::new(text.to_owned()),
         EntryOrigin::Imported,
         invocation,
+        expected,
     )
 }
 /// Logical deletion does not open private material or erase retained source files/backups.

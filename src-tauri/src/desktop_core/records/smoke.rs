@@ -74,12 +74,35 @@ fn library() -> Result<SyncStateV3, AppError> {
 /// A disposable owner whose library holds two ordered Groups and a grouped host with a jump host, tags and notes.
 #[doc(hidden)]
 pub fn isolated_hosts_smoke() -> Result<(Arc<DesktopCore>, tempfile::TempDir), String> {
-    let probe = record_runtime::StartupProbe::Records {
+    let (core, _, root) = crate::desktop_core::sync_ui::isolated_owner(hosts_probe()?)?;
+    Ok((core, root))
+}
+
+/// A disposable owner for smoke checks that persist host records.
+#[doc(hidden)]
+pub fn isolated_mutable_hosts_smoke() -> Result<(Arc<DesktopCore>, tempfile::TempDir), String> {
+    if cfg!(test) || crate::app_profile::CURRENT == crate::app_profile::AppProfile::Production {
+        return isolated_hosts_smoke();
+    }
+    let parent = crate::fsutil::app_data_root().map_err(|e| e.to_string())?;
+    crate::fsutil::ensure_dir_secure(&parent).map_err(|e| e.to_string())?;
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".host-smoke-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let root = builder.tempdir_in(parent).map_err(|e| e.to_string())?;
+    let (core, _, root) = crate::desktop_core::sync_ui::isolated_owner_in(hosts_probe()?, root)?;
+    Ok((core, root))
+}
+
+fn hosts_probe() -> Result<record_runtime::StartupProbe, String> {
+    Ok(record_runtime::StartupProbe::Records {
         state: Box::new(library().map_err(|e| e.to_string())?),
         fresh: true,
-    };
-    let (core, _, root) = crate::desktop_core::sync_ui::isolated_owner(probe)?;
-    Ok((core, root))
+    })
 }
 
 /// The smoke library with what the interface preview lists besides hosts and Groups: two tunnel rules through `web-1`.

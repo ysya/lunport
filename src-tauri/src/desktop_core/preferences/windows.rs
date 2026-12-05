@@ -22,8 +22,8 @@ use windows::{
     },
 };
 use windows_sys::Win32::{
-    Foundation::WAIT_OBJECT_0,
-    System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE},
+    Foundation::{WAIT_FAILED, WAIT_OBJECT_0},
+    System::Threading::{OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE},
 };
 
 pub(super) fn read(page: Page<'_>, fixture: Option<Fixture<'_>>) -> Result<Option<String>, String> {
@@ -148,13 +148,17 @@ fn run_webview(
     drop(window);
     drop(apartment);
     if let Some(browser) = browser? {
-        // Wait for the fixture writer to shut down so the next process reloads
-        // its settings from disk. Readers can return once they close their controller.
+        // The next fixture process reloads settings from disk after the writer's
+        // browser exits. The fixture watchdog bounds startup and this shutdown wait together.
         // SAFETY: our process handle stays open throughout the wait.
-        if unsafe { WaitForSingleObject(browser.as_raw_handle(), 5_000) } != WAIT_OBJECT_0 {
-            return Err(webview2_com::Error::CallbackError(
-                "The isolated WebView2 browser did not exit after shutdown.".into(),
-            ));
+        match unsafe { WaitForSingleObject(browser.as_raw_handle(), INFINITE) } {
+            WAIT_OBJECT_0 => {}
+            WAIT_FAILED => return Err(Error::from_win32().into()),
+            _ => {
+                return Err(webview2_com::Error::CallbackError(
+                    "Unexpected result waiting for the isolated WebView2 browser to exit.".into(),
+                ));
+            }
         }
     }
     result

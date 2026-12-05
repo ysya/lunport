@@ -17,7 +17,7 @@ pub(in super::super) fn smoke(window: &mut Window, cx: &mut App) {
         RecordsEditor::new(
             core.clone(),
             handle.clone(),
-            Edit::NewHost,
+            Edit::NewHost(None),
             &snapshot,
             window,
             cx,
@@ -50,12 +50,12 @@ pub(in super::super) fn smoke(window: &mut Window, cx: &mut App) {
             .notes
             .update(cx, |i, cx| i.set_value("Primary web host", window, cx));
         assert!(view.password_visible(cx));
-        let Ok(Save::Host(
-            None,
+        let Ok(Save::Create(
             _,
             details,
             HostAuthentication::Password,
             PasswordChange::Keep,
+            None,
             None,
         )) =
             view.prepare(cx)
@@ -86,6 +86,70 @@ pub(in super::super) fn smoke(window: &mut Window, cx: &mut App) {
     });
 }
 
+fn grouped_creation(
+    core: Arc<DesktopCore>,
+    runtime: tokio::runtime::Handle,
+    snapshot: &LibrarySnapshot,
+    group: &GroupView,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let editor = cx.new(|cx| RecordsEditor::new(
+        core.clone(),
+        runtime,
+        Edit::NewHost(Some(group.group.id.clone())),
+        snapshot,
+        window,
+        cx,
+    ));
+    editor.update(cx, |editor, cx| {
+        let Fields::Host { alias, hostname, key, user, port } = &editor.fields else {
+            panic!("expected a host editor");
+        };
+        alias.update(cx, |field, cx| field.set_value("web-3", window, cx));
+        hostname.update(cx, |field, cx| field.set_value("web-3.example.com", window, cx));
+        user.update(cx, |field, cx| field.set_value("invalid user", window, cx));
+        port.update(cx, |field, cx| field.set_value("invalid", window, cx));
+        let fields = editor.details.as_mut().unwrap();
+        assert!(fields.inherits(InheritedField::User));
+        fields.inherit.push(InheritedField::Port);
+        let prepared = editor.prepare(cx).unwrap();
+        let Save::Create(draft, ..) = &prepared else {
+            panic!("expected host creation");
+        };
+        assert!(draft.user.is_empty());
+        assert_eq!(draft.port, 22);
+        assert_eq!(user.read(cx).value().as_ref(), "invalid user");
+        assert_eq!(port.read(cx).value().as_ref(), "invalid");
+        let SaveOutcome::Connect(id) = prepared.save(&core, true).unwrap() else {
+            panic!("expected a connection request for the saved host");
+        };
+        let saved = core.snapshot().unwrap();
+        let host = saved.hosts.iter().find(|host| host.id == id).unwrap();
+        assert_eq!(host.group_id.as_deref(), Some(group.group.id.as_str()));
+        assert_eq!(host.effective_user, "ops");
+        assert_eq!(host.draft.alias, "web-3");
+        assert!(host.ready);
+
+        alias.update(cx, |field, cx| field.set_value("web-4", window, cx));
+        key.update(cx, |select, cx| select.set_selected_index(Some(IndexPath::new(1)), window, cx));
+        let Save::Create(draft, details, auth, _, route, group) = editor.prepare(cx).unwrap() else {
+            panic!("expected host creation");
+        };
+        let change = || PasswordChange::Set(HostPasswordValue::new("fixture".into()));
+        let failed = Save::Create(draft, details, auth, change(), route, group).save(&core, true).unwrap();
+        let SaveOutcome::PasswordRetry(target) = failed else {
+            panic!("the isolated keychain should refuse the write");
+        };
+        let id = target.host_id().to_owned();
+        let retry = Save::Retry(target, change()).save(&core, true).unwrap();
+        assert!(matches!(retry, SaveOutcome::PasswordRetry(target) if target.host_id() == id));
+        let snapshot = core.snapshot().unwrap();
+        assert_eq!(snapshot.hosts.iter().filter(|host| host.draft.alias == "web-4").count(), 1);
+        assert!(snapshot.hosts.iter().any(|host| host.id == id));
+    });
+}
+
 /// A saved host in a Group with a jump host, tags and notes, from a library held in memory. Its check stops at
 /// the jump host and opens no connection.
 fn saved_host(
@@ -94,7 +158,7 @@ fn saved_host(
     cx: &mut App,
     next: impl FnOnce(&mut Window, &mut App) + 'static,
 ) {
-    let (core, dir) = lunport_service::desktop_core::isolated_hosts_smoke().unwrap();
+    let (core, dir) = lunport_service::desktop_core::isolated_mutable_hosts_smoke().unwrap();
     let library = core.snapshot().unwrap();
     let groups: Vec<_> = library.groups.ordered();
     let names: Vec<_> = groups
@@ -104,6 +168,7 @@ fn saved_host(
     assert_eq!(names, ["Operations", "Development"]);
     assert!(library.groups.can_move(groups[0].1, GroupMove::Down));
     assert!(!library.groups.can_move(groups[0].1, GroupMove::Up));
+    grouped_creation(core.clone(), runtime.clone(), &library, groups[0].1, window, cx);
     let host = library
         .hosts
         .iter()

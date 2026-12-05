@@ -15,6 +15,8 @@ mod groups;
 #[cfg(feature = "owned-core")]
 mod host_files;
 #[cfg(feature = "owned-core")]
+mod key_repair;
+#[cfg(feature = "owned-core")]
 mod library_files;
 #[cfg(feature = "owned-core")]
 pub(crate) mod owned;
@@ -42,7 +44,7 @@ use gpui::Focusable;
 #[cfg(feature = "owned-core")]
 pub(crate) use group_editor::GroupEditor;
 #[cfg(feature = "owned-core")]
-pub(crate) use records_editor::{Closed, Connect, Edit, RecordsEditor, Saved};
+pub(crate) use records_editor::{Closed, Connect, CreatedConnection, Edit, RecordsEditor, Saved};
 #[cfg(feature = "owned-core")]
 pub(crate) use {
     database_editor::{
@@ -255,6 +257,8 @@ pub struct Workspace {
     next_id: usize,
     layout: Layout,
     confirming: bool,
+    #[cfg(feature = "owned-core")]
+    repairing_key: bool,
     /// Quick connect, while it is open over the window.
     #[cfg(feature = "owned-core")]
     palette: Option<palette::Palette>,
@@ -281,11 +285,6 @@ impl Workspace {
     pub fn new(source: Source, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window);
-        let weak = cx.weak_entity();
-        window.on_window_should_close(cx, move |window, cx| {
-            weak.update(cx, |this, cx| this.request_window_close(window, cx))
-                .unwrap_or(true)
-        });
         let mut workspace = Self {
             source,
             #[cfg(all(debug_assertions, feature = "owned-core"))]
@@ -305,6 +304,8 @@ impl Workspace {
             next_id: 1,
             layout: Layout::default(),
             confirming: false,
+            #[cfg(feature = "owned-core")]
+            repairing_key: false,
             #[cfg(feature = "owned-core")]
             palette: None,
         };
@@ -920,7 +921,7 @@ impl Workspace {
         }
     }
 
-    fn request_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(super) fn request_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         #[cfg(feature = "owned-core")]
         if crate::system::background(window, cx) {
             return false;

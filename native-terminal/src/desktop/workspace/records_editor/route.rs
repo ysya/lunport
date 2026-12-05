@@ -212,7 +212,7 @@ impl RecordsEditor {
     pub(super) fn read_route(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let id = match &self.edit {
             Edit::Host(host) | Edit::Duplicate(host) => Some(host.id.clone()),
-            Edit::NewHost => None,
+            Edit::NewHost(_) => None,
             Edit::NewKey | Edit::Key(_) => return,
         };
         #[cfg(debug_assertions)]
