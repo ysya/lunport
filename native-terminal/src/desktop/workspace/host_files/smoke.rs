@@ -21,6 +21,39 @@ pub(in super::super) fn smoke(window: &mut Window, cx: &mut App) {
         ],
     };
     let handle = runtime.handle().clone();
+    let workspace = cx.new(|cx| Workspace::new(Source::Smoke, window, cx));
+    workspace.update(cx, |workspace, cx| {
+        use super::super::Library;
+        workspace.open_shell("web-1", window, cx);
+        let first = workspace.layout.active;
+        workspace.open_shell("web-1", window, cx);
+        let second = workspace.layout.active;
+        assert_ne!(first, second);
+        workspace.smoke_key_repair(first, second, window, cx);
+
+        // The owned profile is empty, so its Files operation cannot reach a real server.
+        workspace.source = Source::Owned {
+            core: core.clone(),
+            runtime: handle.clone(),
+        };
+        workspace.open_shell_files(first, window, cx);
+        let files = workspace.layout.active;
+        let Content::HostFiles(view) = &workspace.tab(files).unwrap().content else {
+            panic!("expected a host Files tab");
+        };
+        assert_eq!(view.read(cx).host_id, "web-1");
+        workspace.open_shell_files(second, window, cx);
+        assert_eq!(workspace.layout.active, files);
+        assert_eq!(workspace.tabs.len(), 3);
+
+        workspace.close(first, window, cx);
+        workspace.close(files, window, cx);
+        workspace.open_shell_files(first, window, cx);
+        assert_eq!(workspace.tabs.len(), 1);
+        workspace.library = Library::Ready(Default::default());
+        workspace.open_shell_files(second, window, cx);
+        assert_eq!(workspace.tabs.len(), 1);
+    });
     let document = cx.new(|_| {
         let mut view = HostFiles::idle(core, handle, "00000000000000d1".into(), "web-1".into());
         view.path = folder.path.clone();
@@ -58,7 +91,7 @@ pub(in super::super) fn smoke(window: &mut Window, cx: &mut App) {
         });
         window.on_next_frame(move |window, cx| {
             println!(
-                "Rendered a host's remote folder and a running upload with synthetic entries and refused a folder-name upload."
+                "Verified explicit key repair retry, opening and reusing Files from two terminal tabs, stale targets, remote folder rendering, and upload validation."
             );
             crate::workspace::cloud::smoke(window, cx);
             drop((directory, runtime));

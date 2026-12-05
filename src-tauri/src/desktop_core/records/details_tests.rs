@@ -375,3 +375,99 @@ fn the_host_editor_saves_a_route_with_the_host_and_removes_it_with_address() {
     assert!(owner.host_route(Some(&host.id)).unwrap().route.is_none());
     assert!(owner.snapshot().unwrap().hosts[0].route.is_none());
 }
+
+#[test]
+fn grouped_creation_keeps_reviewed_defaults_and_uses_the_persisted_host_id() {
+    let root = tempfile::tempdir().unwrap();
+    let owner = open_fixture(root.path(), Arc::new(MemKeychain::default())).unwrap();
+    let mut parent = groups::new_group();
+    parent.name = "Operations".into();
+    parent.defaults.user = Some("ops".into());
+    parent.defaults.port = Some(2222);
+    owner.save_group(None, &HostScope::Local, &parent, true).unwrap();
+
+    let parent = owner.snapshot().unwrap().groups.entries.remove(0);
+    let mut child = groups::new_group();
+    child.name = "Web".into();
+    child.parent_id = Some(parent.group.id.clone());
+    owner.save_group(None, &HostScope::Local, &child, false).unwrap();
+    let snapshot = owner.snapshot().unwrap();
+    let group = snapshot.groups.entries.iter().find(|g| g.group.payload == child).unwrap();
+    let destination = snapshot.groups.host_destination(group).unwrap();
+    let preview = destination.defaults().unwrap();
+    assert_eq!(preview.source(InheritedField::User), Some("Operations"));
+
+    let details = HostDetails {
+        inherit: vec![InheritedField::User],
+        ..Default::default()
+    };
+    let target = owner.create_editor_host(
+        &draft("web-1"),
+        &details,
+        HostAuthentication::Password,
+        None,
+        Some(&destination),
+    ).unwrap();
+    let host = owner.snapshot().unwrap().hosts.remove(0);
+    assert_eq!(host.id, target.host_id());
+    assert_eq!(host.group_id.as_deref(), Some(group.group.id.as_str()));
+    assert_eq!(host.effective_user, "ops");
+    assert_eq!(host.effective_port, 22);
+    assert_eq!(host.draft.user, "frank");
+    assert!(host.ready);
+
+    // A failed credential write leaves the committed host available for retry by ID.
+    let oversized = HostPasswordValue::new("x".repeat(16 * 1024 + 1));
+    assert!(owner.change_host_password(&target, Some(oversized)).is_err());
+    assert!(!owner.host_password_status(&host).unwrap());
+    owner.change_host_password(&target, Some(HostPasswordValue::new("fixture".into()))).unwrap();
+    assert!(owner.host_password_status(&host).unwrap());
+    let hosts = owner.snapshot().unwrap().hosts;
+    assert_eq!(hosts.len(), 1);
+    assert_eq!(hosts[0].id, target.host_id());
+
+    let mut changed_parent = parent.group.payload.clone();
+    changed_parent.defaults.user = Some("frank".into());
+    owner.save_group(Some(&parent), &HostScope::Local, &changed_parent, false).unwrap();
+    let stale = owner.create_editor_host(
+        &draft("web-2"),
+        &details,
+        HostAuthentication::Keep,
+        None,
+        Some(&destination),
+    );
+    assert!(stale.is_err());
+    assert_eq!(owner.snapshot().unwrap().hosts.len(), 1);
+}
+
+#[test]
+fn grouped_creation_rejects_changed_and_deleted_destinations_without_writing_a_host() {
+    let root = tempfile::tempdir().unwrap();
+    let owner = open_fixture(root.path(), Arc::new(MemKeychain::default())).unwrap();
+    let mut group = groups::new_group();
+    group.name = "Operations".into();
+    owner.save_group(None, &HostScope::Local, &group, true).unwrap();
+    let original = owner.snapshot().unwrap().groups;
+    let original_group = &original.entries[0];
+    group.name = "Web".into();
+    owner.save_group(Some(original_group), &HostScope::Local, &group, false).unwrap();
+    let create = |group: Option<&groups::HostGroupDestination>| {
+        owner.create_editor_host(
+            &draft("web-1"),
+            &HostDetails::default(),
+            HostAuthentication::Keep,
+            None,
+            group,
+        )
+    };
+    assert!(create(original.host_destination(original_group).as_ref()).is_err());
+    let current = owner.snapshot().unwrap().groups;
+    owner.remove_group(&current.entries[0], &current).unwrap();
+    assert!(create(current.host_destination(&current.entries[0]).as_ref()).is_err());
+    assert!(owner.snapshot().unwrap().hosts.is_empty());
+
+    let target = create(None).unwrap();
+    let host = owner.snapshot().unwrap().hosts.remove(0);
+    assert_eq!(host.id, target.host_id());
+    assert!(host.group_id.is_none());
+}

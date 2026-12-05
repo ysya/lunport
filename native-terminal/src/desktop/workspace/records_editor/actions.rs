@@ -12,6 +12,13 @@ enum HostAction {
 impl RecordsEditor {
     /// The Group a saved host is in. Choosing another offers the move, which is its own change and not part of saving.
     pub(super) fn group_control(&self, form: Div, cx: &mut Context<Self>) -> Div {
+        if let (Edit::NewHost(_), Some(group)) = (&self.edit, &self.group) {
+            return form.child(ui::field(
+                "Group",
+                ui::field_size(Select::new(group).placeholder("Choose an available Group"))
+                    .disabled(self.saving),
+            ));
+        }
         let (Edit::Host(host), Some(group)) = (&self.edit, &self.group) else {
             return form;
         };

@@ -1,5 +1,9 @@
 use super::*;
-use crate::sync::central::{credentials::Background, passwords};
+use crate::sync::{
+    central::{credentials::Background, passwords},
+    record_groups,
+};
+use crate::desktop_core::groups::HostGroupDestination;
 use std::{cell::RefCell, sync::Arc};
 use zeroize::Zeroizing;
 
@@ -9,6 +13,11 @@ pub enum HostAuthentication {
     Password,
     Interactive,
     Key(Arc<KeySummary>),
+    #[doc(hidden)]
+    RepairKey {
+        expected: Arc<KeySummary>,
+        replacement: Arc<KeySummary>,
+    },
 }
 impl HostAuthentication {
     pub(super) fn from_key(key: Option<&KeySummary>) -> Self {
@@ -35,6 +44,16 @@ pub struct HostPasswordTarget {
     generation: u64,
     invocation: Option<Invocation>,
 }
+impl HostPasswordTarget {
+    pub fn host_id(&self) -> &str {
+        &self.id
+    }
+
+    pub(super) fn is_for(&self, host: &EditableHost) -> bool {
+        self.id == host.id && self.revision == host.revision && self.generation == host.generation
+    }
+}
+
 impl DesktopCore {
     pub fn host_password_status(&self, host: &EditableHost) -> Result<bool, String> {
         let guard = Background(self.credentials.as_ref());
@@ -100,6 +119,21 @@ impl DesktopCore {
         }
         self.write_host(original, &draft, Some(details), auth, route)
     }
+    /// Create a host and its route in the selected Group's scope as one Records edit.
+    pub fn create_editor_host(
+        &self,
+        draft: &HostDraft,
+        details: &HostDetails,
+        auth: HostAuthentication,
+        route: Option<&crate::sync::transports::RouteChange>,
+        group: Option<&HostGroupDestination>,
+    ) -> Result<HostPasswordTarget, String> {
+        let draft = with_route_hostname(draft, route.and_then(|change| change.kind.as_ref()));
+        if let Some(problem) = host_problem(None, &draft, details) {
+            return Err(problem.into());
+        }
+        self.write_host_from(None, None, &draft, Some(details), auth, route, group)
+    }
     /// Save a new host that starts from `source`'s saved settings, in its scope and Group, as the web interface's Duplicate
     /// host does: the editor's fields and details replace the source's, and the copy trusts no server key yet. `route` is the route
     /// the copy is saved with, the source's as the editor copied it unless the person chose Address.
@@ -119,7 +153,7 @@ impl DesktopCore {
             expected: None,
             kind: Some(kind),
         });
-        self.write_host_from(None, Some(source), &draft, Some(details), auth, change.as_ref())
+        self.write_host_from(None, Some(source), &draft, Some(details), auth, change.as_ref(), None)
     }
     /// Without `details` the saved tags, notes, jump hosts and inherited settings stay as they are.
     pub(super) fn write_host(
@@ -130,7 +164,7 @@ impl DesktopCore {
         auth: HostAuthentication,
         route: Option<&crate::sync::transports::RouteChange>,
     ) -> Result<HostPasswordTarget, String> {
-        self.write_host_from(original, None, draft, details, auth, route)
+        self.write_host_from(original, None, draft, details, auth, route, None)
     }
     /// Saves `original`, or a new host that starts from `copy_of`'s saved settings, or a new host of its own.
     fn write_host_from(
@@ -141,6 +175,7 @@ impl DesktopCore {
         details: Option<&HostDetails>,
         auth: HostAuthentication,
         route: Option<&crate::sync::transports::RouteChange>,
+        group: Option<&HostGroupDestination>,
     ) -> Result<HostPasswordTarget, String> {
         let id = match original {
             Some(host) => host.id.clone(),
@@ -148,7 +183,9 @@ impl DesktopCore {
         };
         self.with_edit_env(|env| {
             let verified = match &auth {
-                HostAuthentication::Key(key) => Some(verified_key(env, key)?),
+                HostAuthentication::Key(key) | HostAuthentication::RepairKey { replacement: key, .. } => {
+                    Some(verified_key(env, key)?)
+                }
                 _ => None,
             };
             let review = RefCell::new(None);
@@ -178,6 +215,26 @@ impl DesktopCore {
                     }))
                     .map_err(|_| AppError::Other("Invalid host fields.".into()))?
                 };
+                if let Some(target) = group {
+                    let unavailable = || AppError::Other(
+                        "The destination Group changed or is unavailable. Reopen the editor.".into(),
+                    );
+                    let shown = target.group();
+                    let groups = record_groups::list_groups(state)
+                        .map_err(|e| AppError::Other(e.to_string()))?;
+                    let mut matches = groups.iter().filter(|entry| entry.group.id == shown.group.id);
+                    if matches.next() != Some(shown) || matches.next().is_some() || shown.group_error.is_some() {
+                        return Err(unavailable());
+                    }
+                    let ancestors = record_groups::ancestor_path(
+                        state, &shown.group.scope, shown.group.payload.parent_id.as_deref(),
+                    ).map_err(|_| unavailable())?;
+                    if ancestors != target.ancestors {
+                        return Err(unavailable());
+                    }
+                    scope = shown.group.scope.clone();
+                    payload.group_id = Some(shown.group.id.clone());
+                }
                 if let Some(details) = details {
                     details.apply(&mut payload);
                 }
@@ -190,13 +247,13 @@ impl DesktopCore {
                     ));
                 }
                 if payload.inherit.contains(&InheritedField::Authentication)
-                    && !matches!(auth, HostAuthentication::Keep)
+                    && !matches!(auth, HostAuthentication::Keep | HostAuthentication::RepairKey { .. })
                 {
                     return Err(AppError::Other(
                         "Authentication is set by the host group.".into(),
                     ));
                 }
-                match auth {
+                match &auth {
                     HostAuthentication::Password | HostAuthentication::Interactive => {
                         payload.auth = if matches!(auth, HostAuthentication::Password) {
                             AuthKind::Password
@@ -207,6 +264,13 @@ impl DesktopCore {
                     }
                     HostAuthentication::Key(_) => {
                         assign_key(state, &mut payload, verified.as_ref())?
+                    }
+                    HostAuthentication::RepairKey { expected, replacement } => {
+                        key_repair::check_repair_write(
+                            state, original, &payload, expected, replacement,
+                        )?;
+                        payload.inherit.retain(|field| *field != InheritedField::Authentication);
+                        assign_key(state, &mut payload, verified.as_ref())?;
                     }
                     HostAuthentication::Keep => {}
                 }
@@ -223,6 +287,9 @@ impl DesktopCore {
                         false,
                         route,
                         now,
+                    )?,
+                    None if group.is_some() => record_commands::create_host_in_scope_with_route(
+                        state, &id, scope, &payload, false, route, now,
                     )?,
                     None => record_commands::create_host_with_route(
                         state,

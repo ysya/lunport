@@ -462,6 +462,19 @@ pub(crate) fn create_host_with_route(
     } else {
         scope.clone()
     };
+    create_host_in_scope_with_route(state, id, scope, payload, upgrade_confirmed, route, now)
+}
+
+/// Create against an explicit, reviewed Group scope, including an on-device Group.
+pub(crate) fn create_host_in_scope_with_route(
+    state: &SyncStateV3,
+    id: &str,
+    scope: HostScope,
+    payload: &HostPayload,
+    upgrade_confirmed: bool,
+    route: Option<&RouteChange>,
+    now: u64,
+) -> Result<SyncStateV3, AppError> {
     let candidate = crate::sync::record_groups::promote_for_host(state, &scope, payload, upgrade_confirmed, now).map_err(error)?;
     let created = repo::create_host(&candidate, id, scope, payload.clone(), now).map_err(error)?;
     with_route(created, id, route, now)
@@ -734,6 +747,42 @@ mod tests {
     /// `HOST` created in `state` with the route change the editor sent.
     fn host_with(state: &SyncStateV3, change: Option<&RouteChange>) -> SyncStateV3 {
         create_host_with_route(state, HOST, &HostScope::Local, &web("web"), false, change, 1).unwrap()
+    }
+
+    #[test]
+    fn explicit_group_scope_creates_the_host_and_route_in_one_write() {
+        use crate::sync::{
+            record_groups,
+            records_v3::{GroupPayload, GROUP_SCHEMA, GROUPED_HOST_SCHEMA},
+        };
+
+        const NEW_HOST: &str = "0000000000000003";
+        let (mut state, _, _) = crate::sync::central::library_fixture_for_test();
+        let scope = HostScope::Space { space_id: "f".repeat(64) };
+        let group = GroupPayload {
+            schema: GROUP_SCHEMA,
+            name: "Operations".into(),
+            parent_id: None,
+            defaults: Default::default(),
+        };
+        state = record_groups::create_group(&state, OTHER, scope.clone(), group, true, 2).unwrap();
+        let mut payload = web("web-1");
+        payload.schema = GROUPED_HOST_SCHEMA;
+        payload.group_id = Some(OTHER.into());
+        let created = create_host_in_scope_with_route(
+            &state, NEW_HOST, scope.clone(), &payload, false, Some(&first_route(NEW_HOST)), 3,
+        ).unwrap();
+        let saved = repo::get_host(&created, NEW_HOST).unwrap();
+        assert_eq!(saved.host.scope, scope);
+        assert_eq!(saved.host.payload.group_id.as_deref(), Some(OTHER));
+        assert_eq!(transports::get(&created, NEW_HOST), Some(fixtures::iap(NEW_HOST)));
+
+        state.shared_writes_blocked = true;
+        assert!(create_host_in_scope_with_route(
+            &state, NEW_HOST, scope, &payload, false, Some(&first_route(NEW_HOST)), 3,
+        ).is_err());
+        assert!(repo::get_host(&state, NEW_HOST).is_err());
+        assert!(transports::get(&state, NEW_HOST).is_none());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Documents and library navigation backed by this window's Records owner.
 use super::records_editor::{
-    Closed as EditorClosed, Connect, Edit, RecordsEditor, Saved,
+    Closed as EditorClosed, Connect, CreatedConnection, Edit, RecordsEditor, Saved,
 };
 use super::sql_console::{Closed, ExplorerRequest, SqlConsole};
 use super::*;
@@ -71,7 +71,7 @@ impl Workspace {
             return;
         };
         let name = match &edit {
-            Edit::NewHost => "Add host".into(),
+            Edit::NewHost(_) => "Add host".into(),
             Edit::Duplicate(_) => "Duplicate host".into(),
             Edit::Host(host) => format!("Edit {}", host.draft.alias),
             Edit::NewKey => "Add SSH key".into(),
@@ -89,6 +89,11 @@ impl Workspace {
         .detach();
         cx.subscribe_in(&editor, window, |this, _, host: &Connect, window, cx| {
             this.open_shell(&host.0, window, cx);
+        })
+        .detach();
+        cx.subscribe_in(&editor, window, move |this, _, host: &CreatedConnection, window, cx| {
+            this.close(id, window, cx);
+            this.from_connections(crate::connections::Open::ConnectCreatedHost(host.0.clone()), window, cx);
         })
         .detach();
         cx.subscribe_in(&editor, window, move |this, _, _: &EditorClosed, window, cx| {

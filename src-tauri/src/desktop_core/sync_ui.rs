@@ -354,6 +354,21 @@ pub(super) fn isolated_owner(
     ),
     String,
 > {
+    let root = tempfile::tempdir().map_err(|e| e.to_string())?;
+    isolated_owner_in(probe, root)
+}
+
+pub(super) fn isolated_owner_in(
+    probe: crate::sync::record_runtime::StartupProbe,
+    root: tempfile::TempDir,
+) -> Result<
+    (
+        Arc<DesktopCore>,
+        std::sync::mpsc::Receiver<super::Wake>,
+        tempfile::TempDir,
+    ),
+    String,
+> {
     struct NoCredentials;
     impl crate::sync::env::Keychain for NoCredentials {
         fn get(&self, _: &str) -> Result<Option<String>, AppError> {
@@ -368,7 +383,6 @@ pub(super) fn isolated_owner(
             ))
         }
     }
-    let root = tempfile::tempdir().map_err(|e| e.to_string())?;
     let lock = tempfile::tempfile_in(root.path()).map_err(|e| e.to_string())?;
     lock.try_lock().map_err(|e| e.to_string())?;
     let (core, wake) = DesktopCore::unstarted(

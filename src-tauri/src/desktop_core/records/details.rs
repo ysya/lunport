@@ -1,8 +1,8 @@
 //! What the host editor saves beyond the address: tags, notes, jump hosts and the settings left to the Group.
 use super::*;
 use crate::sync::{
-    record_groups::{self, GroupView},
-    records_v3::{is_host_id, HostRecord, GROUPED_HOST_SCHEMA, MAX_JUMPS},
+    record_groups,
+    records_v3::{is_host_id, GroupRecord, HostRecord, GROUPED_HOST_SCHEMA, MAX_JUMPS},
 };
 use std::collections::BTreeSet;
 
@@ -99,6 +99,11 @@ pub struct InheritedSettings {
 }
 
 impl InheritedSettings {
+    /// Fields whose defaults are set by this Group or one of its ancestors.
+    pub fn configured_fields(&self) -> Vec<InheritedField> {
+        self.sources.iter().map(|(field, _)| *field).collect()
+    }
+
     /// The name of the Group a setting comes from. The app default has no Group.
     pub fn source(&self, field: InheritedField) -> Option<&str> {
         self.sources
@@ -112,26 +117,34 @@ impl InheritedSettings {
 pub(super) fn inherited(
     state: &SyncStateV3,
     host: &HostRecord,
-    groups: &[GroupView],
+) -> Option<InheritedSettings> {
+    let path = record_groups::ancestor_path(state, &host.scope, host.payload.group_id.as_deref()).ok()?;
+    inherited_for_path(host, &path)
+}
+
+pub(super) fn inherited_for_path(
+    host: &HostRecord,
+    path: &[GroupRecord],
 ) -> Option<InheritedSettings> {
     let fields = [
         InheritedField::Port,
         InheritedField::User,
         InheritedField::Authentication,
         InheritedField::Jump,
+        InheritedField::KeepaliveSecs,
+        InheritedField::KeepaliveMaxMissed,
+        InheritedField::ConnectTimeoutSecs,
     ];
     let mut preview = host.clone();
     preview.payload.schema = GROUPED_HOST_SCHEMA;
     preview.payload.inherit = fields.to_vec();
-    let effective = record_groups::resolve_effective(state, &preview).ok()?;
+    let effective = record_groups::resolve_with_path(&preview, path).ok()?;
     let sources = fields
         .into_iter()
         .filter_map(|field| {
             let id = effective.inherited_from.get(field.as_str())?;
-            let group = groups
-                .iter()
-                .find(|g| &g.group.id == id && g.group.scope == host.scope)?;
-            Some((field, group.group.payload.name.clone()))
+            let group = path.iter().find(|group| &group.id == id)?;
+            Some((field, group.payload.name.clone()))
         })
         .collect();
     Some(InheritedSettings {

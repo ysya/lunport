@@ -9,7 +9,7 @@ use crate::{
     sync::{
         record_commands::{edit_records, new_host_id},
         record_groups, record_library, record_repository as repo,
-        records_v3::{SyncStateV3, GROUP_SCHEMA},
+        records_v3::{GroupRecord, SyncStateV3, GROUP_SCHEMA},
     },
 };
 
@@ -18,6 +18,24 @@ pub use order::GroupMove;
 
 fn failed(e: repo::RepositoryError) -> AppError {
     AppError::Other(e.to_string())
+}
+
+/// The destination and its effective defaults as shown when a new host editor opens.
+#[derive(Clone, Debug)]
+pub struct HostGroupDestination {
+    pub(super) group: GroupView,
+    pub(super) ancestors: Vec<GroupRecord>,
+    defaults: Option<super::InheritedSettings>,
+}
+
+impl HostGroupDestination {
+    pub fn group(&self) -> &GroupView {
+        &self.group
+    }
+
+    pub fn defaults(&self) -> Option<&super::InheritedSettings> {
+        self.defaults.as_ref()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -57,6 +75,29 @@ impl Groups {
                 })
                 .collect(),
             deletion_token: record_groups::deletion_snapshot_token(rows).map_err(failed)?,
+        })
+    }
+
+    pub fn host_destination(&self, group: &GroupView) -> Option<HostGroupDestination> {
+        let mut current = self.entries.iter().find(|entry| *entry == group)?;
+        let mut path = Vec::new();
+        loop {
+            if current.group_error.is_some() || path.len() == 32 {
+                return None;
+            }
+            path.push(current.group.clone());
+            let Some(parent_id) = &current.group.payload.parent_id else {
+                break;
+            };
+            current = self.entries.iter().find(|entry| {
+                &entry.group.id == parent_id && entry.group.scope == group.group.scope
+            })?;
+        }
+        let defaults = super::records::group_host_defaults(&path);
+        Some(HostGroupDestination {
+            group: group.clone(),
+            ancestors: path.into_iter().skip(1).collect(),
+            defaults,
         })
     }
 

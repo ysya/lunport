@@ -138,10 +138,10 @@ impl Render for RecordsEditor {
         // Whether a saved record has nothing left to save. A record that is not saved yet has no answer.
         let saved = match &self.edit {
             Edit::Host(_) | Edit::Key(_) => Some(self.unchanged(cx) && !self.password.pending()),
-            Edit::NewHost | Edit::Duplicate(_) | Edit::NewKey => None,
+            Edit::NewHost(_) | Edit::Duplicate(_) | Edit::NewKey => None,
         };
         let (symbol, title): (_, SharedString) = match &self.edit {
-            Edit::NewHost => ("server", "New host".into()),
+            Edit::NewHost(_) => ("server", "New host".into()),
             Edit::Duplicate(_) => ("server", "Duplicate host".into()),
             Edit::Host(host) => ("server", host.draft.alias.clone().into()),
             Edit::NewKey => ("key-round", "New key".into()),
@@ -206,7 +206,7 @@ impl Render for RecordsEditor {
             "Working…"
         } else {
             match self.edit {
-                Edit::NewHost | Edit::Duplicate(_) => "Create host",
+                Edit::NewHost(_) | Edit::Duplicate(_) => "Create host",
                 Edit::NewKey => "Generate key",
                 Edit::Host(_) | Edit::Key(_) => "Save changes",
             }
@@ -231,8 +231,17 @@ impl Render for RecordsEditor {
                                     || (matches!(self.fields, Fields::Host { .. })
                                         && self.route_blocks_save(cx)),
                             )
-                            .on_click(cx.listener(|this, _, _, cx| this.submit(cx))),
+                            .on_click(cx.listener(|this, _, _, cx| this.submit(false, cx))),
                     );
+        if matches!(&self.edit, Edit::NewHost(_)) {
+            buttons = buttons.child(
+                Button::new("create-and-connect-record")
+                    .outline()
+                    .child(ui::button_label("Save and connect"))
+                    .disabled(self.saving || self.route_blocks_save(cx))
+                    .on_click(cx.listener(|this, _, _, cx| this.submit(true, cx))),
+            );
+        }
         // A terminal opens on the host as it is saved.
         if let Edit::Host(host) = &self.edit {
             let id = host.id.clone();

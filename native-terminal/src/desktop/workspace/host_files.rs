@@ -427,6 +427,12 @@ impl HostFiles {
 }
 
 impl Workspace {
+    pub(super) fn open_shell_files(&mut self, tab: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(host_id) = self.shell(tab).map(|shell| shell.host_id.clone()) {
+            self.open_host_files(&host_id, window, cx);
+        }
+    }
+
     pub(super) fn open_host_files(
         &mut self,
         host_id: &str,

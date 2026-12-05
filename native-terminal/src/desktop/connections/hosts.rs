@@ -153,7 +153,7 @@ impl Connections {
 
 impl Connections {
     /// The column that narrows the page: every host, those that need attention, each Group and each tag.
-    pub(super) fn collections(&self, entries: &Entries, cx: &mut Context<Self>) -> Div {
+    pub(super) fn collections(&self, entries: &Entries, compact: bool, cx: &mut Context<Self>) -> Div {
         let theme = cx.theme();
         let (border, background, muted) = (theme.border, theme.background, theme.muted_foreground);
         let find = self.find.read(cx).value().trim().to_lowercase();
@@ -172,11 +172,11 @@ impl Connections {
             .pb(rems(1.))
             .child(
                 ui::collection_item("scope-all", "server", "All hosts", entries.hosts.len(), self.scope == Scope::All, cx)
-                    .on_click(cx.listener(|this, _, _, cx| this.browse(Scope::All, cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.browse(Scope::All, window, cx))),
             )
             .child(
                 uncounted_item("scope-recent", "clock-3", "Recent", self.scope == Scope::Recent, cx)
-                    .on_click(cx.listener(|this, _, _, cx| this.browse(Scope::Recent, cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.browse(Scope::Recent, window, cx))),
             )
             .child(
                 ui::collection_item(
@@ -187,7 +187,7 @@ impl Connections {
                     self.scope == Scope::NeedsAttention,
                     cx,
                 )
-                .on_click(cx.listener(|this, _, _, cx| this.browse(Scope::NeedsAttention, cx))),
+                .on_click(cx.listener(|this, _, window, cx| this.browse(Scope::NeedsAttention, window, cx))),
             );
 
         // The Groups' heading, with a new Group and the order of Groups beside it.
@@ -245,7 +245,7 @@ impl Connections {
                         cx,
                     )
                     .pl(rems(1.1))
-                    .on_click(cx.listener(|this, _, _, cx| this.browse(Scope::Ungrouped, cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.browse(Scope::Ungrouped, window, cx))),
                 );
             } else if shown.is_empty() {
                 list = list.child(collection_empty("No matching groups", cx));
@@ -281,7 +281,7 @@ impl Connections {
                         cx,
                     )
                     .pl(rems(1.1))
-                    .on_click(cx.listener(move |this, _, _, cx| this.browse(scope.clone(), cx))),
+                    .on_click(cx.listener(move |this, _, window, cx| this.browse(scope.clone(), window, cx))),
                 );
             }
         }
@@ -302,7 +302,20 @@ impl Connections {
                     .pb(rems(0.5))
                     .text_size(rems(0.8))
                     .font_weight(FontWeight::BOLD)
-                    .child("Browse"),
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child("Browse")
+                    .when(compact, |heading| {
+                        heading.child(
+                            Button::new("close-browse")
+                                .ghost()
+                                .xsmall()
+                                .icon(ui::icon("close"))
+                                .tooltip("Close Browse")
+                                .on_click(cx.listener(|this, _, window, cx| this.close_browse(window, cx))),
+                        )
+                    }),
             )
             .child(
                 div().mx(rems(0.55)).mb(rems(0.5)).child(
@@ -406,7 +419,7 @@ impl Connections {
                         .items_center()
                         .gap(rems(0.4))
                         .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| this.browse(scope.clone(), cx)))
+                        .on_click(cx.listener(move |this, _, window, cx| this.browse(scope.clone(), window, cx)))
                         .child(
                             div()
                                 .size(rems(1.25))
@@ -506,12 +519,21 @@ impl Connections {
     }
 
     /// Shows the hosts of a collection, a Group or a tag, as a press in the browse column does.
-    fn browse(&mut self, scope: Scope, cx: &mut Context<Self>) {
+    fn browse(&mut self, scope: Scope, window: &mut Window, cx: &mut Context<Self>) {
+        if self.compact_browse_open {
+            self.close_browse(window, cx);
+        }
         self.scope = scope;
         self.selected = None;
         self.inspected = None;
         self.selecting = false;
         self.checked.clear();
+        cx.notify();
+    }
+
+    pub(super) fn close_browse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.compact_browse_open = false;
+        self.search.update(cx, |input, cx| input.focus(window, cx));
         cx.notify();
     }
 
@@ -539,7 +561,7 @@ impl Connections {
                 .id(id)
                 .cursor_pointer()
                 .hover(move |link| link.text_color(primary))
-                .on_click(cx.listener(move |this, _, _, cx| this.browse(scope.clone(), cx)))
+                .on_click(cx.listener(move |this, _, window, cx| this.browse(scope.clone(), window, cx)))
                 .child(label)
                 .into_any_element()
         };
@@ -612,7 +634,29 @@ impl Connections {
             if host.user.is_empty() { String::new() } else { format!(" · {}", host.user) }
         );
         let path = if host.path.is_empty() { "Ungrouped".to_owned() } else { host.path.clone() };
-        let mut actions = div().w(rems(2.25)).flex_none().flex().items_center().justify_center();
+        let mut actions = div()
+            .w(rems(if chosen && !selecting && editable { 4. } else { 2.25 }))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center();
+        if chosen && !selecting {
+            let id = host.id.clone();
+            actions = actions.child(
+                Button::new(ElementId::NamedInteger("host-details".into(), index as u64))
+                    .ghost()
+                    .size(rems(1.75))
+                    .icon(ui::icon("info").size(rems(0.875)))
+                    .tooltip("Connection details")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        if !this.selecting && this.selected.as_deref() == Some(id.as_str()) {
+                            this.inspected = Some(id.clone());
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
         if editable && !selecting {
             let id = host.id.clone();
             actions = actions.child(
@@ -758,15 +802,11 @@ impl Connections {
     /// Opens a session on a host that is ready, and the host's editor when it is not.
     fn connect(&mut self, id: &str, ready: bool, tmux: bool, window: &mut Window, cx: &mut Context<Self>) {
         let editable = self.entries.as_ref().is_some_and(|rows| rows.editable);
-        if !ready && editable {
-            self.launch(Open::EditHost(id.to_owned()), window, cx);
-        } else {
-            self.launch(Open::Host(id.to_owned(), tmux), window, cx);
-        }
+        self.launch(open_host_action(id, ready, editable, tmux), window, cx);
     }
 
     /// The page's search, with what clears it, and the switch that chooses several hosts.
-    fn host_toolbar(&self, entries: &Entries, cx: &mut Context<Self>) -> Div {
+    fn host_toolbar(&self, entries: &Entries, compact: bool, cx: &mut Context<Self>) -> Div {
         let muted = cx.theme().muted_foreground;
         let shortcut = if cfg!(target_os = "macos") { "⌘ F" } else { "Ctrl F" };
         let searched = !self.search.read(cx).value().is_empty();
@@ -791,14 +831,38 @@ impl Connections {
             .items_center()
             .gap(rems(0.8))
             .child(
-                div().w(rems(30.)).flex_shrink().min_w_0().child(
-                    Input::new(&self.search)
-                        .h(rems(2.15))
-                        .text_size(rems(0.85))
-                        .prefix(ui::icon("search").text_color(muted))
-                        .suffix(suffix),
-                ),
+                div()
+                    .w(rems(30.))
+                    .when(compact, |field| field.flex_1())
+                    .flex_shrink()
+                    .min_w_0()
+                    .child(
+                        Input::new(&self.search)
+                            .h(rems(2.15))
+                            .text_size(rems(0.85))
+                            .prefix(ui::icon("search").text_color(muted))
+                            .suffix(suffix),
+                    ),
             );
+        if compact {
+            bar = bar.child(
+                ui::small_button("browse-hosts", Some("panel-left-open"), "Browse")
+                    .outline()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.compact_browse_open = true;
+                        this.find.update(cx, |input, cx| input.focus(window, cx));
+                        cx.notify();
+                    })),
+            );
+            if self.scope != Scope::All {
+                bar = bar.child(
+                    ui::small_button("clear-scope", None, "Clear scope")
+                        .ghost()
+                        .tooltip("Show all hosts")
+                        .on_click(cx.listener(|this, _, window, cx| this.browse(Scope::All, window, cx))),
+                );
+            }
+        }
         if entries.editable {
             let selecting = self.selecting;
             let mut toggle = ui::small_button("select-hosts", None, if selecting { "Done" } else { "Select" })
@@ -815,6 +879,13 @@ impl Connections {
             bar = bar.child(div().ml_auto().child(toggle));
         }
         bar
+    }
+
+    fn new_host_action(&self) -> Open {
+        match &self.scope {
+            Scope::Group(id) => Open::NewHostInGroup(id.clone()),
+            _ => Open::NewHost,
+        }
     }
 
     /// The page's actions: a Group's own, a new host, and the menu of what else the library offers.
@@ -847,7 +918,7 @@ impl Connections {
                 .child(
                     ui::button("new-host", Some("plus"), "New host")
                         .primary()
-                        .on_click(cx.listener(|this, _, window, cx| this.launch(Open::NewHost, window, cx))),
+                        .on_click(cx.listener(|this, _, window, cx| this.launch(this.new_host_action(), window, cx))),
                 )
                 .child(
                     Button::new("library-actions")
@@ -871,17 +942,16 @@ impl Connections {
         )
     }
 
-    pub(super) fn hosts_page(&self, entries: &Entries, query: &str, width: gpui::Pixels, window: &Window, cx: &mut Context<Self>) -> Div {
-        let mut shown: Vec<(usize, &HostCard)> = entries
-            .hosts
-            .iter()
-            .enumerate()
-            .filter(|(_, host)| self.scope.holds(host, &entries.groups) && host.matches(query))
-            .collect();
-        // Recent lists the newest connection first, and hosts connected at the same moment by name.
-        if self.scope == Scope::Recent {
-            shown.sort_by(|(_, a), (_, b)| b.recent.cmp(&a.recent).then_with(|| a.name.cmp(&b.name)));
-        }
+    pub(super) fn hosts_page(
+        &self,
+        entries: &Entries,
+        query: &str,
+        width: gpui::Pixels,
+        compact: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let shown = entries.visible_hosts(&self.scope, query);
         let visible: Vec<String> = shown.iter().map(|(_, host)| host.id.clone()).collect();
         let description = match &self.scope {
             Scope::NeedsAttention => Some("Review connection settings and keys before connecting.".into()),
@@ -917,7 +987,7 @@ impl Connections {
             .flex()
             .flex_col()
             .child(header)
-            .child(self.host_toolbar(entries, cx))
+            .child(self.host_toolbar(entries, compact, cx))
             .child(
                 div()
                     .id("hosts-scroll")
@@ -962,7 +1032,7 @@ impl Connections {
             div().child(
                 ui::button("empty-browse", None, "Browse all hosts")
                     .outline()
-                    .on_click(cx.listener(|this, _, _, cx| this.browse(Scope::All, cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.browse(Scope::All, window, cx))),
             )
         } else {
             let mut row = div().flex().gap(rems(0.5));
@@ -971,7 +1041,7 @@ impl Connections {
                     .child(
                         ui::button("empty-new-host", Some("plus"), "New host")
                             .primary()
-                            .on_click(cx.listener(|this, _, window, cx| this.launch(Open::NewHost, window, cx))),
+                            .on_click(cx.listener(|this, _, window, cx| this.launch(this.new_host_action(), window, cx))),
                     )
                     .child(
                         ui::button("empty-import", None, "Import hosts and Groups")

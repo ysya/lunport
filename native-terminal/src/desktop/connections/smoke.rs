@@ -7,6 +7,15 @@ pub(crate) fn run(window: &mut Window, cx: &mut App, next: fn(&mut Window, &mut 
     cx.spawn(async move |cx| {
         let deadline = Instant::now() + Duration::from_secs(15);
         let display = Some(mapped_display(first_window, deadline, cx).await);
+        let tmux = Open::Host("web-1".into(), true);
+        let showing = |action: &Open, cx: &App| {
+            let (_, workspace) = cx.global::<Windows>().workspace.as_ref().unwrap();
+            workspace.upgrade().unwrap().read(cx).showing_fixture(action)
+        };
+        cx.update(|cx| {
+            show_workspace(tmux.clone(), display, cx).unwrap();
+            assert!(showing(&tmux, cx));
+        }).unwrap();
         cx.update(|cx| open(display, cx)).unwrap();
         let (launcher, view) = loop {
             assert!(Instant::now() < deadline, "Connections did not load its fixture catalog");
@@ -20,22 +29,45 @@ pub(crate) fn run(window: &mut Window, cx: &mut App, next: fn(&mut Window, &mut 
             if let Some(ready) = ready { break ready; }
             cx.background_executor().timer(Duration::from_millis(12)).await;
         };
+        let enter = gpui::Keystroke::parse("enter").unwrap();
         launcher.update(cx, |_, window, cx| {
-            assert_eq!(window.display(cx).map(|d|d.id()), display);
-            view.update(cx, |v,cx| {
-                v.search.update(cx,|input,cx|input.set_value("ORDERS postgre",window,cx));
-                assert!(matches!(v.first(cx),Some(Open::Database(_))));
+            assert_eq!(window.display(cx).map(|d| d.id()), display);
+            view.update(cx, |v, cx| {
+                v.search.update(cx, |input, cx| {
+                    input.set_value("ORDERS postgre", window, cx);
+                    input.focus(window, cx);
+                });
+                assert!(v.search_action(cx).is_none(), "Host page search must not select a database");
             });
-            assert!(window.dispatch_keystroke(gpui::Keystroke::parse("enter").unwrap(),cx));
+            assert!(window.dispatch_keystroke(enter.clone(), cx));
+        }).unwrap();
+        assert!(cx.update(|cx| showing(&tmux, cx)).unwrap());
+        launcher.update(cx, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.search.update(cx, |input, cx| input.set_value("WEB-1", window, cx));
+                v.scope = Scope::NeedsAttention;
+                assert!(v.search_action(cx).is_none(), "A ready host is outside Needs attention");
+            });
+            assert!(window.dispatch_keystroke(enter.clone(), cx));
+        }).unwrap();
+        assert!(cx.update(|cx| showing(&tmux, cx)).unwrap());
+        launcher.update(cx, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.scope = Scope::All;
+                v.selecting = true;
+                assert!(v.search_action(cx).is_none(), "Search must not open a host during batch selection");
+                v.selecting = false;
+                v.compact_browse_open = true;
+                assert!(v.search_action(cx).is_none(), "Search must not open a host behind Browse");
+                v.compact_browse_open = false;
+                assert!(matches!(v.search_action(cx), Some(Open::Host(id, false)) if id == "web-1"));
+            });
+            assert!(window.dispatch_keystroke(enter, cx));
         }).unwrap();
         cx.update(|cx| {
-            let (handle, view) = cx.global::<Windows>().workspace.clone().unwrap();
+            let (handle, _) = cx.global::<Windows>().workspace.clone().unwrap();
             assert!(handle == first_window);
-            assert!(view.upgrade().unwrap().read(cx).showing_fixture(&Open::Database(databases::smoke_database().id)));
-            for action in [Open::Host("web-1".into(),false), Open::Host("web-1".into(),true)] {
-                show_workspace(action.clone(), display, cx).unwrap();
-                assert!(view.upgrade().unwrap().read(cx).showing_fixture(&action));
-            }
+            assert!(showing(&Open::Host("web-1".into(), false), cx));
             handle.update(cx, |_, window, _| window.remove_window()).unwrap();
         }).unwrap();
         let (handle, workspace, action) = cx.update(|cx| {
@@ -54,7 +86,7 @@ pub(crate) fn run(window: &mut Window, cx: &mut App, next: fn(&mut Window, &mut 
             window.refresh();
         }).unwrap();
         launcher.update(cx,|_,window,_|window.remove_window()).unwrap();
-        println!("Searched Connections, routed database, SSH and tmux selections to one Workspace, and reopened it after closing its window.");
+        println!("Searched visible Connections hosts, routed database, SSH and tmux selections to Workspace, and reopened it after closing its window.");
     }).detach();
 }
 

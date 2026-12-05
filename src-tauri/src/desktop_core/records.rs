@@ -3,6 +3,7 @@ mod connection_check;
 mod credentials;
 mod details;
 mod key_management;
+pub mod key_repair;
 mod smoke;
 mod ssh_actions;
 use super::DesktopCore;
@@ -21,7 +22,7 @@ pub use credentials::{HostAuthentication, HostPasswordTarget, HostPasswordValue}
 pub use details::{host_problem, tags_from_text, HostDetails, InheritedSettings};
 pub use key_management::{KeyAlgorithm, KeyDeletion};
 #[doc(hidden)]
-pub use smoke::{isolated_hosts_smoke, isolated_preview};
+pub use smoke::{isolated_hosts_smoke, isolated_mutable_hosts_smoke, isolated_preview};
 pub use ssh_actions::{
     DeploymentPreview, DeploymentResult, HostOperation, Outcome as DeployOutcome,
     ReviewedDeployment,
@@ -209,6 +210,25 @@ fn assign_key(
     Ok(())
 }
 
+pub(super) fn group_host_defaults(
+    path: &[crate::sync::records_v3::GroupRecord],
+) -> Option<InheritedSettings> {
+    let group = path.first()?;
+    let payload = serde_json::from_value(serde_json::json!({
+        "schema": crate::sync::records_v3::GROUPED_HOST_SCHEMA,
+        "group_id": group.id,
+        "alias": "preview",
+        "hostname": "preview",
+        "auth": AuthKind::Interactive,
+    })).expect("group defaults preview is a valid host draft");
+    let preview = crate::sync::records_v3::HostRecord {
+        id: "0000000000000000".into(),
+        scope: group.scope.clone(),
+        payload,
+    };
+    details::inherited_for_path(&preview, path)
+}
+
 impl DesktopCore {
     pub fn snapshot(&self) -> Result<LibrarySnapshot, String> {
         self.with_env(|env| {
@@ -228,7 +248,7 @@ impl DesktopCore {
                 .hosts
                 .into_iter()
                 .map(|row| {
-                    let inherited = details::inherited(&state, &row.host, &records.groups);
+                    let inherited = details::inherited(&state, &row.host);
                     let payload = row.host.payload;
                     EditableHost {
                         details: HostDetails::of(&payload),

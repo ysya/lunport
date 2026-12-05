@@ -52,7 +52,7 @@ impl PasswordEditor {
             .detach();
         }
         Self {
-            saved: if matches!(edit, Edit::NewHost | Edit::Duplicate(_)) {
+            saved: if matches!(edit, Edit::NewHost(_) | Edit::Duplicate(_)) {
                 Some(Ok(false))
             } else {
                 None
@@ -189,7 +189,7 @@ impl RecordsEditor {
                         .small()
                         .label("Retry password change")
                         .disabled(self.saving)
-                        .on_click(cx.listener(|v, _, _, cx| v.submit(cx))),
+                        .on_click(cx.listener(|v, _, _, cx| v.submit(false, cx))),
                 )
                 .child(
                     action("discard-password", "Discard password change")

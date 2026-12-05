@@ -72,11 +72,11 @@ fn recovery(shell: &Shell, phase: Phase) -> Recovery {
             needs_key: true,
         };
     }
-    if let Some(host) = missing_key(&shell.status) {
+    if let Some((host, _)) = missing_key(&shell.status) {
         return Recovery {
             title: "SSH private key unavailable".into(),
             text: format!("The SSH private key for “{host}” is unavailable on this device."),
-            hint: "Open Keys to review this host’s key and set up automatic encrypted sync. If you import the matching private key, select it for this host before retrying.",
+            hint: "Review or restore the expected key before retrying.",
             needs_key: true,
         };
     }
@@ -105,13 +105,13 @@ fn recovery(shell: &Shell, phase: Phase) -> Recovery {
     }
 }
 
-/// The host named in the broker's "<host> needs key <id> on this device." sentence.
-fn missing_key(status: &str) -> Option<&str> {
+/// The host and key named in the broker's "<host> needs key <id> on this device." sentence.
+pub(super) fn missing_key(status: &str) -> Option<(&str, &str)> {
     let rest = status.strip_suffix(" on this device.")?;
     let rest = rest.strip_suffix(" material").unwrap_or(rest);
     let (host, key) = rest.rsplit_once(" needs key ")?;
     (key.len() == 32 && key.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) && !host.is_empty())
-        .then_some(host)
+        .then_some((host, key))
 }
 
 /// A button of the web interface's `xs` size: a 1.5rem high row of an optional icon and its label.
@@ -373,14 +373,19 @@ impl Workspace {
             _ => "Reconnect",
         };
         let mut actions = div().flex().flex_wrap().flex_none().items_center().gap(rems(0.4));
-        // Keys are a page of the library window, which is where a missing key is looked into.
         #[cfg(feature = "owned-core")]
         if words.needs_key {
-            actions = actions.child(
+            let targeted = missing_key(&shell.status).is_some();
+            actions = actions.child(if targeted {
+                small(("repair-key", id), Some("key-round"), "Repair key…", 0.8)
+                    .primary()
+                    .disabled(self.repairing_key)
+                    .on_click(cx.listener(move |this, _, window, cx| this.repair_key(id, window, cx)))
+            } else {
                 small(("open-keys", id), Some("key-round"), "Open Keys", 0.8)
                     .primary()
-                    .on_click(|_, _, cx| crate::connections::open_in_library(crate::connections::Open::Keys, cx)),
-            );
+                    .on_click(|_, _, cx| crate::connections::open_in_library(crate::connections::Open::Keys, cx))
+            });
         }
         let reconnect = small(("reconnect", id), Some("rotate-cw"), again, 0.8)
             .on_click(cx.listener(move |this, _, window, cx| this.reconnect_shell(id, window, cx)));
@@ -513,7 +518,14 @@ impl Workspace {
                                     .item(PopupMenuItem::label(address.clone()))
                                     .item(PopupMenuItem::label(status.clone()))
                                     .item(PopupMenuItem::label(format!("SSH · {cols} × {rows}")))
-                                    .separator()
+                                    .separator();
+                                #[cfg(feature = "owned-core")]
+                                let menu = menu.item(
+                                    PopupMenuItem::new("Open files")
+                                        .icon(ui::icon("folder"))
+                                        .on_click(on(Workspace::open_shell_files)),
+                                );
+                                let menu = menu
                                     .item(
                                         PopupMenuItem::new("Find in terminal")
                                             .icon(ui::icon("search"))
@@ -775,14 +787,14 @@ mod tests {
     use super::missing_key;
 
     #[test]
-    fn a_missing_key_names_its_host_only_in_the_brokers_sentence() {
+    fn a_missing_key_names_its_host_and_key_in_the_brokers_sentence() {
         assert_eq!(
             missing_key("web-1 needs key 0123456789abcdef0123456789abcdef on this device."),
-            Some("web-1")
+            Some(("web-1", "0123456789abcdef0123456789abcdef"))
         );
         assert_eq!(
             missing_key("web-1 needs key 0123456789abcdef0123456789abcdef material on this device."),
-            Some("web-1")
+            Some(("web-1", "0123456789abcdef0123456789abcdef"))
         );
         assert_eq!(missing_key("web-1 needs key 0123 on this device."), None);
         assert_eq!(missing_key("Connection reset by peer"), None);
