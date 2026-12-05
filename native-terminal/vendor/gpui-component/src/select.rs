@@ -892,7 +892,7 @@ where
                                         .border_1()
                                         .border_color(cx.theme().border)
                                         .rounded(popup_radius)
-                                        .shadow_md()
+                                        .shadow_xs()
                                         .child(
                                             List::new(&self.list)
                                                 .when_some(
