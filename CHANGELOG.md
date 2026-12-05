@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.5.0](https://github.com/ysya/lunport/compare/v2.4.0...v2.5.0) (2026-12-05)
+
+
+### Features
+
+* **desktop:** streamline host workflows and soften dropdown shadows ([#32](https://github.com/ysya/lunport/issues/32)) ([669732f](https://github.com/ysya/lunport/commit/669732fa69ea40ffad6628d7e2ce309e552e2e5a))
+
 ## [2.4.0](https://github.com/ysya/lunport/compare/v2.2.0...v2.4.0) (2026-12-04)
 
 
