@@ -303,6 +303,11 @@ fn open_workspace(
             window.set_window_title("Workspace");
             settings::watch_window(window);
             let workspace = cx.new(|cx| Workspace::new(source, window, cx));
+            let weak = workspace.downgrade();
+            window.on_window_should_close(cx, move |window, cx| {
+                weak.update(cx, |view, cx| view.request_window_close(window, cx))
+                    .unwrap_or(true)
+            });
             if smoke {
                 workspace.update(cx, |view, cx| view.smoke(window, cx));
             }

@@ -285,11 +285,6 @@ impl Workspace {
     pub fn new(source: Source, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window);
-        let weak = cx.weak_entity();
-        window.on_window_should_close(cx, move |window, cx| {
-            weak.update(cx, |this, cx| this.request_window_close(window, cx))
-                .unwrap_or(true)
-        });
         let mut workspace = Self {
             source,
             #[cfg(all(debug_assertions, feature = "owned-core"))]
@@ -926,7 +921,7 @@ impl Workspace {
         }
     }
 
-    fn request_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(super) fn request_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         #[cfg(feature = "owned-core")]
         if crate::system::background(window, cx) {
             return false;
