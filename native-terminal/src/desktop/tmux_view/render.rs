@@ -7,6 +7,7 @@ use gpui_component::{
     ActiveTheme, Disableable, Sizable,
     button::{Button, ButtonVariant, ButtonVariants},
     input::{Input, InputState},
+    menu::ContextMenuExt,
 };
 
 /// A small button of the web interface (`size="sm"`): an optional icon before its label.
@@ -65,7 +66,7 @@ impl TmuxView {
     }
 
     /// The message tmux gave after the session was attached, which the tab shows until it is dismissed.
-    fn error(&self) -> Option<&str> {
+    pub(super) fn error(&self) -> Option<&str> {
         let snapshot = self.snapshot.as_ref().filter(|_| !self.ended)?;
         (!self.status.is_empty() && self.status != snapshot.session_name).then_some(self.status.as_str())
     }
@@ -125,17 +126,20 @@ impl TmuxView {
             .gap(rems(0.2))
             .min_w_0()
             .overflow_x_scroll();
+        let session = self.layout_target();
         for (i, w) in model.windows.iter().enumerate() {
             let id = w.id.clone();
             let chosen = self.active().is_some_and(|active| active.id == id);
-            windows = windows.child(
+            let tab = div().flex().flex_none().items_center()
+                .when(chosen, |tab| tab.rounded(theme.radius).bg(theme.accent).pr(rems(0.2)));
+            let tab = tab.child(
                 Button::new(("tmux-window", i))
                     .ghost()
                     .small()
                     .h(rems(1.75))
                     .px(rems(0.625))
                     .max_w(rems(12.))
-                    .when(chosen, |b| b.bg(theme.accent).text_color(theme.accent_foreground))
+                    .when(chosen, |b| b.pr(rems(0.25)).text_color(theme.accent_foreground))
                     .tooltip(SharedString::from(w.name.clone()))
                     .child(
                         div()
@@ -160,13 +164,35 @@ impl TmuxView {
                         }
                     })),
             );
-            if chosen {
-                windows = windows.child(
-                    icon_small("terminate-window", "close", "Terminate window…")
+            let tab = tab.when(chosen, |tab| {
+                let window_id = w.id.clone();
+                tab.child(
+                    Button::new(("terminate-window", i)).ghost().xsmall()
+                        .size(rems(1.4))
+                        .icon(ui::icon("close").size(rems(0.75)))
+                        .text_color(theme.muted_foreground)
+                        .tooltip("Terminate window…")
                         .disabled(self.ending)
-                        .on_click(cx.listener(|this, _, window, cx| this.request_end(false, window, cx))),
-                );
-            }
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if this.active().is_some_and(|active| active.id == window_id) {
+                                this.request_end(false, window, cx);
+                            }
+                        })),
+                )
+            });
+            windows = if let Some(session) = session.clone() {
+                let view = cx.weak_entity();
+                let id = w.id.clone();
+                windows.child(
+                    div().id(SharedString::from(format!("tmux-window-tab-{id}")))
+                        .flex_none()
+                        .child(tab.context_menu(move |menu, window, cx| {
+                            Self::window_menu(menu, &view, &session, &id, window, cx)
+                        })),
+                )
+            } else {
+                windows.child(tab)
+            };
         }
         let selected = self.active().is_some();
         let pane_actions = div()
@@ -427,6 +453,8 @@ impl TmuxView {
 
     /// The panes of the window on screen, where tmux placed them.
     fn viewport(&self, cx: &mut Context<Self>) -> Option<Div> {
+        use gpui_component::menu::ContextMenuExt;
+
         let active = self.active()?;
         let theme = cx.theme();
         let font_size = crate::settings::terminal_style(cx).font_size;
@@ -482,6 +510,9 @@ impl TmuxView {
             let x = |n: u16| relative(f32::from(n) / f32::from(active.width));
             let y = |n: u16| relative(f32::from(n) / f32::from(active.height));
             let id = pane.id.clone();
+            let target = self.pane_target(&active.id, &id);
+            let entity = cx.weak_entity();
+
             let contents = if let Some(reason) = &view.error {
                 let target = id.clone();
                 div()
@@ -494,20 +525,26 @@ impl TmuxView {
                     .text_size(rems(0.8))
                     .child(format!("Unable to load pane: {reason}"))
                     .child(
-                        small(SharedString::from(format!("reload-{id}")), Some("rotate-cw"), "Reload pane")
-                            .outline()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.request_capture(&target);
-                                cx.notify();
-                            })),
+                        small(
+                            SharedString::from(format!("reload-{id}")),
+                            Some("rotate-cw"),
+                            "Reload pane",
+                        )
+                        .outline()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.request_capture(&target);
+                            cx.notify();
+                        })),
                     )
                     .into_any_element()
             } else {
                 view.terminal.clone().into_any_element()
             };
-            let chosen = pane.id == self.location.pane(active) && active.panes.iter().filter(|p| p.visible).count() > 1;
+            let chosen = pane.id == self.location.pane(active)
+                && active.panes.iter().filter(|p| p.visible).count() > 1;
             area = area.child(
                 div()
+                    .id(SharedString::from(format!("tmux-pane-{id}")))
                     .absolute()
                     .left(x(pane.left))
                     .top(y(pane.top))
@@ -515,25 +552,115 @@ impl TmuxView {
                     .h(y(pane.height))
                     .overflow_hidden()
                     .bg(theme.background)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            if this.active().is_some_and(|active| active.active_pane_id != id) {
-                                this.command(|c| c.select_pane(&id));
-                            }
-                            this.location.switch_pane(&id);
-                            #[cfg(feature = "owned-core")]
-                            this.remember_workspace(false, cx);
-                            cx.notify();
-                        }),
-                    )
-                    .child(contents)
-                    .when(chosen, |pane| {
-                        pane.child(div().absolute().inset_0().border_1().border_color(selected))
-                    }),
+                    .child(
+                        div()
+                            .size_full()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    if this
+                                        .active()
+                                        .is_some_and(|active| active.active_pane_id != id)
+                                    {
+                                        this.command(|c| c.select_pane(&id));
+                                    }
+                                    this.location.switch_pane(&id);
+                                    #[cfg(feature = "owned-core")]
+                                    this.remember_workspace(false, cx);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(contents)
+                            .when(chosen, |pane| {
+                                pane.child(
+                                    div().absolute().inset_0().border_1().border_color(selected),
+                                )
+                            })
+                            .context_menu(move |menu, _, cx| {
+                                if let Some(target) = &target {
+                                    Self::captured_pane_menu(menu, &entity, target, cx)
+                                } else {
+                                    menu
+                                }
+                            }),
+                    ),
             );
         }
-        Some(area)
+        let dead = active.panes.iter().filter(|p| p.visible && p.dead);
+        let mut actions = div()
+            .id("exited-tmux-panes")
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(rems(0.7))
+            .px(rems(0.8))
+            .pb(rems(0.3))
+            .overflow_x_scroll();
+        let mut has_actions = false;
+        for pane in dead {
+            let Some(target) = self.pane_target(&active.id, &pane.id) else {
+                continue;
+            };
+            has_actions = true;
+            let close = target.clone();
+            actions = actions.child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(rems(0.35))
+                    .text_size(rems(0.8))
+                    .text_color(theme.muted_foreground)
+                    .child(format!("Pane {} exited", pane.id))
+                    .child(
+                        small(
+                            SharedString::from(format!("restart-exited-pane-{}", pane.id)),
+                            None,
+                            "Restart",
+                        )
+                        .ghost()
+                        .disabled(self.ending)
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.pane_action(
+                                    &target,
+                                    super::pane_actions::PaneAction::Restart,
+                                    window,
+                                    cx,
+                                );
+                            },
+                        )),
+                    )
+                    .child(
+                        small(
+                            SharedString::from(format!("close-exited-pane-{}", pane.id)),
+                            None,
+                            "Close…",
+                        )
+                        .ghost()
+                        .disabled(self.ending)
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.pane_action(
+                                    &close,
+                                    super::pane_actions::PaneAction::Close,
+                                    window,
+                                    cx,
+                                );
+                            },
+                        )),
+                    ),
+            );
+        }
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .child(area)
+                .when(has_actions, |viewport| viewport.child(actions)),
+        )
     }
 }
 
@@ -592,6 +719,7 @@ impl Render for TmuxView {
         }
         let error = self.error().map(str::to_owned);
         root.children(self.toolbar(cx))
+            .children(self.rename_editor(cx))
             .children(self.viewport(cx))
             .when_some(error, |root, error| root.child(Self::error_bar(error, cx)))
     }

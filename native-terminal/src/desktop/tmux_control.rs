@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt::Write;
 use std::time::{Duration, Instant};
 
+mod actions;
 mod terminate;
 
 const LINE_LIMIT: usize = 1024 * 1024;
@@ -13,8 +14,9 @@ const MAX_VISIBLE_PANES: usize = 16;
 const MAX_WINDOW_CELLS: usize = 1_048_576;
 const MAX_WINDOW_BYTES: usize = 144 * 1024 * 1024;
 const MAX_SNAPSHOT_ROWS: usize = 4096;
+const PANE_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const TIMEOUT: Duration = Duration::from_secs(30);
-const SNAPSHOT_FORMAT: &str = "#{session_id}|#{session_created}|#{pid}:#{start_time}|#{window_id}|#{window_index}|#{window_active}|#{window_width}|#{window_height}|#{window_zoomed_flag}|#{pane_id}|#{pane_left}|#{pane_top}|#{pane_width}|#{pane_height}|#{pane_active}|#{destroy-unattached}|#{window_name}";
+const SNAPSHOT_FORMAT: &str = "#{session_id}|#{session_created}|#{pid}:#{start_time}|#{window_id}|#{window_index}|#{window_active}|#{window_width}|#{window_height}|#{window_zoomed_flag}|#{pane_id}|#{pane_left}|#{pane_top}|#{pane_width}|#{pane_height}|#{pane_active}|#{pane_dead}|#{destroy-unattached}|#{window_name}";
 const MODE_FORMAT: &str = "#{cursor_x}|#{cursor_y}|#{alternate_saved_x}|#{alternate_saved_y}|#{alternate_on}|#{cursor_flag}|#{keypad_cursor_flag}|#{keypad_flag}|#{bracket_paste_flag}|#{mouse_any_flag}|#{mouse_button_flag}|#{mouse_standard_flag}|#{mouse_sgr_flag}|#{mouse_utf8_flag}|#{origin_flag}|#{insert_flag}|#{wrap_flag}";
 
 #[derive(Debug, Clone)]
@@ -26,6 +28,7 @@ pub struct Pane {
     pub height: u16,
     pub active: bool,
     pub visible: bool,
+    pub dead: bool,
 }
 #[derive(Debug, Clone)]
 pub struct Window {
@@ -36,6 +39,7 @@ pub struct Window {
     pub width: u16,
     pub height: u16,
     pub panes: Vec<Pane>,
+    pub zoomed: bool,
 }
 #[derive(Debug, Clone)]
 pub struct Snapshot {
@@ -129,8 +133,8 @@ fn snapshot(lines: &[Vec<u8>], session: &(String, String)) -> Result<Snapshot, S
     let mut destroy_unattached = false;
     for bytes in lines {
         let row = String::from_utf8_lossy(bytes);
-        let f: Vec<_> = row.splitn(17, '|').collect();
-        if f.len() != 17
+        let f: Vec<_> = row.splitn(18, '|').collect();
+        if f.len() != 18
             || f[0] != session.0
             || number::<u64>(f[1]).is_err()
             || !f[2]
@@ -146,7 +150,7 @@ fn snapshot(lines: &[Vec<u8>], session: &(String, String)) -> Result<Snapshot, S
         if (created.as_str(), server.as_str()) != row_identity {
             return Err("Invalid tmux snapshot.".into());
         }
-        destroy_unattached |= !matches!(f[15], "" | "off" | "0" | "false");
+        destroy_unattached |= !matches!(f[16], "" | "off" | "0" | "false");
         let wid = id(f[3], b'@')?;
         let pid = id(f[9], b'%')?;
         let index = number(f[4])?;
@@ -155,7 +159,8 @@ fn snapshot(lines: &[Vec<u8>], session: &(String, String)) -> Result<Snapshot, S
         dimensions(width, height)?;
         let window = windows.entry(wid.to_owned()).or_insert_with(|| Window {
             id: wid.into(),
-            name: f[16].into(),
+            name: display_name(f[17]),
+            zoomed: f[8] == "1",
             index,
             width,
             height,
@@ -179,7 +184,8 @@ fn snapshot(lines: &[Vec<u8>], session: &(String, String)) -> Result<Snapshot, S
             width: number(f[12])?,
             height: number(f[13])?,
             active: f[14] == "1",
-            visible: f[8] != "1" || f[14] == "1",
+            visible: !window.zoomed || f[14] == "1",
+            dead: f[15] == "1",
         };
         dimensions(pane.width, pane.height)?;
         if pane.visible
@@ -229,6 +235,11 @@ fn snapshot(lines: &[Vec<u8>], session: &(String, String)) -> Result<Snapshot, S
         windows,
     })
 }
+// tmux stores a doubled backslash in window and session names.
+fn display_name(name: &str) -> String {
+    name.replace("\\\\", "\\")
+}
+
 fn unescape(input: &[u8], capture: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(input.len());
     let mut i = 0;
@@ -331,6 +342,14 @@ enum Kind {
     Capture(String),
     Action,
     EndSession,
+    SubscribePaneState,
+}
+#[derive(PartialEq, Eq)]
+enum PaneWatch {
+    Unrequested,
+    Pending,
+    Subscribed,
+    Poll,
 }
 struct Request {
     kind: Kind,
@@ -357,6 +376,8 @@ pub struct Control {
     queued_bytes: usize,
     topology_announced: bool,
     dirty: bool,
+    pane_watch: PaneWatch,
+    last_snapshot: Instant,
 }
 impl Control {
     pub fn new() -> Self {
@@ -371,6 +392,8 @@ impl Control {
             queued_bytes: 0,
             topology_announced: false,
             dirty: false,
+            pane_watch: PaneWatch::Unrequested,
+            last_snapshot: Instant::now(),
         }
     }
     pub fn dispatch(
@@ -387,9 +410,13 @@ impl Control {
             // The transport rejected this whole frame before any bytes were sent.
             let unsent = self.requests.pop_back().expect("queued tmux command");
             self.queued_bytes -= unsent.bytes;
-            if matches!(unsent.kind, Kind::Snapshot) {
-                self.dirty = true;
-                self.topology_announced = false;
+            match unsent.kind {
+                Kind::Snapshot => {
+                    self.dirty = true;
+                    self.topology_announced = false;
+                }
+                Kind::SubscribePaneState => self.pane_watch = PaneWatch::Poll,
+                _ => {}
             }
             return Err(reason);
         }
@@ -422,6 +449,17 @@ impl Control {
             .map(|s| s.0.as_str())
             .ok_or_else(|| "Waiting for tmux attachment.".into())
     }
+    pub fn subscribe_pane_state(&mut self) -> Result<Vec<u8>, String> {
+        if self.pane_watch != PaneWatch::Unrequested {
+            return Ok(vec![]);
+        }
+        let wire = self.enqueue(
+            Kind::SubscribePaneState,
+            vec!["refresh-client -B 'lunport-pane-state:%*:#{pane_dead}'".into()],
+        )?;
+        self.pane_watch = PaneWatch::Pending;
+        Ok(wire)
+    }
     pub fn snapshot(&mut self) -> Result<Vec<u8>, String> {
         if self
             .requests
@@ -435,6 +473,9 @@ impl Control {
             Kind::Snapshot,
             vec![format!("list-panes -s -t '{sid}:' -F '{SNAPSHOT_FORMAT}'")],
         );
+        if result.is_ok() {
+            self.last_snapshot = Instant::now();
+        }
         self.topology_announced = false;
         self.dirty = result.is_err();
         result
@@ -520,6 +561,15 @@ impl Control {
                     .is_some_and(|r| r.started.elapsed() >= TIMEOUT))
         {
             self.exit(Update::Exit("The tmux client stopped responding.".into()), &mut out)
+        }
+        if self.pane_watch == PaneWatch::Poll
+            && self.last_snapshot.elapsed() >= PANE_POLL_INTERVAL
+            && !self
+                .requests
+                .iter()
+                .any(|r| matches!(r.kind, Kind::Snapshot))
+        {
+            self.dirty = true;
         }
         self.announce(&mut out);
         out
@@ -623,7 +673,7 @@ impl Control {
                     self.exit(Update::CloseWorkspace, out);
                     return;
                 }
-                self.session = Some((s.into(), String::from_utf8_lossy(name).into()));
+                self.session = Some((s.into(), display_name(&String::from_utf8_lossy(name))));
                 self.dirty = true;
             }
             b"%output" | b"%extended-output" => {
@@ -649,6 +699,15 @@ impl Control {
                 }
                 out.push(Update::Output(p.into(), unescape(data, false)))
             }
+            b"%subscription-changed" => {
+                let (name, rest) = split(rest);
+                let (session, _) = split(rest);
+                if name == b"lunport-pane-state"
+                    && self.session.as_ref().is_some_and(|s| s.0.as_bytes() == session)
+                {
+                    self.dirty = true;
+                }
+            }
             b"%layout-change"
             | b"%session-window-changed"
             | b"%sessions-changed"
@@ -671,7 +730,10 @@ impl Control {
             return;
         };
         if !failed {
-            if matches!(req.kind, Kind::Action | Kind::Layout | Kind::EndSession) {
+            if matches!(
+                req.kind,
+                Kind::Action | Kind::Layout | Kind::EndSession | Kind::SubscribePaneState
+            ) {
                 // Input batches can have 128 replies. Only their completion matters.
                 req.replies.push(Vec::new());
             } else {
@@ -693,6 +755,11 @@ impl Control {
                 Kind::Capture(pane) => Update::CaptureError(pane, reason),
                 Kind::Snapshot => Update::SnapshotError(reason),
                 Kind::Action | Kind::Layout | Kind::NewWindow | Kind::EndSession => Update::Error(reason),
+                Kind::SubscribePaneState => {
+                    // Older tmux servers may reject -B. Keep the attachment and poll.
+                    self.pane_watch = PaneWatch::Poll;
+                    return;
+                }
             });
             return;
         }
@@ -717,6 +784,10 @@ impl Control {
                 }.map_or_else(|| Update::Error("Could not identify the new tmux window.".into()), |id| Update::NewWindow(id.to_owned()))
             }
             Kind::Action => return,
+            Kind::SubscribePaneState => {
+                self.pane_watch = PaneWatch::Subscribed;
+                return;
+            }
             Kind::EndSession => {
                 self.exit(Update::CloseWorkspace, out);
                 return;
@@ -769,9 +840,9 @@ mod tests {
     #[test]
     fn rejects_rows_from_different_tmux_session_instances() {
         let session = ("$3".to_owned(), "main".to_owned());
-        let first = b"$3|2|4:5|@12|0|1|80|24|0|%0|0|0|80|24|1|off|shell".to_vec();
+        let first = b"$3|2|4:5|@12|0|1|80|24|0|%0|0|0|80|24|1|0|off|shell".to_vec();
         let other = |created, server| {
-            format!("$3|{created}|{server}|@13|1|0|80|24|0|%1|0|0|80|24|1|off|logs")
+            format!("$3|{created}|{server}|@13|1|0|80|24|0|%1|0|0|80|24|1|0|off|logs")
                 .into_bytes()
         };
         assert!(snapshot(&[first.clone(), other("2", "4:5")], &session).is_ok());
@@ -784,7 +855,7 @@ mod tests {
         let session = ("$1".to_string(), "test".to_string());
         let row = |id, left, width, height, zoom, active| {
             format!(
-                "$1|1|1:1|@1|1|1|4096|512|{zoom}|%{id}|{left}|0|{width}|{height}|{active}|off|test"
+                "$1|1|1:1|@1|1|1|4096|512|{zoom}|%{id}|{left}|0|{width}|{height}|{active}|0|off|test"
             )
             .into_bytes()
         };
@@ -855,7 +926,7 @@ mod tests {
         c.snapshot().unwrap();
         c.feed(&frame(
             1,
-            b"$0|2|4:5|@0|0|1|80|24|0|%0|0|0|80|24|1|off|shell\n",
+            b"$0|2|4:5|@0|0|1|80|24|0|%0|0|0|80|24|1|0|off|shell\n",
         ));
         assert!(c.split_pane("@1", Split::Horizontal).is_err());
         assert_eq!(c.new_window().unwrap(), b"new-window -P -F '#{window_id}' -t '$0:'\n");
@@ -882,7 +953,7 @@ mod tests {
         c.snapshot().unwrap();
         let updates = c.feed(&frame(
             1,
-            b"$0|2|4:5|@0|0|1|80|24|0|%0|0|0|80|24|1|off|shell\n",
+            b"$0|2|4:5|@0|0|1|80|24|0|%0|0|0|80|24|1|0|off|shell\n",
         ));
         let Update::Snapshot(mut model) = updates.into_iter().next().unwrap() else {
             panic!()
@@ -917,10 +988,10 @@ mod tests {
         let mut c = attached();
         c.snapshot().unwrap();
         assert!(c.feed(b"%layout-change @0\n%window-add @2\n").is_empty());
-        let data=frame(4,b"$0|2|4:5|@0|0|1|80|24|1|%0|0|0|80|24|1|on|a|b\n$0|2|4:5|@0|0|1|80|24|1|%1|41|0|39|24|0|off|a|b\n");
+        let data=frame(4,b"$0|2|4:5|@0|0|1|80|24|1|%0|0|0|80|24|1|0|on|a|b\n$0|2|4:5|@0|0|1|80|24|1|%1|41|0|39|24|0|1|off|a|b\n");
         let updates = c.feed(&data);
         assert!(
-            matches!(&updates[..],[Update::Snapshot(s),Update::Topology] if s.destroy_unattached && s.windows[0].name=="a|b" && !s.windows[0].panes[1].visible)
+            matches!(&updates[..],[Update::Snapshot(s),Update::Topology] if s.destroy_unattached && s.windows[0].name=="a|b" && s.windows[0].zoomed && !s.windows[0].panes[1].visible && s.windows[0].panes[1].dead)
         );
     }
     #[test]
@@ -963,6 +1034,89 @@ mod tests {
         assert!(matches!(
             &c.feed(&vec![0; LINE_LIMIT + 1])[..],
             [Update::Exit(_)]
+        ));
+    }
+}
+
+#[cfg(test)]
+mod action_tests {
+    use super::*;
+
+    fn attached() -> Control {
+        let mut control = Control::new();
+        control.feed(b"%begin 2 1 0\n%end 2 1 0\n%session-changed $0 scratch\n");
+        control.snapshot().unwrap();
+        control.feed(
+            b"%begin 2 2 1\n$0|2|4:5|@0|0|1|80|24|1|%0|0|0|80|24|1|1|off|shell\n%end 2 2 1\n",
+        );
+        control
+    }
+
+    #[test]
+    fn polls_quiet_panes_and_coalesces_with_in_flight_snapshots() {
+        let mut control = attached();
+        assert!(control.tick().is_empty());
+        control.subscribe_pane_state().unwrap();
+        assert!(control.feed(b"%begin 2 3 1\nunknown flag\n%error 2 3 1\n").is_empty());
+        control.last_snapshot -= Duration::from_secs(3);
+        assert!(matches!(&control.tick()[..], [Update::Topology]));
+        assert!(control.tick().is_empty());
+        control.snapshot().unwrap();
+        assert!(control.tick().is_empty());
+        assert!(matches!(
+            &control.feed(
+                b"%begin 2 3 1\n$0|2|4:5|@0|0|1|80|24|0|%0|0|0|80|24|1|0|off|shell\n%end 2 3 1\n"
+            )[..],
+            [Update::Snapshot(model)] if !model.windows[0].zoomed && !model.windows[0].panes[0].dead
+        ));
+    }
+
+    #[test]
+    fn subscription_refreshes_only_for_the_attached_session() {
+        let mut control = attached();
+        control.subscribe_pane_state().unwrap();
+        assert!(control.feed(b"%begin 2 3 1\n%end 2 3 1\n").is_empty());
+        assert!(control.subscribe_pane_state().unwrap().is_empty());
+        control.last_snapshot -= Duration::from_secs(3);
+        assert!(control.tick().is_empty());
+        assert!(control.feed(b"%subscription-changed unrelated $0 @0 0 %0 : 0\n").is_empty());
+        assert!(control.feed(b"%subscription-changed lunport-pane-state $7 @0 0 %0 : 0\n").is_empty());
+        assert!(matches!(
+            &control.feed(b"%subscription-changed lunport-pane-state $0 @0 0 %0 : 1\n")[..],
+            [Update::Topology]
+        ));
+    }
+
+    #[test]
+    fn actions_scope_targets_to_the_attached_session_and_reject_invalid_input() {
+        let mut control = attached();
+        for invalid in ["", "  ", "bad\nname", "bad\tname", "bad\x7fname"] {
+            assert!(control.rename_window("@1", invalid).is_err());
+            assert!(control.rename_session(invalid).is_err());
+        }
+        assert!(control.rename_window("%1", "valid").is_err());
+        assert!(control.swap_windows("@1", "@2; display").is_err());
+        assert!(control.select_layout("@1", "main-horizontal").is_err());
+        assert!(control.toggle_zoom("@1").is_err());
+        assert!(control.kill_pane("%2; display").is_err());
+        assert!(control.requests.is_empty());
+        assert_eq!(control.toggle_zoom("%2").unwrap(), b"resize-pane -Z -t '$0:.%2'\n");
+        assert_eq!(control.kill_pane("%2").unwrap(), b"kill-pane -t '$0:.%2'\n");
+        assert_eq!(control.respawn_pane("%2").unwrap(), b"respawn-pane -t '$0:.%2'\n");
+        assert_eq!(control.select_layout("@1", "tiled").unwrap(), b"select-layout -t '$0:@1' tiled\n");
+        assert_eq!(control.swap_windows("@1", "@2").unwrap(), b"swap-window -d -s '$0:@1' -t '$0:@2'\n");
+    }
+
+    #[test]
+    fn break_pane_returns_the_new_window_id() {
+        let mut control = attached();
+        assert_eq!(
+            control.break_pane("%2").unwrap(),
+            b"break-pane -P -F '#{window_id}' -s '$0:.%2' -t '$0:'\n"
+        );
+        assert!(matches!(
+            &control.feed(b"%begin 2 3 1\n@12\n%end 2 3 1\n")[..],
+            [Update::NewWindow(id), Update::Topology] if id == "@12"
         ));
     }
 }

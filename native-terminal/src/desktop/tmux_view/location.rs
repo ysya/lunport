@@ -92,6 +92,7 @@ mod tests {
                     active_pane_id: format!("%{i}"),
                     width: 80,
                     height: 24,
+                    zoomed: false,
                     panes: (0..=1)
                         .map(|j| Pane {
                             id: format!("%{}", i + 10 * j),
@@ -101,6 +102,7 @@ mod tests {
                             height: 24,
                             active: j == 0,
                             visible: true,
+                            dead: false,
                         })
                         .collect(),
                 })

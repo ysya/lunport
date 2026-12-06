@@ -37,7 +37,7 @@ mod tests {
         control.feed(b"%begin 2 1 0\n%end 2 1 0\n%session-changed $3 scratch\n");
         control.snapshot().unwrap();
         let layout =
-            b"%begin 2 2 1\n$3|2|4:5|@12|0|1|80|24|0|%0|0|0|80|24|1|off|shell\n%end 2 2 1\n";
+            b"%begin 2 2 1\n$3|2|4:5|@12|0|1|80|24|0|%0|0|0|80|24|1|0|off|shell\n%end 2 2 1\n";
         assert!(matches!(&control.feed(layout)[..], [Update::Snapshot(_)]));
         control
     }

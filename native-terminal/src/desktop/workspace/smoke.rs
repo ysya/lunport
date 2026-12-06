@@ -136,6 +136,27 @@ impl Workspace {
                 this.focus_tab(this.layout.active, window, cx);
             }).unwrap();
             println!("Verified a tmux session closing remotely removes its tab.");
+            cx.update(|window, cx| {
+                tmux.update(cx, |view, cx| view.smoke_open_window_rename(window, cx));
+            }).unwrap();
+            next_frame(cx).await;
+            next_frame(cx).await;
+            cx.update(|window, cx| {
+                assert_eq!(tmux.read(cx).smoke_rename_status(window, cx), Some(("shell".into(), None, true)));
+            }).unwrap();
+            // The full prefilled name is selected. Backspace removes it and Enter validates the input.
+            press("backspace", cx).await;
+            press("enter", cx).await;
+            cx.update(|window, cx| {
+                assert_eq!(tmux.read(cx).smoke_rename_status(window, cx), Some(("".into(), Some("Enter a name."), true)));
+            }).unwrap();
+            press("escape", cx).await;
+            cx.update(|window, cx| {
+                assert!(tmux.read(cx).smoke_rename_status(window, cx).is_none());
+                assert!(terminal.read(cx).is_focused(window));
+                tmux.update(cx, |view, cx| view.smoke_rename_rejection(cx));
+            }).unwrap();
+            println!("Verified tmux rename prefill, keyboard validation, Escape focus restoration and rejection reporting.");
             let find = if cfg!(target_os = "macos") { "cmd-f" } else { "ctrl-f" };
             for key in [find, "p", "a", "n", "e"] { press(key, cx).await; }
             terminal.read_with(cx, |term, _| assert_eq!(term.search_status(), Some((1, 1)))).unwrap();

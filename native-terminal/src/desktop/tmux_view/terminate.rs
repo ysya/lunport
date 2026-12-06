@@ -1,6 +1,6 @@
 //! Ending the viewed tmux window or the attached session once the person confirms it.
-use super::{Port, TmuxView};
-use gpui::{Context, EventEmitter, PromptLevel, Window};
+use super::{Port, TmuxView, pane_actions::PaneTarget};
+use gpui::{App, Context, EventEmitter, PromptLevel, Window};
 use std::{
     cell::RefCell,
     rc::{Rc, Weak},
@@ -90,6 +90,9 @@ impl TmuxView {
         cx.spawn_in(window, async move |view, cx| {
             let agreed = answer.await.ok() == Some(1);
             let _ = view.update_in(cx, |this, window, cx| {
+                if port.as_ptr() != Rc::as_ptr(&this.port) {
+                    return;
+                }
                 this.ending = false;
                 if agreed {
                     this.end(target, port, &attached, window, cx);
@@ -141,15 +144,98 @@ impl TmuxView {
         cx.notify();
     }
 
+    pub(super) fn request_close_pane(
+        &mut self,
+        target: PaneTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.pane_state(&target).filter(|_| !self.ending) else {
+            return;
+        };
+        let detail = pane_confirmation(&target.pane_id, state.dead, state.pane_count == 1);
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            "Close tmux pane?",
+            Some(&detail),
+            &["Cancel", "Close pane"],
+            cx,
+        );
+        self.ending = true;
+        cx.notify();
+        cx.spawn_in(window, async move |view, cx| {
+            let agreed = answer.await.ok() == Some(1);
+            let _ = view.update_in(cx, |this, window, cx| {
+                // Reconnect replaces the port and resets the prompt state.
+                if !target.is_same_port(this) {
+                    return;
+                }
+                this.ending = false;
+                if agreed
+                    && this.pane_state(&target).is_some_and(|current| {
+                        current.dead == state.dead
+                            && (current.pane_count == 1) == (state.pane_count == 1)
+                    })
+                {
+                    this.close_pane(&target, window, cx);
+                } else {
+                    if agreed && !this.ended {
+                        this.status = "The tmux pane changed while confirmation was open.".into();
+                    }
+                    this.focus(window, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn close_pane(&mut self, target: &PaneTarget, window: &mut Window, cx: &App) {
+        let viewed = self.active().is_some_and(|active| {
+            active.id == target.window_id && self.location.pane(active) == target.pane_id
+        });
+        let result = self
+            .port
+            .borrow_mut()
+            .command(|control| control.kill_pane(&target.pane_id));
+        match result {
+            Ok(()) if viewed => {
+                self.layout_from_pane = Some(target.pane_id.clone());
+                self.focus.focus(window);
+            }
+            Ok(()) => self.focus(window, cx),
+            Err(reason) => self.status = reason,
+        }
+    }
+
     /// Simulates the control stream when the final pane exits.
     pub fn smoke_session_ended(&mut self, cx: &mut Context<Self>) {
         self.receive(super::Event::Output(b"%session-changed $0 Preview\n%exit\n".to_vec()), cx);
     }
 }
 
+fn pane_confirmation(id: &str, dead: bool, last: bool) -> String {
+    let mut detail = format!("This closes pane {id}.");
+    if !dead {
+        detail.push_str(" Its running process stops.");
+    }
+    if last {
+        detail.push_str(" This is the last pane in its window. The window also closes, and any session left without windows ends.");
+    }
+    detail
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Target;
+    use super::{Target, pane_confirmation};
+
+    #[test]
+    fn closing_a_pane_reports_only_the_applicable_consequences() {
+        assert_eq!(pane_confirmation("%4", true, false), "This closes pane %4.");
+        let detail = pane_confirmation("%4", false, true);
+        assert!(detail.contains("Its running process stops."));
+        assert!(detail.contains("The window also closes"));
+    }
 
     #[test]
     fn each_question_names_what_ends_and_what_else_stops() {

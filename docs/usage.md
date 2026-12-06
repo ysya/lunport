@@ -290,9 +290,15 @@ Quick connect also lists **Recent tmux workspaces**. Search by host or session n
 
 A workspace tab contains the tmux session's windows. Use the toolbar to switch windows, add a window or split a pane. Click a pane to type in it, drag a divider to resize it, and use the mouse to select terminal text within that pane. **Find in pane** searches its retained output. Tmux determines the effective window size when multiple clients share a session.
 
+Right-click a tmux window tab to rename it, move it one position left or right, or arrange its panes in a tiled layout, side by side or in rows. To rename the whole session, open **tmux options** in the status bar. These changes apply to the remote tmux session, including other clients attached to it.
+
+Right-click a pane to zoom it, restore the split layout, or move that pane and its running process into a new window. The same commands are available for the selected pane under **tmux options → Pane actions**. **Close pane…** asks for confirmation. Closing the last pane also closes its window.
+
+If the host uses tmux’s `remain-on-exit` option, a pane can stay on screen after its process exits. Its final output remains available. Below the panes, choose **Restart** to run the exited pane’s original command again or **Close…** to dismiss it.
+
 When a tmux version cannot report a pane's paste mode, Lunport accepts multiline paste while the pane has enabled bracketed paste. Single-line paste remains available.
 
-Close the workspace tab or choose **Detach** to close your client connection. Tmux normally keeps the remote session running. Lunport warns when it detects a remote setting that can end the session after the last client detaches. Use the × beside the selected tmux window to terminate it, or choose **Terminate session…** in **tmux options** to end the whole session. Both ask for confirmation. When the last pane exits, its window disappears. When the session ends, Lunport closes its workspace tab.
+Close the workspace tab or choose **Detach** to close your client connection. Tmux normally keeps the remote session running. Lunport warns when it detects a remote setting that can end the session after the last client detaches. Use the × inside the selected tmux window tab to terminate that window, or choose **Terminate session…** in **tmux options** to end the whole session. Both ask for confirmation. When the session ends, Lunport closes its workspace tab.
 
 After an unexpected SSH disconnect, Lunport tries to reconnect to the same tmux session and restore its last window and pane if they still exist. If the remote session ended, choose another from the current list. Both tmux and Lunport limit how much pane history can be recovered.
 
