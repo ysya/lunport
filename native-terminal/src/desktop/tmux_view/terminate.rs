@@ -1,10 +1,6 @@
-//! Ending the viewed tmux window or the attached session once the person confirms it.
-use super::{Port, TmuxView, pane_actions::PaneTarget};
+//! Ending a tmux window or the attached session once the person confirms it.
+use super::{Snapshot, TmuxView, pane_actions::PaneTarget};
 use gpui::{App, Context, EventEmitter, PromptLevel, Window};
-use std::{
-    cell::RefCell,
-    rc::{Rc, Weak},
-};
 
 /// The tmux client left the session this workspace represents.
 pub struct WorkspaceClosed;
@@ -17,6 +13,21 @@ enum Target {
 }
 
 impl Target {
+    fn window(model: &Snapshot, id: &str) -> Option<Self> {
+        let window = model.windows.iter().find(|candidate| candidate.id == id)?;
+        Some(Self::Window {
+            id: window.id.clone(),
+            name: window.name.clone(),
+        })
+    }
+
+    fn exists_in(&self, model: &Snapshot) -> bool {
+        match self {
+            Self::Window { id, .. } => model.windows.iter().any(|window| &window.id == id),
+            Self::Session { .. } => true,
+        }
+    }
+
     /// The question, what agreeing does on the host, and the button that agrees.
     fn confirmation(&self) -> (&'static str, String, &'static str) {
         match self {
@@ -41,20 +52,6 @@ impl Target {
 }
 
 impl TmuxView {
-    fn end_target(&self, session: bool) -> Option<Target> {
-        let snapshot = self.snapshot.as_ref()?;
-        if session {
-            return Some(Target::Session {
-                name: snapshot.session_name.clone(),
-            });
-        }
-        let window = self.active()?;
-        Some(Target::Window {
-            id: window.id.clone(),
-            name: window.name.clone(),
-        })
-    }
-
     /// Asks before ending the attached session, or the window on screen.
     pub(crate) fn request_end(
         &mut self,
@@ -62,22 +59,45 @@ impl TmuxView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.ending || self.ended {
+        if !session {
+            if let Some(id) = self.active().map(|window| window.id.clone()) {
+                self.request_end_window(&id, window, cx);
+            }
             return;
         }
-        let Some(target) = self.end_target(session) else {
+        if let Some(model) = self.snapshot.as_ref() {
+            self.request_end_target(
+                Target::Session { name: model.session_name.clone() },
+                window,
+                cx,
+            );
+        }
+    }
+
+    /// Asks before closing the supplied window without selecting it.
+    pub(crate) fn request_end_window(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(target) = self.snapshot.as_ref().and_then(|model| Target::window(model, id)) {
+            self.request_end_target(target, window, cx);
+        }
+    }
+
+    fn request_end_target(
+        &mut self,
+        target: Target,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ending {
+            return;
+        }
+        let Some(session) = self.layout_target() else {
             return;
         };
-        let Some(attached) = self
-            .port
-            .borrow()
-            .control
-            .attached_session()
-            .map(str::to_owned)
-        else {
-            return;
-        };
-        let port = Rc::downgrade(&self.port);
         let (question, detail, agree) = target.confirmation();
         let answer = window.prompt(
             PromptLevel::Warning,
@@ -90,12 +110,19 @@ impl TmuxView {
         cx.spawn_in(window, async move |view, cx| {
             let agreed = answer.await.ok() == Some(1);
             let _ = view.update_in(cx, |this, window, cx| {
-                if port.as_ptr() != Rc::as_ptr(&this.port) {
+                if !session.same_port(this) {
                     return;
                 }
                 this.ending = false;
-                if agreed {
-                    this.end(target, port, &attached, window, cx);
+                if let Some(model) = session.current(this) {
+                    if agreed && target.exists_in(model) {
+                        this.end(target, window, cx);
+                    } else {
+                        if agreed {
+                            this.status = "The tmux window closed while confirmation was open.".into();
+                        }
+                        this.focus(window, cx);
+                    }
                 }
                 cx.notify();
             });
@@ -103,23 +130,8 @@ impl TmuxView {
         .detach();
     }
 
-    // The answer applies only to the connection and session the question was asked about.
-    fn end(
-        &mut self,
-        target: Target,
-        port: Weak<RefCell<Port>>,
-        attached: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.ended
-            || !port
-                .upgrade()
-                .is_some_and(|port| Rc::ptr_eq(&port, &self.port))
-            || self.port.borrow().control.attached_session() != Some(attached)
-        {
-            return;
-        }
+    fn end(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
+        let ending_session = matches!(&target, Target::Session { .. });
         let viewed_pane = match &target {
             Target::Window { id, .. } => self
                 .active()
@@ -132,13 +144,14 @@ impl TmuxView {
             Target::Session { .. } => control.kill_session(),
         });
         match result {
-            Ok(()) => {
-                // The next layout puts the keyboard in the window tmux selects instead.
+            Ok(()) if viewed_pane.is_some() || ending_session => {
+                // A viewed window that closes hands focus to the next layout.
                 if viewed_pane.is_some() {
                     self.layout_from_pane = viewed_pane;
                 }
                 self.focus.focus(window);
             }
+            Ok(()) => self.focus(window, cx),
             Err(reason) => self.status = reason,
         }
         cx.notify();
@@ -228,6 +241,32 @@ fn pane_confirmation(id: &str, dead: bool, last: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::{Target, pane_confirmation};
+
+    #[test]
+    fn a_background_window_confirmation_keeps_its_original_target() {
+        use crate::tmux_control::{Control, Update};
+
+        let mut control = Control::new();
+        control.feed(b"%begin 2 1 0\n%end 2 1 0\n%session-changed $0 scratch\n");
+        control.snapshot().unwrap();
+        let updates = control.feed(
+            b"%begin 2 2 1\n$0|2|4:5|@0|0|1|80|24|0|%0|0|0|80|24|1|0|off|app\n$0|2|4:5|@12|1|0|80|24|0|%1|0|0|80|24|1|0|off|logs\n%end 2 2 1\n",
+        );
+        let Some(Update::Snapshot(mut model)) = updates.into_iter().next() else {
+            panic!("missing layout");
+        };
+        assert_eq!(model.active_window_id, "@0");
+        let target = Target::window(&model, "@12").unwrap();
+        assert_eq!(
+            target,
+            Target::Window { id: "@12".into(), name: "logs".into() }
+        );
+        assert!(target.exists_in(&model));
+        model.windows.retain(|window| window.id != "@12");
+        assert!(!target.exists_in(&model));
+        assert!(Target::window(&model, "@12").is_none());
+        assert!(Target::window(&model, "@0").is_some());
+    }
 
     #[test]
     fn closing_a_pane_reports_only_the_applicable_consequences() {
