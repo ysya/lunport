@@ -84,7 +84,7 @@ pub enum Update {
     SnapshotError(String),
     Output(String, Vec<u8>),
     Error(String),
-    SessionEnded,
+    CloseWorkspace,
     Exit(String),
 }
 
@@ -501,13 +501,13 @@ impl Control {
             .collect();
         self.enqueue(Kind::Action, commands)
     }
-    fn exit(&mut self, reason: String, out: &mut Vec<Update>) {
+    fn exit(&mut self, update: Update, out: &mut Vec<Update>) {
         if !self.closed {
             self.closed = true;
             self.requests.clear();
             self.reply = None;
             self.line.clear();
-            out.push(Update::Exit(reason))
+            out.push(update)
         }
     }
     pub fn tick(&mut self) -> Vec<Update> {
@@ -519,7 +519,7 @@ impl Control {
                     .front()
                     .is_some_and(|r| r.started.elapsed() >= TIMEOUT))
         {
-            self.exit("The tmux client stopped responding.".into(), &mut out)
+            self.exit(Update::Exit("The tmux client stopped responding.".into()), &mut out)
         }
         self.announce(&mut out);
         out
@@ -547,7 +547,7 @@ impl Control {
             let part = chunk.strip_suffix(b"\n");
             let fragment = part.unwrap_or(chunk);
             if self.line.len() + fragment.len() > LINE_LIMIT {
-                self.exit("A tmux control line is too large.".into(), &mut out);
+                self.exit(Update::Exit("A tmux control line is too large.".into()), &mut out);
                 break;
             }
             self.line.extend_from_slice(fragment);
@@ -573,7 +573,7 @@ impl Control {
             } else if reply.requested || reply.startup {
                 reply.size += line.len() + 1;
                 if reply.size > REPLY_LIMIT || reply.lines.len() >= 32768 {
-                    self.exit("A tmux command response is too large.".into(), out)
+                    self.exit(Update::Exit("A tmux command response is too large.".into()), out)
                 } else {
                     reply.lines.push(line.to_vec())
                 }
@@ -593,16 +593,18 @@ impl Control {
         let (event, rest) = split(line);
         match event {
             b"%exit" => {
-                let reason = if rest.is_empty() {
-                    if self.startup_message.is_empty() {
-                        "The tmux client detached.".into()
-                    } else {
-                        self.startup_message.clone()
-                    }
+                // After attachment, tmux uses a bare %exit for a clean detach,
+                // including when the last pane in the last window exits.
+                let update = if !rest.is_empty() {
+                    Update::Exit(short(rest))
+                } else if self.session.is_some() {
+                    Update::CloseWorkspace
+                } else if !self.startup_message.is_empty() {
+                    Update::Exit(self.startup_message.clone())
                 } else {
-                    short(rest)
+                    Update::Exit("The tmux client detached.".into())
                 };
-                self.exit(reason, out)
+                self.exit(update, out)
             }
             b"%session-changed" | b"%session-renamed" => {
                 let (raw, name) = split(rest);
@@ -617,7 +619,8 @@ impl Control {
                     return;
                 }
                 if self.session.as_ref().is_some_and(|v| v.0 != s) {
-                    self.exit("The attached tmux session changed or ended.".into(), out);
+                    // With detach-on-destroy off, tmux can move this client to a sibling session.
+                    self.exit(Update::CloseWorkspace, out);
                     return;
                 }
                 self.session = Some((s.into(), String::from_utf8_lossy(name).into()));
@@ -714,7 +717,10 @@ impl Control {
                 }.map_or_else(|| Update::Error("Could not identify the new tmux window.".into()), |id| Update::NewWindow(id.to_owned()))
             }
             Kind::Action => return,
-            Kind::EndSession => Update::SessionEnded,
+            Kind::EndSession => {
+                self.exit(Update::CloseWorkspace, out);
+                return;
+            }
         };
         out.push(update);
     }

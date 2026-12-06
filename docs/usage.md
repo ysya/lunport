@@ -292,7 +292,7 @@ A workspace tab contains the tmux session's windows. Use the toolbar to switch w
 
 When a tmux version cannot report a pane's paste mode, Lunport accepts multiline paste while the pane has enabled bracketed paste. Single-line paste remains available.
 
-Close the workspace tab or choose **Detach** to close your client connection. Tmux normally keeps the remote session running. Lunport warns when it detects a remote setting that can end the session after the last client detaches. Use the separate terminate commands when you intend to end the remote window or session and its processes.
+Close the workspace tab or choose **Detach** to close your client connection. Tmux normally keeps the remote session running. Lunport warns when it detects a remote setting that can end the session after the last client detaches. Use the × beside the selected tmux window to terminate it, or choose **Terminate session…** in **tmux options** to end the whole session. Both ask for confirmation. When the last pane exits, its window disappears. When the session ends, Lunport closes its workspace tab.
 
 After an unexpected SSH disconnect, Lunport tries to reconnect to the same tmux session and restore its last window and pane if they still exist. If the remote session ended, choose another from the current list. Both tmux and Lunport limit how much pane history can be recovered.
 

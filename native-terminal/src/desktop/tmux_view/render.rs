@@ -160,6 +160,13 @@ impl TmuxView {
                         }
                     })),
             );
+            if chosen {
+                windows = windows.child(
+                    icon_small("terminate-window", "close", "Terminate window…")
+                        .disabled(self.ending)
+                        .on_click(cx.listener(|this, _, window, cx| this.request_end(false, window, cx))),
+                );
+            }
         }
         let selected = self.active().is_some();
         let pane_actions = div()

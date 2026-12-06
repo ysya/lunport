@@ -113,7 +113,7 @@ impl Workspace {
         let Content::Tmux(tmux) = &self.tab(terminated).unwrap().content else {
             unreachable!()
         };
-        tmux.clone().update(cx, |view, cx| view.smoke_session_ended(cx));
+        let background = tmux.clone();
         self.open_tmux("web-1", window, cx);
         let Content::Tmux(tmux) = &self.tab(self.layout.active).unwrap().content else {
             unreachable!()
@@ -123,11 +123,19 @@ impl Workspace {
         let workspace = cx.weak_entity();
         window.spawn(cx, async move |cx| {
             next_frame(cx).await;
-            workspace.update(cx, |this, _| {
+            cx.update(|window, cx| {
+                workspace.upgrade().unwrap().read(cx).focus.focus(window);
+                background.update(cx, |view, cx| view.smoke_session_ended(cx));
+            }).unwrap();
+            next_frame(cx).await;
+            cx.update(|window, cx| {
+                let this = workspace.upgrade().unwrap().read(cx);
                 assert!(this.tab(terminated).is_none());
                 assert_eq!(this.tabs.len(), 3);
+                assert!(this.focus.is_focused(window));
+                this.focus_tab(this.layout.active, window, cx);
             }).unwrap();
-            println!("Verified a tmux session ended on request closes its tab.");
+            println!("Verified a tmux session closing remotely removes its tab.");
             let find = if cfg!(target_os = "macos") { "cmd-f" } else { "ctrl-f" };
             for key in [find, "p", "a", "n", "e"] { press(key, cx).await; }
             terminal.read_with(cx, |term, _| assert_eq!(term.search_status(), Some((1, 1)))).unwrap();

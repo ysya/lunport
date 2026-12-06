@@ -1,15 +1,14 @@
 //! Ending the viewed tmux window or the attached session once the person confirms it.
 use super::{Port, TmuxView};
-use crate::tmux_control::Update;
 use gpui::{Context, EventEmitter, PromptLevel, Window};
 use std::{
     cell::RefCell,
     rc::{Rc, Weak},
 };
 
-/// tmux confirmed that it ended the attached session on request, so its tab has nothing left to show.
-pub struct SessionTerminated;
-impl EventEmitter<SessionTerminated> for TmuxView {}
+/// The tmux client left the session this workspace represents.
+pub struct WorkspaceClosed;
+impl EventEmitter<WorkspaceClosed> for TmuxView {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Target {
@@ -142,9 +141,9 @@ impl TmuxView {
         cx.notify();
     }
 
-    /// The reply tmux gives to an ended session, for the synthetic workspace.
+    /// Simulates the control stream when the final pane exits.
     pub fn smoke_session_ended(&mut self, cx: &mut Context<Self>) {
-        self.apply(vec![Update::SessionEnded], cx);
+        self.receive(super::Event::Output(b"%session-changed $0 Preview\n%exit\n".to_vec()), cx);
     }
 }
 

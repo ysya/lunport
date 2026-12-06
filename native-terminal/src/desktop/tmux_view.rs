@@ -20,7 +20,7 @@ mod location;
 mod render;
 mod terminate;
 pub(crate) use render::spinner;
-pub use terminate::SessionTerminated;
+pub use terminate::WorkspaceClosed;
 use location::Location;
 
 const MISSING_RESUME: &str = "The tmux session you were using is no longer available.";
@@ -597,7 +597,11 @@ impl TmuxView {
                     self.focus_window = None;
                     self.status = reason;
                 }
-                Update::SessionEnded => cx.emit(SessionTerminated),
+                Update::CloseWorkspace => {
+                    self.finish("Disconnected".into());
+                    cx.emit(WorkspaceClosed);
+                    break;
+                }
                 Update::Exit(reason) => {
                     self.after_end(reason, false, cx);
                     break;
