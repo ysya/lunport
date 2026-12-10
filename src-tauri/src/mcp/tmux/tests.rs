@@ -140,6 +140,37 @@ fn uncertain_writes_do_not_report_success_or_echo_transport_output() {
 }
 
 #[test]
+fn an_ended_target_is_reported_as_not_sent_rather_than_uncertain() {
+    let operation = op(
+        "send_tmux_input",
+        json!({"alias":"web-1","target":target(),"text":"private"}),
+    );
+    for stderr in [&b"can't find pane: %0\n"[..], b"can't find session: $0\n"] {
+        assert_eq!(
+            operation.parse_output(exited(1, b"", stderr)).unwrap_err(),
+            "The tmux target changed or ended. Discover it again."
+        );
+    }
+    assert_eq!(
+        operation
+            .parse_output(exited(1, b"", b"can't find pane: %0\nother\n"))
+            .unwrap_err(),
+        UNKNOWN_WRITE
+    );
+}
+
+#[test]
+fn creating_a_session_keeps_the_remote_locale_for_a_server_it_may_start() {
+    let create = op(
+        "create_tmux_session",
+        json!({"alias":"web-1","name":"work"}),
+    );
+    assert!(!create.command().contains("LC_ALL"));
+    let list = op("list_tmux_sessions", json!({"alias":"web-1"}));
+    assert!(list.command().contains("LC_ALL=C"));
+}
+
+#[test]
 #[cfg(unix)]
 fn real_tmux_guards_targets_and_sends_only_the_reviewed_literal_bytes() {
     use std::{
@@ -283,6 +314,12 @@ fn real_tmux_guards_targets_and_sends_only_the_reviewed_literal_bytes() {
     assert!(fixture
         .execute(&send(&restarted, "rejected", true))
         .is_err());
+    let mut gone = target.clone();
+    gone["pane_id"] = json!("%999");
+    assert_eq!(
+        fixture.execute(&send(&gone, "rejected", true)).unwrap_err(),
+        "The tmux target changed or ended. Discover it again."
+    );
 
     let literal = "  中文 ñ 'quote' \"quote\" $HOME #S #{session_name} \\ ;";
     assert_eq!(

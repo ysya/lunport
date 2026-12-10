@@ -377,9 +377,16 @@ impl Operation {
                 guard(&target.session, Some(target), &checked)
             }
         };
+        // A new session may start the server, and a server keeps its starting
+        // client's environment for every later shell, so creation leaves the locale alone.
+        let locale = if matches!(self, Self::CreateSession { .. }) {
+            ""
+        } else {
+            "LC_ALL=C "
+        };
         // An SSH environment may carry TMUX from elsewhere. An explicit socket name
         // selects the target account's default server rather than the inherited socket.
-        tmux_shell_command(&format!("LC_ALL=C exec tmux -u -L default {arguments}"))
+        tmux_shell_command(&format!("{locale}exec tmux -u -L default {arguments}"))
     }
 
     pub(super) fn parse_output(&self, result: ExecResult) -> Result<Value, String> {
@@ -396,6 +403,12 @@ impl Operation {
                         .into(),
                 )
             };
+        }
+        // The guard names its target first, so tmux refusing that target means nothing ran.
+        if !matches!(self, Self::ListSessions { .. } | Self::CreateSession { .. })
+            && missing_target(&result)
+        {
+            return Err("The tmux target changed or ended. Discover it again.".into());
         }
         if completed && result.stderr.is_empty() {
             match result.stdout.as_slice() {
@@ -520,6 +533,19 @@ fn no_server(result: &ExecResult) -> bool {
             line.starts_with("no server running on ")
                 || (line.starts_with("error connecting to ")
                     && line.ends_with(" (No such file or directory)"))
+        })
+}
+
+fn missing_target(result: &ExecResult) -> bool {
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    result.ended == Ended::Exited
+        && result.exit_code == Some(1)
+        && result.stdout.is_empty()
+        && !stderr.trim().is_empty()
+        && stderr.lines().all(|line| {
+            ["can't find session: ", "can't find window: ", "can't find pane: "]
+                .iter()
+                .any(|prefix| line.starts_with(prefix))
         })
 }
 
