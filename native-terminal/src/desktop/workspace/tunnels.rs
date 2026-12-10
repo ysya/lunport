@@ -59,16 +59,19 @@ impl TunnelDocument {
                 let (result, connected) = cx
                     .background_executor()
                     .spawn(async move {
-                        let connected = core
-                            .sync_status()
-                            .is_ok_and(|status| status.available && status.configured);
+                        let connected = core.sync_linked();
                         (core.tunnel_catalog(), connected)
                     })
                     .await;
                 if view
                     .update(cx, |view, cx| {
-                        view.connected = connected;
-                        if !view.busy && view.revision == revision {
+                        let linked = super::polled::store(&mut view.connected, connected);
+                        // A reading equal to what the page shows changes nothing, so it is not drawn again.
+                        if !view.busy
+                            && view.revision == revision
+                            && (linked
+                                || super::polled::differs(&view.catalog, &view.load_error, &result))
+                        {
                             view.loaded(result, cx);
                         }
                     })

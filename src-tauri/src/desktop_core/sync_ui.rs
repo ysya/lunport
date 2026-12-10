@@ -127,6 +127,11 @@ impl DesktopCore {
         self.with_env(controller::status).map_err(|e| e.to_string())
     }
 
+    /// Whether this library is linked to a sync account, for a page that polls it.
+    pub fn sync_linked(&self) -> bool {
+        controller::linked(&self.env(self.credentials.as_ref()))
+    }
+
     /// Cancels the browser sign-in waiting for this library, whichever page started it, as the web interface's Cancel sign-in
     /// does.
     pub fn cancel_sign_in(&self) -> Result<(), String> {
@@ -440,6 +445,7 @@ mod tests {
         let saved = std::fs::read(&path).ok();
         let status = core.sync_status().unwrap();
         assert!(!status.configured);
+        assert!(!core.sync_linked());
         assert!(core.sync_action(&status, SyncAction::SyncNow).is_err());
         let first = core.begin_browser_operation().unwrap();
         assert!(core.begin_browser_operation().is_err());

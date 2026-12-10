@@ -29,7 +29,7 @@ pub(super) struct PortClients {
     live: HashMap<String, Running>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PortRow {
     pub view: DatabaseView,
     pub library_error: Option<String>,

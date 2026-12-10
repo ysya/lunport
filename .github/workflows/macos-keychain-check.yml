@@ -173,7 +173,10 @@ jobs:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: "./src-tauri -> target"
+          # Where scripts/bundle-native-desktop.mjs builds the Production and the Development profile.
+          workspaces: |
+            ./native-terminal -> target/package-production
+            ./native-terminal -> target/package-development
           # Match the release jobs, which build the same universal macOS targets.
           shared-key: build
       - run: pnpm install --frozen-lockfile

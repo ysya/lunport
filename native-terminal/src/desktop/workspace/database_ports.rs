@@ -141,28 +141,30 @@ impl PortsDocument {
                             let row = rows.iter().find(|row| row.view.database.id == id)?;
                             Some((id, row.connection_url(false)))
                         });
-                        let connected = reading
-                            .sync_status()
-                            .is_ok_and(|status| status.available && status.configured);
+                        let connected = reading.sync_linked();
                         (rows, reading.sql().database_views(), connected, url)
                     })
                     .await;
                 if view
                     .update(cx, |v, cx| {
-                        v.views = Some(views);
-                        v.connected = connected;
-                        v.url = url;
-                        match rows {
-                            Ok(rows) => {
-                                v.rows = rows;
-                                v.load_error = None;
-                            }
-                            Err(e) => {
-                                v.rows.clear();
-                                v.load_error = Some(e);
-                            }
+                        use super::polled::store;
+                        let (rows, error) = match rows {
+                            Ok(rows) => (rows, None),
+                            Err(error) => (Vec::new(), Some(error)),
+                        };
+                        let changed = store(&mut v.views, Some(views))
+                            | store(&mut v.connected, connected)
+                            | store(&mut v.url, url)
+                            | store(&mut v.rows, rows)
+                            | store(&mut v.load_error, error);
+                        // The seconds left on unlocked writes are counted when the page is drawn.
+                        let counting = v
+                            .rows
+                            .iter()
+                            .any(|row| row.view.live.writable_until_ms.is_some());
+                        if changed || counting {
+                            cx.notify();
                         }
-                        cx.notify();
                     })
                     .is_err()
                 {

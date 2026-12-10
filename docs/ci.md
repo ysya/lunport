@@ -16,7 +16,6 @@ runs Release Please and stages signed installers after the release PR is merged.
 | Packages - Windows upgrade (manual) | Explicit dispatch | NSIS/MSI contents and upgrade; supports reuse of verified candidates |
 | Release - Stable | Push to main; manual | Release PR/tag, signed installers and update channels |
 | Release - Beta (manual) | Explicit version and notes | Beta installers and update channel |
-| Recovery - Release platform (manual) | Existing stable tag and platform | Repair one failed platform build |
 | Recovery - Beta manifest (manual) | Existing release tag | Refresh the Beta manifest after a repaired build |
 
 ## Selecting PR checks
@@ -133,7 +132,12 @@ manifests;
 `scripts/windows-console-helper.test-node.mjs` checks the step every Windows build uses to
 bundle the console helper; `scripts/legacy-identity.test-node.mjs` checks that the NSIS
 and WiX includes and `scripts/legacy-identity.json` hold the same earlier installer
-identity for both profiles. Every Node script test runs locally with:
+identity for both profiles. `scripts/native-dependencies.test-node.mjs` checks that the desktop
+lockfiles and the reference frontend hold no Tauri desktop or WebView framework and that the
+release and verification workflows package with the standalone scripts;
+`scripts/native-release-assets.test-node.mjs` checks the release asset names, the update
+manifest's aliases and that a stable version is above the existing beta. Every Node script
+test runs locally with:
 
 ```sh
 node --test scripts/*.test-node.mjs
@@ -186,7 +190,6 @@ stable Rust channel. The deployed relay workflow follows the same versions.
 | actions/upload-artifact | v7 | [v7.0.2](https://github.com/actions/upload-artifact/releases/tag/v7.0.2) | Node 24 |
 | pnpm/action-setup | v6.1.0 | [v6.1.0](https://github.com/pnpm/action-setup/releases/tag/v6.1.0) | Node 24 |
 | googleapis/release-please-action | v5 | [v5.0.0](https://github.com/googleapis/release-please-action/releases/tag/v5.0.0) | Node 24 |
-| tauri-apps/tauri-action | v1 | [action-v1.0.0](https://github.com/tauri-apps/tauri-action/releases/tag/action-v1.0.0) | Node 24 |
 | Swatinem/rust-cache | v2 | [v2.9.2](https://github.com/Swatinem/rust-cache/releases/tag/v2.9.2) | Node 24 |
 | dtolnay/rust-toolchain | stable | stable channel | Composite; no Node runtime |
 | rhysd/actionlint (Docker) | 1.7.12 | [v1.7.12](https://github.com/rhysd/actionlint/releases/tag/v1.7.12) | Container; no Node runtime |
