@@ -27,12 +27,21 @@ pub struct Reconnect;
 impl gpui::EventEmitter<Reconnect> for TerminalView {}
 
 pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys(key_bindings());
+}
+
+fn key_bindings() -> Vec<KeyBinding> {
     let (copy, paste) = if cfg!(target_os = "macos") {
         ("cmd-c", "cmd-v")
     } else {
         ("ctrl-shift-c", "ctrl-shift-v")
     };
-    cx.bind_keys([
+    let modifier = if cfg!(target_os = "macos") { "cmd" } else { "ctrl" };
+    vec![
+        // The window's root binds Tab to moving focus, and bindings run before key handlers,
+        // so a terminal unbinds both keys to let them reach the shell.
+        KeyBinding::new("tab", gpui::NoAction {}, Some("Terminal")),
+        KeyBinding::new("shift-tab", gpui::NoAction {}, Some("Terminal")),
         KeyBinding::new(
             if cfg!(target_os = "macos") {
                 "cmd-f"
@@ -45,15 +54,12 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-enter", PreviousMatch, Some("TerminalSearch > Input")),
         KeyBinding::new(copy, CopySelection, Some("Terminal")),
         KeyBinding::new(paste, PasteClipboard, Some("Terminal")),
-    ]);
-    // The web interface's terminal text size keys.
-    let modifier = if cfg!(target_os = "macos") { "cmd" } else { "ctrl" };
-    cx.bind_keys([
+        // The web interface's terminal text size keys.
         KeyBinding::new(&format!("{modifier}-="), IncreaseTextSize, Some("Terminal")),
         KeyBinding::new(&format!("{modifier}-+"), IncreaseTextSize, Some("Terminal")),
         KeyBinding::new(&format!("{modifier}--"), DecreaseTextSize, Some("Terminal")),
         KeyBinding::new(&format!("{modifier}-0"), ResetTextSize, Some("Terminal")),
-    ]);
+    ]
 }
 
 /// Moves the terminals' text size one pixel up or down, or back to the default size for none.
@@ -636,6 +642,38 @@ mod tests {
         assert_eq!(special_key(&key("up"), true).unwrap(), b"\x1bOA");
         assert_eq!(special_key(&key("up"), false).unwrap(), b"\x1b[A");
         assert_eq!(special_key(&key("enter"), false).unwrap(), b"\r");
+        assert_eq!(special_key(&key("tab"), false).unwrap(), b"\t");
+        assert_eq!(special_key(&key("shift-tab"), false).unwrap(), b"\x1b[Z");
+    }
+
+    gpui::actions!(terminal_tests, [WindowFocusNext]);
+
+    #[test]
+    fn tab_reaches_the_shell_instead_of_moving_window_focus() {
+        // The window's root binds Tab and Shift-Tab to moving focus between controls.
+        let mut keymap = gpui::Keymap::new(vec![
+            KeyBinding::new("tab", WindowFocusNext, Some("Root")),
+            KeyBinding::new("shift-tab", WindowFocusNext, Some("Root")),
+        ]);
+        keymap.add_bindings(key_bindings());
+        let contexts = |names: &[&str]| -> Vec<gpui::KeyContext> {
+            names
+                .iter()
+                .map(|name| gpui::KeyContext::parse(name).unwrap())
+                .collect()
+        };
+        let in_terminal = contexts(&["Root", "Workspace", "Terminal"]);
+        let outside = contexts(&["Root", "Workspace"]);
+        for key in ["tab", "shift-tab"] {
+            let input = [Keystroke::parse(key).unwrap()];
+            let (bound, _) = keymap.bindings_for_input(&input, &in_terminal);
+            assert!(
+                bound.is_empty(),
+                "{key} in a terminal must reach its key handler"
+            );
+            let (bound, _) = keymap.bindings_for_input(&input, &outside);
+            assert_eq!(bound.len(), 1, "{key} outside a terminal still moves focus");
+        }
     }
     #[test]
     fn paste_respects_shell_mode_and_rejects_embedded_end_markers() {
