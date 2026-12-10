@@ -41,11 +41,11 @@ impl Workspace {
             let workspace = cx.weak_entity();
             window.spawn(cx, async move |cx| {
                 next_frame(cx).await;
-                for key in ["k", "ctrl-c", "enter"] { press(key, cx).await; }
+                for key in ["k", "tab", "shift-tab", "ctrl-c", "enter"] { press(key, cx).await; }
                 let entity = workspace.update(cx, |this, cx| {
                     let shell = this.shell(id).unwrap();
                     let entity = shell.view.entity_id();
-                    assert!(matches!(shell.port.session.borrow().as_ref(), Some(ShellLink::Fixture(input)) if input == b"k\x03\r"));
+                    assert!(matches!(shell.port.session.borrow().as_ref(), Some(ShellLink::Fixture(input)) if input == b"k\t\x1b[Z\x03\r"));
                     assert_ne!(shell.port.dimensions.get(), (80, 24));
                     this.receive(id, 0, Event::Ended("Disconnected".into()), cx);
                     entity
