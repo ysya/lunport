@@ -409,6 +409,9 @@ mod tests {
         let rows = core.ai_access_rows().unwrap();
         let host = rows.hosts.iter().find(|row| row.name == "web-1").unwrap();
         assert!(!host.allowed && !host.inherited);
+        let denied = call("list_tmux_sessions", json!({"alias": "web-1"})).unwrap_err();
+        assert!(denied.contains("denied by host policy"), "{denied}");
+        assert!(core.ai_requests().is_empty());
         core.set_ai_host_allowed(&host.id, true).unwrap();
         let listed = call("list_hosts", json!({})).unwrap();
         assert_eq!(listed["hosts"][0]["alias"], "web-1");
@@ -423,7 +426,7 @@ mod tests {
                 json!({"alias":"web-2","hostname":"web-2.example.com","user":"frank","port":22}),
             )
         });
-        let waiting = loop {
+        let next_request = || loop {
             match events.recv_timeout(Duration::from_secs(10)).unwrap() {
                 Event::Requests => {
                     let waiting = core.ai_requests();
@@ -434,6 +437,7 @@ mod tests {
                 _ => {}
             }
         };
+        let waiting = next_request();
         assert_eq!(waiting.len(), 1);
         assert_eq!(waiting[0].alias, "web-2");
         core.answer_ai_request(&waiting[0].id, false).unwrap();
@@ -441,6 +445,23 @@ mod tests {
         assert!(core.ai_requests().is_empty());
         assert!(core.answer_ai_request(&waiting[0].id, true).is_err());
         assert_eq!(core.snapshot().unwrap().hosts.len(), 1);
+
+        // Input goes to an existing interactive program, even when ordinary SSH commands run under Auto-log.
+        core.set_ai_approval_mode(crate::mcp::ApprovalMode::AutoLog, true).unwrap();
+        let send_input = call.clone();
+        let input = std::thread::spawn(move || send_input("send_tmux_input", json!({
+            "alias": "web-1",
+            "target": {"session_id": "$1", "session_created": "123", "server": "7:120",
+                       "window_id": "@2", "pane_id": "%3"},
+            "text": "print this line", "enter": true
+        })));
+        let waiting = next_request();
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].alias, "web-1");
+        let review = serde_json::to_string(&waiting[0]).unwrap();
+        assert!(review.contains("%3") && review.contains("print this line"));
+        core.answer_ai_request(&waiting[0].id, false).unwrap();
+        assert!(input.join().unwrap().unwrap_err().to_lowercase().contains("denied"));
 
         core.set_ai_enabled(false).unwrap();
         assert!(call("list_hosts", json!({})).is_err());

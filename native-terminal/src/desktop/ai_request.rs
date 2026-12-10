@@ -144,6 +144,36 @@ fn words(kind: Option<&str>) -> Words {
             "Download file",
             "The AI client cannot approve this request. Requests expire after 120 seconds.",
         ),
+        Some("list_tmux_sessions") => host(
+            "List remote tmux sessions?",
+            "Lunport will list sessions on the SSH account's default tmux server.",
+            "List sessions",
+            "The MCP client cannot approve this request.",
+        ),
+        Some("list_tmux_panes") => host(
+            "List panes in this tmux session?",
+            "Lunport will list windows and panes in the session below.",
+            "List panes",
+            "The MCP client cannot approve this request.",
+        ),
+        Some("read_tmux_pane") => host(
+            "Read this tmux pane?",
+            "Lunport will capture recent plain text from the pane below.",
+            "Read pane",
+            "The capture is returned to the client. AI activity records only the operation and target.",
+        ),
+        Some("create_tmux_session") => host(
+            "Create this remote tmux session?",
+            "Lunport will start a named, detached session on the SSH account's default tmux server.",
+            "Create session",
+            "Creating a session always requires approval, including in Auto-log.",
+        ),
+        Some("send_tmux_input") => host(
+            "Send input to this tmux pane?",
+            "Review the pane ID, exact text and whether Enter will be sent.",
+            "Send input",
+            "Sending input always requires approval, including in Auto-log. AI activity records only the operation and target.",
+        ),
         Some("sudo_exec") => host(
             "Run this sudo command?",
             "Lunport will run this shell text once as root with sudo after you approve it. If sudo asks for a password, enter it in Lunport's separate authorization window. The AI client cannot answer for you.",
@@ -266,6 +296,11 @@ impl Render for RequestView {
         let transfer = matches!(kind, Some("scp_upload" | "scp_download"));
         let sudo = kind == Some("sudo_exec");
         let sql = matches!(kind, Some("query_database" | "execute_database"));
+        let tmux = matches!(
+            kind,
+            Some("list_tmux_sessions" | "list_tmux_panes" | "read_tmux_pane" | "create_tmux_session" | "send_tmux_input")
+        );
+        let tmux_input = kind == Some("send_tmux_input");
 
         // What the request is about, where it goes and who asked, in a tinted box.
         let mut target = div()
@@ -299,7 +334,7 @@ impl Render for RequestView {
                     foreground,
                 ));
         }
-        if proposal.is_none() || transfer || sudo {
+        if proposal.is_none() || transfer || sudo || tmux {
             let route = if request.route.is_empty() {
                 "Direct".to_owned()
             } else {
@@ -347,9 +382,9 @@ impl Render for RequestView {
             .pb(rems(1.25))
             .child(target);
         let settings = proposal.filter(|_| !sudo).map(|p| p.settings.as_slice()).unwrap_or_default();
-        if proposal.is_some() && !sudo && !sql {
+        if proposal.is_some() && !sudo && !sql && !tmux_input {
             // A record's settings, a label beside each value.
-            body = body.child(
+            body = body.when(!tmux || !settings.is_empty(), |body| body.child(
                 div()
                     .flex_none()
                     .flex()
@@ -369,10 +404,10 @@ impl Render for RequestView {
                             .child(div().w(relative(1. / 3.)).flex_none().text_color(muted).child(reveal(label)))
                             .child(div().flex_1().min_w_0().child(value))
                     })),
-            );
+            ));
         } else {
             let mut command = div().flex_none().flex().flex_col().gap(rems(0.375));
-            if sql {
+            if sql || tmux_input {
                 command = command.child(
                     div()
                         .flex()
@@ -396,7 +431,7 @@ impl Render for RequestView {
             body = body.child(
                 command
                     .child(
-                        line(if sql { "SQL statement" } else { "Remote command" }, muted)
+                        line(if sql { "SQL statement" } else if tmux_input { "Exact tmux input" } else { "Remote command" }, muted)
                             .font_weight(FontWeight::MEDIUM),
                     )
                     .child(
@@ -404,6 +439,7 @@ impl Render for RequestView {
                             .id("ai-request-command")
                             .max_h(rems(14.))
                             .overflow_y_scroll()
+                            .when(tmux_input, |input| input.overflow_x_scroll().whitespace_nowrap())
                             .p(rems(0.75))
                             .border_1()
                             .border_color(border)

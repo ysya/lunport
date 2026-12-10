@@ -63,7 +63,7 @@ pub(super) fn select(
     }
 }
 
-fn tmux_shell_command(command: &str) -> String {
+pub(crate) fn tmux_shell_command(command: &str) -> String {
     // A macOS SSH exec request can have a shorter PATH than the user's interactive shell.
     const HOMEBREW_LOOKUP: &str = r#"if ! command -v tmux >/dev/null 2>&1; then
     export PATH="${PATH:+$PATH:}/opt/homebrew/bin:/usr/local/bin"
@@ -131,7 +131,7 @@ fn sessions_from_output(result: ExecResult) -> Result<Vec<TmuxSession>, String> 
         .collect()
 }
 
-fn valid_identity(id: &str, created: &str, server: &str) -> bool {
+pub(crate) fn valid_identity(id: &str, created: &str, server: &str) -> bool {
     fn decimal(value: &str, max_len: usize) -> bool {
         !value.is_empty()
             && value.len() <= max_len

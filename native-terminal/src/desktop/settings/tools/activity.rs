@@ -43,6 +43,7 @@ pub(super) enum Action {
     Transfer,
     Tunnel,
     Database,
+    Tmux,
     Change,
     ServerKey,
 }
@@ -54,11 +55,12 @@ const CHIPS: [(Option<Kind>, &str); 5] = [
     (Some(Kind::NotRun), "Not run"),
     (Some(Kind::Error), "Error"),
 ];
-const ACTIONS: [(Action, &str); 6] = [
+const ACTIONS: [(Action, &str); 7] = [
     (Action::Command, "Commands"),
     (Action::Transfer, "File transfers"),
     (Action::Tunnel, "Tunnels"),
     (Action::Database, "Databases"),
+    (Action::Tmux, "tmux"),
     (Action::Change, "Host and route changes"),
     (Action::ServerKey, "Server keys"),
 ];
@@ -85,6 +87,7 @@ fn done(outcome: &str) -> Option<&'static str> {
         "database_stopped" => "Database stopped",
         "database_queried" => "Query completed",
         "database_executed" => "Write completed",
+        "tmux_succeeded" => "Succeeded",
         _ => return None,
     })
 }
@@ -158,7 +161,7 @@ fn ending(entry: &McpAuditEntry) -> ((Kind, String), String) {
 /// What became of the request: what stopped it, else what it recorded. Nothing is inferred from a missing exit status.
 pub(super) fn result(entry: &McpAuditEntry) -> (Kind, String) {
     let fixed = |kind, label: &str| (kind, label.to_owned());
-    if entry.outcome == "database_write_uncertain" {
+    if matches!(entry.outcome.as_str(), "database_write_uncertain" | "tmux_write_uncertain") {
         return fixed(Kind::Unknown, "Write outcome uncertain");
     }
     if let Some(stop) = &entry.stop {
@@ -200,6 +203,8 @@ pub(super) fn action(entry: &McpAuditEntry) -> Action {
         Action::Tunnel
     } else if outcome.starts_with("database_") {
         Action::Database
+    } else if outcome.starts_with("tmux_") {
+        Action::Tmux
     } else if outcome.starts_with("host_key_") {
         Action::ServerKey
     } else if outcome.starts_with("transport_")
@@ -287,6 +292,14 @@ pub(super) fn title(entry: &McpAuditEntry, kind: Kind) -> (String, String) {
         _ => 0,
     };
     let host = shown(&entry.alias);
+    if action(entry) == Action::Tmux {
+        let word = if entry.outcome == "tmux_write_uncertain" {
+            "tmux write outcome uncertain on "
+        } else {
+            ["Completed a tmux operation on ", "Asked to use tmux on ", "Could not complete a tmux operation on "][column]
+        };
+        return (word.to_owned(), host);
+    }
     if let Some(verbs) = named_verbs(&entry.outcome) {
         if action(entry) == Action::Database {
             let named = match &entry.database {
@@ -356,6 +369,7 @@ fn review_sentence(entry: &McpAuditEntry) -> &'static str {
             }
             Action::Database => "Auto-log: started without per-database review.",
             Action::Transfer => "Auto-log: transferred without per-transfer review.",
+            Action::Tmux => "Auto-log: read tmux without per-operation review.",
             _ => "Auto-log: ran without per-command review.",
         },
         Some(McpReview::NotAsked) => "This action has no approval step.",
@@ -367,6 +381,9 @@ fn review_sentence(entry: &McpAuditEntry) -> &'static str {
 
 /// What happened, in a sentence: how a command that ran ended, or what stopped the request and in which of Lunport's windows.
 fn result_sentence(entry: &McpAuditEntry, kind: Kind, label: &str) -> String {
+    if entry.outcome == "tmux_write_uncertain" {
+        return "The write may have completed. Check tmux before acting again. Lunport did not retry it.".into();
+    }
     if entry.outcome == "database_write_uncertain" {
         return "The write may have completed. Check the database before retrying. Lunport did not retry it.".into();
     }
@@ -955,6 +972,7 @@ impl Activity {
         let muted = theme.muted_foreground;
         let action = action(entry);
         let (command, transfer) = (action == Action::Command, action == Action::Transfer);
+        let tmux = action == Action::Tmux;
         let sql = action == Action::Database
             && matches!(
                 entry.outcome.as_str(),
@@ -997,6 +1015,8 @@ impl Activity {
                     "SQL"
                 } else if transfer {
                     "Transfer paths"
+                } else if tmux {
+                    "tmux operation"
                 } else {
                     "Command"
                 },
@@ -1086,12 +1106,14 @@ impl Activity {
                     ui::small_button(
                         ElementId::Name(format!("activity-copy-{key}").into()),
                         Some(if copied { "check" } else { "copy" }),
-                        match (copied, sql, transfer) {
-                            (true, true, _) => "SQL copied",
-                            (true, _, true) => "Transfer paths copied",
-                            (true, _, _) => "Command copied",
-                            (_, true, _) => "Copy SQL",
-                            (_, _, true) => "Copy transfer paths",
+                        match (copied, sql, transfer, tmux) {
+                            (true, true, _, _) => "SQL copied",
+                            (true, _, true, _) => "Transfer paths copied",
+                            (true, _, _, true) => "Operation copied",
+                            (true, _, _, _) => "Command copied",
+                            (_, true, _, _) => "Copy SQL",
+                            (_, _, true, _) => "Copy transfer paths",
+                            (_, _, _, true) => "Copy operation",
                             _ => "Copy command",
                         },
                     )

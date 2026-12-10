@@ -27,6 +27,8 @@ pub(crate) mod host;
 mod management;
 mod permissions;
 mod tunnels;
+mod tmux;
+mod tmux_tools;
 mod transfers;
 pub use activity::{McpActivityLog, McpReview, McpStop, McpStopKind, McpWindow};
 pub use records::RequestContext;
@@ -899,7 +901,7 @@ fn handle_mcp_message(message: Value) -> Option<Value> {
                 "protocolVersion": MCP_PROTOCOL_VERSION,
                 "capabilities": { "tools": { "listChanged": false } },
                 "serverInfo": { "name": "lunport", "version": env!("CARGO_PKG_VERSION") },
-                "instructions": "Existing hosts are exposed when allowed individually or through an explicitly allowed Group and its descendants in Lunport AI Access. Records create_host always needs native human approval; a saved host can inherit access from an already allowed Group. verify_host_key requests native human review of a new or changed server fingerprint without destination login. ssh_exec, scp_upload and scp_download follow Ask or Auto-log; Auto-log skips per-operation approval. ssh_sudo_exec always asks the person to approve one command, even in Auto-log, and asks for a sudo password only in Lunport's native window when needed. SCP transfers one file at a time, with an absolute local path, and never overwrites an existing local download target. In both modes, credentials, a new or changed server key and a Privileged Access Manager grant the host needs are asked in Lunport's native windows, which name the AI client, and the call continues once the user agrees. Tools that may need a grant accept an optional grant argument ({justification, minutes}) that Lunport only prefills in its Request-a-grant window, capped at the entitlement's maximum; the user reviews it and presses Request, and Lunport never returns the justification the user sent or remembers. Tunnels through permitted hosts can be listed; create_tunnel, update_tunnel and delete_tunnel always need native human approval; start_tunnel follows Ask or Auto-log like ssh_exec, and stop_tunnel never asks. Never ask for or send passwords, passphrases, private keys or secrets in tool arguments. Databases on a public IP, and databases reached through permitted hosts, can be listed; create_database, update_database and delete_database always need native human approval; start_database follows Ask or Auto-log like start_tunnel, and stop_database never asks. No tool returns or accepts a database port password."
+                "instructions": "Existing hosts are exposed when allowed individually or through an explicitly allowed Group and its descendants in Lunport AI Access. Records create_host always needs native human approval; a saved host can inherit access from an already allowed Group. verify_host_key requests native human review of a new or changed server fingerprint without destination login. ssh_exec, scp_upload and scp_download follow Ask or Auto-log; Auto-log skips per-operation approval. ssh_sudo_exec always asks the person to approve one command, even in Auto-log, and asks for a sudo password only in Lunport's native window when needed. SCP transfers one file at a time, with an absolute local path, and never overwrites an existing local download target. In both modes, credentials, a new or changed server key and a Privileged Access Manager grant the host needs are asked in Lunport's native windows, which name the AI client, and the call continues once the user agrees. Tools that may need a grant accept an optional grant argument ({justification, minutes}) that Lunport only prefills in its Request-a-grant window, capped at the entitlement's maximum; the user reviews it and presses Request, and Lunport never returns the justification the user sent or remembers. Tunnels through permitted hosts can be listed; create_tunnel, update_tunnel and delete_tunnel always need native human approval; start_tunnel follows Ask or Auto-log like ssh_exec, and stop_tunnel never asks. Remote tmux uses the allowed host's saved SSH route. list_tmux_sessions, list_tmux_panes and read_tmux_pane follow Ask or Auto-log; create_tmux_session and send_tmux_input always require native human approval. Copy the discovered session and pane targets rather than guessing IDs. Lunport never retries tmux writes automatically. Never ask for or send passwords, passphrases, private keys or secrets in tool arguments. Databases on a public IP, and databases reached through permitted hosts, can be listed; create_database, update_database and delete_database always need native human approval; start_database follows Ask or Auto-log like start_tunnel, and stop_database never asks. No tool returns or accepts a database port password."
             }
         })),
         "ping" => Some(json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
@@ -981,6 +983,7 @@ fn tool_definitions() -> Value {
     tools.as_array_mut().unwrap().extend(transfers::tool_definitions());
     tools.as_array_mut().unwrap().extend(databases::tool_definitions());
     tools.as_array_mut().unwrap().extend(database_sql::tool_definitions());
+    tools.as_array_mut().unwrap().extend(tmux_tools::tool_definitions());
     // Every tool whose call may need a grant offers the same suggestion argument.
     for tool in tools.as_array_mut().unwrap() {
         if tool["name"].as_str().is_some_and(|name| records::GRANT_TOOLS.contains(&name)) {
@@ -1111,6 +1114,42 @@ mod tests {
         for tool in tools.as_array().unwrap().iter().filter(|tool| offering.contains(&tool["name"].as_str().unwrap())) {
             assert_eq!(tool["inputSchema"]["properties"]["grant"], records::grant_property(), "{}", tool["name"]);
         }
+    }
+
+    #[test]
+    fn tmux_tools_use_discovered_ids_and_offer_the_optional_grant() {
+        let response = handle_mcp_message(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).unwrap();
+        let tools = response["result"]["tools"].as_array().unwrap();
+        let tool = |name: &str| tools.iter().find(|tool| tool["name"] == name).unwrap();
+        for (name, required, read_only, destructive) in [
+            ("list_tmux_sessions", json!(["alias"]), true, false),
+            ("list_tmux_panes", json!(["alias", "session"]), true, false),
+            ("read_tmux_pane", json!(["alias", "target"]), true, false),
+            ("create_tmux_session", json!(["alias", "name"]), false, false),
+            ("send_tmux_input", json!(["alias", "target", "text"]), false, true),
+        ] {
+            let tool = tool(name);
+            assert_eq!(tool["inputSchema"]["required"], required);
+            assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+            assert_eq!(tool["inputSchema"]["properties"]["grant"], records::grant_property());
+            assert_eq!(tool["annotations"], json!({
+                "readOnlyHint": read_only, "destructiveHint": destructive,
+                "idempotentHint": read_only, "openWorldHint": true
+            }));
+        }
+        let session = &tool("list_tmux_panes")["inputSchema"]["properties"]["session"];
+        assert_eq!(session["required"], json!(["session_id", "session_created", "server"]));
+        assert_eq!(session["additionalProperties"], false);
+        let read = &tool("read_tmux_pane")["inputSchema"]["properties"];
+        let send = &tool("send_tmux_input")["inputSchema"]["properties"];
+        assert_eq!(read["target"], send["target"]);
+        assert_eq!(read["target"]["required"], json!(["session_id", "session_created", "server", "window_id", "pane_id"]));
+        assert_eq!(read["target"]["additionalProperties"], false);
+        assert_eq!(read["lines"]["minimum"], 1);
+        assert_eq!(read["lines"]["maximum"], 1000);
+        assert_eq!(read["lines"]["default"], 100);
+        assert_eq!(send["enter"]["default"], false);
+        assert_eq!(send["text"]["maxLength"], 1024);
     }
 
     #[test]

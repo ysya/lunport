@@ -35,6 +35,7 @@ const ACTIONS: { action: ActionKind; label: string }[] = [
   { action: "transfer", label: "File transfers" },
   { action: "tunnel", label: "Tunnels" },
   { action: "database", label: "Databases" },
+  { action: "tmux", label: "tmux" },
   { action: "change", label: "Host and route changes" },
   { action: "server_key", label: "Server keys" },
 ];
