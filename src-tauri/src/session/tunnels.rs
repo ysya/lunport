@@ -23,7 +23,7 @@ use std::{
 };
 
 pub use crate::sync::tunnel_rules::TunnelRule;
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(test, ts(export, export_to = "../../src/bindings/"))]
 #[serde(rename_all = "snake_case")]
@@ -41,7 +41,7 @@ impl TunnelPhase {
         matches!(self, Self::Connecting | Self::Running | Self::Stopping)
     }
 }
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(test, ts(export, export_to = "../../src/bindings/"))]
 pub struct TunnelLive {
@@ -52,7 +52,7 @@ pub struct TunnelLive {
     #[cfg_attr(test, ts(optional = nullable))]
     pub started_by: Option<String>,
 }
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(test, ts(export, export_to = "../../src/bindings/"))]
 pub struct TunnelView {

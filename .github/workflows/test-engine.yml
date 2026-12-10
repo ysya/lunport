@@ -53,7 +53,9 @@ jobs:
       - name: Identity values in scripts and installers
         run: node --test scripts/identity.test-node.mjs scripts/windows-console-helper.test-node.mjs scripts/legacy-identity.test-node.mjs
       - name: Verify native package dependencies
-        run: node --test scripts/native-linux-bundle.test-node.mjs scripts/native-windows-bundle.test-node.mjs
+        run: node --test scripts/native-linux-bundle.test-node.mjs scripts/native-windows-bundle.test-node.mjs scripts/native-dependencies.test-node.mjs
+      - name: Verify release asset names and update manifests
+        run: node --test scripts/native-release-assets.test-node.mjs
       - name: Select checks and verify version consistency
         id: select
         env:

@@ -10,6 +10,8 @@ use crate::session::{
 };
 use crate::ssh::Target;
 
+mod local;
+
 #[derive(Clone, Copy)]
 pub(super) enum TransferKind {
     Upload,
@@ -66,6 +68,15 @@ pub(super) fn validate_paths(local: &str, remote: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The size of an upload's source, which must be a regular file within the limit.
+fn upload_size(metadata: std::io::Result<std::fs::Metadata>, limit_mib: u32) -> Result<u64, String> {
+    let metadata = metadata.map_err(|_| "Local upload file cannot be inspected".to_string())?;
+    if !metadata.is_file() || metadata.len() > u64::from(limit_mib) * 1024 * 1024 {
+        return Err(format!("Local upload must be a regular file no larger than {limit_mib} MiB"));
+    }
+    Ok(metadata.len())
+}
+
 fn persist_download(staged: tempfile::NamedTempFile, target: &Path) -> Result<(), String> {
     staged
         .as_file()
@@ -77,11 +88,19 @@ fn persist_download(staged: tempfile::NamedTempFile, target: &Path) -> Result<()
     Ok(())
 }
 
+/// Whether a transfer of `local_path` in `mode` goes ahead without the person reviewing it: in Auto-log, where the path needs no
+/// review of its own.
+pub(super) fn unreviewed(mode: ApprovalMode, kind: TransferKind, local_path: &str) -> bool {
+    mode == ApprovalMode::AutoLog
+        && local::resolve(kind, Path::new(local_path))
+            .is_ok_and(|resolved| local::Places::of_this_computer().review_reason(&resolved).is_none())
+}
+
 pub(super) fn tool_definitions() -> Vec<Value> {
     [TransferKind::Upload, TransferKind::Download].into_iter().map(|kind| json!({
         "name": kind.method(),
         "title": if matches!(kind, TransferKind::Upload) { "Upload one file with SCP" } else { "Download one file with SCP" },
-        "description": "Transfer one regular file through a Lunport AI-approved host using its saved SSH route and native authentication. Ask reviews both paths; Auto-log transfers without per-transfer review. The local path must be absolute. Settings → AI access controls the single-file size limit. Downloads never replace an existing local target.",
+        "description": "Transfer one regular file through a Lunport AI-approved host using its saved SSH route and native authentication. Ask reviews both paths; Auto-log transfers without per-transfer review, except that a local path that is hidden, in a hidden folder or the application data of the home folder, in a Git repository's own files, or outside the home and temporary folders is always reviewed. The local path must be absolute, and its links are followed before the review. Settings → AI access controls the single-file size limit. Downloads never replace an existing local target.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -140,29 +159,13 @@ pub(super) fn execute_context(
     }
 
     let local = Path::new(local_path);
-    let mut source = if matches!(kind, TransferKind::Upload) {
-        let file =
-            File::open(local).map_err(|_| "Local upload file cannot be opened".to_string())?;
-        let metadata = file
-            .metadata()
-            .map_err(|_| "Local upload file cannot be inspected".to_string())?;
-        if !metadata.is_file() || metadata.len() > limit_bytes {
-            return Err(format!(
-                "Local upload must be a regular file no larger than {limit_mib} MiB"
-            ));
-        }
-        Some((file, metadata.len()))
-    } else {
-        let parent = local
-            .parent()
-            .ok_or("Local download needs a parent directory")?;
-        if !parent.is_dir() || local.exists() {
-            return Err(
-                "Local download directory is unavailable or the destination already exists".into(),
-            );
-        }
-        None
-    };
+    // What is reviewed, recorded and transferred is the file the path names once its links are followed.
+    let resolved = local::resolve(kind, local)?;
+    if matches!(kind, TransferKind::Upload) {
+        upload_size(std::fs::metadata(&resolved), limit_mib)?;
+    }
+    let resolved_text = local::shown(&resolved);
+    let reason = local::Places::of_this_computer().review_reason(&resolved);
     if context.id.is_empty() {
         context.id = format!(
             "records-{}",
@@ -204,15 +207,19 @@ pub(super) fn execute_context(
         authorize(&current, &host_id)?;
         approved.check(connector, &query)
     };
+    // Auto-log leaves a transfer unreviewed only where the person keeps documents and projects, or in temporary files.
+    let asks = mode == ApprovalMode::Ask || reason.is_some();
+    let mut settings = vec![("Local file".to_string(), local_path.to_string())];
+    if resolved_text != local_path {
+        settings.push(("Resolves to".into(), resolved_text.clone()));
+    }
+    settings.push(("Remote path".into(), remote_path.into()));
+    settings.push(("File limit".into(), format!("{limit_mib} MiB")));
+    if let Some(reason) = reason {
+        settings.push(("Always asked".into(), format!("{reason} Auto-log does not transfer it without asking.")));
+    }
     let request = McpPendingRequest {
-        host_proposal: Some(McpHostProposal {
-            kind: kind.method().into(),
-            settings: vec![
-                ("Local file".into(), local_path.into()),
-                ("Remote path".into(), remote_path.into()),
-                ("File limit".into(), format!("{limit_mib} MiB")),
-            ],
-        }),
+        host_proposal: Some(McpHostProposal { kind: kind.method().into(), settings }),
         database_id: None,
         id: context.id.clone(),
         alias: destination.alias.clone(),
@@ -237,7 +244,7 @@ pub(super) fn execute_context(
     let owner = activity::NotingOwner { inner: owner, declines: &declines };
     let confirmer = records::ClientConfirmer::new(
         connector.confirmer,
-        records::asker(&context, mode, Unreviewed::Transfer),
+        records::ai_asker(&context, (!asks).then_some(Unreviewed::Transfer)),
     );
     let result = std::thread::scope(|scope| {
         scope.spawn(|| {
@@ -255,7 +262,7 @@ pub(super) fn execute_context(
             }
         });
         let result = (|| {
-            if mode == ApprovalMode::Ask {
+            if asks {
                 let decided = approve(&request);
                 decision = Some(decided);
                 match decided {
@@ -267,6 +274,18 @@ pub(super) fn execute_context(
                         return Err("MCP request was canceled".into());
                     }
                 }
+            }
+            let mut source = match kind {
+                TransferKind::Upload => {
+                    let file = File::open(&resolved).map_err(|_| "Local upload file cannot be opened".to_string())?;
+                    let size = upload_size(file.metadata(), limit_mib)?;
+                    Some((file, size))
+                }
+                TransferKind::Download => None,
+            };
+            // The person reviewed the file the path named then. A path that names another file by now is not transferred.
+            if local::resolve(kind, local).ok().as_ref() != Some(&resolved) {
+                return Err("Local path changed during the request".into());
             }
             check()?;
             records::verify_unverified(
@@ -341,7 +360,7 @@ pub(super) fn execute_context(
                                 .map_err(|e| e.to_string())
                         }
                         TransferKind::Download => {
-                            let parent = local
+                            let parent = resolved
                                 .parent()
                                 .ok_or("Local download needs a parent directory")?;
                             let mut staged = tempfile::NamedTempFile::new_in(parent)
@@ -356,7 +375,7 @@ pub(super) fn execute_context(
                                 )
                                 .map_err(|e| e.to_string())?;
                             check()?;
-                            persist_download(staged, local)?;
+                            persist_download(staged, &resolved)?;
                             Ok(size)
                         }
                     }
@@ -374,10 +393,9 @@ pub(super) fn execute_context(
         done.store(true, Ordering::SeqCst);
         result
     });
-    let review = if mode == ApprovalMode::AutoLog {
-        Some(McpReview::AutoLog)
-    } else {
-        decision.and_then(activity::review_of)
+    let review = match decision {
+        Some(decided) => activity::review_of(decided),
+        None => (mode == ApprovalMode::AutoLog).then_some(McpReview::AutoLog),
     };
     let stop = result.as_ref().err().map(|error| {
         activity::stop_for(
@@ -393,7 +411,7 @@ pub(super) fn execute_context(
         host_id: Some(host_id),
         client: "mcp".into(),
         command: format!(
-            "{} {local_path} {} {remote_path}",
+            "{} {resolved_text} {} {remote_path}",
             kind.action(),
             if matches!(kind, TransferKind::Upload) {
                 "→"
@@ -588,5 +606,176 @@ mod tests {
         );
         assert!(result.unwrap_err().contains("1 MiB"));
         assert!(engine.events().is_empty());
+    }
+
+    /// Runs one transfer of `local` on a host the client may use: the answer, what was recorded and what the engine saw.
+    fn transfer(
+        mode: ApprovalMode,
+        kind: TransferKind,
+        local: &Path,
+        approve: &(dyn Fn(&McpPendingRequest) -> ApprovalDecision + Sync),
+    ) -> (Result<Value, String>, McpRuntime, FakeEngine) {
+        transfer_through(mode, kind, local, approve, &FakeConfirmer::default(), true)
+    }
+
+    /// As `transfer`, with the trust window `confirmer` and a server key that is verified already or not.
+    fn transfer_through(
+        mode: ApprovalMode,
+        kind: TransferKind,
+        local: &Path,
+        approve: &(dyn Fn(&McpPendingRequest) -> ApprovalDecision + Sync),
+        confirmer: &FakeConfirmer,
+        verified: bool,
+    ) -> (Result<Value, String>, McpRuntime, FakeEngine) {
+        let runtime = McpRuntime::default();
+        *runtime.policy.lock().unwrap() = McpPolicy {
+            enabled: true,
+            allowed_hosts: BTreeSet::from(["host-1".into()]),
+            approval_mode: mode,
+            ..Default::default()
+        };
+        let directory = FakeDirectory::new().with_hop(Hop::new("host-1", "web-1", "fixture.invalid", 22, "frank", AuthMethod::Password));
+        if verified {
+            directory.pin(&HostId::from("host-1"), &crate::ssh::fake::default_server_key()).unwrap();
+        }
+        let engine = FakeEngine::new();
+        let keys = FakeKeys::new();
+        let keychain = crate::sync::testkit::MemKeychain::default();
+        let connector = Connector {
+            directory: &directory,
+            engine: &engine,
+            keys: &keys,
+            keychain: &keychain,
+            confirmer,
+            grants: crate::session::grants::GrantGates::for_tests(),
+        };
+        let result = execute_context(
+            &runtime,
+            &connector,
+            kind,
+            "host-1",
+            local.to_str().unwrap(),
+            "/srv/report.txt",
+            60,
+            &CancelToken::default(),
+            &FakeOwner::typing(&["secret"]),
+            approve,
+            RequestContext::default(),
+            &|policy, id| ensure_allowed(policy, id),
+        );
+        (result, runtime, engine)
+    }
+
+    /// The rows of the window that asked, and the decision it answers with.
+    fn deciding(shown: &Mutex<Vec<(String, String)>>, decision: ApprovalDecision) -> impl Fn(&McpPendingRequest) -> ApprovalDecision + Sync + '_ {
+        move |request| {
+            *shown.lock().unwrap() = request.host_proposal.as_ref().unwrap().settings.clone();
+            decision
+        }
+    }
+
+    fn row<'a>(shown: &'a [(String, String)], label: &str) -> Option<&'a str> {
+        shown.iter().find(|(name, _)| name == label).map(|(_, value)| value.as_str())
+    }
+
+    #[test]
+    fn auto_log_asks_before_uploading_a_hidden_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join(".env");
+        std::fs::write(&local, b"TOKEN=1").unwrap();
+        let shown = Mutex::new(Vec::new());
+        let (result, runtime, engine) = transfer(ApprovalMode::AutoLog, TransferKind::Upload, &local, &deciding(&shown, ApprovalDecision::Deny));
+        assert!(result.unwrap_err().contains("denied"));
+        assert!(engine.events().is_empty());
+        assert!(row(&shown.lock().unwrap(), "Always asked").is_some_and(|why| why.contains("hidden")));
+        let entry = runtime.recent.lock().unwrap()[0].clone();
+        assert_eq!(entry.review, Some(McpReview::Refused));
+        assert_eq!(entry.outcome, "denied");
+    }
+
+    #[test]
+    fn auto_log_asks_before_downloading_to_a_hidden_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let shown = Mutex::new(Vec::new());
+        let (result, _, engine) =
+            transfer(ApprovalMode::AutoLog, TransferKind::Download, &dir.path().join(".zshenv"), &deciding(&shown, ApprovalDecision::Deny));
+        assert!(result.unwrap_err().contains("denied"));
+        assert!(engine.events().is_empty());
+        assert!(row(&shown.lock().unwrap(), "Always asked").is_some());
+    }
+
+    #[test]
+    fn auto_log_transfers_an_ordinary_file_without_asking() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("report.txt");
+        std::fs::write(&local, b"report").unwrap();
+        let (_, runtime, engine) =
+            transfer(ApprovalMode::AutoLog, TransferKind::Upload, &local, &|_| panic!("Auto-log must not ask about an ordinary file"));
+        // The fake server has no SCP program, so the transfer itself fails: reaching the server shows that nothing was asked.
+        assert!(!engine.events().is_empty());
+        assert_eq!(runtime.recent.lock().unwrap()[0].review, Some(McpReview::AutoLog));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_reviewed_as_the_file_it_names() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".env"), b"TOKEN=1").unwrap();
+        let local = dir.path().join("report.txt");
+        std::os::unix::fs::symlink(".env", &local).unwrap();
+        let shown = Mutex::new(Vec::new());
+        let (result, runtime, engine) = transfer(ApprovalMode::AutoLog, TransferKind::Upload, &local, &deciding(&shown, ApprovalDecision::Deny));
+        assert!(result.unwrap_err().contains("denied"));
+        assert!(engine.events().is_empty());
+        let named = std::fs::canonicalize(dir.path().join(".env")).unwrap();
+        let shown = shown.lock().unwrap();
+        assert_eq!(row(&shown, "Local file"), local.to_str());
+        assert_eq!(row(&shown, "Resolves to"), named.to_str());
+        let recorded = runtime.recent.lock().unwrap()[0].command.clone();
+        assert!(recorded.contains(named.to_str().unwrap()), "{recorded}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_names_another_file_after_the_review_is_not_transferred() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("report.txt");
+        std::fs::write(&local, b"report").unwrap();
+        std::fs::write(dir.path().join("other.txt"), b"other").unwrap();
+        let (result, _, engine) = transfer(ApprovalMode::Ask, TransferKind::Upload, &local, &|_| {
+            std::fs::remove_file(&local).unwrap();
+            std::os::unix::fs::symlink("other.txt", &local).unwrap();
+            ApprovalDecision::Allow
+        });
+        assert!(result.unwrap_err().contains("changed"));
+        assert!(engine.events().is_empty());
+    }
+
+    #[test]
+    fn only_an_auto_log_transfer_in_an_ordinary_place_goes_unreviewed() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["report.txt", ".env"] {
+            std::fs::write(dir.path().join(name), b"text").unwrap();
+        }
+        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+        assert!(unreviewed(ApprovalMode::AutoLog, TransferKind::Upload, &path("report.txt")));
+        assert!(!unreviewed(ApprovalMode::AutoLog, TransferKind::Upload, &path(".env")));
+        assert!(!unreviewed(ApprovalMode::Ask, TransferKind::Upload, &path("report.txt")));
+        assert!(unreviewed(ApprovalMode::AutoLog, TransferKind::Download, &path("new.txt")));
+        assert!(!unreviewed(ApprovalMode::AutoLog, TransferKind::Download, &path(".zshenv")));
+    }
+
+    #[test]
+    fn the_trust_window_calls_a_transfer_unreviewed_only_when_nobody_reviewed_it() {
+        use crate::session::testing::Decision;
+        let dir = tempfile::tempdir().unwrap();
+        for (name, unreviewed) in [("report.txt", Some(Unreviewed::Transfer)), (".env", None)] {
+            let local = dir.path().join(name);
+            std::fs::write(&local, b"text").unwrap();
+            let window = FakeConfirmer::deciding(vec![Decision::Trust]);
+            let _ = transfer_through(ApprovalMode::AutoLog, TransferKind::Upload, &local, &|_| ApprovalDecision::Allow, &window, false);
+            let told: Vec<_> = window.asked().into_iter().map(|question| question.ai.map(|ai| ai.unreviewed)).collect();
+            assert_eq!(told, [Some(unreviewed)], "{name}");
+        }
     }
 }

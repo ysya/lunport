@@ -42,11 +42,11 @@ The profile builds in `target/ci`, beside the `dev` build in `target/debug` that
 
 ## Isolated Development profile
 
-`pnpm dev:native` runs **Lunport Dev**. `pnpm tauri:build:dev` builds a release-mode Development bundle. The Development profile uses `dev.ysya.lunport.dev`, the `Lunport Development` credential service and a sandbox home under its data directory. It can run beside Production. Writes remain in that sandbox; updater and login integration are disabled. Selected external import sources are read and copied, preserving the originals.
+`pnpm dev:native` runs **Lunport Dev**. `pnpm bundle:native` builds a release-mode Development bundle. The Development profile uses `dev.ysya.lunport.dev`, the `Lunport Development` credential service and a sandbox home under its data directory. It can run beside Production. Writes remain in that sandbox; updater and login integration are disabled. Selected external import sources are read and copied, preserving the originals.
 
 Records connections use the built-in engine. A build whose Tauri configuration disagrees with its compiled profile on the identifier, product name or main binary refuses initialization. Tauri does not embed the publisher, so only the tests compare it with `identity.rs`.
 
-An ordinary `pnpm tauri build` uses the Production profile. Keep the two profiles separate when validating existing data.
+`pnpm bundle:native --production` builds the Production profile. Keep the two profiles separate when validating existing data.
 
 ## SSH forwarding
 
@@ -243,8 +243,6 @@ Use Lunport for visible product copy and `ysya/lunport` for current repository l
 The macOS pre-runtime migration in `macos_install.rs` renames only the running legacy app bundle, preserves its parent and leaves a relative compatibility symlink. It uses no-overwrite moves, a bounded installation lock and a recovery journal. Permission repair elevates the system interpreter with a fixed Foundation file-operation program and literal validated paths. It does not execute the mutable application binary as root, start Tauri or read user credentials. Development can exercise migration only inside its existing write sandbox. Login repair changes only an existing launch-at-login entry under the earlier name whose old command resolves to this installation.
 
 MCP client setup in `mcp_setup.rs` uses the existing stdio adapter and grants no host access. Codex TOML edits preserve comments; Claude JSON edits preserve unrelated values. Existing files are backed up with owner-only permissions, managed symlinks are refused and concurrent changes are checked before replacement. Cursor/VS Code URLs are generated in Rust from a fixed client enum and this installation's command; the WebView receives no new filesystem or general execution capability. Development writes client fixtures only under its sandbox home and does not open external install links. Linux AppImage setup records the persistent AppImage path rather than its temporary inner executable.
-
-The 2.11.2 runtime has a narrow [context ownership patch](../src-tauri/vendor/tauri-runtime-wry/LUNPORT_PATCH.md). Preserve its provenance and run the handle-only, native tray and actual GUI regressions before updating or removing it. The patch keeps worker handle clones from copying a non-atomic native event-loop reference count.
 
 ## Central account builds
 

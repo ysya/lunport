@@ -1298,7 +1298,7 @@ pub(crate) fn preview(state: &str, cx: &mut App) {
             ai.clone(),
         ),
         // The AI client's own request, the library migrations and the installation rename have windows of their own.
-        "ai-approval" | "ai-request" | "ai-sudo" | "ai-sql" | "ai-tunnel" => {
+        "ai-approval" | "ai-request" | "ai-sudo" | "ai-long-command" | "ai-sql" | "ai-transfer" | "ai-tunnel" => {
             return crate::ai_request::preview(state, cx);
         }
         migration if migration.starts_with("migration") => {
