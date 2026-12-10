@@ -142,17 +142,20 @@ impl TmuxView {
             } else {
                 theme.accent
             };
+            // The × sits right after the name and lights up on its own, as a workspace tab's does.
+            let close_hover = hover.blend(theme.foreground.opacity(0.12));
             let select = div()
                 .id("select")
                 .focusable()
                 .tab_index(0)
                 .flex()
-                .flex_1()
+                .flex_shrink()
                 .min_w_0()
                 .h_full()
                 .items_center()
                 .gap(rems(0.25))
-                .px(rems(0.5))
+                .pl(rems(0.5))
+                .pr(rems(0.25))
                 .overflow_hidden()
                 .rounded(theme.radius)
                 .border_1()
@@ -169,7 +172,6 @@ impl TmuxView {
                 .child(div().flex_none().text_color(theme.muted_foreground).child(w.index.to_string()))
                 .child(
                     div()
-                        .flex_1()
                         .min_w_0()
                         .overflow_hidden()
                         .whitespace_normal()
@@ -195,8 +197,8 @@ impl TmuxView {
                 .flex_none()
                 .items_center()
                 .justify_center()
-                .w(rems(1.5))
-                .h_full()
+                .size(rems(1.25))
+                .mr(rems(0.25))
                 .rounded(theme.radius)
                 .border_1()
                 .border_color(transparent)
@@ -207,6 +209,7 @@ impl TmuxView {
                     close.focusable()
                         .tab_index(0)
                         .focus(move |close| close.border_color(focus).opacity(1.))
+                        .hover(move |close| close.bg(close_hover))
                         .cursor_pointer()
                         .tooltip(|window, cx| Tooltip::new("Terminate window…").build(window, cx))
                         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
@@ -220,7 +223,7 @@ impl TmuxView {
                 .flex()
                 .flex_none()
                 .items_center()
-                .w(rems(8.5))
+                .max_w(rems(12.))
                 .h(rems(1.75))
                 .rounded(theme.radius)
                 .when(chosen, |tab| tab.bg(theme.accent))
