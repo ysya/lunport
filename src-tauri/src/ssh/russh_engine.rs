@@ -60,6 +60,9 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct EngineOptions {
     /// Bytes of shell output kept between the channel reader and the thread that reads the shell (see `ByteQueue`).
     pub shell_queue_bytes: usize,
+    /// How long the channel reader waits for a shell's reader that reads nothing before it stops waiting for it (see `ByteQueue::room`).
+    /// The whole connection waits with it, so this stays well under `SEND_LIMIT`.
+    pub shell_reader_wait: Duration,
     /// How long the person may take to answer one keyboard-interactive round and, separately, how long the server may then take over its
     /// verdict on the answers (one round can take up to twice this). `None` = 4 × the hop's connect timeout, at least 60 s.
     pub prompt_wait: Option<Duration>,
@@ -72,7 +75,7 @@ pub struct EngineOptions {
 
 impl Default for EngineOptions {
     fn default() -> Self {
-        EngineOptions { shell_queue_bytes: 4 * 1024 * 1024, prompt_wait: None, worker_threads: 2, gcp_tokens: Some(Arc::new(FileStore::from_environment())) }
+        EngineOptions { shell_queue_bytes: 4 * 1024 * 1024, shell_reader_wait: Duration::from_secs(2), prompt_wait: None, worker_threads: 2, gcp_tokens: Some(Arc::new(FileStore::from_environment())) }
     }
 }
 
@@ -80,6 +83,7 @@ impl fmt::Debug for EngineOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EngineOptions")
             .field("shell_queue_bytes", &self.shell_queue_bytes)
+            .field("shell_reader_wait", &self.shell_reader_wait)
             .field("prompt_wait", &self.prompt_wait)
             .field("worker_threads", &self.worker_threads)
             .field("gcp_tokens", &self.gcp_tokens.as_ref().map(|_| "<token source>"))
@@ -1208,7 +1212,7 @@ impl RusshSession {
         let write_half = Arc::new(write_half);
         let (queue, exit) = (ByteQueue::new(self.options.shell_queue_bytes), ExitCell::new());
         let (closed_by_us, closed) = watch::channel(false);
-        tokio::spawn(read_shell(read_half, Arc::clone(&write_half), Arc::clone(&queue), Arc::clone(&exit), closed, pty));
+        tokio::spawn(read_shell(read_half, Arc::clone(&write_half), Arc::clone(&queue), Arc::clone(&exit), closed, pty, self.options.shell_reader_wait));
         let input = RusshShellInput { write_half, runtime: Arc::clone(&self.runtime), closed_by_us, pty };
         Box::new(QueuedShell::new(Box::new(input), queue, exit))
     }
@@ -1630,10 +1634,28 @@ impl Drop for RusshShellInput {
     }
 }
 
-/// The one task that reads a shell's channel (every channel has a reader, or russh stalls the whole connection). It moves the
-/// output into the queue without ever waiting for the consumer, and when the channel ends it records how, then closes the queue, in
-/// that order, so a consumer that sees the end of the output finds the exit.
-async fn read_shell(mut read_half: ChannelReadHalf, write_half: Arc<ChannelWriteHalf<Msg>>, queue: Arc<ByteQueue>, exit: Arc<ExitCell>, mut closed_by_us: watch::Receiver<bool>, pty: bool) {
+/// Waits for the shell's reader to make room for `len` more bytes of output (see `ByteQueue::room`). False when the shell was closed
+/// from our side meanwhile: nobody is left to read, and the wait ends with the shell, not when its time is up.
+async fn room_unless_closed(queue: &ByteQueue, len: usize, strict: bool, wait: Duration, closed_by_us: &mut watch::Receiver<bool>) -> bool {
+    tokio::select! {
+        _ = queue.room(len, strict, wait) => true,
+        _ = closed_by_us.wait_for(|closed| *closed) => false,
+    }
+}
+
+/// The one task that reads a shell's channel (every channel has a reader, or russh stalls the whole connection). It moves the output
+/// into the queue, waiting for a consumer that is slower than the server for as long as that one keeps reading (`reader_wait` is how
+/// long it may read nothing; the connection waits with it, see `ByteQueue`). When the channel ends it records how, then closes the
+/// queue, in that order, so a consumer that sees the end of the output finds the exit.
+async fn read_shell(
+    mut read_half: ChannelReadHalf,
+    write_half: Arc<ChannelWriteHalf<Msg>>,
+    queue: Arc<ByteQueue>,
+    exit: Arc<ExitCell>,
+    mut closed_by_us: watch::Receiver<bool>,
+    pty: bool,
+    reader_wait: Duration,
+) {
     let (mut code, mut signal, mut refused) = (None, None, None);
     let mut stderr = Vec::new();
     // The PTY request and the shell request both ask for a reply, and a server replies in the order of the requests: the first reply is
@@ -1647,6 +1669,9 @@ async fn read_shell(mut read_half: ChannelReadHalf, write_half: Arc<ChannelWrite
         let Some(message) = message else { break };
         match message {
             ChannelMsg::Data { data } if !pty => {
+                if !room_unless_closed(&queue, data.len(), true, reader_wait, &mut closed_by_us).await {
+                    break;
+                }
                 if !queue.push_strict(data.to_vec()) {
                     refused = Some("The remote command produced too much output. Reconnect to resume.");
                     let _ = sent(write_half.close()).await;
@@ -1660,6 +1685,9 @@ async fn read_shell(mut read_half: ChannelReadHalf, write_half: Arc<ChannelWrite
             }
             ChannelMsg::ExtendedData { .. } if !pty => {}
             ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
+                if !room_unless_closed(&queue, data.len(), false, reader_wait, &mut closed_by_us).await {
+                    break;
+                }
                 queue.push(data.to_vec());
             }
             ChannelMsg::ExitStatus { exit_status } => code = Some(exit_status),
