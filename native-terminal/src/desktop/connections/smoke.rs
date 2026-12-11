@@ -64,6 +64,22 @@ pub(crate) fn run(window: &mut Window, cx: &mut App, next: fn(&mut Window, &mut 
             });
             assert!(window.dispatch_keystroke(enter, cx));
         }).unwrap();
+        // A host the editor just created is chosen and shown, whatever the page was narrowed to.
+        launcher.update(cx, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.search.update(cx, |input, cx| input.set_value("orders", window, cx));
+                v.scope = Scope::NeedsAttention;
+                v.selected = None;
+                v.reveal = Some("web-1".into());
+                v.reveal_created(window, cx);
+                assert!(v.reveal.is_none());
+                assert_eq!(v.selected.as_deref(), Some("web-1"));
+                let query = v.query(cx);
+                assert!(query.is_empty(), "The search that hid the new host is cleared");
+                let shown = v.entries.as_ref().unwrap().visible_hosts(&v.scope, &query);
+                assert!(shown.iter().any(|(_, host)| host.id == "web-1"), "The new host is in the collection shown");
+            });
+        }).unwrap();
         cx.update(|cx| {
             let (handle, _) = cx.global::<Windows>().workspace.clone().unwrap();
             assert!(handle == first_window);

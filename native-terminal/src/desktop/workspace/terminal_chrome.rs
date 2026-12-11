@@ -212,13 +212,11 @@ impl Workspace {
             }
             Content::Database(_) => (None, "database"),
             #[cfg(feature = "owned-core")]
-            Content::Console(_) | Content::DatabaseEditor(_) | Content::DatabasePorts(_) => (None, "database"),
+            Content::Console(_) => (None, "database"),
             #[cfg(feature = "owned-core")]
             Content::ConsoleTable { .. } => (None, "table-2"),
             #[cfg(feature = "owned-core")]
             Content::HostFiles(_) => (None, "folder"),
-            #[cfg(feature = "owned-core")]
-            _ => (None, "file-text"),
         }
     }
 
@@ -596,7 +594,7 @@ impl Workspace {
                                                     false,
                                                     cx,
                                                 )
-                                                .on_click(on(|this, id, _, cx| this.disconnect_shell(id, cx))),
+                                                .on_click(on(|this, id, window, cx| this.request_disconnect(id, window, cx))),
                                             )
                                         },
                                     );
@@ -775,7 +773,7 @@ impl Workspace {
                             .on_click(cx.listener(|this, _, window, cx| this.undock(window, cx))),
                     )
                     .child(
-                        ghost(("close", id), None, if tmux { "Detach" } else { "Disconnect" })
+                        ghost(("close", id), None, if tmux { "Detach" } else { "Close terminal" })
                             .on_click(cx.listener(move |this, _, window, cx| this.request_close(id, window, cx))),
                     ),
             )

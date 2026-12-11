@@ -586,6 +586,11 @@ impl DatabasePorts {
         locked(&self.ports).get(id).is_some_and(|port| port.busy())
     }
 
+    /// How many databases have a port starting, running or stopping here.
+    pub(crate) fn active_count(&self) -> usize {
+        locked(&self.ports).values().filter(|port| port.busy()).count()
+    }
+
     /// The database `id` was deleted: what its connections had goes with it. A database that runs is not deleted, so its port stopped
     /// before and keeps nothing else.
     pub(crate) fn release(&self, id: &str) {

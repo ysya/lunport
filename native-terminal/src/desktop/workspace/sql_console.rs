@@ -132,7 +132,17 @@ pub(super) struct SqlConsole {
     grid_rows_scroll: gpui::ScrollHandle,
 }
 
+/// Whether closing a console would lose something: the SQL typed in its editor, or a statement that is still running.
+fn loses_work(sql: &str, running: bool) -> bool {
+    running || !sql.trim().is_empty()
+}
+
 impl SqlConsole {
+    /// Whether closing the console's tab would lose typed SQL or stop a running statement.
+    pub(super) fn holds_work(&self, cx: &App) -> bool {
+        loses_work(&self.editor.read(cx).value(), self.phase == Phase::Running)
+    }
+
     pub(super) fn working(&self) -> bool {
         matches!(
             self.phase,
@@ -699,5 +709,18 @@ impl Render for SqlConsole {
             .text_size(rems(0.866667))
             .child(self.explorer_panel(window, cx))
             .child(main)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closing_a_console_asks_only_when_it_holds_sql_or_runs_a_statement() {
+        assert!(!loses_work("", false));
+        assert!(!loses_work("  \n\t", false));
+        assert!(loses_work("SELECT 1", false));
+        assert!(loses_work("", true));
     }
 }

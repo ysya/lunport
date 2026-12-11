@@ -85,7 +85,7 @@ impl Connections {
                     .child(ui::hint(crate::ai_request::reveal(&found.label), cx).text_color(tone))
                     .child(ui::hint(found.summary(), cx))
                     .children(found.via_jump.then(|| ui::hint(
-                        "Use “Verify fingerprint” in server identity management to check through the configured jump route.",
+                        "Use “Verify server fingerprint…” in the host's editor to check through the configured jump route.",
                         cx,
                     ))));
             }
@@ -526,6 +526,7 @@ impl Connections {
         self.scope = scope;
         self.selected = None;
         self.inspected = None;
+        self.reveal = None;
         self.selecting = false;
         self.checked.clear();
         cx.notify();
@@ -691,8 +692,15 @@ impl Connections {
         });
         let id = host.id.clone();
         let ready = host.ready;
+        // The card of a host that was just created is where the page scrolls to.
+        let anchor = self
+            .revealed
+            .as_ref()
+            .filter(|(revealed, _)| *revealed == host.id)
+            .map(|(_, anchor)| anchor.clone());
         let surface = div()
             .id(ElementId::NamedInteger("host".into(), index as u64))
+            .anchor_scroll(anchor)
             .group(CARD)
             .relative()
             .h(rems(if show_path { 5.2 } else { 4.25 }))
@@ -982,6 +990,24 @@ impl Connections {
                 .into_any_element()
         };
         let selection = self.selecting.then(|| self.selection_bar(visible, cx));
+        // A move, tag or delete that was refused is said above the hosts, whether it came from a card's menu or from the
+        // selection's actions.
+        let refused = self.organize_error.clone().map(|error| {
+            ui::alert(
+                error,
+                Some(
+                    ui::small_button("dismiss-organize-error", None, "Dismiss")
+                        .ghost()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.organize_error = None;
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                ),
+                cx,
+            )
+            .mb(rems(1.))
+        });
         div()
             .size_full()
             .flex()
@@ -994,8 +1020,10 @@ impl Connections {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .track_scroll(&self.hosts_scroll)
                     .px(rems(ui::PAGE_INSET))
                     .pb(rems(2.))
+                    .children(refused)
                     .children(selection)
                     .child(body),
             )
@@ -1147,9 +1175,6 @@ impl Connections {
                         },
                     ))),
             )
-            .children(self.organize_error.clone().map(|error| {
-                div().text_size(rems(0.75)).text_color(theme.danger).child(error)
-            }))
     }
 
     /// Opens the dialog that moves, tags or deletes `ids`.
@@ -1264,10 +1289,11 @@ impl Connections {
                     Plan::Delete => core.delete_host(host),
                 };
                 if let Err(error) = result {
+                    let refusal = super::organize_refusal(&error);
                     return Err::<Vec<String>, String>(if several {
-                        format!("{} changed, then {} could not: {error}", done.len(), host.draft.alias)
+                        format!("{} changed, then {} could not be. {refusal}", done.len(), host.draft.alias)
                     } else {
-                        error
+                        refusal
                     });
                 }
                 done.push(id.clone());
@@ -1283,14 +1309,7 @@ impl Connections {
                     Ok(done) => {
                         this.checked.retain(|id| !done.contains(id));
                     }
-                    Err(error) => {
-                        this.organize_error = Some(if several {
-                            error
-                        } else {
-                            "Could not change this host. Refresh and reopen its menu to review the latest saved version."
-                                .into()
-                        });
-                    }
+                    Err(error) => this.organize_error = Some(error),
                 }
                 this.refresh(cx);
             });
@@ -1327,15 +1346,22 @@ impl Connections {
                 ))
                 .into_any_element()
         } else {
-            let tail = if matches!(dialog.change, Change::Delete) {
-                " will be removed from your library. This also syncs to your other devices when library sync is enabled. The \
-                 server and saved keys are kept."
+            let name = names.first().copied().unwrap_or_default();
+            // Deleting asks what the host's editor asks, in the same words.
+            let text = if matches!(dialog.change, Change::Delete) {
+                let synced = self
+                    .entries
+                    .as_ref()
+                    .and_then(|rows| rows.snapshot.as_ref())
+                    .and_then(|snapshot| snapshot.hosts.iter().find(|host| dialog.ids.contains(&host.id)))
+                    .is_some_and(|host| host.shared);
+                super::delete_host_question(name, synced).1
             } else {
-                " — changes apply to this saved host. Grouping keeps current connection settings as host overrides."
+                format!("{name} — changes apply to this saved host. Grouping keeps current connection settings as host overrides.")
             };
             div()
                 .child(
-                    gpui::StyledText::new(format!("{}{tail}", names.first().copied().unwrap_or_default())).with_highlights(
+                    gpui::StyledText::new(text).with_highlights(
                         [(
                             0..names.first().map_or(0, |name| name.len()),
                             gpui::HighlightStyle {

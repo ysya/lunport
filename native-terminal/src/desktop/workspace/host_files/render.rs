@@ -330,7 +330,7 @@ impl Render for HostFiles {
                         .px(rems(0.625))
                         .disabled(self.active.is_some())
                         .child(div().text_size(rems(0.8)).child("Change transfer limit"))
-                        .on_click(|_, _, cx| crate::settings::open(cx)),
+                        .on_click(|_, _, cx| crate::settings::open_connections(cx)),
                 ),
         );
         div()

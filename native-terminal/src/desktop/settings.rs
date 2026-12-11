@@ -8,7 +8,7 @@ pub(crate) use preferences::external_terminal;
 #[cfg(feature = "owned-core")]
 mod tools;
 #[cfg(feature = "owned-core")]
-pub(crate) use tools::migration_card;
+pub(crate) use tools::{RouteAccess, access_block, migration_card, sql_status};
 
 use super::paint::TerminalStyle;
 use crate::ui;
@@ -193,6 +193,12 @@ pub(crate) fn toggle_theme(cx: &mut App) -> Result<(), String> {
 #[cfg(feature = "owned-core")]
 pub(crate) fn open_ai_access(cx: &mut App) {
     open_at(Some(Category::Ai), cx);
+}
+
+/// Opens the Settings window on its Connections category, which holds the file transfer limit.
+#[cfg(feature = "owned-core")]
+pub(crate) fn open_connections(cx: &mut App) {
+    open_at(Some(Category::Connections), cx);
 }
 
 /// The terminals' text size, in pixels.
@@ -455,6 +461,7 @@ pub(crate) fn open_at(category: Option<Category>, cx: &mut App) {
             |window, cx| {
                 window.set_window_title("Settings");
                 watch_window(window);
+                window.on_window_should_close(cx, may_close);
                 let view = cx.new(|cx| SettingsView::new(window, cx));
                 cx.global_mut::<Settings>().view = Some(view.downgrade());
                 cx.new(|cx| gpui_component::Root::new(view, window, cx))
@@ -464,6 +471,18 @@ pub(crate) fn open_at(category: Option<Category>, cx: &mut App) {
             Err(error) => eprintln!("Could not open Settings: {error}"),
         }
     });
+}
+
+/// Whether the window may close now. Closing the last window quits Lunport, which asks first while tunnels or database
+/// ports run.
+#[cfg(feature = "owned-core")]
+fn may_close(window: &mut Window, cx: &mut App) -> bool {
+    crate::connections::last_window_may_close(window, cx)
+}
+
+#[cfg(not(feature = "owned-core"))]
+fn may_close(_: &mut Window, _: &mut App) -> bool {
+    true
 }
 
 /// An option of one of the window's selects: its name, a detail beside it, and the value it stands for.
@@ -981,7 +1000,11 @@ impl Render for SettingsView {
             .text_color(theme.foreground)
             .key_context("Settings")
             .track_focus(&self.focus)
-            .on_action(|_: &CloseSettings, window, _| window.remove_window())
+            .on_action(|_: &CloseSettings, window, cx| {
+                if may_close(window, cx) {
+                    window.remove_window();
+                }
+            })
             .on_action(|_: &NextControl, window, _| window.focus_next())
             .on_action(|_: &PreviousControl, window, _| window.focus_prev())
             // The strip the window's own buttons stand in on macOS.

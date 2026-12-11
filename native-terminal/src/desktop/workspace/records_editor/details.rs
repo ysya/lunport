@@ -55,7 +55,6 @@ impl DetailFields {
             Edit::NewHost(_) => (None, false),
             Edit::Host(host) => (Some(host), true),
             Edit::Duplicate(host) => (Some(host), false),
-            _ => return None,
         };
         let saved = host.map(|h| h.details.clone()).unwrap_or_default();
         let hosts = snapshot

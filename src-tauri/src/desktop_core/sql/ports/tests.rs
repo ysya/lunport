@@ -114,6 +114,21 @@ fn native_loopback_login_rotation_write_window_and_deleted_rows_use_the_same_por
 }
 
 #[test]
+fn the_owner_counts_the_database_ports_that_quitting_would_stop() {
+    let (core, _dir, _port) = fixture();
+    assert_eq!(core.active_database_ports(), 0);
+    core.start_database_port(&row(&core), routes(), &PortPanel::default())
+        .unwrap();
+    wait_until("the native port to run", || {
+        core.sql().ports.live(ID).phase == DatabasePhase::Running
+    });
+    assert_eq!(core.active_database_ports(), 1);
+    core.stop_database_ports_on_quit();
+    wait_until("the port to stop", || !core.sql().ports.running(ID));
+    assert_eq!(core.active_database_ports(), 0);
+}
+
+#[test]
 fn closing_the_origin_or_owner_invalidates_pending_authorization_and_stops_listening() {
     let (core, _dir, port) = fixture();
     let closed = PortPanel::default();

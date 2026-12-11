@@ -373,59 +373,14 @@ impl Workspace {
                 self.terminal_pane(id, content, false, cx).into_any_element()
             }
             #[cfg(feature = "owned-core")]
-            Some(Content::Sync(view)) => filled(view.clone()),
-            #[cfg(feature = "owned-core")]
-            Some(Content::Cloud(view)) => filled(view.clone()),
-            #[cfg(feature = "owned-core")]
-            Some(Content::Tunnels(view)) => filled(view.clone()),
-            #[cfg(feature = "owned-core")]
-            Some(Content::DatabasePorts(view)) => filled(view.clone()),
-            #[cfg(feature = "owned-core")]
-            Some(Content::Files(view)) => filled(view.clone()),
-            #[cfg(feature = "owned-core")]
             Some(Content::HostFiles(view)) => view.clone().into_any_element(),
-            #[cfg(feature = "owned-core")]
-            Some(Content::Editor(view)) => self.record_document(view.clone(), cx),
-            #[cfg(feature = "owned-core")]
-            Some(Content::DatabaseEditor(view)) => filled(view.clone()),
             #[cfg(feature = "owned-core")]
             Some(Content::Console(view) | Content::ConsoleTable { view, .. }) => filled(view.clone()),
             Some(Content::Database(key)) => {
-                #[cfg(feature = "owned-core")]
-                use gpui_component::button::ButtonVariants as _;
-                // The tab strip closes the tab, so the page holds only the database and what can be done with it.
+                // The tab strip closes the tab, so the page holds only the database.
                 let mut panel = div().id(("database-tab", id)).flex().flex_col().size_full().overflow_y_scroll();
                 if let Some(db) = self.library.databases().iter().find(|db| &db.id == key) {
                     panel = panel.child(databases::details(db, colors));
-                    #[cfg_attr(not(feature = "owned-core"), allow(unused_mut))]
-                    let mut actions = div().flex().flex_wrap().gap(gpui::rems(0.5)).px_4().pb_4();
-                    #[cfg(feature = "owned-core")]
-                    if matches!(self.source, Source::Owned { .. }) && db.supports_console {
-                        let db_id = db.id.clone();
-                        actions = actions.child(
-                            crate::ui::small_button("open-console", Some("square-terminal"), "Open SQL console")
-                                .primary()
-                                .on_click(cx.listener(move |this, _, window, cx| this.open_console(&db_id, window, cx))),
-                        );
-                    }
-                    #[cfg(feature = "owned-core")]
-                    if matches!(self.source, Source::Owned { .. }) && db.kind == "Cloud SQL for PostgreSQL" {
-                        actions = actions.child(
-                            crate::ui::small_button("database-local-ports", None, "Manage local ports")
-                                .outline()
-                                .on_click(cx.listener(|this, _, window, cx| this.open_database_ports(window, cx))),
-                        );
-                    }
-                    #[cfg(feature = "owned-core")]
-                    if self.records.as_ref().is_some_and(|s| !s.account_locked) {
-                        let db_id = db.id.clone();
-                        actions = actions.child(
-                            crate::ui::small_button("edit-database", Some("pencil"), "Edit database")
-                                .outline()
-                                .on_click(cx.listener(move |this, _, window, cx| this.edit_database(Some(&db_id), window, cx))),
-                        );
-                    }
-                    panel = panel.child(actions);
                 } else {
                     panel = panel.child(div().p_4().child(
                         if matches!(self.library, Library::Loading) {

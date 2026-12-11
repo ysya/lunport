@@ -34,13 +34,13 @@ enum Subject {
     Database,
 }
 
-const EDIT_DESCRIPTION: &str = "Review what would change before saving. Saving does not connect, trust a server key or change AI access. The MCP client cannot approve this request.";
+const EDIT_DESCRIPTION: &str = "Review what would change before saving. Saving does not connect, trust a server key or change AI access. The AI client cannot approve this request.";
 const SAVE_NOTE: &str = "Only public connection information is saved. Passwords and private keys are not accepted. Requests expire after 120 seconds; changed settings require fresh approval.";
 const TUNNEL_SAVE_NOTE: &str = "Tunnel rules hold no passwords or keys. Requests expire after 120 seconds; changed settings require fresh approval.";
 const DATABASE_SAVE_NOTE: &str = "Saved databases hold no passwords: the port password stays in this computer's keychain. Requests expire after 120 seconds; changed settings require fresh approval.";
 const COMMAND: Words = Words {
     title: "Allow this AI SSH command?",
-    description: "Lunport will run this command once. Review the complete command and resolved target; the MCP client cannot approve it.",
+    description: "Lunport will run this command once. Review the complete command and resolved target; the AI client cannot approve it.",
     button: "Allow once",
     note: "Review pipes, redirects and nested shell syntax. Requests expire after 120 seconds; changed targets require fresh approval.",
     subject: Subject::Host,
@@ -68,55 +68,55 @@ fn words(kind: Option<&str>) -> Words {
         Some("remove_transport") => host("Remove this host's transport?", EDIT_DESCRIPTION, "Remove transport", SAVE_NOTE),
         Some("create_tunnel") => host(
             "Add this tunnel?",
-            "Review this tunnel and who could reach it before saving. Saving does not start it or connect. The MCP client cannot approve this request.",
+            "Review this tunnel and who could reach it before saving. Saving does not start it or connect. The AI client cannot approve this request.",
             "Add tunnel",
             TUNNEL_SAVE_NOTE,
         ),
         Some("update_tunnel") => host(
             "Change this tunnel?",
-            "Review what would change before saving. Saving does not start the tunnel or connect. The MCP client cannot approve this request.",
+            "Review what would change before saving. Saving does not start the tunnel or connect. The AI client cannot approve this request.",
             "Save tunnel",
             TUNNEL_SAVE_NOTE,
         ),
         Some("delete_tunnel") => host(
             "Delete this tunnel?",
-            "The saved tunnel is removed from this library. The MCP client cannot approve this request.",
+            "The saved tunnel is removed from this library. The AI client cannot approve this request.",
             "Delete tunnel",
             "Devices that run this tunnel keep it running until it is stopped there. Requests expire after 120 seconds.",
         ),
         Some("start_tunnel") => host(
             "Start this tunnel?",
-            "Lunport will open this port forward through the host below. It keeps running until you or the client stop it, or AI access to the host ends. The MCP client cannot approve this request.",
+            "Lunport will open this port forward through the host below. It keeps running until you or the client stop it, or AI access to the host ends. The AI client cannot approve this request.",
             "Start tunnel",
             "Check who can reach the listener before starting. Requests expire after 120 seconds; a changed route requires fresh approval.",
         ),
         Some("create_database") => database(
             "Add this database?",
-            "Review this database before saving. Saving does not start it, request a grant or connect. The MCP client cannot approve this request.",
+            "Review this database before saving. Saving does not start it, request a grant or connect. The AI client cannot approve this request.",
             "Add database",
             DATABASE_SAVE_NOTE,
         ),
         Some("update_database") => database(
             "Change this database?",
-            "Review what would change before saving. Saving does not start the database or connect. The MCP client cannot approve this request.",
+            "Review what would change before saving. Saving does not start the database or connect. The AI client cannot approve this request.",
             "Save database",
             DATABASE_SAVE_NOTE,
         ),
         Some("delete_database") => database(
             "Delete this database?",
-            "The saved database is removed from this library, with its port password on this computer. The MCP client cannot approve this request.",
+            "The saved database is removed from this library, with its port password on this computer. The AI client cannot approve this request.",
             "Delete database",
             "Devices that run this database keep it running until it is stopped there. Requests expire after 120 seconds.",
         ),
         Some("delete_server_database") => database(
             "Delete this database?",
-            "The saved connection is removed from this library, with its saved sign-in password. The MCP client cannot approve this request.",
+            "The saved connection is removed from this library, with its saved sign-in password. The AI client cannot approve this request.",
             "Delete database",
             "Requests expire after 120 seconds.",
         ),
         Some("start_database") => database(
             "Start this database?",
-            "Lunport will open this database's local port, requesting the grants it needs and connecting through its host. Apps still need the port password, which the MCP client never gets. The MCP client cannot approve this request.",
+            "Lunport will open this database's local port, requesting the grants it needs and connecting through its host. Apps still need the port password, which the AI client never gets. The AI client cannot approve this request.",
             "Start database",
             "Requests expire after 120 seconds; a changed database requires fresh approval.",
         ),
@@ -153,7 +153,7 @@ fn words(kind: Option<&str>) -> Words {
         // A kind this version does not know is worded as the most cautious record change.
         Some(_) => Words {
             title: "Add this SSH host?",
-            description: "Review these connection settings before saving. A host in an already allowed Group inherits AI access. Saving does not connect or trust a server key. The MCP client cannot approve this request.",
+            description: "Review these connection settings before saving. A host in an already allowed Group inherits AI access. Saving does not connect or trust a server key. The AI client cannot approve this request.",
             button: "Add host",
             note: SAVE_NOTE,
             subject: Subject::NewHost,

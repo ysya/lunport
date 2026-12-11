@@ -389,6 +389,12 @@ pub(crate) fn background(window: &mut Window, cx: &mut App) -> bool {
     true
 }
 
+/// Whether `window` is the only one left and nothing keeps Lunport running without it, so that closing it quits.
+pub(crate) fn last_window(window: &Window, cx: &App) -> bool {
+    let handle = window.window_handle();
+    cx.windows().iter().all(|other| *other == handle) && crate::human_cli::should_quit(cx)
+}
+
 /// Whether no window is left but those kept so that the owner could go on serving. Once nobody needs the owner, it may quit.
 pub(crate) fn only_kept_windows(cx: &App) -> bool {
     let kept = cx.try_global::<System>().map(|system| &system.hidden);

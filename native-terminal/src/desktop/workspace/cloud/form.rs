@@ -1,7 +1,6 @@
 //! The page's forms: a host's IAP route, a search scope, and a request for a grant. What they hold, and how what they hold is read.
 use super::super::choices::{Choices, choices};
 use super::words::ACTIVE_ACCOUNT;
-use super::route_fields::IapFields;
 use super::*;
 
 pub(super) fn input(
@@ -104,97 +103,6 @@ fn watch(input: &Entity<InputState>, cx: &mut Context<CloudDocument>) -> gpui::S
     })
 }
 
-pub(super) struct RouteForm {
-    pub original: Option<CloudHost>,
-    pub(super) alias: Entity<InputState>,
-    pub username: Entity<InputState>,
-    pub(super) port: Entity<InputState>,
-    /// The route's own fields.
-    pub iap: IapFields,
-    /// What the last use of the OS Login username learned.
-    pub(super) os_note: Option<String>,
-    /// What the last check through IAP found.
-    pub(super) checked: Option<String>,
-    /// What the fields held when the form opened.
-    baseline: Option<(HostDraft, TransportKind)>,
-}
-impl RouteForm {
-    pub fn new(original: Option<CloudHost>, w: &mut Window, cx: &mut App) -> Self {
-        let draft = original
-            .as_ref()
-            .map(|v| v.host.draft.clone())
-            .unwrap_or(HostDraft {
-                alias: String::new(),
-                hostname: String::new(),
-                user: String::new(),
-                port: 22,
-            });
-        let iap = IapFields::new(
-            original.as_ref().and_then(|v| v.route.as_ref()).map(|r| &r.kind),
-            w,
-            cx,
-        );
-        let mut form = Self {
-            original,
-            alias: placeholder(draft.alias, "production-web", w, cx),
-            username: placeholder(draft.user, "deploy", w, cx),
-            port: input(draft.port.to_string(), w, cx),
-            iap,
-            os_note: None,
-            checked: None,
-            baseline: None,
-        };
-        form.baseline = form.read(cx).ok();
-        form
-    }
-    /// Offers gcloud's accounts in place of the typed account, once they are read.
-    pub(super) fn offer_accounts(
-        &mut self,
-        accounts: Option<&GcloudAccountsView>,
-        w: &mut Window,
-        cx: &mut App,
-    ) {
-        self.iap.offer_accounts(accounts, w, cx);
-    }
-    /// Draws the page again as the fields change, for the summary and the state of what is saved, and looks up the entitlements
-    /// the route's account may request as the route's fields name them.
-    pub(super) fn watch(&self, cx: &mut Context<CloudDocument>) -> Vec<gpui::Subscription> {
-        let mut watched: Vec<_> = [&self.alias, &self.username, &self.port]
-            .into_iter()
-            .map(|input| watch(input, cx))
-            .collect();
-        watched.extend(self.iap.watch(CloudDocument::route_changed, cx));
-        watched
-    }
-    /// Whether the fields still hold what the form opened with.
-    pub(super) fn unchanged(&self, cx: &App) -> bool {
-        self.baseline.is_some() && self.read(cx).ok() == self.baseline
-    }
-    /// Whether the route fields still hold the saved route, whatever became of the host's own fields. A new host has none.
-    pub(super) fn route_unchanged(&self, cx: &App) -> bool {
-        let routed = self.original.as_ref().is_some_and(|host| host.route.is_some());
-        routed
-            && self
-                .baseline
-                .as_ref()
-                .is_some_and(|(_, kind)| self.read(cx).ok().is_some_and(|(_, now)| &now == kind))
-    }
-    pub fn read(&self, cx: &App) -> Result<(HostDraft, TransportKind), String> {
-        let host = HostDraft {
-            alias: text(&self.alias, cx),
-            hostname: self
-                .original
-                .as_ref()
-                .map(|v| v.host.draft.hostname.clone())
-                .unwrap_or_default(),
-            user: text(&self.username, cx),
-            port: text(&self.port, cx)
-                .parse()
-                .map_err(|_| "Enter an SSH port from 1 to 65535.")?,
-        };
-        Ok((host, self.iap.kind(cx)?))
-    }
-}
 pub(super) fn minutes(input: &Entity<InputState>, cx: &App) -> Result<u32, String> {
     text(input, cx)
         .parse::<u32>()
@@ -212,7 +120,6 @@ pub(super) const SCOPE_KINDS: [(&str, &str, &str); 3] = [
 ];
 
 pub(super) enum Form {
-    Route(RouteForm),
     Scope {
         kind: Choices<&'static str>,
         id: Entity<InputState>,
@@ -270,7 +177,6 @@ impl Form {
     /// Draws the page again as the form's choices change, for the labels and examples that follow them.
     pub(super) fn watch(&self, w: &mut Window, cx: &mut Context<CloudDocument>) -> Vec<gpui::Subscription> {
         match self {
-            Form::Route(form) => form.watch(cx),
             Form::Scope { kind, id, .. } => {
                 let id = id.clone();
                 vec![cx.observe_in(kind, w, move |_, kind, w, cx| {

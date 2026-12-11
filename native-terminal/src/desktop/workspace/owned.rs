@@ -1,7 +1,4 @@
 //! Documents and library navigation backed by this window's Records owner.
-use super::records_editor::{
-    Closed as EditorClosed, Connect, CreatedConnection, Edit, RecordsEditor, Saved,
-};
 use super::sql_console::{Closed, ExplorerRequest, SqlConsole};
 use super::*;
 use lunport_service::desktop_core::{DesktopCore, LibrarySnapshot};
@@ -10,33 +7,9 @@ use std::sync::Arc;
 impl Workspace {
     pub(crate) fn saving_other_documents(&self, cx: &App) -> bool {
         self.tabs.iter().any(|tab| match &tab.content {
-            Content::Sync(_) => false,
             Content::Console(view) => view.read(cx).working(),
             content => content.busy(cx),
         })
-    }
-
-    pub(super) fn open_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(tab) = self
-            .tabs
-            .iter()
-            .find(|tab| matches!(tab.content, Content::Sync(_)))
-        {
-            self.select(tab.id, window, cx);
-            return;
-        }
-        let Source::Owned { core, .. } = &self.source else {
-            return;
-        };
-        let view = cx.new(|cx| sync::SyncDocument::new(core.clone(), window, cx));
-        let id = self.next_id;
-        self.next_id += 1;
-        self.tabs.push(Tab {
-            id,
-            name: "Sync".into(),
-            content: Content::Sync(view),
-        });
-        self.select(id, window, cx);
     }
 
     pub(super) fn refresh_records(&mut self, core: Arc<DesktopCore>, cx: &mut Context<Self>) {
@@ -63,49 +36,19 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(super) fn edit(&mut self, edit: Edit, window: &mut Window, cx: &mut Context<Self>) {
-        let Source::Owned { core, runtime } = &self.source else {
-            return;
-        };
-        let Some(snapshot) = &self.records else {
-            return;
-        };
-        let name = match &edit {
-            Edit::NewHost(_) => "Add host".into(),
-            Edit::Duplicate(_) => "Duplicate host".into(),
-            Edit::Host(host) => format!("Edit {}", host.draft.alias),
-            Edit::NewKey => "Add SSH key".into(),
-            Edit::Key(key) => key.name.clone(),
-        };
-        let id = self.next_id;
-        self.next_id += 1;
-        let editor = cx.new(|cx| {
-            RecordsEditor::new(core.clone(), runtime.clone(), edit, snapshot, window, cx)
+    /// The console of a saved database: the one already open on it, or a new one.
+    pub(super) fn show_console(&mut self, database_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let consoles = self.tabs.iter().filter_map(|tab| match &tab.content {
+            Content::Console(view) => {
+                let console = view.read(cx);
+                Some((tab.id, console.database_id(), console.is_closed()))
+            }
+            _ => None,
         });
-        cx.subscribe_in(&editor, window, move |this, _, _: &Saved, window, cx| {
-            this.close(id, window, cx);
-            this.refresh(cx);
-        })
-        .detach();
-        cx.subscribe_in(&editor, window, |this, _, host: &Connect, window, cx| {
-            this.open_shell(&host.0, window, cx);
-        })
-        .detach();
-        cx.subscribe_in(&editor, window, move |this, _, host: &CreatedConnection, window, cx| {
-            this.close(id, window, cx);
-            this.from_connections(crate::connections::Open::ConnectCreatedHost(host.0.clone()), window, cx);
-        })
-        .detach();
-        cx.subscribe_in(&editor, window, move |this, _, _: &EditorClosed, window, cx| {
-            this.request_close(id, window, cx);
-        })
-        .detach();
-        self.tabs.push(Tab {
-            id,
-            name,
-            content: Content::Editor(editor),
-        });
-        self.select(id, window, cx);
+        match super::open_console_of(consoles, database_id) {
+            Some(tab) => self.select(tab, window, cx),
+            None => self.open_console(database_id, window, cx),
+        }
     }
 
     pub(super) fn open_console(
@@ -218,28 +161,6 @@ impl Workspace {
         Some(id)
     }
 
-    /// A host or key editor as a tab shows it: as wide as the drawer it opens in from the library window, with its own way to
-    /// close.
-    pub(super) fn record_document(
-        &self,
-        view: Entity<RecordsEditor>,
-        cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
-        use gpui_component::ActiveTheme;
-        div()
-            .size_full()
-            .flex()
-            .child(
-                div()
-                    .h_full()
-                    .w(gpui::rems(crate::ui::DRAWER_WIDTH))
-                    .max_w_full()
-                    .border_r_1()
-                    .border_color(cx.theme().border)
-                    .child(view),
-            )
-            .into_any_element()
-    }
 }
 
 pub(crate) fn catalog(snapshot: &LibrarySnapshot) -> backend::Catalog {

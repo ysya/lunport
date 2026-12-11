@@ -18,7 +18,7 @@ use lunport_service::desktop_core::{
 pub(crate) use smoke::smoke;
 use std::sync::Arc;
 
-const WINDOW_TITLE: &str = "Move to the records workspace";
+const WINDOW_TITLE: &str = "Migrate your saved workspace";
 
 struct GateWindow(Option<gpui::AnyWindowHandle>);
 impl Global for GateWindow {}
@@ -318,7 +318,7 @@ impl Migration {
         div().size_full().flex().items_center().justify_center().p(rems(1.5))
             .child(div().max_w(rems(31.)).flex().flex_col().items_center().gap(rems(1.))
                 .child(div().text_size(rems(1.55)).font_weight(FontWeight::SEMIBOLD).child("Your existing workspace"))
-                .child(muted("Lunport now keeps hosts, keys and Groups in its own library. Review the saved OpenSSH workspace and copy the hosts and keys you still use; the original files stay where they are.", cx).text_center())
+                .child(muted("Lunport now keeps hosts, keys and Groups in its own library. Preview the saved OpenSSH workspace, then copy its hosts and keys into the library; the original files stay where they are.", cx).text_center())
                 .child(if ready {
                     button("open-library", "Open library", self.busy, cx, |view, window, cx| view.start(Job::Enter, window, cx)).primary()
                 } else {
@@ -465,7 +465,7 @@ impl Render for Migration {
         }).outline();
         let mut form = ui::page("workspace-migration")
             .child(ui::page_header(WINDOW_TITLE, None,
-                Some("Preview the saved workspace and review its hosts and keys before starting migration. The preview is read-only.".into()),
+                Some("Preview the saved workspace to see how many hosts and keys it holds before starting migration. The preview is read-only.".into()),
                 Some(div().child(close)), cx))
             .child(ui::workflow_steps(&["Saved workspace", "Review", "Finish"], current, complete, cx));
         if let Some(error) = &self.error {

@@ -11,8 +11,6 @@ mod database_ports;
 #[cfg(feature = "owned-core")]
 mod group_editor;
 #[cfg(feature = "owned-core")]
-mod groups;
-#[cfg(feature = "owned-core")]
 mod host_files;
 #[cfg(feature = "owned-core")]
 mod key_repair;
@@ -42,11 +40,9 @@ mod tunnels;
 mod sync;
 
 #[cfg(feature = "owned-core")]
-use gpui::Focusable;
-#[cfg(feature = "owned-core")]
 pub(crate) use group_editor::GroupEditor;
 #[cfg(feature = "owned-core")]
-pub(crate) use records_editor::{Closed, Connect, CreatedConnection, Edit, RecordsEditor, Saved};
+pub(crate) use records_editor::{Closed, Connect, Created, CreatedConnection, Edit, RecordsEditor, Saved};
 #[cfg(feature = "owned-core")]
 pub(crate) use {
     database_editor::{
@@ -172,40 +168,22 @@ struct Shell {
 enum Content {
     Shell(Shell),
     Tmux(Entity<TmuxView>),
+    /// A saved database's details, shown where the database has no console to open.
     Database(String),
-    #[cfg(feature = "owned-core")]
-    Editor(Entity<records_editor::RecordsEditor>),
     #[cfg(feature = "owned-core")]
     Console(Entity<sql_console::SqlConsole>),
     #[cfg(feature = "owned-core")]
     ConsoleTable { owner: usize, view: Entity<sql_console::SqlConsole> },
-    #[cfg(feature = "owned-core")]
-    DatabaseEditor(Entity<database_editor::DatabaseEditor>),
-    #[cfg(feature = "owned-core")]
-    DatabasePorts(Entity<database_ports::PortsDocument>),
-    #[cfg(feature = "owned-core")]
-    Sync(Entity<sync::SyncDocument>),
-    #[cfg(feature = "owned-core")]
-    Tunnels(Entity<tunnels::TunnelDocument>),
-    #[cfg(feature = "owned-core")]
-    Cloud(Entity<cloud::CloudDocument>),
-    #[cfg(feature = "owned-core")]
-    Files(Entity<library_files::LibraryFiles>),
     #[cfg(feature = "owned-core")]
     HostFiles(Entity<host_files::HostFiles>),
 }
 
 #[cfg(feature = "owned-core")]
 impl Content {
+    /// Whether the tab is in the middle of a file transfer, which closing it would cut short.
     fn busy(&self, cx: &App) -> bool {
         match self {
-            Self::Sync(view) => view.read(cx).busy(),
-            Self::Tunnels(view) => view.read(cx).saving(),
-            Self::Cloud(view) => view.read(cx).busy(),
-            Self::Files(view) => view.read(cx).busy,
             Self::HostFiles(view) => view.read(cx).transferring(),
-            Self::Editor(view) => view.read(cx).saving(),
-            Self::DatabaseEditor(view) => view.read(cx).saving(),
             _ => false,
         }
     }
@@ -397,12 +375,6 @@ impl Workspace {
     }
 
     fn select(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
-        #[cfg(feature = "owned-core")]
-        if self.layout.active != id
-            && let Some(Content::Sync(view)) = self.tab(self.layout.active).map(|t| &t.content)
-        {
-            view.update(cx, |view, cx| view.clear_secrets(cx));
-        }
         self.layout.select(id);
         self.focus_tab(id, window, cx);
         cx.notify();
@@ -411,17 +383,9 @@ impl Workspace {
     fn focus_tab(&self, id: usize, window: &mut Window, cx: &App) {
         match self.tab(id).map(|t| &t.content) {
             #[cfg(feature = "owned-core")]
-            Some(Content::Sync(view)) => view.read(cx).focus_handle(cx).focus(window),
-            #[cfg(feature = "owned-core")]
             Some(Content::Console(view)) => view.read(cx).focus_document(false, window, cx),
             #[cfg(feature = "owned-core")]
             Some(Content::ConsoleTable { view, .. }) => view.read(cx).focus_document(true, window, cx),
-            #[cfg(feature = "owned-core")]
-            Some(Content::Files(view)) => view.read(cx).focus.focus(window),
-            #[cfg(feature = "owned-core")]
-            Some(Content::Editor(view)) => view.read(cx).focus_handle(cx).focus(window),
-            #[cfg(feature = "owned-core")]
-            Some(Content::DatabaseEditor(view)) => view.focus_handle(cx).focus(window),
             #[cfg(feature = "owned-core")]
             Some(Content::Shell(shell)) if shell.approval.is_some() => self.focus.focus(window),
             Some(Content::Shell(shell)) => shell.view.read(cx).focus(window),
@@ -441,11 +405,13 @@ impl Workspace {
     fn confirm_disconnect(&self, id: usize, cx: &App) -> bool {
         match self.tab(id).map(|t| &t.content) {
             Some(Content::Shell(shell)) => {
-                !shell.ended && crate::settings::confirm_terminal_close(cx)
+                shell_end_question(ShellEnd::Close, !shell.ended, crate::settings::confirm_terminal_close(cx)).is_some()
             }
             Some(Content::Tmux(view)) => {
                 !view.read(cx).ended() && view.read(cx).may_end_on_detach()
             }
+            #[cfg(feature = "owned-core")]
+            Some(Content::Console(view)) => view.read(cx).holds_work(cx),
             _ => false,
         }
     }
@@ -469,7 +435,16 @@ impl Workspace {
         self.select(ids[(current + offset) % ids.len()], window, cx);
     }
 
+    /// Opens a saved database: its SQL console, or the tab of its details where it has none, which is a fixture library and a
+    /// kind of database Lunport cannot query.
     fn open_database(&mut self, record_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(feature = "owned-core")]
+        if matches!(self.source, Source::Owned { .. })
+            && self.library.databases().iter().any(|db| db.id == record_id && db.supports_console)
+        {
+            self.show_console(record_id, window, cx);
+            return;
+        }
         let Some(db) = self
             .library
             .databases()
@@ -582,6 +557,21 @@ impl Workspace {
             content: Content::Tmux(view),
         });
         self.select(id, window, cx);
+    }
+
+    /// Connects to the host as Connections and Quick connect ask: the shell already open on it comes forward, and a new one opens
+    /// only when there is none. `tmux` opens tmux on it instead.
+    #[cfg(feature = "owned-core")]
+    fn connect_host(&mut self, id: &str, tmux: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let shells = self.tabs.iter().filter_map(|tab| match &tab.content {
+            Content::Shell(shell) => Some((tab.id, shell.host_id.as_str(), shell.ended)),
+            _ => None,
+        });
+        match host_opening(tmux, shells, id) {
+            HostOpening::Show(tab) => self.select(tab, window, cx),
+            HostOpening::Shell => self.open_shell(id, window, cx),
+            HostOpening::Tmux => self.open_tmux(id, window, cx),
+        }
     }
 
     fn open_shell(&mut self, record_id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -931,15 +921,32 @@ impl Workspace {
 
         #[cfg(feature = "owned-core")]
         if self.tabs.iter().any(|tab| tab.content.busy(cx)) {
-            self.notice = Some("Wait for the library to finish saving.".into());
+            self.notice = Some("Wait for the file transfer to finish before closing this window.".into());
             cx.notify();
             return false;
         }
-        if !self
+        let sessions = self
             .tabs
             .iter()
-            .any(|tab| self.confirm_disconnect(tab.id, cx))
-        {
+            .any(|tab| self.confirm_disconnect(tab.id, cx));
+        // Closing the last window quits Lunport, which also stops the tunnels and database ports that run.
+        #[cfg(feature = "owned-core")]
+        if crate::system::last_window(window, cx) {
+            let (tunnels, databases) = crate::connections::running(cx);
+            let ending = crate::quit::Ending {
+                sessions,
+                tunnels,
+                databases,
+                unsaved: false,
+            };
+            if ending.stops_connections()
+                && let Some(question) = ending.question(true)
+            {
+                crate::quit::ask(question, window, cx);
+                return false;
+            }
+        }
+        if !sessions {
             return true;
         }
         if !self.confirming {
@@ -948,46 +955,20 @@ impl Workspace {
         false
     }
 
+    /// Whether quitting would end sessions that are open here. `None` while a file transfer runs, which quitting waits for
+    /// and the window then says, and while the window is already asking about a tab or its own closing.
     #[cfg(feature = "owned-core")]
-    pub(crate) fn quit_application(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn held_at_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<bool> {
+        if self.confirming {
+            return None;
+        }
         if self.tabs.iter().any(|tab| tab.content.busy(cx)) {
             crate::system::reveal(window, cx);
-            self.notice = Some("Wait for the library operation to finish before quitting.".into());
+            self.notice = Some("Wait for the file transfer to finish before quitting.".into());
             cx.notify();
-            return;
+            return None;
         }
-        if !self
-            .tabs
-            .iter()
-            .any(|tab| self.confirm_disconnect(tab.id, cx))
-        {
-            cx.quit();
-            return;
-        }
-        if self.confirming {
-            return;
-        }
-        crate::system::reveal(window, cx);
-        self.confirming = true;
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            "Disconnect open sessions and quit Lunport?",
-            None,
-            &["Cancel", "Quit"],
-            cx,
-        );
-        cx.spawn(async move |view, cx| {
-            let quit = answer.await.ok() == Some(1);
-            let _ = view.update(cx, |this, cx| {
-                this.confirming = false;
-                if quit {
-                    cx.quit();
-                } else {
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        Some(self.tabs.iter().any(|tab| self.confirm_disconnect(tab.id, cx)))
     }
 
     fn confirm(&mut self, id: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
@@ -996,34 +977,48 @@ impl Workspace {
             Content::Tmux(view) => Some(view.read(cx).session_name().map(str::to_owned)),
             _ => None,
         };
-        let (message, detail, agree) = match id.and_then(|id| self.tab(id)) {
+        let (message, detail, answers): (String, Option<String>, [&str; 2]) = match id.and_then(|id| self.tab(id)) {
             Some(tab) if tmux(tab).is_some() => (
                 match tmux(tab).flatten() {
                     Some(session) => format!("Detach from {session}?"),
                     None => "Detach from tmux?".into(),
                 },
-                Some("The remote tmux configuration may end this session when its last client detaches."),
-                "Detach",
+                Some("The remote tmux configuration may end this session when its last client detaches.".into()),
+                ["Cancel", "Detach"],
             ),
-            Some(_) => (
-                "Close terminal?".into(),
-                Some("This ends this SSH session. Running commands may stop. Reconnecting opens a new shell."),
-                "Close terminal",
+            #[cfg(feature = "owned-core")]
+            Some(Tab {
+                content: Content::Console(_),
+                ..
+            }) => (
+                "Close SQL console?".into(),
+                Some("The SQL in its editor and its results will be discarded. A statement that is still running stops.".into()),
+                ["Cancel", "Close console"],
             ),
+            Some(_) => {
+                // Asked only for a terminal whose session runs while the setting is on, which is when the question exists.
+                let question = shell_end_question(ShellEnd::Close, true, true).expect("a running session is asked about");
+                (question.title.into(), question.detail, question.answers)
+            }
             None => {
+                let terminals = self.tabs.iter().any(|tab| {
+                    matches!(tab.content, Content::Shell(_) | Content::Tmux(_)) && self.confirm_disconnect(tab.id, cx)
+                });
+                let consoles = self.tabs.iter().any(|tab| {
+                    !matches!(tab.content, Content::Shell(_) | Content::Tmux(_)) && self.confirm_disconnect(tab.id, cx)
+                });
                 let remote_may_end = self.tabs.iter().any(|t| {
                     matches!(&t.content, Content::Tmux(v) if !v.read(cx).ended() && v.read(cx).may_end_on_detach())
                 });
-                (
-                    "Disconnect all terminals and close this window?".into(),
-                    remote_may_end.then_some(
-                        "The remote tmux server is configured to end the session when its last client detaches.",
-                    ),
-                    "Disconnect",
-                )
+                let Some(question) = window_close_question(terminals, consoles, remote_may_end) else {
+                    self.confirming = false;
+                    window.remove_window();
+                    return;
+                };
+                (question.title.into(), question.detail, question.answers)
             }
         };
-        let answer = window.prompt(PromptLevel::Warning, &message, detail, &["Cancel", agree], cx);
+        let answer = window.prompt(PromptLevel::Warning, &message, detail.as_deref(), &answers, cx);
         cx.spawn_in(window, async move |view, cx| {
             let disconnect = answer.await.ok() == Some(1);
             let _ = view.update_in(cx, |this, window, cx| {
@@ -1041,9 +1036,188 @@ impl Workspace {
     }
 }
 
+/// What closing the window asks first, or `None` when nothing in it would be lost. `terminals` is whether it would end
+/// terminal sessions, `consoles` whether SQL consoles hold SQL or run a statement, and `remote_may_end` whether a remote
+/// tmux server ends its session with its last client.
+fn window_close_question(terminals: bool, consoles: bool, remote_may_end: bool) -> Option<crate::quit::Question> {
+    let (title, answers) = if terminals {
+        ("Disconnect all terminals and close this window?", ["Cancel", "Disconnect"])
+    } else if consoles {
+        ("Close all SQL consoles and close this window?", ["Cancel", "Close"])
+    } else {
+        return None;
+    };
+    let detail: Vec<&str> = [
+        (terminals && remote_may_end)
+            .then_some("The remote tmux server is configured to end the session when its last client detaches."),
+        consoles.then_some("SQL in the console editors and their results will be discarded."),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    Some(crate::quit::Question {
+        title,
+        detail: (!detail.is_empty()).then(|| detail.join(" ")),
+        answers,
+    })
+}
+
+/// The tab of the console that is open on `database`, when there is one: the first in tab order whose session has not been
+/// closed. Each console is given as its tab, its database and whether it is closed.
+#[cfg(feature = "owned-core")]
+fn open_console_of<'a>(consoles: impl IntoIterator<Item = (usize, &'a str, bool)>, database: &str) -> Option<usize> {
+    consoles
+        .into_iter()
+        .find(|(_, open, closed)| !closed && *open == database)
+        .map(|(tab, _, _)| tab)
+}
+
+/// A way the person ends a terminal's SSH session on purpose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShellEnd {
+    /// Closing its tab.
+    Close,
+    /// Ending the session and keeping the tab with its output.
+    Disconnect,
+    /// Ending the session to open a new shell in the same tab.
+    Reconnect,
+}
+
+/// The question asked before a terminal's session is ended in this way, or `None` when it ends without one: the session is
+/// already over (`live`), or "Confirm before closing a terminal" is off (`confirm`). The one setting answers for every way.
+fn shell_end_question(way: ShellEnd, live: bool, confirm: bool) -> Option<crate::quit::Question> {
+    if !live || !confirm {
+        return None;
+    }
+    let (title, detail, answer) = match way {
+        ShellEnd::Close => (
+            "Close terminal?",
+            "This ends this SSH session. Running commands may stop. Reconnecting opens a new shell.",
+            "Close terminal",
+        ),
+        ShellEnd::Disconnect => (
+            "Disconnect session?",
+            "This ends this SSH session. Running commands may stop. The tab keeps its output, and Reconnect opens a new shell.",
+            "Disconnect",
+        ),
+        ShellEnd::Reconnect => (
+            "Reconnect terminal?",
+            "This ends the current SSH session and opens a new shell. Running commands may stop. Previous output stays in this tab.",
+            "Reconnect",
+        ),
+    };
+    Some(crate::quit::Question {
+        title,
+        detail: Some(detail.into()),
+        answers: ["Cancel", answer],
+    })
+}
+
+/// What the Workspace does with a host it is asked to connect to, from Connections or from Quick connect.
+#[cfg(feature = "owned-core")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HostOpening {
+    /// Shows the tab of the shell that is still open on the host.
+    Show(usize),
+    /// Opens a new shell.
+    Shell,
+    /// Opens tmux on the host, which lists its sessions each time.
+    Tmux,
+}
+
+/// What to do with the host: `tmux` is whether tmux was asked for, and each shell is given as its tab, its host and whether its
+/// session ended.
+#[cfg(feature = "owned-core")]
+fn host_opening<'a>(tmux: bool, shells: impl IntoIterator<Item = (usize, &'a str, bool)>, host: &str) -> HostOpening {
+    if tmux {
+        return HostOpening::Tmux;
+    }
+    shells
+        .into_iter()
+        .find(|(_, open, ended)| !ended && *open == host)
+        .map_or(HostOpening::Shell, |(tab, _, _)| HostOpening::Show(tab))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_setting_decides_whether_ending_a_running_session_asks() {
+        for way in [ShellEnd::Close, ShellEnd::Disconnect, ShellEnd::Reconnect] {
+            assert!(shell_end_question(way, true, true).is_some(), "{way:?} asks while the setting is on");
+            assert_eq!(shell_end_question(way, true, false), None, "{way:?} does not ask while the setting is off");
+            assert_eq!(shell_end_question(way, false, true), None, "{way:?} has nothing to end once the session is over");
+        }
+        let asked = |way| shell_end_question(way, true, true).unwrap();
+        assert_eq!(asked(ShellEnd::Close).title, "Close terminal?");
+        assert_eq!(asked(ShellEnd::Close).answers, ["Cancel", "Close terminal"]);
+        assert_eq!(asked(ShellEnd::Disconnect).title, "Disconnect session?");
+        assert_eq!(asked(ShellEnd::Disconnect).answers, ["Cancel", "Disconnect"]);
+        assert_eq!(asked(ShellEnd::Reconnect).title, "Reconnect terminal?");
+        assert_eq!(asked(ShellEnd::Reconnect).answers, ["Cancel", "Reconnect"]);
+    }
+
+    #[cfg(feature = "owned-core")]
+    #[test]
+    fn connecting_to_a_host_shows_the_shell_already_open_on_it() {
+        let web = "host-web-1";
+        assert_eq!(host_opening(false, [], web), HostOpening::Shell);
+        assert_eq!(host_opening(false, [(2, "host-db-1", false)], web), HostOpening::Shell);
+        assert_eq!(host_opening(false, [(2, "host-db-1", false), (5, web, false)], web), HostOpening::Show(5));
+        // A shell whose session ended is not brought back; a new one opens instead.
+        assert_eq!(host_opening(false, [(5, web, true)], web), HostOpening::Shell);
+        assert_eq!(host_opening(false, [(5, web, true), (6, web, false)], web), HostOpening::Show(6));
+        // tmux lists the host's sessions again, whatever is open.
+        assert_eq!(host_opening(true, [(5, web, false)], web), HostOpening::Tmux);
+    }
+
+    #[cfg(feature = "owned-core")]
+    #[test]
+    fn opening_a_database_shows_the_console_already_open_on_it() {
+        let orders = "database-orders";
+        assert_eq!(open_console_of([], orders), None);
+        assert_eq!(open_console_of([(4, "database-billing", false)], orders), None);
+        assert_eq!(open_console_of([(4, "database-billing", false), (7, orders, false)], orders), Some(7));
+        // The first of two consoles on the same database is the one the explorer and Quick connect show too.
+        assert_eq!(open_console_of([(7, orders, false), (9, orders, false)], orders), Some(7));
+        // A console whose session was closed is not brought back; a new one opens instead.
+        assert_eq!(open_console_of([(7, orders, true)], orders), None);
+        assert_eq!(open_console_of([(7, orders, true), (9, orders, false)], orders), Some(9));
+    }
+
+    #[test]
+    fn closing_the_window_asks_about_terminals_as_it_always_did() {
+        assert_eq!(window_close_question(false, false, false), None);
+        let plain = window_close_question(true, false, false).expect("terminals are asked about");
+        assert_eq!(plain.title, "Disconnect all terminals and close this window?");
+        assert_eq!(plain.detail, None);
+        assert_eq!(plain.answers, ["Cancel", "Disconnect"]);
+        assert_eq!(
+            window_close_question(true, false, true).and_then(|question| question.detail),
+            Some("The remote tmux server is configured to end the session when its last client detaches.".into())
+        );
+    }
+
+    #[test]
+    fn closing_the_window_says_what_sql_consoles_would_lose() {
+        let consoles = window_close_question(false, true, false).expect("a console that holds SQL is asked about");
+        assert_eq!(consoles.title, "Close all SQL consoles and close this window?");
+        assert_eq!(consoles.answers, ["Cancel", "Close"]);
+        assert_eq!(
+            consoles.detail.as_deref(),
+            Some("SQL in the console editors and their results will be discarded.")
+        );
+        let all = window_close_question(true, true, true).expect("terminals are asked about");
+        assert_eq!(all.title, "Disconnect all terminals and close this window?");
+        assert_eq!(
+            all.detail.as_deref(),
+            Some(concat!(
+                "The remote tmux server is configured to end the session when its last client detaches. ",
+                "SQL in the console editors and their results will be discarded."
+            ))
+        );
+    }
 
     #[test]
     fn stale_actions_and_database_routes_are_unavailable_during_and_after_a_failed_refresh() {
