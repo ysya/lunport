@@ -59,10 +59,9 @@ pub struct Status {
 pub fn enabled() -> bool {
     cfg!(any(
         test,
-        all(
-            feature = "central-sync",
-            any(target_os = "macos", target_os = "linux", windows)
-        )
+        target_os = "macos",
+        target_os = "linux",
+        windows
     ))
 }
 

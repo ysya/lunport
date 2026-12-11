@@ -145,14 +145,22 @@ node --test scripts/*.test-node.mjs
 
 ## Update endpoints
 
-The native updater checks the configured channel at its original HTTPS endpoint
-and uses GitHub as a fallback. Stable tries
-`https://lunport.ysya.dev/update/stable.json` then
+The native updater asks both HTTPS endpoints of the configured channel and takes
+the newest release either one offers, so an endpoint that answers with nothing,
+or with an older manifest, cannot hide an update. Stable asks
+`https://lunport.ysya.dev/update/stable.json` and
 `https://github.com/ysya/lunport/releases/latest/download/latest.json`.
-Beta tries `https://lunport.ysya.dev/update/beta.json` then
+Beta asks `https://lunport.ysya.dev/update/beta.json` and
 `https://github.com/ysya/lunport/releases/download/updater-beta/latest.json`.
 The two domain endpoints redirect to those GitHub manifests. Older installs
 that go directly to GitHub use the same manifests and pinned Minisign key.
+
+Stable takes no prerelease. A package is installed only when its file name
+carries the version it was offered as and the signed comment of its signature
+names that file, so a valid signature of an older release does not pass for a
+newer one. Keep the version where the release names put it,
+`Lunport_<version>_...` and `Lunport-<version>-1.<arch>.rpm`: installed copies
+read it from there.
 
 Publishing validates all 17 platform aliases against the nine signed updater
 payloads. The installer kind chooses the correct Windows or Linux payload.

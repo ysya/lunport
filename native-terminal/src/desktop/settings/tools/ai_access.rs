@@ -265,9 +265,52 @@ impl Library {
     }
 }
 
+/// What the page reads from the owner on its timer.
+struct Reading {
+    status: Result<McpStatus, String>,
+    rows: Option<AccessRows>,
+    /// The library's places, read again only when the library moved on from the generation the page shows.
+    library: Option<Library>,
+    /// The status as text, or the error that took its place: two readings with the same mark show the same status.
+    mark: String,
+}
+
+impl Reading {
+    /// Reads the owner for a page that shows the library's places as of `generation`. This waits for the owner's locks, which a
+    /// sync round can hold across a network call, so the timer takes it off the window's thread.
+    fn take(core: &DesktopCore, generation: Option<&str>) -> Self {
+        let status = core.ai_status();
+        let rows = status
+            .as_ref()
+            .ok()
+            .and_then(|_| core.ai_access_rows().ok());
+        let moved = rows.as_ref().map(|rows| rows.generation.as_str()) != generation;
+        let library = (status.is_ok() && moved).then(|| Library::read(core));
+        let mark = match &status {
+            Ok(status) => format!("{status:?}"),
+            Err(error) => error.clone(),
+        };
+        Self {
+            status,
+            rows,
+            library,
+            mark,
+        }
+    }
+
+    /// Whether showing this reading changes a page that shows `mark` and `rows`.
+    fn changes(&self, mark: Option<&str>, rows: &Option<AccessRows>) -> bool {
+        self.library.is_some() || mark != Some(self.mark.as_str()) || *rows != self.rows
+    }
+}
+
 pub(super) struct AiAccess {
     core: Arc<DesktopCore>,
     polling: bool,
+    /// Counts the readings the page took itself, so one the timer began before a change does not replace what the change showed.
+    revision: u64,
+    /// The mark of the reading the page shows.
+    mark: Option<String>,
     busy: bool,
     status: Option<McpStatus>,
     rows: Option<AccessRows>,
@@ -509,6 +552,8 @@ impl AiAccess {
         Self {
             core,
             polling: false,
+            revision: 0,
+            mark: None,
             busy: false,
             status: None,
             rows: None,
@@ -619,7 +664,15 @@ impl AiAccess {
         if self.fixed {
             return;
         }
-        match self.core.ai_status() {
+        self.revision += 1;
+        let reading = Reading::take(&self.core, self.library_generation.as_deref());
+        self.read(reading, window, cx);
+    }
+
+    /// Shows a reading of the owner.
+    fn read(&mut self, reading: Reading, window: &mut Window, cx: &mut Context<Self>) {
+        self.mark = Some(reading.mark);
+        match reading.status {
             Ok(status) => {
                 // The field follows the saved limit until the person types another.
                 if self.limit_shown != Some(status.max_transfer_mib) {
@@ -629,13 +682,13 @@ impl AiAccess {
                         .update(cx, |input, cx| input.set_value(text, window, cx));
                 }
                 self.status = Some(status);
-                self.rows = self.core.ai_access_rows().ok();
-                // The library's places are read again only when the library moved on.
-                let generation = self.rows.as_ref().map(|rows| rows.generation.clone());
-                if generation != self.library_generation {
-                    self.library = Library::read(&self.core);
-                    self.library_generation = generation;
+                // The library's places were read again only when the library moved on.
+                if let Some(library) = reading.library {
+                    self.library = library;
+                    self.library_generation =
+                        reading.rows.as_ref().map(|rows| rows.generation.clone());
                 }
+                self.rows = reading.rows;
             }
             Err(error) => {
                 self.status = None;
@@ -2365,6 +2418,19 @@ impl Render for AiAccess {
             cx.spawn(async move |view, cx| {
                 loop {
                     cx.background_executor().timer(REFRESH).await;
+                    let Ok((core, generation, revision)) = view.update(cx, |this, _| {
+                        (
+                            this.core.clone(),
+                            this.library_generation.clone(),
+                            this.revision,
+                        )
+                    }) else {
+                        break;
+                    };
+                    let reading = cx
+                        .background_executor()
+                        .spawn(async move { Reading::take(&core, generation.as_deref()) })
+                        .await;
                     let Some(window) = cx
                         .update(|cx| cx.global::<Settings>().window)
                         .ok()
@@ -2374,7 +2440,15 @@ impl Render for AiAccess {
                     };
                     if window
                         .update(cx, |_, window, cx| {
-                            view.update(cx, |this, cx| this.reload(window, cx))
+                            view.update(cx, |this, cx| {
+                                // A change made while the owner was read shows a newer status than this reading, and one
+                                // equal to what the page shows is not drawn again.
+                                if this.revision == revision
+                                    && reading.changes(this.mark.as_deref(), &this.rows)
+                                {
+                                    this.read(reading, window, cx);
+                                }
+                            })
                         })
                         .is_err()
                     {
@@ -2745,5 +2819,35 @@ mod tests {
         ));
         assert!(shows_notice(Some(&failing(&[None])), Some(&[code])));
         assert!(!shows_notice(Some(&failing(&[None])), Some(&[None])));
+    }
+
+    fn reading(mark: &str, rows: Option<AccessRows>, places: bool) -> Reading {
+        Reading {
+            status: Err(mark.into()),
+            rows,
+            library: places.then(Library::default),
+            mark: mark.into(),
+        }
+    }
+    fn grants(generation: &str) -> Option<AccessRows> {
+        Some(AccessRows {
+            generation: generation.into(),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn a_reading_equal_to_what_the_page_shows_changes_nothing() {
+        assert!(!reading("on", grants("7"), false).changes(Some("on"), &grants("7")));
+        assert!(!reading("offline", None, false).changes(Some("offline"), &None));
+    }
+
+    #[test]
+    fn another_status_other_grants_and_places_read_again_each_change_the_page() {
+        assert!(reading("on", grants("7"), false).changes(None, &None));
+        assert!(reading("off", grants("7"), false).changes(Some("on"), &grants("7")));
+        assert!(reading("on", grants("8"), false).changes(Some("on"), &grants("7")));
+        assert!(reading("on", None, false).changes(Some("on"), &grants("7")));
+        assert!(reading("on", grants("7"), true).changes(Some("on"), &grants("7")));
     }
 }

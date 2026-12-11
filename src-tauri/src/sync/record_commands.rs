@@ -526,9 +526,6 @@ fn with_route(state: SyncStateV3, host_id: &str, route: Option<&RouteChange>, no
 fn route_error(e: repo::RepositoryError) -> AppError {
     AppError::Other(crate::sync::transports::refusal(e))
 }
-pub fn records_sync_now() {
-    crate::sync::engine::wake();
-}
 
 pub(crate) fn launch_saved_host(env: &crate::sync::env::SyncEnv<'_>, host_id: &str, terminal_id: Option<&str>, new_tab: bool) -> Result<(), AppError> {
     let (state, _) = record_runtime::snapshot(env)?;

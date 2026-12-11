@@ -25,8 +25,6 @@ pub const SUPERSEDED: &str = "sync round superseded by a newer sync state";
 ///   cut over to central still decodes its account rows with them).
 /// - `unsaved`: the state in memory was not written yet; the next round saves it before any network work.
 /// - `save_blocked`: startup could not read the state file (I/O) or another process holds the engine lock: this session never writes.
-/// - `conflict_streak`, `failed_rounds`, `batch_failures`, `records_pull_cost`, `relay_checked`, `rounds`, `swap_pending`,
-///   `swap_failures`: the chain rounds' bookkeeping, kept for the state they decode.
 #[derive(Default)]
 pub struct SyncCore {
     pub generation: u64,
@@ -46,15 +44,6 @@ pub struct SyncCore {
     pub account_keys: Option<ChainKeys>,
     pub unsaved: bool,
     pub save_blocked: Option<String>,
-    pub conflict_streak: u32,
-    pub failed_rounds: u32,
-    pub batch_failures: u32,
-    /// Most recent Records child-pull (HTTP requests, charged batch items), including deferred retries.
-    pub records_pull_cost: (usize, usize),
-    pub relay_checked: Option<String>,
-    pub rounds: u64,
-    pub swap_pending: bool,
-    pub swap_failures: u32,
 }
 
 /// Tauri 管理的同步執行期狀態(`AppState::sync`)。`lifecycle`:帳戶與伺服器的變更全程互斥(含網路與 keychain);`syncing`:同一時間

@@ -637,13 +637,6 @@ pub fn activate_probe(
     core.central_poll = Default::default();
     core.save_blocked = None;
     core.unsaved = false;
-    core.swap_pending = false;
-    core.swap_failures = 0;
-    core.conflict_streak = 0;
-    core.failed_rounds = 0;
-    core.batch_failures = 0;
-    core.relay_checked = None;
-    core.rounds = 0;
     core.generation = generation;
     match probe {
         StartupProbe::Records { state, .. } => {
@@ -758,11 +751,19 @@ fn persist_candidate(
     if core.central_migration_frozen && library_changed(active_state(core)?, &candidate) {
         return Err(crate::sync::central::migration_flow::edit_error());
     }
-    let generation = core
-        .generation
-        .checked_add(1)
-        .ok_or_else(|| AppError::Other("sync state generation exhausted".into()))?;
-    save_active(path, &candidate)?;
+    // A state equal to the one already on disk is neither written nor given a new generation, so
+    // a renewed session or a round that found nothing leaves the file and its readers alone.
+    let saved = !core.unsaved && core.records.as_ref() == Some(&candidate) && path.is_file();
+    let generation = if saved {
+        core.generation
+    } else {
+        let generation = core
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| AppError::Other("sync state generation exhausted".into()))?;
+        save_active(path, &candidate)?;
+        generation
+    };
     // Key loading belongs outside core. An account change must not keep keys from the prior chain.
     if central_cutover || core.account_keys.as_ref().is_some_and(|keys| {
         candidate
