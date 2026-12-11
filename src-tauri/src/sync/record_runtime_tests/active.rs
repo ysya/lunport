@@ -223,7 +223,6 @@ fn activating_records_clears_legacy_keys_and_upgrade_state_in_the_single_core() 
     core.account_keys = Some(ChainKeys::generate().unwrap());
     core.generation = 7;
     core.unsaved = true;
-    core.swap_pending = true;
     let records = super::state();
     activate_probe(
         &mut core,
@@ -240,7 +239,6 @@ fn activating_records_clears_legacy_keys_and_upgrade_state_in_the_single_core() 
     assert!(core.account_keys.is_none());
     assert_eq!(core.generation, 8);
     assert!(!core.unsaved);
-    assert!(!core.swap_pending);
 }
 #[test]
 fn legacy_activation_preserves_v1_source_and_refuses_writes() {
@@ -301,6 +299,33 @@ fn successful_candidate_is_saved_before_memory_and_generation_are_published() {
     assert!(
         matches!(probe_startup(&env.state_path,"unused"),StartupProbe::Records{state,..} if *state==candidate)
     );
+    assert!(!fixture.runtime.core.lock().unwrap().unsaved);
+}
+#[test]
+fn a_state_equal_to_the_saved_one_is_not_written_again_and_keeps_its_generation() {
+    let fixture = Fixture::active();
+    let env = fixture.env();
+    let saved = mutate_records(&env, |current| Ok(current.clone())).unwrap();
+    let (state, generation) = snapshot(&env).unwrap();
+    assert_eq!(generation, saved);
+    assert!(
+        matches!(probe_startup(&env.state_path,"unused"),StartupProbe::Records{state:on_disk,..} if *on_disk==state)
+    );
+    std::fs::write(&env.state_path, b"left alone").unwrap();
+    assert_eq!(mutate_records(&env, |current| Ok(current.clone())).unwrap(), saved);
+    assert_eq!(commit_candidate(&env, saved, state.clone()).unwrap(), saved);
+    assert_eq!(std::fs::read(&env.state_path).unwrap(), b"left alone");
+    assert_eq!(snapshot(&env).unwrap(), (state, saved));
+}
+#[test]
+fn a_state_with_no_file_or_an_unsaved_one_is_written_even_when_nothing_changed() {
+    let fixture = Fixture::active();
+    let env = fixture.env();
+    assert!(!env.state_path.exists());
+    let first = mutate_records(&env, |current| Ok(current.clone())).unwrap();
+    assert!(env.state_path.is_file());
+    fixture.runtime.core.lock().unwrap().unsaved = true;
+    assert_eq!(mutate_records(&env, |current| Ok(current.clone())).unwrap(), first + 1);
     assert!(!fixture.runtime.core.lock().unwrap().unsaved);
 }
 #[test]

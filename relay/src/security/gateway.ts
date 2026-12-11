@@ -1,6 +1,7 @@
 /** Independently deployed ingress. Never retries a private RPC through a public URL. */
 import { AUTHORITY_HEADER } from "./authority";
 import { MINIMUM_BACKEND_FLOOR, type FloorEnv } from "./floor";
+import { limiterName } from "../ip-key";
 import { centralPrivateFetch, type CentralRouteEnv } from "../v2/routes";
 export { SecurityFloorStore } from "./floor";
 export { LegacyRetirementStore } from "../legacy-retirement";
@@ -61,7 +62,7 @@ export default {
         return failure(421);
       if (!url.pathname.startsWith("/v1/")) return failure(404);
       const limiter = env.IP_LIMIT.getByName(
-        "ip:" + (request.headers.get("cf-connecting-ip") ?? "unknown"),
+        limiterName(request.headers.get("cf-connecting-ip")),
       );
       if (!(await limiter.allowMany([["request", 1]]))) return failure(429);
       const floor = await env.SECURITY_FLOOR.getByName(

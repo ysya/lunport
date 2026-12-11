@@ -5,9 +5,7 @@
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Mutex, OnceLock};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 
@@ -22,7 +20,7 @@ pub(crate) const ANOTHER_ENGINE_MESSAGE: &str = "Sync is running in another Lunp
 /// about 2 MiB in a debug build, more on Windows: a default thread's whole stack. Tests get the same from `.cargo/config.toml`.
 pub(crate) const SYNC_THREAD_STACK: usize = 8 * 1024 * 1024;
 
-/// 喚醒背景執行緒的原因(`wake`、`wake_implicit`):退避期間只有順便的喚醒要等。
+/// 喚醒背景執行緒的原因(`SyncEvents::wake`、`SyncEvents::wake_implicit`):退避期間只有順便的喚醒要等。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Wake {
     /// 使用者要同步(Sync now)、Sync 命令,以及引擎自己的後續(一步做完了、要馬上再跑):立刻跑一輪。
@@ -30,43 +28,6 @@ pub(crate) enum Wake {
     /// 順便的喚醒(視窗取得焦點):退避期間要等到退避結束才跑。
     Implicit,
 }
-
-/// 喚醒背景執行緒的通道;由 commands 與事件共用,故放全域。
-static WAKER: OnceLock<Mutex<Option<Sender<Wake>>>> = OnceLock::new();
-/// 行程間同步鎖的 handle:鎖跟著這個 File,所以要活到行程結束。
-static ENGINE_LOCK: OnceLock<File> = OnceLock::new();
-/// 這個行程取得了同步鎖、跑著同步引擎。
-static ENGINE_ACTIVE: AtomicBool = AtomicBool::new(false);
-
-/// 這個行程是否跑著同步引擎(取得了同步鎖)。
-pub fn engine_active() -> bool {
-    ENGINE_ACTIVE.load(Ordering::SeqCst)
-}
-
-fn send(wake: Wake) {
-    if let Some(slot) = WAKER.get() {
-        if let Some(tx) = slot.lock().unwrap().as_ref() {
-            let _ = tx.send(wake);
-        }
-    }
-}
-
-/// 請背景執行緒立刻再跑一輪:`sync_now`、Sync 命令、引擎自己做完一步之後的再跑(`SyncEvents::wake`),以及 config 重載帶進 app 以外的修改(`config_load`:要讓同步輪次先看到它)。
-/// 退避期間(被限流、relay 出錯、keychain 失敗之後)也立刻執行 —— 使用者明確要同步,或引擎剛有進展(失敗的輪數已經歸零),或本機狀態必須先對上磁碟。
-pub fn wake() {
-    send(Wake::Now);
-}
-
-/// 順便的喚醒:存檔 hook、視窗取得焦點(`SyncEvents::wake_implicit`)。平常一樣立刻再跑一輪;退避期間(`round::backoff_window`)要等到退避結束才跑,
-/// 不然每一次存檔、每一次切回視窗,都對還在限流或出錯的 relay 再發一輪請求,退避就形同虛設。
-pub fn wake_implicit() {
-    send(Wake::Implicit);
-}
-
-
-
-
-
 
 /// 背景執行緒的一次等待(每一輪結束時由 `round::next_delay` 與 `round::backoff_window` 決定):`deadline` 之前不跑下一輪,除非被喚醒(`runs_on`)。
 #[derive(Clone, Copy, Debug)]
@@ -260,7 +221,7 @@ mod tests {
     }
 
     #[test]
-    fn records_sync_now_respects_the_existing_failure_cooldown() {
+    fn an_explicit_wake_respects_the_existing_failure_cooldown() {
         let now = Instant::now();
         let mut wait = Wait::after_round(now, Duration::from_secs(300), Duration::from_secs(90));
         wait.defer_explicit = true;

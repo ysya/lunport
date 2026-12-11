@@ -61,6 +61,21 @@ pub(super) struct Update {
     pub(super) signature: String,
 }
 
+/// The release file a download address names: its last segment.
+fn file_name(url: &Url) -> Option<&str> {
+    url.path_segments()?.next_back().filter(|name| !name.is_empty())
+}
+
+/// The version a release file's name carries: 2.4.0 for `Lunport_2.4.0_amd64.deb`, and 2.5.0-6
+/// for `Lunport-2.5.0-6-1.x86_64.rpm`, where an RPM's own release number follows the version.
+fn named_version(name: &str, package: Package) -> Option<Version> {
+    let version = match package {
+        Package::Rpm => name.split_once('-')?.1.rsplit_once('-')?.0,
+        _ => name.split('_').nth(1)?,
+    };
+    Version::parse(version).ok()
+}
+
 pub(super) fn parse_manifest(
     bytes: &[u8],
     current: &Version,
@@ -91,6 +106,9 @@ pub(super) fn parse_manifest(
         || url.password().is_some()
         || url.fragment().is_some()
         || !package.matches_url(&url)
+        // The file offered has to be the release the manifest says it is. Its signature is
+        // made for that file name, so an older release cannot be offered as a newer one.
+        || file_name(&url).and_then(|name| named_version(name, package)).as_ref() != Some(&version)
         || decode_signature(&asset.signature).is_err()
     {
         return Err(CHECK_ERROR.into());
@@ -116,23 +134,52 @@ pub(super) fn lookup(
     current: &Version,
     package: Package,
     arch: &str,
+    channel: Channel,
 ) -> Result<Option<Update>, String> {
+    // Every endpoint is asked and the newest offer wins, so an endpoint that answers with
+    // nothing, or with an older manifest, cannot hide the update another endpoint has.
+    let mut answered = false;
+    let mut newest: Option<(Version, Update)> = None;
     for url in endpoints {
         let Ok(response) = client.get(*url).header(ACCEPT, "application/json").send() else {
             continue;
         };
         if response.status() == StatusCode::NO_CONTENT {
-            return Ok(None);
+            answered = true;
+            continue;
         }
-        if response.status().is_success() {
-            if let Ok(result) = read_limited(response, MANIFEST_LIMIT)
-                .and_then(|bytes| parse_manifest(&bytes, current, package, arch))
-            {
-                return Ok(result);
-            }
+        if !response.status().is_success() {
+            continue;
+        }
+        let Ok(offered) = read_limited(response, MANIFEST_LIMIT)
+            .and_then(|bytes| parse_manifest(&bytes, current, package, arch))
+        else {
+            continue;
+        };
+        let Some(update) = offered else {
+            answered = true;
+            continue;
+        };
+        let Ok(version) = Version::parse(&update.offer.version) else {
+            continue;
+        };
+        // Stable publishes no prerelease, so one offered there is not an answer to trust.
+        if channel == Channel::Stable && !version.pre.is_empty() {
+            continue;
+        }
+        answered = true;
+        if newest
+            .as_ref()
+            .is_none_or(|(kept, _)| version.cmp_precedence(kept).is_gt())
+        {
+            newest = Some((version, update));
         }
     }
-    Err(CHECK_ERROR.into())
+    if answered {
+        Ok(newest.map(|(_, update)| update))
+    } else {
+        Err(CHECK_ERROR.into())
+    }
 }
 
 pub(super) fn verified_download(
@@ -151,7 +198,7 @@ pub(super) fn verified_download(
         .and_then(Response::error_for_status)
         .map_err(|_| DOWNLOAD_ERROR)?;
     let bytes = read_limited(response, PACKAGE_LIMIT).map_err(|_| DOWNLOAD_ERROR)?;
-    verify_signature(&bytes, &update.signature, PUBLIC_KEY)?;
+    verify_release(&bytes, update, PUBLIC_KEY)?;
     if !package.matches_payload(&bytes) {
         return Err(DOWNLOAD_ERROR.into());
     }
@@ -182,8 +229,21 @@ fn decode_signature(signature: &str) -> Result<Signature, String> {
     Signature::decode(&decode_text(signature)?).map_err(|_| DOWNLOAD_ERROR.into())
 }
 
-pub(super) fn verify_signature(bytes: &[u8], signature: &str, key: &str) -> Result<(), String> {
+/// Checks the bytes against the update's signature, then that the signature was made for the
+/// file the update names. A release's signed comment names its file and the file's name carries
+/// its version, so a valid signature of an older release does not pass for a newer one.
+pub(super) fn verify_release(bytes: &[u8], update: &Update, key: &str) -> Result<(), String> {
     let key = PublicKey::decode(&decode_text(key)?).map_err(|_| DOWNLOAD_ERROR)?;
-    key.verify(bytes, &decode_signature(signature)?, true)
-        .map_err(|_| DOWNLOAD_ERROR.into())
+    let signature = decode_signature(&update.signature)?;
+    key.verify(bytes, &signature, true)
+        .map_err(|_| DOWNLOAD_ERROR)?;
+    let name = file_name(&update.url).ok_or(DOWNLOAD_ERROR)?;
+    if !signature
+        .trusted_comment()
+        .split('\t')
+        .any(|field| field.strip_prefix("file:") == Some(name))
+    {
+        return Err(DOWNLOAD_ERROR.into());
+    }
+    Ok(())
 }

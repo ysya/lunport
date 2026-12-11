@@ -22,6 +22,8 @@ pub(crate) mod owned;
 pub(crate) mod pages;
 #[cfg(feature = "owned-core")]
 mod palette;
+#[cfg(feature = "owned-core")]
+mod polled;
 #[cfg(all(debug_assertions, feature = "owned-core"))]
 mod preview;
 pub(crate) mod reconnect;

@@ -16,7 +16,7 @@ use zeroize::Zeroizing;
 
 pub const AUTH_WINDOW: &str = "authentication";
 pub const AUTH_EVENT: &str = "authentication://requests";
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(test, ts(export, export_to = "../../src/bindings/"))]
 pub struct AuthRequest {
@@ -69,7 +69,7 @@ pub enum SignInTo {
     /// A saved database server's own sign-in.
     Database,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(test, ts(export, export_to = "../../src/bindings/"))]
 pub struct AuthHop {

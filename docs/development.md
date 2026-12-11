@@ -42,11 +42,11 @@ The profile builds in `target/ci`, beside the `dev` build in `target/debug` that
 
 ## Isolated Development profile
 
-`pnpm dev:native` runs **Lunport Dev**. `pnpm tauri:build:dev` builds a release-mode Development bundle. The Development profile uses `dev.ysya.lunport.dev`, the `Lunport Development` credential service and a sandbox home under its data directory. It can run beside Production. Writes remain in that sandbox; updater and login integration are disabled. Selected external import sources are read and copied, preserving the originals.
+`pnpm dev:native` runs **Lunport Dev**. `pnpm bundle:native` builds a release-mode Development bundle. The Development profile uses `dev.ysya.lunport.dev`, the `Lunport Development` credential service and a sandbox home under its data directory. It can run beside Production. Writes remain in that sandbox; updater and login integration are disabled. Selected external import sources are read and copied, preserving the originals.
 
 Records connections use the built-in engine. A build whose Tauri configuration disagrees with its compiled profile on the identifier, product name or main binary refuses initialization. Tauri does not embed the publisher, so only the tests compare it with `identity.rs`.
 
-An ordinary `pnpm tauri build` uses the Production profile. Keep the two profiles separate when validating existing data.
+`pnpm bundle:native --production` builds the Production profile. Keep the two profiles separate when validating existing data.
 
 ## SSH forwarding
 
@@ -244,11 +244,9 @@ The macOS pre-runtime migration in `macos_install.rs` renames only the running l
 
 MCP client setup in `mcp_setup.rs` uses the existing stdio adapter and grants no host access. Codex TOML edits preserve comments; Claude JSON edits preserve unrelated values. Existing files are backed up with owner-only permissions, managed symlinks are refused and concurrent changes are checked before replacement. Cursor/VS Code URLs are generated in Rust from a fixed client enum and this installation's command; the WebView receives no new filesystem or general execution capability. Development writes client fixtures only under its sandbox home and does not open external install links. Linux AppImage setup records the persistent AppImage path rather than its temporary inner executable.
 
-The 2.11.2 runtime has a narrow [context ownership patch](../src-tauri/vendor/tauri-runtime-wry/LUNPORT_PATCH.md). Preserve its provenance and run the handle-only, native tray and actual GUI regressions before updating or removing it. The patch keeps worker handle clones from copying a non-atomic native event-loop reference count.
-
 ## Central account builds
 
-Central sync is enabled in normal macOS, Windows and Linux desktop builds through the default `central-sync` feature. Windows uses pinned native filesystem handles, owner-only ACLs, bounded source capture and write-through atomic publication; Unix permission tests remain platform-specific while migration and synchronization fixtures run on every supported platform. A build can embed a sync service with the build-time variable `LUNPORT_RELAY_URL`: fresh account setup uses that HTTPS service while an existing pinned account keeps its original service. Release CI sets it empty, so public installers start with a blank server URL; self-hosted builds may leave it unset and enter a service in Sync. A debug build without it uses a local `wrangler dev` at `http://127.0.0.1:8787`.
+Central sync is enabled in macOS, Windows and Linux desktop builds. Windows uses pinned native filesystem handles, owner-only ACLs, bounded source capture and write-through atomic publication; Unix permission tests remain platform-specific while migration and synchronization fixtures run on every supported platform. A build can embed a sync service with the build-time variable `LUNPORT_RELAY_URL`: fresh account setup uses that HTTPS service while an existing pinned account keeps its original service. Release CI sets it empty, so public installers start with a blank server URL; self-hosted builds may leave it unset and enter a service in Sync. A debug build without it uses a local `wrangler dev` at `http://127.0.0.1:8787`.
 
 The ordinary-library `app_profile_build` integration test checks the shipped capability outside `cfg(test)`. Central tests use isolated in-memory credentials; never run credential-service tests against a real user Keychain as a general release check.
 

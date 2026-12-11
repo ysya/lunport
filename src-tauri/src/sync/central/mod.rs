@@ -91,6 +91,7 @@ mod source_capture;
 mod local_material;
 mod local_sources;
 mod outbox;
+mod passed;
 pub(crate) mod active_dispatch;
 mod active_cycle;
 pub(super) use local_material::{prepare_new as prepare_local_material, Context as LocalMaterialContext, Intent as LocalMaterialIntent};
