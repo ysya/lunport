@@ -280,7 +280,7 @@ Use **Reconnect** in Terminal options or the bottom bar to replace a live connec
 
 In **Settings → Connections → In-app terminal**, choose the terminal text size and cursor preference. App color themes apply to the terminal; dark presets include their ANSI colors. Text size and theme changes apply to open sessions without reconnecting. **⌘F / Ctrl+F** searches retained output in a floating panel without resizing the remote terminal; Enter / Shift+Enter selects the next / previous match, and Escape closes Find and returns to terminal input. **Ctrl+Tab / Ctrl+Shift+Tab** switches workspace tabs. When a tab has keyboard focus, Left / Right and Home / End move between tab labels; Enter or Space activates one. **⌘ / Ctrl +**, **−** and **0** adjust or reset terminal text size. Quick connect is **⌘K** on macOS; inside a terminal on other platforms use **Ctrl+Shift+K** so Ctrl+K remains available to the shell. Use normal copy/paste shortcuts or **Terminal options → Copy selection**. Remote clipboard writes are disabled.
 
-Up to eight session tabs can be open. Retained history and queued data are bounded; if the terminal cannot consume output, it reports the interruption rather than retrying keystrokes.
+Up to eight session tabs can be open. Retained history and queued data are bounded. A remote program that prints faster than the terminal can show it is held back, so its output arrives late and whole. Only when the terminal takes no output at all for a couple of seconds does Lunport let output go: a shell then says how many bytes are missing, and a tmux workspace ends with a message and can be reconnected. Lunport reports the interruption rather than retrying keystrokes.
 
 ### Connect to a tmux workspace
 
