@@ -205,7 +205,7 @@ mod tests {
             testing::{Decision, FakeConfirmer, FakeDirectory, FakeKeys},
         },
         ssh::{
-            russh_engine::RusshEngine,
+            russh_engine::{EngineOptions, RusshEngine},
             testing::{
                 fixture::{Server, SH_SHELL},
                 harness,
@@ -284,6 +284,10 @@ mod tests {
     }
 
     fn fixture_broker(server: &Server) -> Arc<Broker> {
+        fixture_broker_on(server, RusshEngine::new())
+    }
+
+    fn fixture_broker_on(server: &Server, engine: RusshEngine) -> Arc<Broker> {
         let directory = FakeDirectory::new()
             .with_hop(Hop::new(
                 "web-1",
@@ -297,7 +301,7 @@ mod tests {
             ))
             .with_pin("web-1", server.host_key());
         Broker::new(
-            Arc::new(RusshEngine::new()),
+            Arc::new(engine),
             Arc::new(directory),
             Arc::new(FakeKeys::new().with_key("test-key", "test", &server.key.private_text)),
             Arc::new(MemKeychain::default()),
@@ -380,6 +384,69 @@ mod tests {
         assert!(
             text.contains("43 97") && text.contains("terminal-done"),
             "{text}"
+        );
+        drop(desktop);
+        bridge.join().unwrap().unwrap();
+        serving.join().unwrap();
+        assert!(!broker.has_sessions());
+    }
+
+    /// The desktop takes a shell's output more slowly than the server prints it. Every part of the way waits for the next one, so the
+    /// output arrives late and whole, with the shell's exit after it.
+    #[test]
+    fn a_desktop_slower_than_the_server_gets_all_of_the_output() {
+        let Some(tools) = harness::tools() else {
+            return;
+        };
+        let server = Server::start(&tools, &[SH_SHELL]);
+        let small_queue = EngineOptions {
+            shell_queue_bytes: 256 * 1024,
+            ..EngineOptions::default()
+        };
+        let broker = fixture_broker_on(&server, RusshEngine::with_options(small_queue));
+        let (mut desktop, serving, bridge) = start_bridge(&broker, Some((80, 24)));
+        let (mut opened, mut sent) = (false, false);
+        let mut output = Vec::new();
+        loop {
+            match protocol::read_frame(&mut desktop)
+                .unwrap()
+                .expect("shell must report exit")
+            {
+                Frame::Data(bytes) => {
+                    output.extend_from_slice(&bytes);
+                    if opened && !sent && output.windows(2).any(|pair| pair == b"$ ") {
+                        // About 3 MiB, many times what the engine's queue and the sockets on the way hold together.
+                        protocol::write_data(&mut desktop, b"seq 1 400000; exit 7\r").unwrap();
+                        sent = true;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Frame::Control(bytes) => match protocol::decode::<ServerMessage>(&bytes).unwrap() {
+                    ServerMessage::Opened { .. } => opened = true,
+                    ServerMessage::Exited { code, .. } => {
+                        assert_eq!(code, Some(7));
+                        break;
+                    }
+                    _ => {}
+                },
+            }
+        }
+        let text = String::from_utf8_lossy(&output);
+        let notice = text
+            .find("Lunport dropped")
+            .map(|at| text[at..].chars().take(80).collect::<String>());
+        assert_eq!(notice, None, "output was dropped");
+        let numbers: Vec<u32> = text
+            .lines()
+            .filter_map(|line| line.trim().parse().ok())
+            .collect();
+        assert_eq!(numbers.len(), 400_000, "every line arrived");
+        assert!(
+            numbers
+                .iter()
+                .zip(1..)
+                .all(|(number, expected)| *number == expected),
+            "in order"
         );
         drop(desktop);
         bridge.join().unwrap().unwrap();
