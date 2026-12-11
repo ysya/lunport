@@ -185,6 +185,8 @@ fn a_reader_slower_than_the_server_loses_nothing() {
 
     let shell: Arc<dyn ShellChannel> = Arc::from(session.shell(pty(80, 24)).unwrap());
     let reader = SlowReader::start(&shell);
+    // The prompt first: a line typed before it is run by dash right behind the prompt, and the first number would share the prompt's line.
+    reader.text_with(20, &["$ "]);
     // About 1.5 MiB through a 64 KiB queue. "$((6*7))" is typed, "42" is printed: the echo of the typed line does not end the wait.
     shell.write(b"seq 1 200000; echo LUNPORT_$((6*7))\n").unwrap();
     let started = Instant::now();
