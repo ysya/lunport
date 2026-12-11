@@ -42,6 +42,20 @@ test("the updater aliases point at nine signed assets using public release URLs"
   assert.throws(() => createManifest(repo, release, { ...signatures, msi: undefined }), /signature/i);
 });
 
+// The desktop updater installs a file only when its name carries the version it was offered as
+// (`named_version` in src-tauri/src/desktop_core/updates/feed.rs) and its signature names that
+// file. A name that stops carrying the version there would stop every installed copy updating.
+test("every asset name carries its version where the updater reads it", () => {
+  for (const offered of ["2.6.0", "2.6.0-3"]) {
+    for (const { family, name } of releaseAssets(offered)) {
+      const carried = family === "rpm"
+        ? name.slice(name.indexOf("-") + 1, name.lastIndexOf("-"))
+        : name.split("_")[1];
+      assert.equal(carried, offered, name);
+    }
+  }
+});
+
 test("the stable package version must have a core above the existing beta", () => {
   for (const release of ["v2.2.1", "v2.3.0", "v2.3.1-1"]) assert.throws(() => checkStableVersion(release));
   checkStableVersion("v2.3.1");

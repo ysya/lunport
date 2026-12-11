@@ -87,7 +87,6 @@ impl DesktopCore {
                 || !same_scope(&current, &review.status)
                 || core.generation != review.generation
                 || core.unsaved
-                || core.swap_pending
                 || core.save_blocked.is_some()
             {
                 return Err(AppError::Other(

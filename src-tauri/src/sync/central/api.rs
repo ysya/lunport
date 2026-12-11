@@ -21,12 +21,14 @@ const RESPONSE_CAP: usize = 4 * 1024 * 1024;
 pub struct Reply {
     pub status: u16,
     pub retry_after: Option<Duration>,
+    /// The service's own clock when it answered, from the reply's `Date`.
+    served_at_ms: Option<u64>,
     body: Zeroizing<Vec<u8>>,
 }
 impl Reply {
     #[cfg(test)]
     pub(super) fn for_test(status:u16, body:&impl Serialize)->Self {
-        Self { status, retry_after:None, body:Zeroizing::new(serde_json::to_vec(body).unwrap()) }
+        Self { status, retry_after:None, served_at_ms:None, body:Zeroizing::new(serde_json::to_vec(body).unwrap()) }
     }
     pub fn decode<T: DeserializeOwned>(&self) -> Result<T, AppError> {
         serde_json::from_slice(&self.body)
@@ -259,6 +261,41 @@ pub enum RegistrationOutcome {
     Accepted(DeviceSession),
     Rejected(Reply),
 }
+/// The one client every request to an account service goes through, so a request reuses the
+/// connection of the one before it instead of opening its own.
+fn client() -> Result<Client, AppError> {
+    static SHARED: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
+    if let Some(client) = SHARED.get() {
+        return Ok(client.clone());
+    }
+    let client = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(30))
+        .user_agent(concat!("Lunport/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|_| AppError::Other("Could not prepare account synchronization.".into()))?;
+    Ok(SHARED.get_or_init(|| client).clone())
+}
+/// A session lasts five minutes at the service, and a reply may take a few seconds to arrive.
+const SESSION_LIFETIME_MS: u64 = 300_000;
+const SESSION_ARRIVAL_MS: u64 = 5_000;
+/// How long a session the service just issued may be used. It has to end within the five minutes
+/// a session lasts, counted on this computer's clock or on the service's own clock in the same
+/// reply, so a computer whose clock is wrong can still synchronize. Neither clock extends a
+/// session past five minutes.
+fn session_lifetime(expires_at_ms: u64, now: u64, served_at_ms: Option<u64>) -> Option<Duration> {
+    let left = |from: u64| {
+        expires_at_ms
+            .checked_sub(from)
+            .filter(|left| (1..=SESSION_LIFETIME_MS + SESSION_ARRIVAL_MS).contains(left))
+    };
+    left(now)
+        .into_iter()
+        .chain(served_at_ms.and_then(left))
+        .max()
+        .map(|left| Duration::from_millis(left.min(SESSION_LIFETIME_MS)))
+}
 pub struct Api {
     origin: String,
     http: Client,
@@ -269,16 +306,9 @@ impl Api {
         if !origin(service) {
             return Err(invalid());
         }
-        let http = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(30))
-            .user_agent(concat!("Lunport/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(|_| AppError::Other("Could not prepare account synchronization.".into()))?;
         Ok(Self {
             origin: service.into(),
-            http,
+            http: client()?,
             budget: None,
         })
     }
@@ -337,6 +367,12 @@ impl Api {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<u64>().ok())
             .map(|seconds| Duration::from_secs(seconds.clamp(1, 3600)));
+        let served_at_ms = response
+            .headers()
+            .get(reqwest::header::DATE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| chrono::DateTime::parse_from_rfc2822(v).ok())
+            .and_then(|served| u64::try_from(served.timestamp_millis()).ok());
         let cap = cap.min(RESPONSE_CAP);
         if response
             .content_length()
@@ -351,6 +387,7 @@ impl Api {
         Ok(Reply {
             status,
             retry_after,
+            served_at_ms,
             body,
         })
     }
@@ -447,13 +484,17 @@ impl Api {
             || !hex(&registered.account_id, 64)
             || registered.auth_epoch == 0
             || registered.auth_epoch > super::wire::MAX_SAFE_INTEGER
-            || registered.expires_at_ms <= now
-            || registered.expires_at_ms - now > 305000
         {
             return Err(AppError::Other(
                 "The account session could not be bound to this sign-in identity.".into(),
             ));
         }
+        let Some(lifetime) = session_lifetime(registered.expires_at_ms, now, reply.served_at_ms)
+        else {
+            return Err(AppError::Other(
+                "The account session's time limit does not match this computer's clock. Check this computer's date and time, then try again.".into(),
+            ));
+        };
         Ok(RegistrationOutcome::Accepted(DeviceSession {
             account_id: registered.account_id,
             device_state: registered.device_state,
@@ -465,7 +506,7 @@ impl Api {
                 attempt.secret()
             )),
             started,
-            lifetime: Duration::from_millis((registered.expires_at_ms - now).min(300000)),
+            lifetime,
         }))
     }
     pub fn device_access(
@@ -846,6 +887,128 @@ mod tests {
             self.0.lock().unwrap().remove(k);
             Ok(())
         }
+    }
+    /// The service's clock on the replies below, as it writes it and in milliseconds.
+    const SERVED: &str = "Sun, 06 Nov 1994 08:49:37 GMT";
+    const SERVED_MS: u64 = 784_111_777_000;
+    /// Signs in on a computer whose clock reads `now` and is answered, at `date` on the service's
+    /// clock, with a session that ends at `expires_at_ms`.
+    fn session_at(now: u64, date: &str, expires_at_ms: u64) -> Result<DeviceSession, AppError> {
+        let mut server = mockito::Server::new();
+        let profile = Profile::new(&server.url(), "https://id.test", "opaque").unwrap();
+        let memory = Memory::default();
+        let identity = DeviceIdentity::load_or_create(&memory, &profile, true).unwrap();
+        let attempt = SessionAttempt::prepare(&memory, &profile, &identity, 1000).unwrap();
+        let tokens = LoginTokens {
+            issuer: profile.issuer.clone(),
+            subject: profile.subject.clone(),
+            nonce: Zeroizing::new("nonce".into()),
+            access: Zeroizing::new("synthetic-access".into()),
+            refresh: None,
+            expires_in: Duration::from_secs(300),
+        };
+        server
+            .mock("POST", "/v1/session")
+            .with_header("content-type", "application/json")
+            .with_header("date", date)
+            .with_body(json!({"account_id":"a".repeat(64),"account_locator":profile.locator,"device_state":"pending","auth_epoch":1,"expires_at_ms":expires_at_ms}).to_string())
+            .create();
+        Api::new(&server.url()).unwrap().register(&profile, &identity, &attempt, &tokens, "Test", now)
+    }
+    #[test]
+    fn a_computer_whose_clock_is_slow_still_gets_a_session() {
+        let session = session_at(SERVED_MS - 60_000, SERVED, SERVED_MS + 300_000).unwrap();
+        assert_eq!(session.lifetime, Duration::from_secs(300));
+        assert!(!session.expired());
+    }
+    #[test]
+    fn a_computer_whose_clock_is_fast_still_gets_a_session() {
+        let session = session_at(SERVED_MS + 600_000, SERVED, SERVED_MS + 300_000).unwrap();
+        assert_eq!(session.lifetime, Duration::from_secs(300));
+    }
+    #[test]
+    fn a_fast_clock_does_not_shorten_the_session() {
+        let session = session_at(SERVED_MS + 120_000, SERVED, SERVED_MS + 300_000).unwrap();
+        assert_eq!(session.lifetime, Duration::from_secs(300));
+    }
+    #[test]
+    fn a_session_is_never_trusted_for_longer_than_five_minutes() {
+        let session = session_at(SERVED_MS, SERVED, SERVED_MS + 304_000).unwrap();
+        assert_eq!(session.lifetime, Duration::from_secs(300));
+    }
+    #[test]
+    fn a_session_neither_clock_accepts_is_refused_and_the_message_names_the_clock() {
+        let too_long = session_at(SERVED_MS, SERVED, SERVED_MS + 900_000).err().unwrap().to_string();
+        assert!(too_long.contains("date and time"), "{too_long}");
+        let over = session_at(SERVED_MS + 600_000, SERVED, SERVED_MS).err().unwrap().to_string();
+        assert!(over.contains("date and time"), "{over}");
+        let no_service_clock = session_at(1000, "not a date", SERVED_MS + 300_000).err().unwrap().to_string();
+        assert!(no_service_clock.contains("date and time"), "{no_service_clock}");
+    }
+    #[test]
+    fn a_session_for_another_account_is_refused_as_before() {
+        let mut server = mockito::Server::new();
+        let profile = Profile::new(&server.url(), "https://id.test", "opaque").unwrap();
+        let memory = Memory::default();
+        let identity = DeviceIdentity::load_or_create(&memory, &profile, true).unwrap();
+        let attempt = SessionAttempt::prepare(&memory, &profile, &identity, 1000).unwrap();
+        let tokens = LoginTokens {
+            issuer: profile.issuer.clone(),
+            subject: profile.subject.clone(),
+            nonce: Zeroizing::new("nonce".into()),
+            access: Zeroizing::new("synthetic-access".into()),
+            refresh: None,
+            expires_in: Duration::from_secs(300),
+        };
+        server
+            .mock("POST", "/v1/session")
+            .with_header("content-type", "application/json")
+            .with_body(json!({"account_id":"a".repeat(64),"account_locator":"b".repeat(64),"device_state":"active","auth_epoch":1,"expires_at_ms":301000}).to_string())
+            .create();
+        let refused = Api::new(&server.url()).unwrap().register(&profile, &identity, &attempt, &tokens, "Test", 1000).err().unwrap().to_string();
+        assert!(refused.contains("sign-in identity"), "{refused}");
+    }
+    /// Answers every request on every connection it accepts, and counts the connections.
+    fn counting_service() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let accepted = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = accepted.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                counter.fetch_add(1, Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    let (mut seen, mut chunk) = (Vec::new(), [0u8; 1024]);
+                    loop {
+                        match stream.read(&mut chunk) {
+                            Ok(0) | Err(_) => return,
+                            Ok(read) => seen.extend_from_slice(&chunk[..read]),
+                        }
+                        while let Some(end) = seen.windows(4).position(|window| window == b"\r\n\r\n") {
+                            seen.drain(..end + 4);
+                            if stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}").is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        (address, accepted)
+    }
+    #[test]
+    fn requests_made_one_after_another_reuse_a_connection() {
+        const REQUESTS: usize = 6;
+        let (service, accepted) = counting_service();
+        for _ in 0..REQUESTS {
+            let reply = Api::new(&service).unwrap().request(Method::GET, "/v1/info", None, None, 64).unwrap();
+            assert_eq!(reply.status, 200);
+        }
+        let connections = accepted.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(connections < REQUESTS, "{connections} connections for {REQUESTS} requests");
     }
     #[test]
     fn transport_keeps_auth_in_rust_binds_sessions_and_reuses_response_loss_attempts() {

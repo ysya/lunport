@@ -41,7 +41,7 @@ fn the_normal_library_enforces_the_profile_on_guarded_writes() {
 fn the_normal_library_exposes_the_shipped_central_sync_capability() {
     assert_eq!(
     lunport_lib::central_sync_available(),
-    cfg!(feature = "central-sync") && cfg!(any(target_os = "macos", target_os = "linux", windows)),
+    cfg!(any(target_os = "macos", target_os = "linux", windows)),
     "Standard desktop builds advertise central sync only where secure publication is supported."
 );
 }

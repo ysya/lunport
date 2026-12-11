@@ -13,8 +13,6 @@ name = "lunport_lib"
 
 [features]
 development-profile = []
-default = ["central-sync"]
-central-sync = []
 
 [build-dependencies]
 cc = "1"
