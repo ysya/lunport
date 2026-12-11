@@ -1,5 +1,5 @@
 //! Apply launcher requests only after this window has read the current catalog.
-use super::{Library, Workspace, records_editor::Edit};
+use super::{Library, Workspace};
 use crate::connections::Open;
 use gpui::{Context, Window};
 
@@ -38,14 +38,9 @@ impl Workspace {
             }
             return;
         }
-        let editable = self.records.as_ref().is_some_and(|s| !s.account_locked);
         match action {
             Open::Host(id, tmux) if self.library.hosts().iter().any(|h| h.id == id) => {
-                if tmux {
-                    self.open_tmux(&id, window, cx);
-                } else {
-                    self.open_shell(&id, window, cx);
-                }
+                self.connect_host(&id, tmux, window, cx);
             }
             Open::ConnectReadyHost(id) => {
                 let host = self.records.as_ref()
@@ -71,67 +66,14 @@ impl Workspace {
             Open::Database(id) if self.library.databases().iter().any(|db| db.id == id) => {
                 self.open_database(&id, window, cx)
             }
-            Open::NewHost if editable => self.edit(Edit::NewHost(None), window, cx),
-            Open::NewHostInGroup(id) if editable => self.edit(Edit::NewHost(Some(id)), window, cx),
-            Open::NewGroup(parent) if editable => self.edit_group(None, parent.as_deref(), window, cx),
-            Open::EditGroup(id) if editable => self.edit_group(Some(&id), None, window, cx),
-            Open::LibraryFiles => self.open_library_files(window, cx),
-            Open::ExportLibrary | Open::SavedWorkspaces
-                if matches!(self.source, super::Source::Owned { .. }) =>
-            {
-                crate::connections::open_in_library(action, cx);
-            }
             Open::HostFiles(id) if self.library.hosts().iter().any(|h| h.id == id) => {
                 self.open_host_files(&id, window, cx)
             }
-            Open::NewDatabase if editable => self.edit_database(None, window, cx),
-            Open::EditHost(id) if editable => {
-                if let Some(host) = self
-                    .records
-                    .as_ref()
-                    .and_then(|s| s.hosts.iter().find(|h| h.id == id))
-                    .cloned()
-                {
-                    self.edit(Edit::Host(Box::new(host)), window, cx);
-                } else {
-                    self.unavailable(cx);
-                }
-            }
-            Open::DuplicateHost(id) if editable => {
-                if let Some(host) = self
-                    .records
-                    .as_ref()
-                    .and_then(|s| s.hosts.iter().find(|h| h.id == id))
-                    .cloned()
-                {
-                    self.edit(Edit::Duplicate(Box::new(host)), window, cx);
-                } else {
-                    self.unavailable(cx);
-                }
-            }
-            Open::EditDatabase(id)
-                if editable && self.library.databases().iter().any(|db| db.id == id) =>
-            {
-                self.edit_database(Some(&id), window, cx)
-            }
-            Open::Key(id) if editable => {
-                if let Some(key) = self
-                    .records
-                    .as_ref()
-                    .and_then(|s| s.keys.iter().find(|k| k.id == id))
-                    .cloned()
-                {
-                    self.edit(Edit::Key(Box::new(key)), window, cx);
-                } else {
-                    self.unavailable(cx);
-                }
-            }
-            Open::NewKey if editable => self.edit(Edit::NewKey, window, cx),
-            Open::Sync => self.open_sync(window, cx),
-            Open::Cloud => self.open_cloud(window, cx),
-            Open::Tunnels => self.open_tunnels(window, cx),
+            // Pages of the library window, which shows them itself; a fixture library has none of them.
+            Open::Sync | Open::Cloud | Open::Tunnels | Open::LibraryFiles => {}
             Open::Activity => crate::settings::open(cx),
-            Open::DatabasePorts => self.open_database_ports(window, cx),
+            // Hosts, keys, Groups and databases are edited in the library window, which sends one here only when its library
+            // cannot be edited.
             _ => self.unavailable(cx),
         }
     }

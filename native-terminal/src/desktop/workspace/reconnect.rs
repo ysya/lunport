@@ -265,8 +265,23 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Reconnect from the options menu or the status bar. An open connection ends first, after the
-    /// person agrees, as the web interface asks.
+    /// Disconnect session from the options menu. A running session ends after the person agrees, when "Confirm before closing
+    /// a terminal" is on; an attempt that only waits to retry is stopped at once.
+    pub(super) fn request_disconnect(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(shell) = self.shell(id) else {
+            return;
+        };
+        let live = !shell.ended && !shell.waiting();
+        let Some(question) = super::shell_end_question(super::ShellEnd::Disconnect, live, crate::settings::confirm_terminal_close(cx))
+        else {
+            self.disconnect_shell(id, cx);
+            return;
+        };
+        self.ask_before_ending(question, window, cx, move |this, _, cx| this.disconnect_shell(id, cx));
+    }
+
+    /// Reconnect from the options menu or the status bar. An open connection ends first, after the person agrees when
+    /// "Confirm before closing a terminal" is on.
     pub(super) fn request_reconnect(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(shell) = self.shell(id) else {
             return;
@@ -275,24 +290,39 @@ impl Workspace {
             self.restart_shell(id, false, window, cx);
             return;
         }
-        if !shell.port.ready.get() || self.confirming {
+        if !shell.port.ready.get() {
+            return;
+        }
+        let restart = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            this.disconnect_shell(id, cx);
+            this.restart_shell(id, false, window, cx);
+        };
+        match super::shell_end_question(super::ShellEnd::Reconnect, true, crate::settings::confirm_terminal_close(cx)) {
+            Some(question) => self.ask_before_ending(question, window, cx, restart),
+            None if self.confirming => {}
+            None => restart(self, window, cx),
+        }
+    }
+
+    /// Asks `question` over the window and runs `end` when the person agrees. Nothing is asked while another question is open.
+    fn ask_before_ending(
+        &mut self,
+        question: crate::quit::Question,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        end: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        if self.confirming {
             return;
         }
         self.confirming = true;
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            "Reconnect terminal?",
-            Some("This ends the current SSH session and opens a new shell. Running commands may stop. Previous output stays in this tab."),
-            &["Cancel", "Reconnect"],
-            cx,
-        );
+        let answer = window.prompt(PromptLevel::Warning, question.title, question.detail.as_deref(), &question.answers, cx);
         cx.spawn_in(window, async move |view, cx| {
             let agreed = answer.await.ok() == Some(1);
             let _ = view.update_in(cx, |this, window, cx| {
                 this.confirming = false;
                 if agreed {
-                    this.disconnect_shell(id, cx);
-                    this.restart_shell(id, false, window, cx);
+                    end(this, window, cx);
                 }
                 cx.notify();
             });

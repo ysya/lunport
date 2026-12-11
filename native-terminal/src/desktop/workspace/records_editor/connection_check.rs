@@ -44,7 +44,7 @@ impl RecordsEditor {
                 .child(ui::hint(found.summary(), cx));
             if found.via_jump {
                 section = section.child(ui::hint(
-                    "Use “Verify fingerprint” in server identity management to check through the configured jump route.",
+                    "Use “Verify server fingerprint…” in this editor to check through the configured jump route.",
                     cx,
                 ));
             }

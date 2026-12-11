@@ -1,6 +1,6 @@
 use super::layout::{action, actions};
 use super::*;
-use gpui::{ClipboardItem, PathPromptOptions, PromptLevel};
+use gpui::{ClipboardItem, PromptLevel};
 
 #[derive(Clone)]
 enum HostAction {
@@ -105,10 +105,13 @@ impl RecordsEditor {
         self.ssh_status(form, cx)
     }
 
-    /// What removes the saved record.
-    pub(super) fn manage_box(&self, cx: &mut Context<Self>) -> Div {
-        match &self.edit {
-            Edit::Host(host) => ui::form_box("Manage host", cx)
+    /// What removes the saved host.
+    pub(super) fn manage_box(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let Edit::Host(host) = &self.edit else {
+            return None;
+        };
+        Some(
+            ui::form_box("Manage host", cx)
                 .child(
                     actions().child(
                         action("delete-host", "Delete host…")
@@ -118,34 +121,8 @@ impl RecordsEditor {
                             })),
                     ),
                 )
-                .child(
-                    ui::hint(format!("Host ID: {}", host.id), cx).font_family(ui::mono(cx)),
-                ),
-            _ => ui::form_box("Manage key", cx)
-                .child(actions().child(self.delete_key_button(cx))),
-        }
-    }
-
-    /// What a key's section offers under its fields: the saved key's public half, or a file to import the new key from.
-    pub(super) fn key_actions(&self, form: Div, cx: &mut Context<Self>) -> Div {
-        match &self.edit {
-            Edit::Key(key) => {
-                let public = key.public_key().to_owned();
-                form.child(actions().child(
-                    action("copy-public-key", "Copy public key").on_click(move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(public.clone()))
-                    }),
-                ))
-            }
-            Edit::NewKey => form.child(
-                actions().child(
-                    action("choose-key-file", "Import from file…")
-                        .disabled(self.saving)
-                        .on_click(cx.listener(|this, _, _, cx| this.import_file(cx))),
-                ),
-            ),
-            _ => form,
-        }
+                .child(ui::hint(format!("Host ID: {}", host.id), cx).font_family(ui::mono(cx))),
+        )
     }
 
     fn confirm_host(&mut self, action: HostAction, window: &mut Window, cx: &mut Context<Self>) {
@@ -181,17 +158,15 @@ impl RecordsEditor {
                     "Forget identity",
                 )
             }
-            HostAction::Delete => (
-                "Delete this saved host?",
-                format!(
-                    "{}\nThe saved connection and its route will be removed.",
-                    host.draft.alias
-                ),
-                "Delete host",
-            ),
+            // The same question as the host's card asks, which says itself whether the change syncs.
+            HostAction::Delete => {
+                let (title, detail) = crate::connections::delete_host_question(&host.draft.alias, host.shared);
+                (title, detail, "Delete host")
+            }
         };
-        let detail = if host.shared
-            || matches!(&action, HostAction::Move(Some(g)) if matches!(g.group.scope, lunport_service::desktop_core::groups::HostScope::Space {..}))
+        let detail = if !matches!(action, HostAction::Delete)
+            && (host.shared
+                || matches!(&action, HostAction::Move(Some(g)) if matches!(g.group.scope, lunport_service::desktop_core::groups::HostScope::Space {..})))
         {
             format!("{detail}\nThis change syncs to your other devices.")
         } else {
@@ -225,45 +200,6 @@ impl RecordsEditor {
                 )
             } else {
                 None
-            };
-            let _ = this.update(cx, |this, cx| this.finish_action(result, cx));
-        })
-        .detach();
-        cx.notify();
-    }
-
-    fn import_file(&mut self, cx: &mut Context<Self>) {
-        if self.saving || !matches!(self.edit, Edit::NewKey) {
-            return;
-        }
-        let Fields::Key(name) = &self.fields else {
-            return;
-        };
-        let name = name.read(cx).value().trim().to_owned();
-        if name.is_empty() {
-            self.error = Some("Enter a key name before selecting the private key file.".into());
-            cx.notify();
-            return;
-        }
-        self.saving = true;
-        self.error = None;
-        let core = self.core.clone();
-        let destination = self.key_destination.clone();
-        let chosen = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Import OpenSSH private key".into()),
-        });
-        cx.spawn(async move |this, cx| {
-            let result = match chosen.await {
-                Ok(Ok(Some(paths))) if paths.len() == 1 => Some(
-                    cx.background_executor()
-                        .spawn(async move { core.import_key_file(&name, &paths[0], &destination) })
-                        .await,
-                ),
-                Ok(Ok(_)) => None,
-                _ => Some(Err("Could not open the file picker.".into())),
             };
             let _ = this.update(cx, |this, cx| this.finish_action(result, cx));
         })

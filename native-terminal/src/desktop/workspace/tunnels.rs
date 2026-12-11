@@ -1,5 +1,4 @@
-//! The human-operated SSH tunnels document. Dropping a tab leaves its running tunnels in the owner.
-use super::{Content, Source, Tab, Workspace};
+//! The human-operated SSH tunnels document. Dropping the page leaves its running tunnels in the owner.
 use crate::approval::ApprovalView;
 use gpui::{AnyView, App, Context, Entity, PromptLevel, Task, Window, prelude::*};
 use gpui_component::input::InputState;
@@ -220,6 +219,11 @@ impl TunnelDocument {
         .detach();
         cx.notify();
     }
+    /// Whether the editor is open with changes that are not saved.
+    pub(crate) fn unsaved(&self, cx: &App) -> bool {
+        self.form.as_ref().is_some_and(|form| !form.unchanged(cx))
+    }
+
     /// Closes the editor, asking first when it holds changes that are not saved.
     fn close_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(form) = &self.form else { return };
@@ -230,13 +234,8 @@ impl TunnelDocument {
             self.discard(cx);
             return;
         }
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            "Discard tunnel changes?",
-            Some("Your unsaved changes will be lost."),
-            &["Keep editing", "Discard"],
-            cx,
-        );
+        let question = crate::quit::Question::discard();
+        let answer = window.prompt(PromptLevel::Warning, question.title, question.detail.as_deref(), &question.answers, cx);
         cx.spawn(async move |view, cx| {
             if answer.await.ok() == Some(1) {
                 let _ = view.update(cx, |view, cx| view.discard(cx));
@@ -314,28 +313,26 @@ fn endpoint(host: &str, port: u16) -> String {
     }
 }
 
-impl Workspace {
-    pub(super) fn open_tunnels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(id) = self
-            .tabs
-            .iter()
-            .find(|tab| matches!(tab.content, Content::Tunnels(_)))
-            .map(|t| t.id)
-        {
-            self.select(id, window, cx);
-            return;
-        }
-        let Source::Owned { core, .. } = &self.source else {
-            return;
-        };
-        let doc = cx.new(|cx| TunnelDocument::new(core.clone(), cx));
-        let id = self.next_id;
-        self.next_id += 1;
-        self.tabs.push(Tab {
-            id,
-            name: "SSH tunnels".into(),
-            content: Content::Tunnels(doc),
-        });
-        self.select(id, window, cx);
+
+/// What a rule's edit or delete button says when the pointer rests on it: what it does, or that a running tunnel is stopped
+/// first.
+fn rule_action_tip(active: bool, action: &'static str) -> &'static str {
+    if active {
+        "Stop the tunnel before editing or deleting it."
+    } else {
+        action
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rule_action_tip;
+
+    #[test]
+    fn a_running_tunnels_edit_and_delete_buttons_say_to_stop_it_first() {
+        assert_eq!(rule_action_tip(false, "Edit tunnel"), "Edit tunnel");
+        assert_eq!(rule_action_tip(false, "Delete tunnel"), "Delete tunnel");
+        assert_eq!(rule_action_tip(true, "Edit tunnel"), "Stop the tunnel before editing or deleting it.");
+        assert_eq!(rule_action_tip(true, "Delete tunnel"), "Stop the tunnel before editing or deleting it.");
     }
 }

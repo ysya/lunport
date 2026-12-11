@@ -21,6 +21,7 @@ mod migration;
 mod owned_session;
 #[path = "../paint.rs"]
 mod paint;
+mod quit;
 mod settings;
 #[cfg(feature = "owned-core")]
 mod system;

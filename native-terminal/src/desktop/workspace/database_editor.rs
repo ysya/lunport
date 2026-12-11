@@ -1,6 +1,5 @@
 //! Native foreground management of saved database connections, laid out as the web interface's database editor: the kind step
 //! of a new database, then the kind's own fields, over Cancel and Save database.
-use super::{Content, Source, Tab, Workspace};
 use crate::ui;
 use gpui::{
     AnyElement, App, Context, ElementId, Entity, EventEmitter, FocusHandle, Focusable,
@@ -200,7 +199,7 @@ impl DatabaseEditor {
     }
 
     /// Whether closing the editor would lose what was typed.
-    fn dirty(&self, cx: &App) -> bool {
+    pub(crate) fn dirty(&self, cx: &App) -> bool {
         let Some(form) = &self.form else {
             return false;
         };
@@ -222,13 +221,8 @@ impl DatabaseEditor {
             cx.emit(DatabaseClosed { create_iap_host });
             return;
         }
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            "Discard database changes?",
-            Some("Your unsaved changes will be lost."),
-            &["Keep editing", "Discard"],
-            cx,
-        );
+        let question = crate::quit::Question::discard();
+        let answer = window.prompt(PromptLevel::Warning, question.title, question.detail.as_deref(), &question.answers, cx);
         cx.spawn(async move |view, cx| {
             if answer.await.ok() == Some(1) {
                 let _ = view.update(cx, |_, cx| cx.emit(DatabaseClosed { create_iap_host }));
@@ -298,6 +292,23 @@ impl DatabaseEditor {
         cx.notify();
     }
 
+    /// Asks before the saved database's password is forgotten, as its details do: forgetting acts at once, and cancelling the
+    /// editor does not bring the password back.
+    fn confirm_forget(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(original) = self.original.as_ref().filter(|_| !self.forgetting) else {
+            return;
+        };
+        let (title, detail) =
+            crate::databases::forget_password_question(&shown(&original.database.name), original.synced);
+        let answer = window.prompt(PromptLevel::Warning, &title, Some(detail), &["Cancel", "Forget password"], cx);
+        cx.spawn_in(window, async move |view, cx| {
+            if answer.await.ok() == Some(1) {
+                let _ = view.update(cx, |this, cx| this.forget(cx));
+            }
+        })
+        .detach();
+    }
+
     /// Lets go of the password this device holds for the saved database, at once.
     fn forget(&mut self, cx: &mut Context<Self>) {
         let Some(original) = self.original.clone().filter(|_| !self.forgetting) else {
@@ -332,17 +343,13 @@ impl DatabaseEditor {
             return;
         };
         self.busy = true;
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            &format!("Delete {}?", shown(&original.database.name)),
-            Some(if original.synced {
-                "This removes the saved database from your synced devices."
-            } else {
-                "This removes the saved database."
-            }),
-            &["Cancel", "Delete database"],
-            cx,
+        // The same question as the database's details ask.
+        let (title, detail) = crate::databases::delete_database_question(
+            &shown(&original.database.name),
+            original.synced,
+            original.database.is_cloud_sql(),
         );
+        let answer = window.prompt(PromptLevel::Warning, &title, Some(detail), &["Cancel", "Delete database"], cx);
         let core = self.core.clone();
         cx.spawn_in(window, async move |view, cx| {
             let result = if answer.await.ok() == Some(1) {
@@ -447,7 +454,7 @@ impl DatabaseEditor {
                     )
                     .outline()
                     .disabled(self.forgetting || self.busy)
-                    .on_click(cx.listener(|this, _, _, cx| this.forget(cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.confirm_forget(window, cx))),
                 ),
             );
         }
@@ -759,71 +766,3 @@ impl Render for DatabaseEditor {
     }
 }
 
-impl Workspace {
-    pub(super) fn edit_database(
-        &mut self,
-        id: Option<&str>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Source::Owned { core, runtime } = &self.source else {
-            return;
-        };
-        let Some(snapshot) = &self.records else {
-            return;
-        };
-        if snapshot.account_locked {
-            return;
-        }
-        let runtime = runtime.clone();
-        let hosts = RouteHost::from_library(snapshot);
-        let id = id.map(str::to_owned);
-        let core = core.clone();
-        let read = cx.background_executor().spawn(async move {
-            let initial = id.map(|id| core.open_database_editor(&id)).transpose()?;
-            Ok::<_, String>((core, initial))
-        });
-        cx.spawn_in(window, async move |workspace, cx| {
-            let result = read.await;
-            let _ = workspace.update_in(cx, |this, window, cx| match result {
-                Ok((core, initial)) => {
-                    let name = if initial.is_some() {
-                        "Edit database"
-                    } else {
-                        "Add database"
-                    };
-                    let view = cx.new(|cx| {
-                        let mut editor = DatabaseEditor::new(core, runtime, initial, hosts, window, cx);
-                        editor.deletes = true;
-                        editor
-                    });
-                    let id = this.next_id;
-                    this.next_id += 1;
-                    cx.subscribe_in(&view, window, move |workspace, _, _: &DatabaseSaved, window, cx| {
-                        workspace.close(id, window, cx);
-                        workspace.refresh(cx);
-                    })
-                    .detach();
-                    cx.subscribe_in(&view, window, move |workspace, _, closed: &DatabaseClosed, window, cx| {
-                        workspace.close(id, window, cx);
-                        if closed.create_iap_host {
-                            window.defer(cx, |_, cx| crate::connections::edit_host_in_library(None, cx));
-                        }
-                    })
-                    .detach();
-                    this.tabs.push(Tab {
-                        id,
-                        name: name.into(),
-                        content: Content::DatabaseEditor(view),
-                    });
-                    this.select(id, window, cx);
-                }
-                Err(error) => {
-                    this.notice = Some(error);
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-}

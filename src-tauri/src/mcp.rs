@@ -645,10 +645,13 @@ impl McpRuntime {
         change_transfer_limit(&self.policy, max_transfer_mib, |policy| self.persist(policy))
     }
 
+    /// Changes how AI operations are approved. A change ends what clients run and denies what waits for the person, since both
+    /// were started under the other mode; choosing the mode already in force does neither.
     pub(crate) fn set_approval_mode(&self, mode: ApprovalMode, risk_acknowledged: bool) -> Result<(), AppError> {
-        change_approval_mode(&self.policy, mode, risk_acknowledged, |policy| self.persist(policy))?;
-        self.cancel_records(None);
-        self.deny_all_pending();
+        if change_approval_mode(&self.policy, mode, risk_acknowledged, |policy| self.persist(policy))? {
+            self.cancel_records(None);
+            self.deny_all_pending();
+        }
         Ok(())
     }
 
@@ -780,10 +783,13 @@ impl McpRuntime {
 
 
 
-fn change_approval_mode(policy:&Mutex<McpPolicy>,mode:ApprovalMode,acknowledged:bool,persist:impl FnOnce(&McpPolicy)->Result<(),AppError>)->Result<(),AppError>{
+/// Puts `mode` in force and saves it. Answers whether the mode changed: the mode already in force is neither saved again nor a
+/// change.
+fn change_approval_mode(policy:&Mutex<McpPolicy>,mode:ApprovalMode,acknowledged:bool,persist:impl FnOnce(&McpPolicy)->Result<(),AppError>)->Result<bool,AppError>{
     let mut current=policy.lock().unwrap();
-    if mode==ApprovalMode::AutoLog && current.approval_mode!=mode && !acknowledged{return Err(AppError::Other("Confirm the risk of allowing AI commands without per-command approval.".into()));}
-    let mut next=current.clone();next.approval_mode=mode;persist(&next)?;*current=next;Ok(())
+    if current.approval_mode==mode{return Ok(false);}
+    if mode==ApprovalMode::AutoLog && !acknowledged{return Err(AppError::Other("Confirm the risk of allowing AI commands without per-command approval.".into()));}
+    let mut next=current.clone();next.approval_mode=mode;persist(&next)?;*current=next;Ok(true)
 }
 
 fn change_transfer_limit(policy: &Mutex<McpPolicy>, max_transfer_mib: u32, persist: impl FnOnce(&McpPolicy) -> Result<(), AppError>) -> Result<(), AppError> {
@@ -1011,6 +1017,16 @@ mod tests {
         change_approval_mode(&policy,ApprovalMode::AutoLog,true,|_|Ok(())).unwrap();
         change_approval_mode(&policy,ApprovalMode::Ask,false,|_|Ok(())).unwrap();
         assert_eq!(policy.lock().unwrap().approval_mode,ApprovalMode::Ask);
+    }
+
+    #[test]
+    fn choosing_the_approval_mode_already_in_force_changes_nothing() {
+        let policy = Mutex::new(McpPolicy::default());
+        let unchanged = |mode| change_approval_mode(&policy, mode, false, |_| panic!("the mode in force is not saved again"));
+        assert!(!unchanged(ApprovalMode::Ask).unwrap());
+        assert!(change_approval_mode(&policy, ApprovalMode::AutoLog, true, |_| Ok(())).unwrap());
+        assert!(!unchanged(ApprovalMode::AutoLog).unwrap());
+        assert_eq!(policy.lock().unwrap().approval_mode, ApprovalMode::AutoLog);
     }
 
     #[test]

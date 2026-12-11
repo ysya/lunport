@@ -2,7 +2,7 @@
 //! access, Diagnostics, and the installation's own state in About.
 mod activity;
 mod ai_access;
-pub(crate) use ai_access::migration_card;
+pub(crate) use ai_access::{RouteAccess, access_block, migration_card, sql_status};
 mod known_hosts;
 use super::{Choices, Settings, choices, frame, navigation::Category, preferences};
 use crate::{
@@ -40,6 +40,8 @@ pub(super) fn preview_ai(_state: &str, cx: &mut gpui::App) {
 /// The AI access category's view, made when it is first shown.
 struct Ai {
     access: Option<Entity<ai_access::AiAccess>>,
+    /// Draws the settings again as the view changes, for the section of it the Connections category shows.
+    _watch: Option<gpui::Subscription>,
 }
 
 pub(super) struct Tools {
@@ -373,7 +375,7 @@ impl Tools {
         .child(frame::group(
             [frame::row(
                 "Saved server identities",
-                Some("Review fingerprints, verify a server again, or forget an old identity.".into()),
+                Some("Review trusted fingerprints, copy one, or forget an old identity. To verify a server again, use Verify server fingerprint… in its host's editor.".into()),
                 ui::small_button("manage-known-hosts", Some("shield-check"), "Manage known hosts…")
                     .outline()
                     .on_click(cx.listener(|this, _, window, cx| this.show_known_hosts(true, window, cx))),
@@ -513,14 +515,24 @@ impl Tools {
             .children(self.status_of(Category::LocalData, cx)))
     }
 
-    fn ai_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    /// The AI access view, made when a category first shows a part of it. `None` when the library is unavailable.
+    fn ai_access(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<ai_access::AiAccess>> {
         if self.ai.is_none() {
-            self.ai = Some(Ai {
-                access: ai_access::AiAccess::new_entity(window, cx),
-            });
+            let access = ai_access::AiAccess::new_entity(window, cx);
+            let watch = access.as_ref().map(|access| cx.observe(access, |_, _, cx| cx.notify()));
+            self.ai = Some(Ai { access, _watch: watch });
         }
-        let ai = self.ai.as_ref().expect("made above");
-        let Some(access) = ai.access.clone() else {
+        self.ai.as_ref().and_then(|ai| ai.access.clone())
+    }
+
+    /// The single-file transfer limit, in the Connections category.
+    pub(super) fn file_transfers_section(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Div> {
+        let access = self.ai_access(window, cx)?;
+        Some(access.update(cx, |access, cx| access.file_transfers(cx)))
+    }
+
+    fn ai_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(access) = self.ai_access(window, cx) else {
             return div()
                 .text_size(rems(0.875))
                 .text_color(cx.theme().muted_foreground)

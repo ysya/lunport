@@ -207,7 +207,7 @@ impl Connections {
                             }))
                             .separator()
                             .item(
-                                PopupMenuItem::new("AI access (MCP)")
+                                PopupMenuItem::new("AI access")
                                     .icon(ui::icon("bot"))
                                     .on_click(|_, _, cx| settings::open_ai_access(cx)),
                             )
@@ -300,24 +300,24 @@ impl Connections {
                 .on_click(cx.listener(move |this, _, window, cx| this.launch(open.clone(), window, cx)))
                 .flex_1()
         };
+        // Connect and tmux are off while the host cannot connect, as they are in its card's menu; the note below says why.
         let mut buttons = div().my(rems(1.25)).flex().gap(rems(0.5)).child(
             Button::new("details-connect")
                 .primary()
                 .small()
                 .icon(ui::icon("arrow-up-right"))
                 .label("Connect")
+                .disabled(!host.ready)
                 .on_click(cx.listener({
                     let id = host.id.clone();
                     move |this, _, window, cx| this.launch(Open::Host(id.clone(), false), window, cx)
                 }))
                 .flex_1(),
         );
-        buttons = buttons.child(action("details-tmux",
-            "square-terminal",
-            "tmux",
-            Open::Host(host.id.clone(), true),
-            cx,
-        ));
+        buttons = buttons.child(
+            action("details-tmux", "square-terminal", "tmux", Open::Host(host.id.clone(), true), cx)
+                .disabled(!host.ready),
+        );
         if editable {
             buttons = buttons.child(action("details-edit",
                 "pencil",
@@ -374,12 +374,8 @@ impl Connections {
                     .border_color(ui::mix(danger, border, 0.3))
                     .rounded(rems(0.5))
                     .text_size(rems(0.8))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).text_color(danger).child("Needs attention"))
-                    .child(
-                        div()
-                            .mt(rems(0.35))
-                            .child("Review this host’s settings and key before connecting."),
-                    ),
+                    .child(div().font_weight(FontWeight::SEMIBOLD).text_color(danger).child(host.readiness))
+                    .child(div().mt(rems(0.35)).child(super::attention_note(editable))),
             );
         }
         let connection = match route {
@@ -626,6 +622,7 @@ impl BrowseLayout {
 impl Render for Connections {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.forget_other_host_check();
+        self.reveal_created(window, cx);
         let owned = matches!(cx.global::<Windows>().source, Source::Owned { .. });
         let query = self.query(cx);
         let theme = cx.theme();
@@ -805,8 +802,8 @@ impl Render for Connections {
                     None => cx.propagate(),
                 }
             }))
-            .on_action(cx.listener(|_, _: &CloseConnections, w, cx| {
-                if !crate::system::background(w, cx) {
+            .on_action(cx.listener(|this, _: &CloseConnections, w, cx| {
+                if !crate::system::background(w, cx) && this.may_close(w, cx) {
                     w.remove_window();
                 }
             }))

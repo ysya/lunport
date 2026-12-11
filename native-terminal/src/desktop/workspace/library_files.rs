@@ -69,35 +69,11 @@ pub(super) enum TransferEvent {
     Closed,
     /// The person wants to import settings, on the Import page.
     Import,
+    /// The person wants to see the hosts, after an import added some.
+    Hosts,
 }
 
 impl EventEmitter<TransferEvent> for LibraryFiles {}
-
-impl Workspace {
-    pub(super) fn open_library_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(tab) = self
-            .tabs
-            .iter()
-            .find(|t| matches!(t.content, Content::Files(_)))
-        {
-            self.select(tab.id, window, cx);
-            return;
-        }
-        let Source::Owned { core, .. } = &self.source else {
-            return;
-        };
-        let core = core.clone();
-        let view = cx.new(|cx| LibraryFiles::new(core, window, cx));
-        let id = self.next_id;
-        self.next_id += 1;
-        self.tabs.push(Tab {
-            id,
-            name: "Import / export".into(),
-            content: Content::Files(view),
-        });
-        self.select(id, window, cx);
-    }
-}
 
 impl LibraryFiles {
     /// The Import page.
@@ -321,37 +297,33 @@ impl LibraryFiles {
         }
         let mut approved_review = None;
         let resumed = resume.is_some();
-        let detail = if let Some(id) = &resume {
-            format!(
-                "Continue the saved import {} in this library.",
-                id.escape_debug()
-            )
-        } else if let Some(review) = &self.review {
+        if !resumed {
+            let Some(review) = &self.review else {
+                return;
+            };
             approved_review = Some((
                 review.token().to_owned(),
                 self.copies.iter().cloned().collect::<Vec<_>>(),
             ));
-            format!(
-                "Add {} hosts and {} Groups to this library. Copy {} explicitly selected private keys. Source files stay in place.",
-                review.preview().candidates.len(),
-                review.preview().groups.len(),
-                self.copies.len()
-            )
-        } else {
-            return;
-        };
+        }
         self.busy = true;
         self.error = None;
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            "Confirm settings import?",
-            Some(&detail),
-            &["Cancel", "Import"],
-            cx,
-        );
+        let answer = import_question(resume.as_deref()).map(|detail| {
+            window.prompt(
+                PromptLevel::Warning,
+                "Confirm settings import?",
+                Some(&detail),
+                &["Cancel", "Import"],
+                cx,
+            )
+        });
         let core = self.core.clone();
         cx.spawn(async move |view, cx| {
-            if answer.await.ok() != Some(1) {
+            let declined = match answer {
+                Some(answer) => answer.await.ok() != Some(1),
+                None => false,
+            };
+            if declined {
                 let _ = view.update(cx, |v, cx| {
                     v.busy = false;
                     cx.notify();
@@ -720,6 +692,13 @@ impl LibraryFiles {
                     .gap(rems(0.5))
                     .child(div().text_size(rems(0.95)).font_weight(FontWeight::SEMIBOLD).child("Import completed"))
                     .child(format!("Import completed: {hosts} hosts, {groups} Groups, {keys} copied keys."))
+                    .child(
+                        div().flex().child(
+                            ui::small_button("import-show-hosts", Some("server"), "Show hosts")
+                                .outline()
+                                .on_click(cx.listener(|_, _, _, cx| cx.emit(TransferEvent::Hosts))),
+                        ),
+                    )
                     .into_any_element(),
             );
         }
@@ -1112,5 +1091,26 @@ impl Render for LibraryFiles {
         page.track_focus(&self.focus)
             .children(dialog)
             .into_any_element()
+    }
+}
+
+/// What is asked before an import runs, when something is: a saved import that is continued was reviewed in an earlier
+/// session, so it is named and confirmed. An import reviewed on the page was confirmed by its own button, which says how
+/// many hosts and Groups it adds beside how many keys it copies.
+fn import_question(resume: Option<&str>) -> Option<String> {
+    resume.map(|id| format!("Continue the saved import {} in this library.", id.escape_debug()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::import_question;
+
+    #[test]
+    fn an_import_reviewed_on_the_page_is_not_confirmed_a_second_time() {
+        assert_eq!(import_question(None), None);
+        assert_eq!(
+            import_question(Some("import-1")).as_deref(),
+            Some("Continue the saved import import-1 in this library.")
+        );
     }
 }
