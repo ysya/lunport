@@ -328,6 +328,14 @@ A dropped network connection is reconnected inside the tunnel for up to 15 minut
 
 The command-line entry point is `lunport connect <host>`. Windows terminals use `lunport-cli.exe`, installed beside `lunport.exe`.
 
+A terminal outside Lunport connects only after you allow it in Lunport. Any program on your account can run `lunport connect`, so the terminal says **Waiting for you to allow this connection in Lunport.** and Lunport opens **Allow this terminal to connect?** with the host, its jump hosts and the programs the command came through. The question is answered in that window, never in the terminal.
+
+- **Allow once** opens this connection.
+- **Allow for this terminal** also covers later connections from the same shell, to any saved host, until that shell or Lunport quits. It is offered when the command was typed into a shell that the terminal itself runs. A command run by a script or by another program, or through a wrapper such as `script`, can only be allowed once, and so can one typed where the shell runs under a helper program instead of under the terminal.
+- **Deny**, closing the window, or no answer within two minutes opens nothing.
+
+An external terminal that Lunport itself opens, when you connect to a host from **Connections** with an external terminal chosen, connects to that host without the question: once, and within a minute of being opened. What Lunport shows about who asks is read from the running programs and can be staged by a program on your account, and a program that can type into a terminal you allowed connects as that terminal does. Allow a connection only when you started it yourself, and a terminal only when nothing else types into it. Nothing turns the question off, and it does not apply to the terminals inside Lunport or to AI access, which has its own approvals.
+
 ## Import and manage keys
 
 Open **Keys → Import private key → From a file** to choose a supported OpenSSH private key with the system picker. You can also paste it. Lunport copies the key into its encrypted local vault and preserves the original file. Passphrase-protected keys retain their protection.

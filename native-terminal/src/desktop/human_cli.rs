@@ -3,7 +3,7 @@ use crate::connections;
 use gpui::{AnyWindowHandle, App, Global};
 use lunport_service::desktop_core::{
     DesktopCore,
-    human_cli::{Clients, Event},
+    human_cli::{Clients, ConnectRequest, Event},
     terminal::Prompt,
 };
 use std::{collections::BTreeMap, sync::Arc};
@@ -12,6 +12,8 @@ struct Host {
     clients: Arc<Clients>,
     background: bool,
     approvals: BTreeMap<u64, AnyWindowHandle>,
+    /// The windows that ask whether a client's terminal may connect.
+    admissions: BTreeMap<u64, AnyWindowHandle>,
 }
 impl Global for Host {}
 
@@ -40,6 +42,7 @@ impl Listener {
             clients: self.clients,
             background,
             approvals: BTreeMap::new(),
+            admissions: BTreeMap::new(),
         });
         cx.spawn(async move |cx| {
             while let Ok(event) = self.events.recv().await {
@@ -47,9 +50,11 @@ impl Listener {
                     .update(|cx| match event {
                         Event::Activate => connections::open(None, cx),
                         Event::Prompt(id, prompt) => display(id, prompt, cx),
+                        Event::Admission(id, request) => admission(id, request, cx),
                         Event::Requests => crate::ai_request::sync(cx),
                         Event::Disconnected(id) => {
                             display(id, None, cx);
+                            admission(id, None, cx);
                             if crate::system::only_kept_windows(cx) && should_quit(cx) {
                                 cx.quit();
                             }
@@ -83,5 +88,19 @@ fn display(id: u64, prompt: Option<Prompt>, cx: &mut App) {
         cx,
     ) {
         cx.global_mut::<Host>().approvals.insert(id, handle);
+    }
+}
+
+/// Shows what the terminal of client `id` waits to be allowed, in place of what was shown for it before; `None` closes the window.
+fn admission(id: u64, request: Option<ConnectRequest>, cx: &mut App) {
+    if let Some(handle) = cx.global_mut::<Host>().admissions.remove(&id) {
+        let _ = handle.update(cx, |_, window, _| window.remove_window());
+    }
+    let Some(request) = request else { return };
+    let clients = cx.global::<Host>().clients.clone();
+    let question = request.id.clone();
+    let answer = move |answer| clients.answer_admission(id, &question, answer);
+    if let Ok(handle) = crate::connect_request::open_window(request, answer, cx) {
+        cx.global_mut::<Host>().admissions.insert(id, handle);
     }
 }
