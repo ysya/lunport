@@ -12,6 +12,7 @@ use crate::sync::{
 };
 
 pub mod activity;
+mod cli_admission;
 pub mod ai;
 pub mod cloud;
 pub mod database_editor;
@@ -61,6 +62,8 @@ pub struct DesktopCore {
     ai: OnceLock<Arc<crate::mcp::McpRuntime>>,
     /// Whether the owner's endpoint serves clients, which the AI access page reports.
     serving: std::sync::atomic::AtomicBool,
+    /// The terminals outside the app that connect without being asked about.
+    admissions: Arc<cli_admission::Admissions>,
     _ownership: File,
 }
 
@@ -218,6 +221,7 @@ impl DesktopCore {
             tunnels: Default::default(),
             ai: OnceLock::new(),
             serving: std::sync::atomic::AtomicBool::new(false),
+            admissions: Default::default(),
             _ownership: lock,
         });
         Ok((owner, rx))

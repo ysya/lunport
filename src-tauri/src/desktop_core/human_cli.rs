@@ -4,7 +4,10 @@ use super::{
     DesktopCore,
 };
 use crate::ipc::server::{Handler, Started, Stream};
+use super::cli_admission::{Caller, CliAdmission};
 use crate::session::broker::{Broker, QUIT_WAIT};
+use crate::session::connect_window::{ConnectHub, ConnectSurface, CONNECT_TIMEOUT};
+pub use crate::session::connect_window::{ConnectAnswer, ConnectRequest};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
@@ -21,6 +24,8 @@ pub enum Event {
     Activate,
     Disconnected(u64),
     Prompt(u64, Option<Prompt>),
+    /// What a terminal outside the app waits to be allowed, or `None` once nothing of that client waits.
+    Admission(u64, Option<ConnectRequest>),
     /// The AI requests that wait for the person changed.
     Requests,
 }
@@ -28,6 +33,20 @@ pub enum Event {
 struct Client {
     approvals: Approvals,
     broker: Arc<Broker>,
+    /// What the client's terminal waits to be allowed.
+    admission: Arc<ConnectHub>,
+}
+
+/// Tells the desktop what a client's terminal waits to be allowed: a client asks for one session, so at most one thing waits.
+struct AdmissionWindow {
+    client: u64,
+    notify: Arc<dyn Fn(Event) + Send + Sync>,
+}
+
+impl ConnectSurface for AdmissionWindow {
+    fn changed(&self, pending: &[ConnectRequest]) {
+        (self.notify)(Event::Admission(self.client, pending.first().cloned()));
+    }
 }
 
 #[derive(Default)]
@@ -64,6 +83,16 @@ impl DesktopCore {
         directory: &Path,
         notify: Arc<dyn Fn(Event) + Send + Sync>,
     ) -> Result<Arc<Clients>, String> {
+        self.listen_with(directory, notify, Arc::new(super::cli_admission::caller_of))
+    }
+
+    /// `caller` reads who runs the client whose process it is given.
+    fn listen_with(
+        self: &Arc<Self>,
+        directory: &Path,
+        notify: Arc<dyn Fn(Event) + Send + Sync>,
+        caller: Arc<dyn Fn(u32) -> Caller + Send + Sync>,
+    ) -> Result<Arc<Clients>, String> {
         let image = std::env::current_exe()
             .and_then(|p| p.canonicalize())
             .map_err(|e| e.to_string())?;
@@ -74,7 +103,7 @@ impl DesktopCore {
             let Some(pid) = pid.filter(|pid| same_image(*pid, &image)) else {
                 return;
             };
-            active.serve(&core, stream, pid, notify.clone());
+            active.serve(&core, stream, pid, notify.clone(), caller.clone());
         });
         match crate::session::app::listen_on(directory, handler).map_err(|e| e.to_string())? {
             Started::Running => {
@@ -96,6 +125,7 @@ impl Clients {
         stream: Stream,
         pid: u32,
         notify: Arc<dyn Fn(Event) + Send + Sync>,
+        caller: Arc<dyn Fn(u32) -> Caller + Send + Sync>,
     ) {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let changes = notify.clone();
@@ -111,6 +141,15 @@ impl Clients {
         broker.set_authentication_owner(Arc::new(move |_, cancel| {
             Arc::new(interaction.owner(cancel))
         }));
+        // Whoever runs the client is Lunport's own executable and nothing more: the person says whether its terminal may connect.
+        let admission = Arc::new(ConnectHub::default());
+        broker.set_admission(Arc::new(CliAdmission {
+            admissions: core.admissions.clone(),
+            hub: admission.clone(),
+            surface: Arc::new(AdmissionWindow { client: id, notify: notify.clone() }),
+            caller: Box::new(move || caller(pid)),
+            timeout: CONNECT_TIMEOUT,
+        }));
         {
             let mut state = self.state.lock().unwrap();
             if state.closing {
@@ -121,6 +160,7 @@ impl Clients {
                 Client {
                     approvals,
                     broker: broker.clone(),
+                    admission,
                 },
             );
         }
@@ -140,6 +180,15 @@ impl Clients {
                 .ok_or("The client has disconnected.")?
         };
         approvals.answer(prompt, value)
+    }
+
+    /// The person's answer to what the terminal of client `id` waits for.
+    pub fn answer_admission(&self, id: u64, request: &str, answer: ConnectAnswer) -> Result<(), String> {
+        let admission = {
+            let state = self.state.lock().unwrap();
+            state.clients.get(&id).map(|client| client.admission.clone()).ok_or("The client has disconnected.")?
+        };
+        admission.resolve(request, answer).map_err(|e| e.to_string())
     }
 
     /// A window of its own for the questions of something that outlives the request that started it.
@@ -338,6 +387,99 @@ mod tests {
         };
         assert_eq!(error(&mut client), crate::session::protocol::kinds::HOST);
         drop(client);
+        clients.quit();
+    }
+
+    /// A saved host nothing listens on: a connect to it fails at once. Gives its id and port.
+    fn unreachable_host(core: &DesktopCore, alias: &str) -> (String, u16) {
+        let port = crate::ssh::testing::closed_port();
+        core.create_host(&crate::desktop_core::HostDraft { alias: alias.into(), hostname: "127.0.0.1".into(), user: "frank".into(), port }).unwrap();
+        let id = core.snapshot().unwrap().hosts.into_iter().find(|host| host.draft.alias == alias).unwrap().id;
+        (id, port)
+    }
+
+    /// A terminal that asks for a shell on the saved host `alias`.
+    fn terminal_asking_for(socket: &Path, alias: &str) -> UnixStream {
+        let mut stream = UnixStream::connect(socket).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        write_control(&mut stream, &ClientMessage::Hello { client: ClientKind::Connect, version: PROTOCOL_VERSION, client_info: None }).unwrap();
+        let pty = PtyRequest { cols: 80, rows: 24, term: "xterm".into() };
+        write_control(&mut stream, &ClientMessage::OpenShell { host: HostQuery::Alias(alias.into()), pty }).unwrap();
+        stream
+    }
+
+    fn told(stream: &mut UnixStream) -> ServerMessage {
+        let Some(Frame::Control(payload)) = read_frame(stream).unwrap() else {
+            panic!("the terminal was told nothing");
+        };
+        decode(&payload).unwrap()
+    }
+
+    #[test]
+    fn a_terminal_outside_the_app_waits_for_the_person_and_a_refusal_connects_nothing() {
+        use crate::session::broker::{ADMISSION_REFUSED, ADMISSION_WAITING};
+        let (core, _state) = super::super::sync_ui::isolated_sync_smoke().unwrap();
+        let (_, port) = unreachable_host(&core, "web-1");
+        let root = tempfile::Builder::new().prefix("lc").tempdir_in("/tmp").unwrap();
+        let dir = root.path().join("ipc");
+        let (send, events) = mpsc::channel();
+        let clients = core.listen_in(&dir, Arc::new(move |event| drop(send.send(event)))).unwrap();
+        let mut terminal = terminal_asking_for(&dir.join("sock"), "web-1");
+        let (client, request) = loop {
+            if let Event::Admission(client, Some(request)) = events.recv_timeout(Duration::from_secs(10)).unwrap() {
+                break (client, request);
+            }
+        };
+        assert_eq!((request.alias.as_str(), request.user.as_str(), request.hostname.as_str(), request.port), ("web-1", "frank", "127.0.0.1", port));
+        assert!(matches!(told(&mut terminal), ServerMessage::Question(question) if question.text == ADMISSION_WAITING));
+        assert!(clients.answer_admission(client + 1, &request.id, ConnectAnswer::Once).is_err(), "another client's answer is not taken");
+        clients.answer_admission(client, &request.id, ConnectAnswer::Deny).unwrap();
+        let refused = SessionEvent::Error { kind: crate::session::protocol::kinds::REFUSED.into(), text: ADMISSION_REFUSED.into() };
+        assert_eq!(told(&mut terminal), ServerMessage::Event(refused));
+        let closed = loop {
+            match events.recv_timeout(Duration::from_secs(10)).unwrap() {
+                Event::Admission(asked, None) if asked == client => break true,
+                Event::Disconnected(_) => break false,
+                _ => {}
+            }
+        };
+        assert!(closed, "the window is told the question is over before the client is gone");
+        assert!(clients.answer_admission(client, &request.id, ConnectAnswer::Once).is_err(), "nothing is left to answer");
+        clients.quit();
+    }
+
+    #[test]
+    fn a_terminal_the_app_opened_connects_without_a_question() {
+        let (core, _state) = super::super::sync_ui::isolated_sync_smoke().unwrap();
+        let (host, _) = unreachable_host(&core, "web-1");
+        let root = tempfile::Builder::new().prefix("lc").tempdir_in("/tmp").unwrap();
+        let dir = root.path().join("ipc");
+        let (send, events) = mpsc::channel();
+        let opened_by_the_app: Arc<dyn Fn(u32) -> Caller + Send + Sync> = Arc::new(|_| Caller { requested_by: vec!["kitty".into()], shell: None, no_tool_between: true });
+        let clients = core.listen_with(&dir, Arc::new(move |event| drop(send.send(event))), opened_by_the_app).unwrap();
+        core.admissions.launched(&host, std::time::Instant::now());
+        let mut terminal = terminal_asking_for(&dir.join("sock"), "web-1");
+        let ServerMessage::Event(SessionEvent::Error { kind, .. }) = told(&mut terminal) else {
+            panic!("the connect to a port nothing listens on fails, and that is all the terminal is told");
+        };
+        assert_eq!(kind, crate::session::protocol::kinds::CONNECT, "it went on to connect");
+        drop(terminal);
+        assert!(std::iter::from_fn(|| events.recv_timeout(Duration::from_secs(5)).ok()).take_while(|event| !matches!(event, Event::Disconnected(_))).all(|event| !matches!(event, Event::Admission(..))), "nobody was asked");
+
+        // The launch is used up: the same terminal is asked about its next connection.
+        let mut again = terminal_asking_for(&dir.join("sock"), "web-1");
+        let asked = std::iter::from_fn(|| events.recv_timeout(Duration::from_secs(10)).ok()).find_map(|event| match event {
+            Event::Admission(client, Some(request)) => Some((client, request)),
+            _ => None,
+        });
+        let (client, request) = asked.expect("the second connection is asked about");
+        assert_eq!(request.requested_by, ["kitty"]);
+        clients.answer_admission(client, &request.id, ConnectAnswer::Once).unwrap();
+        let answers = std::iter::from_fn(|| Some(told(&mut again))).find_map(|message| match message {
+            ServerMessage::Event(SessionEvent::Error { kind, .. }) => Some(kind),
+            _ => None,
+        });
+        assert_eq!(answers.as_deref(), Some(crate::session::protocol::kinds::CONNECT), "allowed once, it went on to connect");
         clients.quit();
     }
 

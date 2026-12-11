@@ -322,9 +322,282 @@ fn proc_info(_pid: u32) -> Option<ProcInfo> {
     None
 }
 
+/// A shell a person types commands into, known by its pid and when it started: a later process that gets the pid is another shell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shell {
+    pub pid: u32,
+    pub started: u64,
+}
+
+/// When the process `pid` started, as a number that stays the same for one process and differs for a later one with the same pid.
+/// `None` for a process that is gone or cannot be read.
+#[cfg(target_os = "macos")]
+pub(crate) fn started_at(pid: u32) -> Option<u64> {
+    let pid = i32::try_from(pid).ok()?;
+    // SAFETY: `proc_bsdinfo` is plain old data; `proc_pidinfo` fills at most `size` bytes.
+    let info = unsafe {
+        let mut info = std::mem::zeroed::<libc::proc_bsdinfo>();
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        let n = libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, &mut info as *mut _ as *mut libc::c_void, size);
+        (n == size).then_some(info)?
+    };
+    Some(info.pbi_start_tvsec.wrapping_mul(1_000_000).wrapping_add(info.pbi_start_tvusec))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn started_at(pid: u32) -> Option<u64> {
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    let stat = String::from_utf8_lossy(&stat);
+    // After `pid (comm)` come the state, the parent and so on; the start, in clock ticks since boot, is the twentieth of them.
+    stat[stat.rfind(')')? + 1..].split_whitespace().nth(19)?.parse().ok()
+}
+
+#[cfg(windows)]
+pub(crate) fn started_at(pid: u32) -> Option<u64> {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    // SAFETY: the handle is checked and closed; the four times are plain old data the call fills.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let (mut created, mut exited, mut kernel, mut user) = std::mem::zeroed::<(FILETIME, FILETIME, FILETIME, FILETIME)>();
+        let ok = GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user);
+        CloseHandle(handle);
+        (ok != 0).then(|| (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+pub(crate) fn started_at(_pid: u32) -> Option<u64> {
+    None
+}
+
+/// The callers' names as the windows show them, the outermost first: `chain[0]` ran the command. Ends at the first system process;
+/// a caller that cannot be named is left out.
+pub(crate) fn caller_names(chain: &[ProcInfo]) -> Vec<String> {
+    let mut names: Vec<String> = chain.iter().take_while(|process| !is_system(process)).filter(|process| process.path.is_some()).map(display).collect();
+    names.reverse();
+    names
+}
+
+/// The shells a person types commands into.
+const SHELLS: &[&str] = &["sh", "bash", "zsh", "fish", "dash", "ksh", "tcsh", "csh", "nu", "elvish", "pwsh", "powershell", "cmd"];
+
+fn is_shell(process: &ProcInfo) -> bool {
+    base_lower(process).is_some_and(|base| SHELLS.contains(&base.as_str()))
+}
+
+/// Whether the process only passes a command along to what it runs: a shell, `login`, `sudo`, `env`.
+fn passes_along(process: &ProcInfo) -> bool {
+    process.path.is_some() && (is_skipped(process) || is_shell(process))
+}
+
+/// Whether the shell was started to be typed into: none of its arguments is a script or a command to run, or an option that takes
+/// one. Arguments that could not be read (Windows gives none) say nothing against it.
+fn typed_into(shell: &ProcInfo) -> bool {
+    shell.argv.iter().skip(1).all(|argument| match argument.strip_prefix("--") {
+        Some(long) => !long.to_ascii_lowercase().contains("command"),
+        None => argument.starts_with('-') && !argument.contains(['c', 'C']),
+    })
+}
+
+/// The callers under the program on top, when the callers are what a terminal that ran the command for a person looks like: one
+/// program on top (a terminal, a multiplexer) and nothing but shells, `login`, `sudo` and `env` under it, each of them named. On
+/// Windows a console the desktop opened counts too, and then every caller is under it. `None` for anything else: a tool that runs
+/// commands, a wrapper that gives a command a terminal of its own, a shell with no terminal above it, a caller that cannot be named.
+fn under_a_terminal(chain: &[ProcInfo]) -> Option<&[ProcInfo]> {
+    let callers = chain.iter().position(is_system).map_or(chain, |system| &chain[..system]);
+    let from_the_desktop = cfg!(windows) && chain.get(callers.len()).and_then(base_lower).as_deref() == Some("explorer");
+    let under = match callers.split_last() {
+        Some((top, under)) if top.path.is_some() && !is_skipped(top) => under,
+        Some(_) if from_the_desktop => callers,
+        _ => return None,
+    };
+    under.iter().all(passes_along).then_some(under)
+}
+
+/// Whether nothing but shells, `login`, `sudo` and `env` stands between the command and its outermost caller, whatever that is: a
+/// terminal that ran the command itself or handed it to a shell, or a console whose opener is gone. `chain[0]` ran the command. A
+/// tool that runs commands from inside a terminal is a program in between, and a caller that cannot be named may be one. Like the
+/// rest of this module it is a reading of what the caller looks like, which a program of the same user can stage.
+pub(crate) fn no_tool_between(chain: &[ProcInfo]) -> bool {
+    let callers = chain.iter().position(is_system).map_or(chain, |system| &chain[..system]);
+    callers.split_last().is_some_and(|(top, under)| top.path.is_some() && under.iter().all(passes_along))
+}
+
+/// The shell a person at a terminal typed the command into, when the callers look like that (`under_a_terminal`) and the command
+/// was run by a shell that was started to be typed into (`typed_into`), not by one that runs a script or a single command. It
+/// decides what may be offered to a person, never what is allowed without one.
+pub(crate) fn typing_shell(chain: &[ProcInfo], started: impl Fn(u32) -> Option<u64>) -> Option<Shell> {
+    let shell = under_a_terminal(chain)?.first()?;
+    if !is_shell(shell) || !typed_into(shell) {
+        return None;
+    }
+    Some(Shell { pid: shell.pid, started: started(shell.pid)? })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_command_typed_at_a_terminal_is_remembered_by_its_shell() {
+        let terminal = vec![
+            p(40, 30, "/bin/zsh", &["-zsh"]),
+            p(30, 20, "/usr/bin/login", &["login"]),
+            p(20, 1, "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal", &["Terminal"]),
+            p(1, 0, "/sbin/launchd", &[]),
+        ];
+        assert_eq!(typing_shell(&terminal, |pid| Some(u64::from(pid) + 7)), Some(Shell { pid: 40, started: 47 }));
+        let in_tmux = vec![p(40, 30, "/bin/bash", &["bash"]), p(30, 1, "/opt/homebrew/bin/tmux", &["tmux"]), p(1, 0, "/sbin/launchd", &[])];
+        assert_eq!(typing_shell(&in_tmux, |_| Some(3)), Some(Shell { pid: 40, started: 3 }));
+        let through_sudo = vec![
+            p(50, 45, "/bin/bash", &["bash"]),
+            p(45, 40, "/usr/bin/sudo", &["sudo"]),
+            p(40, 20, "/bin/zsh", &["-zsh"]),
+            p(20, 1, "/Applications/iTerm.app/Contents/MacOS/iTerm2", &["iTerm2"]),
+        ];
+        assert_eq!(typing_shell(&through_sudo, |_| Some(3)), Some(Shell { pid: 50, started: 3 }), "the shell that ran the command, not the one under it");
+    }
+
+    #[test]
+    fn every_shell_a_person_types_into_can_be_remembered() {
+        for shell in SHELLS {
+            let chain = vec![p(40, 20, &format!("/usr/local/bin/{shell}"), &[shell]), p(20, 1, "/usr/bin/kitty", &["kitty"])];
+            assert_eq!(typing_shell(&chain, |_| Some(3)), Some(Shell { pid: 40, started: 3 }), "{shell}");
+            assert!(no_tool_between(&chain), "{shell}");
+        }
+    }
+
+    #[test]
+    fn a_shell_that_runs_a_script_or_one_command_is_not_typed_into() {
+        let under_a_terminal = |path: &str, argv: &[&str]| vec![p(40, 20, path, argv), p(20, 1, "/usr/bin/kitty", &["kitty"])];
+        let typed = |path: &str, argv: &[&str]| typing_shell(&under_a_terminal(path, argv), |_| Some(3)).is_some();
+        assert!(!typed("/bin/bash", &["bash", "deploy.sh"]), "a script");
+        assert!(!typed("/bin/bash", &["bash", "-c", "lunport connect web-1"]), "one command");
+        assert!(!typed("/bin/zsh", &["zsh", "-lc", "lunport connect web-1"]));
+        assert!(!typed("/usr/bin/fish", &["fish", "--command", "lunport connect web-1"]));
+        assert!(!typed("/usr/bin/nu", &["nu", "--commands", "lunport connect web-1"]));
+        assert!(!typed("/usr/bin/pwsh", &["pwsh", "-Command", "lunport connect web-1"]));
+        assert!(typed("/bin/bash", &["bash", "--login", "-i"]));
+        assert!(typed("/bin/zsh", &["-zsh"]));
+        assert!(typed("/usr/bin/fish", &["fish", "--interactive"]));
+        assert!(typed("/bin/zsh", &[]), "arguments that were not read");
+        // The shell still passes the command along: a terminal the app opened may hand its command to one.
+        assert!(no_tool_between(&under_a_terminal("/bin/sh", &["sh", "-c", "lunport connect --id h1"])));
+    }
+
+    #[test]
+    fn a_command_run_by_a_tool_or_through_a_wrapper_has_no_shell_to_remember() {
+        let started = |_| Some(3);
+        let by_a_tool = vec![
+            p(50, 40, "/bin/zsh", &["zsh", "-c", "lunport connect web-1"]),
+            p(40, 30, "/opt/homebrew/bin/node", &["node", "/opt/tool/cli.js"]),
+            p(30, 20, "/bin/zsh", &["-zsh"]),
+            p(20, 1, "/Applications/iTerm.app/Contents/MacOS/iTerm2", &["iTerm2"]),
+        ];
+        assert_eq!(typing_shell(&by_a_tool, started), None);
+        let wrapped = vec![
+            p(50, 40, "/usr/bin/script", &["script"]),
+            p(40, 20, "/bin/zsh", &["-zsh"]),
+            p(20, 1, "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal", &["Terminal"]),
+        ];
+        assert_eq!(typing_shell(&wrapped, started), None, "the command's own parent is not a shell");
+        let orphan = vec![p(50, 1, "/bin/zsh", &["zsh"]), p(1, 0, "/sbin/launchd", &[])];
+        assert_eq!(typing_shell(&orphan, started), None, "no terminal above the shell");
+        let unreadable = vec![
+            p(50, 40, "/bin/zsh", &["zsh"]),
+            ProcInfo { pid: 40, ppid: 20, path: None, argv: Vec::new() },
+            p(20, 1, "/Applications/iTerm.app/Contents/MacOS/iTerm2", &["iTerm2"]),
+        ];
+        assert_eq!(typing_shell(&unreadable, started), None, "a caller that cannot be named");
+        assert_eq!(typing_shell(&[], started), None);
+    }
+
+    #[test]
+    fn callers_are_named_outermost_first_up_to_the_system() {
+        let chain = vec![
+            p(40, 30, "/bin/zsh", &["-zsh"]),
+            ProcInfo { pid: 30, ppid: 20, path: None, argv: Vec::new() },
+            p(20, 1, "/Applications/iTerm.app/Contents/MacOS/iTerm2", &["iTerm2"]),
+            p(1, 0, "/sbin/launchd", &[]),
+        ];
+        assert_eq!(caller_names(&chain), ["iTerm", "zsh"]);
+        assert_eq!(caller_names(&[p(40, 1, "/bin/zsh", &["zsh"]), p(1, 0, "/sbin/launchd", &[])]), ["zsh"], "shells are callers too");
+        assert!(caller_names(&[p(1, 0, "/sbin/launchd", &[])]).is_empty());
+    }
+
+    #[test]
+    fn a_command_with_only_shells_under_its_outermost_caller_has_no_tool_in_between() {
+        assert!(no_tool_between(&[p(20, 1, "/Applications/kitty.app/Contents/MacOS/kitty", &["kitty"]), p(1, 0, "/sbin/launchd", &[])]));
+        let handed_to_a_shell = vec![
+            p(40, 30, "/bin/zsh", &["-zsh"]),
+            p(30, 20, "/usr/bin/login", &["login"]),
+            p(20, 1, "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal", &["Terminal"]),
+        ];
+        assert!(no_tool_between(&handed_to_a_shell));
+        // A console that `start` opened: the command prompt that opened it is gone, and the chain ends at the console's own.
+        assert!(no_tool_between(&[p(40, 30, r"C:\Windows\System32\cmd.exe", &[])]));
+        let by_a_tool = vec![
+            p(50, 40, "/bin/zsh", &["zsh", "-c", "lunport connect web-1"]),
+            p(40, 30, "/opt/homebrew/bin/node", &["node", "/opt/tool/cli.js"]),
+            p(30, 20, "/bin/zsh", &["-zsh"]),
+            p(20, 1, "/Applications/iTerm.app/Contents/MacOS/iTerm2", &["iTerm2"]),
+        ];
+        assert!(!no_tool_between(&by_a_tool));
+        let run_by_the_tool_itself = vec![p(40, 30, "/opt/homebrew/bin/node", &["node"]), p(30, 20, "/bin/zsh", &["-zsh"]), p(20, 1, "/usr/bin/kitty", &["kitty"])];
+        assert!(!no_tool_between(&run_by_the_tool_itself));
+        let unreadable = vec![p(50, 40, "/bin/zsh", &["zsh"]), ProcInfo { pid: 40, ppid: 20, path: None, argv: Vec::new() }, p(20, 1, "/usr/bin/kitty", &["kitty"])];
+        assert!(!no_tool_between(&unreadable), "a caller that cannot be named may be anything");
+        assert!(!no_tool_between(&[p(1, 0, "/sbin/launchd", &[])]), "no caller at all");
+        assert!(!no_tool_between(&[]));
+    }
+
+    #[test]
+    fn a_windows_console_shell_is_remembered() {
+        let started = |_| Some(3);
+        let in_terminal = vec![
+            p(40, 30, r"C:\Program Files\PowerShell\7\pwsh.exe", &[]),
+            p(30, 20, r"C:\Program Files\WindowsApps\Terminal\WindowsTerminal.exe", &[]),
+            p(20, 4, r"C:\Windows\explorer.exe", &[]),
+        ];
+        assert_eq!(typing_shell(&in_terminal, started), Some(Shell { pid: 40, started: 3 }));
+        let console_window = vec![p(40, 20, r"C:\Windows\System32\cmd.exe", &[]), p(20, 4, r"C:\Windows\explorer.exe", &[])];
+        // The desktop that opens a console window is Windows' own: elsewhere a program of that name is nothing special.
+        let opened_from_the_desktop = cfg!(windows).then_some(Shell { pid: 40, started: 3 });
+        assert_eq!(typing_shell(&console_window, started), opened_from_the_desktop);
+        let from_a_service = vec![p(40, 20, r"C:\Windows\System32\cmd.exe", &[]), p(20, 4, r"C:\Windows\System32\svchost.exe", &[])];
+        assert_eq!(typing_shell(&from_a_service, started), None);
+    }
+
+    #[test]
+    fn a_shell_whose_start_cannot_be_read_is_not_remembered() {
+        let terminal = vec![p(40, 20, "/bin/zsh", &["-zsh"]), p(20, 1, "/Applications/iTerm.app/Contents/MacOS/iTerm2", &["iTerm2"])];
+        assert_eq!(typing_shell(&terminal, |_| None), None);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    #[test]
+    fn a_process_start_is_stable_and_gone_with_the_process() {
+        let own = started_at(std::process::id());
+        assert!(own.is_some());
+        assert_eq!(own, started_at(std::process::id()));
+        // Linux counts a start in ticks of a hundredth of a second: a test run alone reaches this line within one.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--list")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let born = started_at(pid);
+        child.wait().unwrap();
+        assert!(born.is_none() || born != own, "another process started at another moment");
+        #[cfg(unix)]
+        assert_eq!(started_at(pid), None, "a process that was reaped has no start");
+    }
 
     fn p(pid: u32, ppid: u32, path: &str, argv: &[&str]) -> ProcInfo {
         ProcInfo { pid, ppid, path: Some(path.to_string()), argv: argv.iter().map(|s| s.to_string()).collect() }

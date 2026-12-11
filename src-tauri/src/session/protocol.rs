@@ -512,6 +512,8 @@ pub mod kinds {
     pub const TMUX: &str = "tmux";
     /// Input did not reach the server in time.
     pub const INPUT: &str = "input";
+    /// The person did not allow the session in Lunport.
+    pub const REFUSED: &str = "refused";
 }
 
 /// A message from the broker.

@@ -220,7 +220,7 @@ fn within_grace(prepared: &Prepared, grace: Grace, retries: u32) -> bool {
     young && retries < most
 }
 
-fn directory_failure(error: DirectoryError) -> ConnectFailure {
+pub(super) fn directory_failure(error: DirectoryError) -> ConnectFailure {
     match error {
         // The host is fine; the account may not connect as it is saved (no PAM grant, OS Login disagrees): a login failure.
         DirectoryError::Denied(text) => ConnectFailure::new(kinds::AUTH, text),

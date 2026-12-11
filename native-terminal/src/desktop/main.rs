@@ -6,6 +6,8 @@ mod ai_request;
 mod approval;
 mod backend;
 #[cfg(feature = "owned-core")]
+mod connect_request;
+#[cfg(feature = "owned-core")]
 mod connections;
 mod databases;
 #[cfg(feature = "owned-core")]

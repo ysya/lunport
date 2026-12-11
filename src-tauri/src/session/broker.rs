@@ -22,7 +22,7 @@ use super::protocol::{decode, kinds, read_frame, write_control, write_data, Clie
 use super::relay::{run_terminal, tell, tell_all, ChannelRequest, ClientLink, ShellControl, SETTLE};
 use crate::ipc::peer::{self, ProcInfo};
 use crate::ipc::server::{Handler, Stream};
-use crate::ssh::{Hop, HostId, Pty, SshEngine};
+use crate::ssh::{Hop, HostId, Pty, SshEngine, Target};
 use crate::sync::env::Keychain;
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -116,12 +116,41 @@ struct Table {
     tunnels: BTreeMap<u64, CancelToken>,
 }
 
+/// Whether a session a client asks for may be opened at all, decided before anything connects. The endpoint that terminals outside
+/// the app reach sets one: a program there only has to be Lunport's own executable, which any program of the same user can run.
+pub trait Admission: Send + Sync {
+    /// Decides for the resolved `target`. `waiting` is called when the person is being asked, so that the client can say so. Blocks
+    /// until the answer, and returns early once `cancel` is set. Called on the session's thread, never while a lock is held.
+    fn admit(&self, target: &Target, waiting: &dyn Fn(), cancel: &CancelToken) -> Admitted;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Admitted {
+    Yes,
+    /// The person said no.
+    Refused,
+    /// Nobody answered in time, or the question was withdrawn.
+    Unanswered,
+}
+
+/// What the terminal is told while the person is asked in Lunport, and how a session that was not admitted ends.
+pub const ADMISSION_WAITING: &str = "Waiting for you to allow this connection in Lunport.";
+pub const ADMISSION_REFUSED: &str = "This connection was not allowed in Lunport.";
+pub const ADMISSION_UNANSWERED: &str = "Nobody answered in Lunport, so the connection was not opened.";
+pub const ADMISSION_CHANGED: &str = "This host was changed while Lunport was asking, so the connection was not opened. Run the command again.";
+
+/// Where a target leads, by which way and as whom: what a person is shown of it, and what they allow.
+fn route_of(target: &Target) -> Vec<(crate::ssh::HopRef, crate::ssh::Transport)> {
+    target.hops.iter().map(|hop| (hop.reference(), hop.transport.clone())).collect()
+}
+
 /// The broker. One per app; its handler serves the IPC socket.
 pub type McpHandler = Arc<dyn Fn(&Connector<'_>, &str, &serde_json::Value, crate::mcp::RequestContext, &CancelToken) -> Result<serde_json::Value,String> + Send + Sync>;
 type AuthenticationOwnerFactory = Arc<dyn Fn(u64, CancelToken) -> Arc<dyn Owner> + Send + Sync>;
 pub struct Broker {
     mcp: Mutex<Option<McpHandler>>,
     authentication_owner: Mutex<Option<AuthenticationOwnerFactory>>,
+    admission: Mutex<Option<Arc<dyn Admission>>>,
     /// One grant request at a time for each grant several connections may need. Shared with the saved databases' ports (`grants`).
     grants: Arc<GrantGates>,
     audit:Mutex<Option<Arc<dyn Fn(crate::mcp::McpAuditEntry)+Send+Sync>>>,
@@ -185,6 +214,7 @@ impl Broker {
         Arc::new(Broker {
             mcp: Mutex::new(None),
             authentication_owner: Mutex::new(None),
+            admission: Mutex::new(None),
             grants,
             audit:Mutex::new(None),
             engine,
@@ -233,6 +263,11 @@ impl Broker {
     /// Desktop sessions use the same native questions as deployment; standalone brokers retain terminal prompts.
     pub fn set_authentication_owner(&self, factory: AuthenticationOwnerFactory) {
         *locked(&self.authentication_owner) = Some(factory);
+    }
+
+    /// Every session this broker opens waits for `admission` first. A broker without one opens what it is asked for.
+    pub fn set_admission(&self, admission: Arc<dyn Admission>) {
+        *locked(&self.admission) = Some(admission);
     }
 
     /// The IPC server's handler: each connection is served on the thread the server gives it.
@@ -544,17 +579,50 @@ impl Broker {
             terminal: conn.owner.as_ref(),
             authentication: factory.map(|factory| factory(conn.id, conn.cancel.clone())),
         };
-        let connected = match connector.connect(host, &owner, &conn.cancel) {
-            Ok(connected) => connected,
-            Err(failure) => {
-                if failure.kind==CANCELLED || conn.cancel.is_cancelled(){let mut entry=locked(&log.entry);entry.outcome="canceled".into();entry.ended=Some("canceled".into());}
-                // Cancelling a native question leaves the terminal connected: it still needs an exit.
-                if (failure.kind != CANCELLED || !conn.cancel.is_cancelled()) && !conn.control.is_gone() && self.claim(conn.id) {
-                    let failure = conn.owner.failure_told(failure);
-                    could_not_open(conn.link.as_ref(), &failure.kind, &failure.text);
+        let failed = |failure: ConnectFailure| {
+            if failure.kind==CANCELLED || conn.cancel.is_cancelled(){let mut entry=locked(&log.entry);entry.outcome="canceled".into();entry.ended=Some("canceled".into());}
+            // Cancelling a native question leaves the terminal connected: it still needs an exit.
+            if (failure.kind != CANCELLED || !conn.cancel.is_cancelled()) && !conn.control.is_gone() && self.claim(conn.id) {
+                let failure = conn.owner.failure_told(failure);
+                could_not_open(conn.link.as_ref(), &failure.kind, &failure.text);
+            }
+        };
+        // Asked after the host is found and before anything connects. A host that cannot be read for the question is not connected
+        // to: the connect reads it again, and what nobody was asked about must not open because that second reading worked.
+        if let Some(admission) = locked(&self.admission).clone() {
+            let target = match self.directory.resolve_public(host) {
+                Ok(target) => target,
+                Err(error) => return failed(super::connect::directory_failure(error)),
+            };
+            let waiting = || conn.owner.host_key_notice(ADMISSION_WAITING);
+            let answer = admission.admit(&target, &waiting, &conn.cancel);
+            // What was allowed is the host as it was shown: one that leads elsewhere by the time of the answer is not it.
+            let changed = answer == Admitted::Yes && self.directory.resolve_public(host).ok().map(|now| route_of(&now)) != Some(route_of(&target));
+            if answer != Admitted::Yes || changed {
+                // A client that went away and an app that quits withdraw the question: neither is a refusal, and the client was
+                // told, or is gone.
+                let withdrawn = conn.cancel.is_cancelled();
+                {
+                    let mut entry = locked(&log.entry);
+                    entry.outcome = if withdrawn { "canceled" } else { "denied" }.into();
+                    if withdrawn {
+                        entry.ended = Some("canceled".into());
+                    }
+                }
+                if !withdrawn && !conn.control.is_gone() && self.claim(conn.id) {
+                    let text = match answer {
+                        Admitted::Yes => ADMISSION_CHANGED,
+                        Admitted::Refused => ADMISSION_REFUSED,
+                        Admitted::Unanswered => ADMISSION_UNANSWERED,
+                    };
+                    could_not_open(conn.link.as_ref(), kinds::REFUSED, text);
                 }
                 return;
             }
+        }
+        let connected = match connector.connect(host, &owner, &conn.cancel) {
+            Ok(connected) => connected,
+            Err(failure) => return failed(failure),
         };
         let Some(destination) = connected.target.hops.last() else { return };
         {let mut entry=locked(&log.entry);entry.alias=destination.alias.clone();entry.host_id=Some(destination.id.as_str().into());entry.outcome="allowed".into();}
@@ -958,10 +1026,11 @@ mod tests {
 
     use super::*;
     use crate::session::protocol::{read_frame, write_control, write_data, write_frame, Frame, PtyRequest, QuestionKind, CONTROL, DATA, MAX_FRAME};
+    use crate::session::directory::{DirectoryError, PinnedKey};
     use crate::session::testing::{locked, Decision, FakeConfirmer, FakeDirectory, FakeKeys, GatedEngine, WaitingConfirmer};
     use crate::ssh::fake::{default_server_key, FakeEngine, FakeEvent, FakeLogin, FakeMethods, FakeShell};
     use crate::ipc::peer::ProcInfo;
-    use crate::ssh::{AuthMethod, AuthSource, ConnectError, DisconnectKind, DisconnectReason, Exit, HostKeyPolicy, Session, SessionError, Target};
+    use crate::ssh::{AuthMethod, AuthSource, ConnectError, DisconnectKind, DisconnectReason, Exit, HostKey, HostKeyPolicy, Session, SessionError};
     use crate::sync::testkit::MemKeychain;
 
     /// What the client received.
@@ -1070,11 +1139,23 @@ mod tests {
 
     /// Like `world_with`, with the gates of the engine made by `gate` (`GatedEngine::holding_connects`, `holding_shells`).
     fn world_gated(engine: FakeEngine, directory: FakeDirectory, confirmer: Arc<dyn HostKeyConfirmer>, keychain: MemKeychain, gate: impl FnOnce(GatedEngine) -> GatedEngine) -> World {
+        world_reading(engine, directory, confirmer, keychain, gate, |directory| directory)
+    }
+
+    /// Like `world_gated`, with a broker that reads the hosts through what `reading` makes of the directory.
+    fn world_reading(
+        engine: FakeEngine,
+        directory: FakeDirectory,
+        confirmer: Arc<dyn HostKeyConfirmer>,
+        keychain: MemKeychain,
+        gate: impl FnOnce(GatedEngine) -> GatedEngine,
+        reading: impl FnOnce(Arc<FakeDirectory>) -> Arc<dyn HostDirectory>,
+    ) -> World {
         let (engine, directory) = (Arc::new(engine), Arc::new(directory));
         let gates = Arc::new(gate(GatedEngine::new(Arc::clone(&engine))));
         let broker = Broker::new(
             Arc::clone(&gates) as Arc<dyn SshEngine>,
-            Arc::clone(&directory) as Arc<dyn HostDirectory>,
+            reading(Arc::clone(&directory)),
             Arc::new(FakeKeys::new()),
             Arc::new(keychain),
             confirmer,
@@ -1123,6 +1204,167 @@ mod tests {
         ending.join().unwrap();
         assert!(!world.broker.has_sessions());
         assert!(world.broker.register_tunnel(CancelToken::default()).is_err());
+    }
+
+    /// An admission that answers as it was made to and keeps the hops of what it was asked about. One that asks says so first; one
+    /// that holds waits until the session is cancelled.
+    struct FakeAdmission {
+        answer: Admitted,
+        asks: bool,
+        holds: bool,
+        asked: Mutex<Vec<Vec<String>>>,
+    }
+
+    impl FakeAdmission {
+        fn answering(answer: Admitted, asks: bool) -> Arc<FakeAdmission> {
+            Arc::new(FakeAdmission { answer, asks, holds: false, asked: Mutex::new(Vec::new()) })
+        }
+        fn asked(&self) -> Vec<Vec<String>> {
+            locked(&self.asked).clone()
+        }
+    }
+
+    impl Admission for FakeAdmission {
+        fn admit(&self, target: &Target, waiting: &dyn Fn(), cancel: &CancelToken) -> Admitted {
+            locked(&self.asked).push(target.hops.iter().map(|hop| hop.alias.clone()).collect());
+            if self.asks {
+                waiting();
+            }
+            while self.holds && !cancel.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            self.answer
+        }
+    }
+
+    fn waiting_notice() -> ServerMessage {
+        ServerMessage::Question(Question { question_id: "q1".into(), kind: QuestionKind::HostKeyNotice, text: ADMISSION_WAITING.into(), echo: false, deadline_ms: None })
+    }
+
+    fn not_admitted(text: &str) -> ServerMessage {
+        ServerMessage::Event(Event::Error { kind: kinds::REFUSED.into(), text: text.into() })
+    }
+
+    #[test]
+    fn a_refused_terminal_is_told_so_and_nothing_connects() {
+        let directory = FakeDirectory::new().with_host("bastion", AuthMethod::Password).with_host_via("web", AuthMethod::Password, &["bastion"]);
+        let world = world_with(FakeEngine::new(), directory, Arc::new(FakeConfirmer::default()), MemKeychain::default());
+        let admission = FakeAdmission::answering(Admitted::Refused, true);
+        world.broker.set_admission(admission.clone());
+        let mut client = Client::connect(&world.sock);
+        client.open("web");
+        assert_eq!(client.rest().1, [waiting_notice(), not_admitted(ADMISSION_REFUSED), no_status()]);
+        assert_eq!(admission.asked(), [["bastion", "web"]], "asked once, about the host and the jump host in front of it");
+        assert!(world.engine.events().is_empty(), "nothing connected");
+        crate::ssh::testing::eventually("the session to leave the table", 5, || !world.broker.has_sessions());
+    }
+
+    #[test]
+    fn an_unanswered_terminal_is_told_nobody_answered() {
+        let world = world(FakeEngine::new());
+        world.broker.set_admission(FakeAdmission::answering(Admitted::Unanswered, true));
+        let mut client = Client::connect(&world.sock);
+        client.open("web");
+        assert_eq!(client.rest().1, [waiting_notice(), not_admitted(ADMISSION_UNANSWERED), no_status()]);
+        assert!(world.engine.events().is_empty(), "nothing connected");
+    }
+
+    #[test]
+    fn an_admitted_terminal_opens_its_shell() {
+        let world = world(FakeEngine::new());
+        let admission = FakeAdmission::answering(Admitted::Yes, false);
+        world.broker.set_admission(admission.clone());
+        let mut client = Client::connect(&world.sock);
+        client.open("web");
+        assert_eq!(client.next_message(), ServerMessage::Opened { session_id: "1".into() }, "nothing is said to a terminal that is not kept waiting");
+        assert_eq!(admission.asked(), [["web"]]);
+    }
+
+    /// A directory whose reading of a host for the question is scripted: each one takes the next answer, and after them the
+    /// directory's own. What a connect reads is the directory's own.
+    struct ScriptedReadings {
+        hosts: Arc<FakeDirectory>,
+        answers: Mutex<std::collections::VecDeque<Result<Target, DirectoryError>>>,
+    }
+
+    impl HostDirectory for ScriptedReadings {
+        fn resolve(&self, query: &HostQuery) -> Result<Target, DirectoryError> {
+            self.hosts.resolve(query)
+        }
+        fn resolve_public(&self, query: &HostQuery) -> Result<Target, DirectoryError> {
+            locked(&self.answers).pop_front().unwrap_or_else(|| self.hosts.resolve(query))
+        }
+        fn pinned(&self, host: &HostId) -> Result<Option<PinnedKey>, DirectoryError> {
+            self.hosts.pinned(host)
+        }
+        fn pin(&self, host: &HostId, key: &HostKey) -> Result<(), DirectoryError> {
+            self.hosts.pin(host, key)
+        }
+        fn replace_pin(&self, host: &HostId, previous: &HostKey, key: &HostKey) -> Result<(), DirectoryError> {
+            self.hosts.replace_pin(host, previous, key)
+        }
+        fn password_account(&self, host: &HostId) -> String {
+            self.hosts.password_account(host)
+        }
+    }
+
+    /// `world`, with the readings for the question scripted as `answers` make them from the saved `web`.
+    fn world_answering(answers: impl FnOnce(Target) -> Vec<Result<Target, DirectoryError>>) -> World {
+        let answers = answers(pinned_web().resolve(&HostQuery::Alias("web".into())).unwrap());
+        world_reading(FakeEngine::new(), pinned_web(), Arc::new(FakeConfirmer::default()), saved_password(), |gated| gated, |hosts| {
+            Arc::new(ScriptedReadings { hosts, answers: Mutex::new(answers.into()) })
+        })
+    }
+
+    #[test]
+    fn a_host_that_cannot_be_read_for_the_question_is_not_connected_to() {
+        let world = world_answering(|_| vec![Err(DirectoryError::Failed("The library could not be read.".into()))]);
+        let admission = FakeAdmission::answering(Admitted::Yes, false);
+        world.broker.set_admission(admission.clone());
+        let mut client = Client::connect(&world.sock);
+        client.open("web");
+        assert_eq!(client.rest().1, [ServerMessage::Event(Event::Error { kind: kinds::HOST.into(), text: "The library could not be read.".into() }), no_status()]);
+        assert!(admission.asked().is_empty());
+        assert!(world.engine.events().is_empty(), "nothing connected");
+    }
+
+    #[test]
+    fn a_host_that_changed_while_the_person_was_asked_is_not_connected_to() {
+        let world = world_answering(|shown| {
+            let mut moved = shown.clone();
+            moved.hops[0].hostname = "elsewhere.example.com".into();
+            vec![Ok(shown), Ok(moved)]
+        });
+        world.broker.set_admission(FakeAdmission::answering(Admitted::Yes, true));
+        let mut client = Client::connect(&world.sock);
+        client.open("web");
+        assert_eq!(client.rest().1, [waiting_notice(), not_admitted(ADMISSION_CHANGED), no_status()]);
+        assert!(world.engine.events().is_empty(), "nothing connected");
+    }
+
+    #[test]
+    fn a_host_that_is_not_saved_asks_nobody() {
+        let world = world(FakeEngine::new());
+        let admission = FakeAdmission::answering(Admitted::Refused, true);
+        world.broker.set_admission(admission.clone());
+        let mut client = Client::connect(&world.sock);
+        client.open("mail");
+        assert_eq!(client.rest().1, [ServerMessage::Event(Event::Error { kind: kinds::HOST.into(), text: "No saved host is called mail.".into() }), no_status()]);
+        assert!(admission.asked().is_empty());
+    }
+
+    #[test]
+    fn quitting_while_a_terminal_waits_tells_it_the_app_quit() {
+        let world = world(FakeEngine::new());
+        let admission = Arc::new(FakeAdmission { answer: Admitted::Unanswered, asks: true, holds: true, asked: Mutex::new(Vec::new()) });
+        world.broker.set_admission(admission.clone());
+        let mut client = Client::connect(&world.sock);
+        client.open("web");
+        assert_eq!(client.next_message(), waiting_notice());
+        world.broker.end_all(Duration::from_secs(4));
+        assert_eq!(client.ready_now(), told_quit());
+        crate::ssh::testing::eventually("the question to be withdrawn", 5, || !world.broker.has_sessions());
+        assert!(world.engine.events().is_empty(), "nothing connected");
     }
 
     fn pinned_web() -> FakeDirectory {
