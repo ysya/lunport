@@ -101,15 +101,15 @@ const ENTRIES: &[Entry] = &[
     Entry { category: Category::General, title: "Quick connect", detail: "Global keyboard hotkey shortcut" },
     Entry { category: Category::General, title: "Language", detail: "Interface language: English" },
     Entry { category: Category::Appearance, title: "Color theme", detail: "Lunport, Nord, Dracula, Catppuccin, Tokyo Night, Solarized; palette colors; system, light or dark mode" },
-    Entry { category: Category::Appearance, title: "Display", detail: "Text and font size; reduced motion; host tags" },
+    Entry { category: Category::Appearance, title: "Display", detail: "Text and font size; reduced motion" },
     Entry { category: Category::Connections, title: "Terminal", detail: "Default terminal and new tab connections" },
     Entry { category: Category::Connections, title: "In-app terminal", detail: "SSH sessions, terminal font text size, blink cursor, search, keyboard shortcuts and colors" },
     Entry { category: Category::Connections, title: "Known hosts", detail: "Server identities, trusted host fingerprints and OpenSSH known_hosts" },
     Entry { category: Category::LocalData, title: "Library & workspace tools", detail: "Local hosts, Groups and keys, import or export settings, saved workspaces and automatic Sync" },
     Entry { category: Category::LocalData, title: "Preferences transfer", detail: "Export settings to JSON or import and replace preferences" },
-    Entry { category: Category::Ai, title: "MCP access", detail: "Enable AI access and local approval broker status" },
+    Entry { category: Category::Ai, title: "Allow AI access", detail: "Turn AI access (MCP) on or off; local approval broker status" },
     Entry { category: Category::Ai, title: "AI operation approval", detail: "Ask and Auto-log command and file transfer review" },
-    Entry { category: Category::Ai, title: "File transfers", detail: "Adjust the single-file SCP transfer limit" },
+    Entry { category: Category::Connections, title: "File transfers", detail: "Adjust the single-file SCP transfer limit" },
     Entry { category: Category::Ai, title: "Connect an AI tool", detail: "Set up Codex, Claude, Cursor, VS Code or other MCP clients" },
     Entry { category: Category::Ai, title: "Resource access", detail: "Allowed hosts, Groups and subgroups; grant or revoke AI permissions" },
     Entry { category: Category::Ai, title: "Database access", detail: "Direct AI SQL grants for Cloud SQL and PostgreSQL databases, and local port permissions" },
@@ -166,6 +166,34 @@ mod tests {
         let terminal = search("connections terminal");
         assert!(terminal.iter().all(|entry| entry.category == Category::Connections));
         assert!(search("theme nothing-like-this").is_empty());
+    }
+
+    #[test]
+    fn ai_access_goes_by_one_name_and_is_still_found_by_its_protocol() {
+        // The feature is "AI access" everywhere; MCP is the protocol it speaks, which people still search for.
+        assert!(ENTRIES.iter().all(|entry| !entry.title.contains("MCP")));
+        // A build without the owned core has no AI access category to search.
+        if Category::Ai.available() {
+            let found = search("mcp");
+            assert!(found.iter().any(|entry| entry.title == "Allow AI access"));
+            assert!(found.iter().all(|entry| entry.category == Category::Ai));
+        }
+    }
+
+    #[test]
+    fn the_transfer_limit_is_found_under_connections() {
+        // The limit applies to the person's own transfers as well as an AI client's, so it is a connection setting.
+        let found = search("transfer limit");
+        assert_eq!(found.iter().map(|entry| entry.title).collect::<Vec<_>>(), ["File transfers"]);
+        assert!(found.iter().all(|entry| entry.category == Category::Connections));
+    }
+
+    #[test]
+    fn search_offers_no_setting_for_host_tags() {
+        // Tags are shown in a host's details and in the browse column, and no setting hides them.
+        assert!(search("tags").is_empty());
+        let display: Vec<_> = search("reduced motion").iter().map(|entry| entry.title).collect();
+        assert_eq!(display, ["Display"]);
     }
 
     #[test]

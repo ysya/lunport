@@ -1333,7 +1333,8 @@ pub(crate) fn dispatch<H: super::host::Host>(
                 None => 300,
                 Some(value) => value.as_u64().filter(|seconds| (1..=3600).contains(seconds)).ok_or("timeout_seconds must be an integer from 1 to 3600")?,
             };
-            let owner = host.owner(asker(&context, policy.approval_mode, Unreviewed::Transfer), context.id.clone(), cancel.clone());
+            let unreviewed = super::transfers::unreviewed(policy.approval_mode, kind, local_path).then_some(Unreviewed::Transfer);
+            let owner = host.owner(ai_asker(&context, unreviewed), context.id.clone(), cancel.clone());
             super::transfers::execute_context(
                 runtime, connector, kind, alias, local_path, remote_path, timeout, cancel, &owner, &approve, context, &authorize,
             )

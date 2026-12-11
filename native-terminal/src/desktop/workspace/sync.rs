@@ -157,9 +157,6 @@ impl SyncDocument {
         doc
     }
 
-    pub(super) fn focus_handle(&self, _: &App) -> FocusHandle {
-        self.focus.clone()
-    }
     pub(super) fn busy(&self) -> bool {
         self.working || self.confirming
     }
@@ -818,9 +815,11 @@ fn summary(s: &Status) -> String {
     }
 }
 
-/// What the page says of each step of automatic sync.
-fn phase_text(phase: &str) -> &'static str {
+/// What the page says of each step of automatic sync. `configured` is whether this library belongs to an account, which a
+/// signed-out library still does.
+fn phase_text(phase: &str, configured: bool) -> &'static str {
     match phase {
+        "signed_out" if configured => "This library is read-only on this device while you are signed out. Sign in again to edit it and resume automatic sync.",
         "signed_out" => "Use your own server to sync hosts, Groups, tunnels, saved SSH passwords and all managed SSH keys.",
         "sign_in_required" => "Sign in again to resume automatic sync.",
         "password_setup" => "Set your sync unlock password once to protect your encrypted library.",
@@ -977,7 +976,7 @@ impl SyncDocument {
         let line = if s.login_pending || attention || phase == "ready" {
             summary(s)
         } else {
-            phase_text(phase).to_owned()
+            phase_text(phase, s.configured).to_owned()
         };
         let top = div()
             .flex()
@@ -1259,7 +1258,7 @@ impl SyncDocument {
                         let expected = expected.clone();
                         view.confirm(
                             "Sign out of this library?",
-                            "Automatic sync will stop on this device. Its local library and encrypted edits are retained.",
+                            "Automatic sync will stop on this device, and this library becomes read-only here until you sign in again. Its local library and encrypted edits are retained.",
                             "Sign out",
                             window,
                             cx,
@@ -1345,5 +1344,54 @@ impl SyncDocument {
         }
         self.follow_up(cx);
         cx.notify();
+    }
+}
+
+/// Why a new sync password cannot be set yet, for the line under its fields: it is too short, or has not been typed the
+/// same way twice. None before anything is typed, and once it can be set.
+fn password_block(password: &str, confirmation: &str) -> Option<&'static str> {
+    if password.is_empty() {
+        None
+    } else if password.chars().count() < 12 {
+        Some("Use at least 12 characters for your sync unlock password.")
+    } else if confirmation.is_empty() {
+        Some("Enter the same password again to confirm it.")
+    } else if password != confirmation {
+        Some("The passwords do not match.")
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_sync_password_that_cannot_be_set_yet_says_why() {
+        assert_eq!(password_block("", ""), None);
+        assert_eq!(
+            password_block("too-short", ""),
+            Some("Use at least 12 characters for your sync unlock password.")
+        );
+        assert_eq!(
+            password_block("long-enough-password", ""),
+            Some("Enter the same password again to confirm it.")
+        );
+        assert_eq!(
+            password_block("long-enough-password", "long-enough-passwor"),
+            Some("The passwords do not match.")
+        );
+        assert_eq!(password_block("long-enough-password", "long-enough-password"), None);
+    }
+
+    #[test]
+    fn a_library_signed_out_of_its_account_says_it_is_read_only_until_the_next_sign_in() {
+        let never = phase_text("signed_out", false);
+        let signed_out = phase_text("signed_out", true);
+        assert!(never.starts_with("Use your own server to sync"));
+        assert_ne!(signed_out, never);
+        assert!(signed_out.contains("read-only"));
+        assert!(signed_out.contains("Sign in again"));
     }
 }

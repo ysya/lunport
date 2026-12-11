@@ -102,10 +102,16 @@ impl DesktopCore {
         terminal: Option<&str>,
         new_tab: bool,
     ) -> Result<(), String> {
-        self.with_env(|env| {
+        // The terminal runs `lunport connect` for this host: the person asked for it here, so it is not asked about again. Noted
+        // before the terminal opens, which may connect at once.
+        self.admissions.launched(host_id, std::time::Instant::now());
+        let launched = self.with_env(|env| {
             crate::sync::record_commands::launch_saved_host(env, host_id, terminal, new_tab)
-        })
-        .map_err(|e| e.to_string())
+        });
+        if launched.is_err() {
+            self.admissions.forget_launch(host_id);
+        }
+        launched.map_err(|e| e.to_string())
     }
 }
 

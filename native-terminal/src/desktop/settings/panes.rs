@@ -64,7 +64,6 @@ fn preference_switch(
 impl SettingsView {
     pub(super) fn appearance_pane(&mut self, cx: &mut Context<Self>) -> Div {
         let prefs = cx.global::<Settings>().prefs;
-        let values = cx.global::<Settings>().document.values.clone();
         let modes = frame::segmented(
             "settings-mode",
             [
@@ -135,7 +134,6 @@ impl SettingsView {
                     )
                 }),
         );
-        let tags = values.show_host_tags.unwrap_or(true);
         let display = frame::section("Display", Some("Text size scales the whole interface."), false, cx)
             .child(frame::group(
                 [
@@ -149,12 +147,6 @@ impl SettingsView {
                         "Motion",
                         Some("System follows your OS preference for reduced motion.".into()),
                         frame::select_size(Select::new(&self.motion)),
-                        cx,
-                    ),
-                    frame::row(
-                        "Show tags in host list",
-                        Some("Show tags alongside hosts in the list.".into()),
-                        preference_switch("set-show-host-tags", tags, |v, on| v.show_host_tags = Some(on), cx),
                         cx,
                     ),
                 ],
@@ -200,7 +192,7 @@ impl SettingsView {
                 ),
                 frame::row(
                     "Confirm before closing a terminal",
-                    Some("Ask before ending a connected or connecting in-app session.".into()),
+                    Some("Ask before closing, disconnecting or reconnecting a connected or connecting in-app session.".into()),
                     preference_switch(
                         "set-terminal-close-confirmation",
                         confirm,
@@ -230,13 +222,15 @@ impl SettingsView {
             cx,
         ))
         .child(frame::footnote(
-            "Switching tabs keeps SSH connected. Closing a tab, reloading the workspace, quitting or installing an update ends its session. Reconnect starts a new shell.",
+            "Switching tabs keeps SSH connected. Closing a tab, quitting or installing an update ends its session. Reconnect starts a new shell.",
             cx,
         ).mt(rems(0.75)));
         pane = pane.child(terminal);
         #[cfg(feature = "owned-core")]
         if let Some(tools) = &tools {
-            pane = pane.child(tools.update(cx, |tools, cx| tools.known_hosts_section(cx)));
+            pane = pane
+                .children(tools.update(cx, |tools, cx| tools.file_transfers_section(window, cx)))
+                .child(tools.update(cx, |tools, cx| tools.known_hosts_section(cx)));
         }
         let _ = window;
         pane
@@ -511,6 +505,19 @@ fn theme_preview(palette: &Preset, dark: bool, line: gpui::Hsla) -> Div {
         )
 }
 
+/// What the switch that keeps Lunport running says under its name. `on` is whether it is on, `reachable` whether the
+/// tray icon or the global shortcut is on to bring a window back, and `icon` what the tray icon is called here.
+#[cfg(feature = "owned-core")]
+fn keep_running_note(on: bool, reachable: bool, icon: &str) -> String {
+    match (reachable, on) {
+        (true, _) => "Closing both windows leaves Lunport, its sessions and its tunnels running.".into(),
+        (false, true) => {
+            format!("Has no effect now: turn on the {icon} or the global shortcut, which bring a window back.")
+        }
+        (false, false) => format!("Needs the {icon} or the global shortcut, which bring a window back."),
+    }
+}
+
 /// The General category: startup and the window, quick connect, and the language.
 #[cfg(feature = "owned-core")]
 pub(super) fn general(cx: &mut App) -> Div {
@@ -537,7 +544,14 @@ pub(super) fn general(cx: &mut App) -> Div {
         ),
         frame::row(
             "Keep running after closing Connections and Workspace",
-            None,
+            Some(
+                keep_running_note(
+                    close,
+                    tray || hotkey,
+                    if cfg!(target_os = "macos") { "menu bar icon" } else { "system tray icon" },
+                )
+                .into(),
+            ),
             frame::switch(
                 "set-close-to-tray",
                 close,
@@ -608,7 +622,7 @@ pub(super) fn general(cx: &mut App) -> Div {
         .child(shortcut);
     let quick = frame::section(
         "Quick connect",
-        Some("Brings Lunport to the front with the command palette open, from any app."),
+        Some("Brings Lunport to the front with Quick connect open, from any app."),
         false,
         cx,
     )
@@ -647,6 +661,22 @@ pub(super) fn general(cx: &mut App) -> Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "owned-core")]
+    #[test]
+    fn keeping_lunport_running_says_what_it_needs_and_when_it_has_no_effect() {
+        let works = keep_running_note(true, true, "menu bar icon");
+        assert_eq!(works, "Closing both windows leaves Lunport, its sessions and its tunnels running.");
+        assert_eq!(keep_running_note(false, true, "menu bar icon"), works);
+        assert_eq!(
+            keep_running_note(true, false, "menu bar icon"),
+            "Has no effect now: turn on the menu bar icon or the global shortcut, which bring a window back."
+        );
+        assert_eq!(
+            keep_running_note(false, false, "system tray icon"),
+            "Needs the system tray icon or the global shortcut, which bring a window back."
+        );
+    }
 
     #[test]
     fn every_color_theme_is_offered_once_with_its_description() {

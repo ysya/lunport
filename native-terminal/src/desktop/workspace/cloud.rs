@@ -1,8 +1,7 @@
-//! User-initiated Google Cloud account, IAP route and PAM management.
-use super::{Content, Source, Tab, Workspace};
+//! User-initiated Google Cloud account and PAM management, and the hosts that connect through IAP.
 use gpui::{App, Context, Entity, PromptLevel, SharedString, Window, div, prelude::*};
 use gpui_component::input::{InputEvent, InputState};
-use lunport_service::desktop_core::{DesktopCore, HostDraft, cloud::*};
+use lunport_service::desktop_core::{DesktopCore, cloud::*};
 use std::{
     collections::HashSet,
     sync::{
@@ -20,7 +19,7 @@ mod render;
 mod route_fields;
 mod smoke;
 mod words;
-use form::{Form, RouteForm};
+use form::Form;
 pub(super) use route_fields::{IapFields, blank_route};
 pub(super) use smoke::smoke;
 
@@ -34,16 +33,12 @@ enum Page {
 enum Outcome {
     Accounts(CloudAccounts, CloudLibrary),
     Library(CloudLibrary),
-    Host(CloudLibrary, CloudHost),
     Access(PamCatalog, CloudLibrary),
     Changed(String),
     /// What an account action answered, for the dialog it runs in.
     Account(String),
     /// What a request for a grant was answered, for the dialog it was made in.
     Granted(PamStatusView),
-    /// What a check through IAP found, for the route's form.
-    Checked(String),
-    Username(OsLoginProfileView),
 }
 struct Pending {
     cancel: Arc<AtomicBool>,
@@ -61,7 +56,6 @@ pub(super) struct CloudDocument {
     page: Page,
     accounts: Option<CloudAccounts>,
     library: Option<CloudLibrary>,
-    entry_host: Option<String>,
     access: Option<Arc<PamCatalog>>,
     /// The entitlements and scopes the Access tab shows, with the answers of the requests made since they were read.
     overview: Option<PamOverview>,
@@ -69,14 +63,14 @@ pub(super) struct CloudDocument {
     /// What redraws the page as the open form's fields change.
     _watch: Vec<gpui::Subscription>,
     pending: Option<Pending>,
+    /// Whether the library changed while a request was running, so that its hosts are read again when the request ends.
+    reread: bool,
     running: Option<Running>,
     confirming: bool,
     note: Option<String>,
     error: Option<String>,
     /// The entitlements whose roles are unfolded.
     roles: HashSet<String>,
-    /// Where the route's form is scrolled to.
-    scroll: gpui::ScrollHandle,
 }
 impl Drop for CloudDocument {
     fn drop(&mut self) {
@@ -98,19 +92,56 @@ impl CloudDocument {
             page: Page::Accounts,
             accounts: None,
             library: None,
-            entry_host: None,
             access: None,
             overview: None,
             form: None,
             _watch: Vec::new(),
             pending: None,
+            reread: false,
             running: None,
             confirming: false,
             note: None,
             error: None,
             roles: HashSet::new(),
-            scroll: gpui::ScrollHandle::new(),
         }
+    }
+    /// Keeps the hosts and routes the page lists current: a host saved in its editor, or changed on another device, is read
+    /// again as the library reports the change.
+    fn watch_library(&self, cx: &mut Context<Self>) {
+        let mut changes = self.core.library_changes();
+        cx.spawn(async move |view, cx| {
+            while changes.changed().await.is_ok() {
+                let seen = view.update(cx, |view, cx| {
+                    if view.pending.is_some() {
+                        view.reread = true;
+                    } else {
+                        view.reread_library(cx);
+                    }
+                });
+                if seen.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+    /// Reads the library's hosts and routes again without disturbing the page: nothing is cleared while it is read, and what
+    /// the page says stays.
+    fn reread_library(&mut self, cx: &mut Context<Self>) {
+        let core = self.core.clone();
+        let read = cx.background_executor().spawn(async move { core.cloud_library() });
+        cx.spawn(async move |view, cx| {
+            if let Ok(library) = read.await {
+                let _ = view.update(cx, |view, cx| {
+                    // A tab that is being read meanwhile shows the library itself when it has been.
+                    if view.library.is_some() {
+                        view.library = Some(library);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
     }
     pub(super) fn busy(&self) -> bool {
         self.pending.is_some() || self.confirming
@@ -137,27 +168,6 @@ impl CloudDocument {
         self.note = None;
         self.error = None;
         cx.notify();
-    }
-    /// Opens the route of `host`, or of a new host, with gcloud's accounts to choose from when they were read.
-    fn open_route(&mut self, host: Option<CloudHost>, w: &mut Window, cx: &mut Context<Self>) {
-        let mut form = RouteForm::new(host, w, cx);
-        form.offer_accounts(self.accounts.as_ref().map(|a| &a.accounts), w, cx);
-        self.open_form(Form::Route(form), w, cx);
-        self.route_changed(cx);
-    }
-    /// The open route's own fields.
-    fn route_fields(&mut self) -> Option<&mut IapFields> {
-        match &mut self.form {
-            Some(Form::Route(form)) => Some(&mut form.iap),
-            _ => None,
-        }
-    }
-    /// Looks up the entitlements the open route's account may request, once its fields name a lookup not made yet.
-    fn route_changed(&mut self, cx: &mut Context<Self>) {
-        let core = self.core.clone();
-        if let Some(fields) = self.route_fields() {
-            fields.look_up(&core, Self::route_fields, cx);
-        }
     }
     fn switch(&mut self, page: Page, w: &mut Window, cx: &mut Context<Self>) {
         if self.busy() || self.form.is_some() || self.page == page {
@@ -239,6 +249,9 @@ impl CloudDocument {
                 view.update(cx, |v, cx| {
                     v.pending = None;
                     v.settle(result, window, cx);
+                    if v.pending.is_none() && std::mem::take(&mut v.reread) {
+                        v.reread_library(cx);
+                    }
                     cx.notify();
                 })
             });
@@ -252,10 +265,6 @@ impl CloudDocument {
             Ok(Outcome::Accounts(accounts, lib)) => {
                 self.accounts = Some(accounts);
                 self.library = Some(lib);
-            }
-            Ok(Outcome::Host(lib, host)) => {
-                self.library = Some(lib);
-                self.open_route(Some(host), window, cx);
             }
             Ok(Outcome::Library(lib)) => self.library = Some(lib),
             Ok(Outcome::Access(access, lib)) => {
@@ -289,35 +298,6 @@ impl CloudDocument {
                         }
                     }
                     *answer = Some(status);
-                }
-            }
-            Ok(Outcome::Checked(message)) => {
-                if let Some(Form::Route(f)) = &mut self.form {
-                    f.checked = Some(message);
-                }
-            }
-            Ok(Outcome::Username(profile)) => {
-                if let Some(Form::Route(f)) = &mut self.form {
-                    match profile.username.as_ref() {
-                        Some(name) => {
-                            if !f.original.as_ref().is_some_and(|h| h.host.inherits_user) {
-                                f.username
-                                    .update(cx, |i, cx| i.set_value(name.clone(), window, cx));
-                            }
-                            let key = if profile.key_registered == Some(false) {
-                                " This key is not registered with OS Login yet; it is registered at the first connection."
-                            } else {
-                                ""
-                            };
-                            f.os_note = Some(format!("OS Login username: {name}.{key}"));
-                        }
-                        None => {
-                            self.error = Some(format!(
-                                "OS Login has no POSIX account for {} in this project; the project may not have OS Login enabled.",
-                                profile.account
-                            ))
-                        }
-                    }
                 }
             }
             Err(message) => match &mut self.running {
@@ -427,21 +407,6 @@ impl CloudDocument {
     }
     fn submit(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         match self.form.as_ref() {
-            Some(Form::Route(form)) => {
-                let (draft, route) = match form.read(cx) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        self.error = Some(e);
-                        cx.notify();
-                        return;
-                    }
-                };
-                let original = form.original.clone();
-                self.run(false, w, cx, move |core, _, _, _| {
-                    core.save_cloud_host(original.as_ref(), draft, Some(route))?;
-                    Ok(Outcome::Changed("IAP host saved.".into()))
-                });
-            }
             Some(Form::Scope {
                 kind,
                 id,
@@ -502,57 +467,6 @@ impl CloudDocument {
             Some(Form::Grant { .. }) | None => {}
         }
     }
-    /// Looks up the route's OS Login username.
-    fn os_login_username(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(Form::Route(f)) = &self.form else {
-            return;
-        };
-        let project = f.iap.project(cx);
-        let account = f.iap.account(cx);
-        let host = f.original.clone();
-        self.run(false, w, cx, move |core, _, _, _| {
-            core.cloud_os_login(&project, account.as_deref(), host.as_ref())
-                .map(Outcome::Username)
-        });
-    }
-    /// Checks whether this computer reaches the route's instance through IAP.
-    fn check_route(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(Form::Route(f)) = &self.form else {
-            return;
-        };
-        let Some(host) = f.original.clone() else {
-            return;
-        };
-        self.run(false, w, cx, move |core, runtime, _, _| {
-            core.check_cloud_route(runtime, &host).map(Outcome::Checked)
-        });
-    }
-    /// Removes the route of the host the form is open on, once confirmed.
-    fn remove_route(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(Form::Route(f)) = &self.form else {
-            return;
-        };
-        let Some(host) = f.original.clone() else {
-            return;
-        };
-        let detail = format!(
-            "{} will use its saved SSH address {}.",
-            host.host.draft.alias, host.host.draft.hostname
-        );
-        self.confirm(
-            "Remove the IAP route?",
-            &detail,
-            "Remove route",
-            w,
-            cx,
-            move |v, w, cx| {
-                v.run(false, w, cx, move |core, _, _, _| {
-                    core.save_cloud_host(Some(&host), host.host.draft.clone(), None)?;
-                    Ok(Outcome::Changed("IAP route removed.".into()))
-                })
-            },
-        );
-    }
     /// Removes a search scope the person added, once confirmed.
     fn remove_scope(&mut self, scope: PamScope, w: &mut Window, cx: &mut Context<Self>) {
         let caption = format!(
@@ -578,87 +492,20 @@ impl CloudDocument {
 }
 
 impl CloudDocument {
-    /// The document, reading what it shows first: the accounts, or with `host_id` the route of that host.
-    pub(super) fn open(
-        core: Arc<DesktopCore>,
-        runtime: Handle,
-        host_id: Option<&str>,
-        w: &mut Window,
-        cx: &mut App,
-    ) -> Entity<Self> {
+    /// The document, reading gcloud's accounts first.
+    pub(super) fn open(core: Arc<DesktopCore>, runtime: Handle, w: &mut Window, cx: &mut App) -> Entity<Self> {
         let doc = cx.new(|cx| CloudDocument::new(core, runtime, w, cx));
-        // A preview shows synthetic accounts, and the route of a host as the library has it.
+        // A preview shows synthetic accounts.
         #[cfg(debug_assertions)]
         if preview::previewing() {
-            let state = if host_id.is_some() { "cloud-route" } else { "cloud" };
-            doc.update(cx, |v, cx| v.preview(state, w, cx));
+            doc.update(cx, |v, cx| v.preview("cloud", w, cx));
             return doc;
         }
-        if let Some(host) = host_id {
-            let host = host.to_owned();
-            doc.update(cx, |v, cx| {
-                v.entry_host = Some(host.clone());
-                v.page = Page::Hosts;
-                v.run(false, w, cx, move |core, _, _, _| {
-                    let lib = core.cloud_library()?;
-                    if !lib.writable {
-                        return Err("The library is read-only.".into());
-                    }
-                    let saved = lib
-                        .hosts
-                        .iter()
-                        .find(|h| h.host.id == host)
-                        .cloned()
-                        .ok_or("The selected SSH host is unavailable.")?;
-                    Ok(Outcome::Host(lib, saved))
-                });
-            });
-        } else {
-            doc.update(cx, |v, cx| v.load(false, w, cx));
-        }
+        doc.update(cx, |v, cx| {
+            v.load(false, w, cx);
+            v.watch_library(cx);
+        });
         doc
     }
 }
 
-impl Workspace {
-    pub(super) fn open_cloud(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        self.open_cloud_document(None, w, cx);
-    }
-    pub(super) fn open_cloud_document(
-        &mut self,
-        host_id: Option<&str>,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(id) = self
-            .tabs
-            .iter()
-            .find(|t| matches!(&t.content, Content::Cloud(doc) if doc.read(cx).entry_host.as_deref()==host_id))
-            .map(|t| t.id)
-        {
-            self.select(id, w, cx);
-            return;
-        }
-        let Source::Owned { core, runtime } = &self.source else {
-            return;
-        };
-        let doc = CloudDocument::open(core.clone(), runtime.clone(), host_id, w, cx);
-        let name = match host_id {
-            Some(_) => self
-                .records
-                .as_ref()
-                .and_then(|s| s.hosts.iter().find(|h| Some(h.id.as_str()) == host_id))
-                .map(|h| format!("IAP · {}", h.draft.alias))
-                .unwrap_or_else(|| "IAP route".into()),
-            None => "Google Cloud".into(),
-        };
-        let id = self.next_id;
-        self.next_id += 1;
-        self.tabs.push(Tab {
-            id,
-            name,
-            content: Content::Cloud(doc),
-        });
-        self.select(id, w, cx);
-    }
-}

@@ -36,6 +36,20 @@ enum Confirm {
     Delete,
 }
 
+/// What the fields hold. Closing the editor asks first once they differ from what they held when it opened.
+#[derive(Clone, Default, PartialEq)]
+struct Entered {
+    name: String,
+    parent: Option<String>,
+    user: String,
+    os_user: bool,
+    /// The port, the keepalive interval, the missed keepalives and the connect timeout, as typed.
+    numbers: [String; 4],
+    auth: Option<AuthKind>,
+    key: Option<String>,
+    jumps: Option<Vec<String>>,
+}
+
 /// The parts of the editor that open and close.
 #[derive(Clone, Copy, PartialEq)]
 enum Part {
@@ -51,6 +65,8 @@ pub(crate) struct GroupEditor {
     original: Option<GroupView>,
     /// What the editor started from, which tells whether anything changed.
     baseline: GroupPayload,
+    /// What the fields held when the editor opened.
+    opened: Entered,
     scope: HostScope,
     name: Entity<InputState>,
     parent: Choices<Option<String>>,
@@ -274,13 +290,14 @@ impl GroupEditor {
         {
             open.push(Part::Advanced);
         }
-        Self {
+        let mut editor = Self {
             owner,
             reviewed: groups.clone(),
             original,
             os_user: defaults.user.as_deref() == Some(""),
             jumps: defaults.jump.clone(),
             baseline,
+            opened: Entered::default(),
             scope,
             name,
             parent,
@@ -300,7 +317,28 @@ impl GroupEditor {
             busy: false,
             error: None,
             _events: events,
+        };
+        editor.opened = editor.entered(cx);
+        editor
+    }
+
+    fn entered(&self, cx: &App) -> Entered {
+        let typed = |field: &Entity<InputState>| field.read(cx).value().to_string();
+        Entered {
+            name: typed(&self.name),
+            parent: self.parent.read(cx).selected_value().cloned().flatten(),
+            user: typed(&self.user),
+            os_user: self.os_user,
+            numbers: [&self.port, &self.keepalive, &self.missed, &self.timeout].map(typed),
+            auth: self.auth.read(cx).selected_value().cloned().flatten(),
+            key: self.key.read(cx).selected_value().cloned().flatten(),
+            jumps: self.jumps.clone(),
         }
+    }
+
+    /// Whether closing the editor would lose something the person entered.
+    pub(crate) fn edited(&self, cx: &App) -> bool {
+        self.entered(cx) != self.opened
     }
 
     /// Whether the editor is saving or deleting, when it keeps its dialog open.
@@ -375,19 +413,38 @@ impl GroupEditor {
         })
     }
 
-    fn close(&mut self, cx: &mut Context<Self>) {
-        if !self.busy {
-            cx.emit(Closed);
+    /// Closes the editor, once the person agrees to lose what they entered.
+    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
         }
+        if !self.edited(cx) {
+            cx.emit(Closed);
+            return;
+        }
+        let question = crate::quit::Question::discard();
+        let answer = window.prompt(
+            gpui::PromptLevel::Warning,
+            question.title,
+            question.detail.as_deref(),
+            &question.answers,
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if answer.await.ok() == Some(1) {
+                let _ = this.update(cx, |_, cx| cx.emit(Closed));
+            }
+        })
+        .detach();
     }
 
     /// Closes the editor, as the dimmed window behind it and Escape ask.
-    pub(crate) fn request_close(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.confirm.take().is_some() {
             cx.notify();
             return;
         }
-        self.close(cx);
+        self.close(window, cx);
     }
 
     /// Saves the Group. A new Group that upgrades the saved format asks first, unless `upgrade` says the person agreed.
@@ -1022,7 +1079,7 @@ impl Render for GroupEditor {
             .icon(ui::icon("close"))
             .tooltip("Close editor")
             .disabled(self.busy)
-            .on_click(cx.listener(|this, _, _, cx| this.close(cx)));
+            .on_click(cx.listener(|this, _, window, cx| this.close(window, cx)));
         let header = ui::editor_header(
             "folder",
             if editing { "Edit group" } else { "New group" },
@@ -1044,7 +1101,7 @@ impl Render for GroupEditor {
                     .outline()
                     .child(ui::button_label("Cancel"))
                     .disabled(self.busy)
-                    .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
             )
             .child(
                 Button::new("save-group")

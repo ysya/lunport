@@ -10,7 +10,7 @@ Lunport is a desktop SSH workspace for **macOS, Windows and Linux**. It combines
 
 ## A workspace for your connections
 
-- **Hosts and Groups** — organize connections with nested Groups, shared defaults and tags. Search the library, revisit recent hosts and connect from the command palette.
+- **Hosts and Groups** — organize connections with nested Groups, shared defaults and tags. Search the library, revisit recent hosts and connect with Quick connect.
 - **SSH terminal in the app** — open session tabs in Lunport or your preferred external terminal, reconnect dropped sessions in the same tab while keeping previous output, search retained output, adjust terminal text size, verify server fingerprints and enter passwords or authentication codes in Lunport. Save SSH passwords securely and include them in encrypted library sync when enabled. Jump hosts use `ProxyJump`.
 - **SSH tunnels** — save Local, Remote and SOCKS5 forwarding rules. Rules sync with your account; each device starts and stops its own connections.
 - **Databases** — save Cloud SQL for PostgreSQL instances and PostgreSQL connections, directly or through a host in your library, and query them in a read-only console beside your terminal tabs. Cloud SQL databases get a local port for your other apps.
@@ -45,7 +45,7 @@ Subsequent in-app updates do not require this step again.
 
 The in-app terminal ships first on the **Beta** channel. Choose **Settings → Updates → Release channel → Beta** to try it.
 
-1. Open the app and use it locally without signing in or creating an account. A new Records library works without an existing `~/.ssh/config`.
+1. Open the app and use it locally without signing in or creating an account. A new library works without an existing `~/.ssh/config`.
 2. Add a host, or open **Import** to review and copy entries from an existing SSH configuration.
 3. Open **Keys → Import private key → From a file** to choose a key. Pasting a supported OpenSSH private key is also available.
 4. Select the host's login key, verify its server fingerprint against a trusted source and double-click the host to connect. Choose **Lunport (in app)** in **Settings → Connections** to use session tabs; existing terminal preferences are preserved.

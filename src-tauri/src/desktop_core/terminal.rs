@@ -12,7 +12,7 @@ use std::sync::{
     Arc,
 };
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Prompt {
     HostKey(HostKeyRequest),
     Authentication(AuthRequest),

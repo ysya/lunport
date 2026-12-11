@@ -382,18 +382,19 @@ impl Workspace {
         } else {
             Vec::new()
         };
-        let command = |choice: Choice, title: &str| Row {
+        // A command is found by its title and by `also`, other words people look for it by.
+        let command = |choice: Choice, title: &str, also: &str| Row {
             choice,
             icon: None,
             title: title.into(),
             detail: None,
             trailing: Trailing::None,
-            text: title.into(),
+            text: format!("{title} {also}"),
         };
         let commands = vec![
-            command(Choice::NewHost, "New host"),
-            command(Choice::Settings, "Settings"),
-            command(Choice::AiAccess, "AI access (MCP)"),
+            command(Choice::NewHost, "New host", ""),
+            command(Choice::Settings, "Settings", ""),
+            command(Choice::AiAccess, "AI access", "MCP"),
         ];
         let mut groups = [
             ("Open SSH sessions", sessions),
@@ -543,7 +544,7 @@ impl Workspace {
             }
             Choice::Host(id, true) => {
                 self.close_palette(window, cx);
-                self.connect_host(&id, window, cx);
+                self.connect_host(&id, false, window, cx);
             }
             // A host that cannot connect yet opens in its editor.
             Choice::Host(id, false) => {
@@ -558,7 +559,7 @@ impl Workspace {
             }
             Choice::SavedDatabase(id) => {
                 self.close_palette(window, cx);
-                self.open_console(&id, window, cx);
+                self.show_console(&id, window, cx);
             }
             Choice::Below(id) => {
                 self.close_palette(window, cx);
@@ -579,22 +580,10 @@ impl Workspace {
         }
     }
 
-    /// A shell on the host: the one already open on it, or a new one.
-    fn connect_host(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let open = self.tabs.iter().find_map(|tab| match &tab.content {
-            Content::Shell(shell) if shell.host_id == id && !shell.ended => Some(tab.id),
-            _ => None,
-        });
-        match open {
-            Some(tab) => self.select(tab, window, cx),
-            None => self.open_shell(id, window, cx),
-        }
-    }
-
     /// A shell on the host, docked below the database tab in front: the one already open on it, or a new one.
     fn open_below(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let database = self.layout.active;
-        self.connect_host(id, window, cx);
+        self.connect_host(id, false, window, cx);
         let shell = self.layout.active;
         if shell != database && matches!(self.tab(shell).map(|t| &t.content), Some(Content::Shell(_))) {
             self.select(database, window, cx);

@@ -1,24 +1,15 @@
 //! The desktop owns Cloud SQL listeners. The panel owns its outstanding human prompts, and reads what the Databases page lists:
 //! every saved database with what its port is doing here.
-use super::{Content, Source, Tab, Workspace};
-use gpui::{
-    AnyWindowHandle, App, ClipboardItem, Context, PromptLevel, SharedString, Task, Window, div,
-    prelude::*,
-};
-use gpui_component::{Disableable, Sizable, button::Button};
+use gpui::{AnyWindowHandle, App, ClipboardItem, Context, PromptLevel, Task, Window};
 use lunport_service::desktop_core::{
     DesktopCore,
     sql::{
         SqlApprovals,
-        ports::{DatabaseEnvironment, DatabasePhase, DatabaseView, PortPanel, PortRow, PortUnlock},
+        ports::{DatabaseView, PortPanel, PortRow, PortUnlock},
     },
     terminal::Prompt,
 };
-use std::{
-    collections::HashMap,
-    sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Action {
@@ -117,7 +108,8 @@ pub(crate) struct PortsDocument {
 }
 
 impl PortsDocument {
-    fn new(core: Arc<DesktopCore>, cx: &mut Context<Self>) -> Self {
+    /// The port panel the Databases page reads its list from and runs its port actions through.
+    pub(crate) fn for_page(core: Arc<DesktopCore>, cx: &mut Context<Self>) -> Self {
         cx.on_release(|this, cx| {
             this.panel.close();
             for (_, pending) in this.prompts.drain() {
@@ -141,28 +133,30 @@ impl PortsDocument {
                             let row = rows.iter().find(|row| row.view.database.id == id)?;
                             Some((id, row.connection_url(false)))
                         });
-                        let connected = reading
-                            .sync_status()
-                            .is_ok_and(|status| status.available && status.configured);
+                        let connected = reading.sync_linked();
                         (rows, reading.sql().database_views(), connected, url)
                     })
                     .await;
                 if view
                     .update(cx, |v, cx| {
-                        v.views = Some(views);
-                        v.connected = connected;
-                        v.url = url;
-                        match rows {
-                            Ok(rows) => {
-                                v.rows = rows;
-                                v.load_error = None;
-                            }
-                            Err(e) => {
-                                v.rows.clear();
-                                v.load_error = Some(e);
-                            }
+                        use super::polled::store;
+                        let (rows, error) = match rows {
+                            Ok(rows) => (rows, None),
+                            Err(error) => (Vec::new(), Some(error)),
+                        };
+                        let changed = store(&mut v.views, Some(views))
+                            | store(&mut v.connected, connected)
+                            | store(&mut v.url, url)
+                            | store(&mut v.rows, rows)
+                            | store(&mut v.load_error, error);
+                        // The seconds left on unlocked writes are counted when the page is drawn.
+                        let counting = v
+                            .rows
+                            .iter()
+                            .any(|row| row.view.live.writable_until_ms.is_some());
+                        if changed || counting {
+                            cx.notify();
                         }
-                        cx.notify();
                     })
                     .is_err()
                 {
@@ -190,11 +184,6 @@ impl PortsDocument {
             next_prompt: 0,
             _poll: poll,
         }
-    }
-
-    /// The port panel the Databases page reads its list from and runs its port actions through.
-    pub(crate) fn for_page(core: Arc<DesktopCore>, cx: &mut Context<Self>) -> Self {
-        Self::new(core, cx)
     }
 
     pub(crate) fn views(&self) -> Option<&Result<Vec<DatabaseView>, String>> {
@@ -539,179 +528,5 @@ impl PortsDocument {
             });
         })
         .detach();
-    }
-
-    fn button(
-        &self,
-        row: &PortRow,
-        label: &'static str,
-        action: Action,
-        cx: &Context<Self>,
-    ) -> Button {
-        let row = row.clone();
-        Button::new(SharedString::from(format!(
-            "{label}-{}",
-            row.view.database.id
-        )))
-        .small()
-        .label(label)
-        .disabled(self.busy > 0 && !matches!(action, Action::Stop | Action::Lock))
-        .on_click(cx.listener(move |v, _, w, cx| v.action(action, row.clone(), w, cx)))
-    }
-}
-
-impl Render for PortsDocument {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut list = div()
-            .id("database-port-list")
-            .size_full()
-            .overflow_y_scroll()
-            .p_4()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(div().text_lg().child("Cloud SQL local ports"));
-        if let Some(error) = &self.load_error {
-            list = list.child(error.clone());
-        }
-        if let Some(message) = &self.notice {
-            list = list.child(message.clone());
-        }
-        if self.rows.is_empty() && self.load_error.is_none() {
-            list = list
-                .child("Enable a local port in a saved Cloud SQL database to connect other apps.");
-        }
-        for row in &self.rows {
-            let view = &row.view;
-            let live = &view.live;
-            let busy = matches!(
-                live.phase,
-                DatabasePhase::Starting | DatabasePhase::Running | DatabasePhase::Stopping
-            );
-            let mut card = div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .p_3()
-                .border_1()
-                .rounded_md()
-                .border_color(gpui::rgb(crate::settings::palette(cx).border))
-                .child(format!(
-                    "{} · {:?}",
-                    view.database.name.escape_debug(),
-                    view.environment
-                ))
-                .child(format!(
-                    "{} · {:?} · {} connected",
-                    row.address()
-                        .map(|p| format!("127.0.0.1:{p}"))
-                        .unwrap_or_default(),
-                    live.phase,
-                    live.connections
-                ));
-            if let Some(target) = &row.running_target {
-                card = card.child(target.clone());
-            } else if view.database.is_cloud_sql() {
-                card = card.child(view.database.connection_name().escape_debug().to_string());
-            }
-            if let Some(step) = live.step {
-                card = card.child(format!("Connection step · {step:?}"));
-            }
-            if let Some(addr) = &live.address {
-                card = card.child(format!("Instance · {}", addr.escape_debug()));
-            }
-            if let Some(error) = &live.error {
-                card = card.child(error.clone());
-            }
-            if let Some(reason) = &row.library_error {
-                card = card.child(format!(
-                    "Library unavailable. The local port can still be stopped. {reason}"
-                ));
-            } else if view.removed {
-                card = card.child("Removed from the library. Stop the remaining local port.");
-            } else if !view.database.is_cloud_sql() {
-                card = card.child("The saved record is no longer a Cloud SQL instance. Stop its existing local port.");
-            } else if view.changed {
-                card = card
-                    .child("The saved target changed. Stop and restart to use the new settings.");
-            }
-            let mut buttons = div().flex().flex_wrap().gap_1();
-            if busy {
-                if live.phase != DatabasePhase::Stopping {
-                    buttons = buttons.child(self.button(row, "Stop", Action::Stop, cx));
-                }
-            } else if !view.removed {
-                buttons = buttons.child(self.button(row, "Start", Action::Start, cx));
-            }
-            if !view.removed && view.database.is_cloud_sql() {
-                for (label, action) in [
-                    ("Copy URL", Action::Url),
-                    ("Copy JDBC URL", Action::Jdbc),
-                    ("Copy local password", Action::Password),
-                    ("Rotate password", Action::Rotate),
-                ] {
-                    buttons = buttons.child(self.button(row, label, action, cx));
-                }
-            }
-            if view.environment == DatabaseEnvironment::Prod && live.phase == DatabasePhase::Running
-            {
-                if let Some(until) = live.writable_until_ms {
-                    let now = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis() as u64;
-                    card = card.child(format!(
-                        "Writes unlocked · {} seconds remaining",
-                        until.saturating_sub(now).div_ceil(1000)
-                    ));
-                    buttons = buttons
-                        .child(self.button(row, "Lock writes", Action::Lock, cx))
-                        .child(self.button(
-                            row,
-                            "Reconnect idle read-only clients",
-                            Action::Reconnect,
-                            cx,
-                        ));
-                } else {
-                    card = card.child("Writes locked");
-                    if !view.removed && !view.changed {
-                        buttons = buttons.child(self.button(
-                            row,
-                            "Unlock writes for 15 minutes",
-                            Action::Unlock,
-                            cx,
-                        ));
-                    }
-                }
-            }
-            list = list.child(card.child(buttons));
-        }
-        list
-    }
-}
-
-impl Workspace {
-    pub(super) fn open_database_ports(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(id) = self
-            .tabs
-            .iter()
-            .find(|t| matches!(t.content, Content::DatabasePorts(_)))
-            .map(|t| t.id)
-        {
-            self.select(id, window, cx);
-            return;
-        }
-        let Source::Owned { core, .. } = &self.source else {
-            return;
-        };
-        let doc = cx.new(|cx| PortsDocument::new(core.clone(), cx));
-        let id = self.next_id;
-        self.next_id += 1;
-        self.tabs.push(Tab {
-            id,
-            name: "Cloud SQL ports".into(),
-            content: Content::DatabasePorts(doc),
-        });
-        self.select(id, window, cx);
     }
 }

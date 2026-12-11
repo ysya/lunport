@@ -276,6 +276,13 @@ impl DatabasesPage {
                 .is_some_and(|drawer| drawer.editor.read(cx).saving())
     }
 
+    /// Whether the editor in the drawer holds changes that are not saved.
+    pub(super) fn unsaved(&self, cx: &App) -> bool {
+        self.drawer
+            .as_ref()
+            .is_some_and(|drawer| drawer.editor.read(cx).dirty(cx))
+    }
+
     /// Shows the details of the database `id`, or closes them, and reads what they show beyond the row.
     fn select(&mut self, id: Option<String>, cx: &mut Context<Self>) {
         self.notice = None;
@@ -469,20 +476,12 @@ impl DatabasesPage {
         else {
             return;
         };
-        let detail = match (view.synced, view.database.is_cloud_sql()) {
-            (true, true) => {
-                "This removes the saved database from your synced devices. A database already running on another device keeps running there until it is stopped."
-            }
-            (true, false) => "This removes the saved database from your synced devices.",
-            (false, _) => "This removes the saved database.",
-        };
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            &format!("Delete {}?", shown(&view.database.name)),
-            Some(detail),
-            &["Cancel", "Delete database"],
-            cx,
+        let (title, detail) = crate::databases::delete_database_question(
+            &shown(&view.database.name),
+            view.synced,
+            view.database.is_cloud_sql(),
         );
+        let answer = window.prompt(PromptLevel::Warning, &title, Some(detail), &["Cancel", "Delete database"], cx);
         cx.spawn_in(window, async move |page, cx| {
             if answer.await.ok() != Some(1) {
                 return;
@@ -514,17 +513,8 @@ impl DatabasesPage {
         else {
             return;
         };
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            &format!("Forget the password of {}?", shown(&view.database.name)),
-            Some(if view.synced {
-                "The saved password is removed from all your devices. Lunport asks for it the next time you connect."
-            } else {
-                "Lunport asks for it the next time you connect."
-            }),
-            &["Cancel", "Forget password"],
-            cx,
-        );
+        let (title, detail) = crate::databases::forget_password_question(&shown(&view.database.name), view.synced);
+        let answer = window.prompt(PromptLevel::Warning, &title, Some(detail), &["Cancel", "Forget password"], cx);
         let id = view.database.id.clone();
         cx.spawn_in(window, async move |page, cx| {
             if answer.await.ok() != Some(1) {
@@ -658,13 +648,12 @@ impl Connections {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Open> {
-        if !matches!(action, Open::NewDatabase | Open::EditDatabase(_) | Open::DatabasePorts)
+        if !matches!(action, Open::NewDatabase | Open::EditDatabase(_))
             || !matches!(cx.global::<Windows>().source, Source::Owned { .. })
         {
             return Some(action);
         }
-        let editable = self.entries.as_ref().is_some_and(|entries| entries.editable);
-        if !editable && action != Open::DatabasePorts {
+        if !self.entries.as_ref().is_some_and(|entries| entries.editable) {
             return Some(action);
         }
         self.show(Page::Databases, window, cx);
@@ -1348,6 +1337,11 @@ impl DatabasesPage {
             );
             actions = actions.child(
                 if running { button.outline() } else { button }
+                    .tooltip(if running {
+                        "Stop the local port other apps connect to"
+                    } else {
+                        "Start the local port other apps connect to"
+                    })
                     .disabled(ports_busy || live.phase == DatabasePhase::Stopping)
                     .on_click(cx.listener(move |page, _, window, cx| {
                         cx.stop_propagation();
@@ -1461,18 +1455,17 @@ impl DatabasesPage {
         let granted = read.is_some_and(|(_, rows)| {
             rows.databases.iter().any(|row| row.id == database.id && row.allowed)
         });
-        let blocked = match read {
-            None => Some("Status unavailable"),
-            Some((false, _)) => Some("Paused"),
-            Some(_) if private && alias.is_none() => Some("Route unavailable"),
-            Some(_) if !route_allowed => Some("Blocked by route"),
-            Some(_) => None,
+        // The same words as the database's row in Settings → AI access.
+        let route_access = if private && alias.is_none() {
+            crate::settings::RouteAccess::Missing
+        } else if route_allowed {
+            crate::settings::RouteAccess::Open
+        } else {
+            crate::settings::RouteAccess::Refused
         };
-        let sql = match read {
-            None => "Status unavailable",
-            Some(_) if !granted => "Not granted",
-            Some(_) => blocked.unwrap_or("Allowed"),
-        };
+        let on = read.map(|(on, _)| *on);
+        let blocked = crate::settings::access_block(on, route_access);
+        let sql = crate::settings::sql_status(on, granted, route_access);
         let port = if database.local_port.is_none() {
             "No port configured"
         } else {
@@ -1545,37 +1538,45 @@ impl DatabasesPage {
                     .child(
                         ui::small_button("database-ai-access", None, "Manage AI access")
                             .outline()
-                            .on_click(|_, _, cx| crate::settings::open(cx)),
+                            .on_click(|_, _, cx| crate::settings::open_ai_access(cx)),
                     ),
             )
             .child(summary)
     }
 
-    /// Edit and Delete, under the details.
+    /// Edit and Delete, under the details, with why they are off when they are.
     fn record_buttons(&self, view: &DatabaseView, library: &Library, cx: &mut Context<Self>) -> Div {
         let read = self.editable(&view.database.id).is_some();
         let locked = self.busy || view.blocked || !library.editable || active(&view.live);
+        let reason = crate::databases::change_block(library.editable, view.blocked, active(&view.live));
         let (edit, delete) = (view.database.id.clone(), view.clone());
         div()
             .flex()
-            .flex_wrap()
+            .flex_col()
             .gap(rems(0.5))
             .child(
-                ui::small_button("database-edit", Some("pencil"), "Edit")
-                    .outline()
-                    .disabled(locked)
-                    .on_click(cx.listener(move |page, _, window, cx| {
-                        page.launch(Open::EditDatabase(edit.clone()), window, cx)
-                    })),
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(rems(0.5))
+                    .child(
+                        ui::small_button("database-edit", Some("pencil"), "Edit")
+                            .outline()
+                            .disabled(locked)
+                            .on_click(cx.listener(move |page, _, window, cx| {
+                                page.launch(Open::EditDatabase(edit.clone()), window, cx)
+                            })),
+                    )
+                    .child(
+                        ui::small_button("database-delete", Some("trash-2"), "Delete")
+                            .outline()
+                            .disabled(locked || !read)
+                            .on_click(cx.listener(move |page, _, window, cx| {
+                                page.confirm_delete(&delete, window, cx)
+                            })),
+                    ),
             )
-            .child(
-                ui::small_button("database-delete", Some("trash-2"), "Delete")
-                    .outline()
-                    .disabled(locked || !read)
-                    .on_click(cx.listener(move |page, _, window, cx| {
-                        page.confirm_delete(&delete, window, cx)
-                    })),
-            )
+            .children(reason.map(|reason| ui::hint(reason, cx)))
     }
 
     /// The details of a database whose kind Lunport cannot open: that it cannot be opened yet, and Delete.
@@ -1768,9 +1769,9 @@ impl DatabasesPage {
                     parts.push(
                         banner()
                             .child(div().flex_1().min_w_0().child(if failed {
-                                "Retry this database, then copy its connection URL and password."
+                                "The local port did not start. Retry it to let other apps connect; the SQL console works without it."
                             } else {
-                                "Start this database, then copy its connection URL and password."
+                                "Start the local port to let other apps connect; the SQL console works without it."
                             }))
                             .child(
                                 ui::small_button("database-details-start", None, if failed { "Retry" } else { "Start" })
@@ -1783,11 +1784,27 @@ impl DatabasesPage {
                             .into_any_element(),
                     );
                 }
-                DatabasePhase::Running => parts.push(
-                    banner()
-                        .child("Copy the connection URL and password to use this database.")
-                        .into_any_element(),
-                ),
+                DatabasePhase::Running => {
+                    let target = id.clone();
+                    parts.push(
+                        banner()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child("The local port is running. Copy the connection URL and password to use it from other apps."),
+                            )
+                            .child(
+                                ui::small_button("database-details-stop", Some("square"), "Stop")
+                                    .outline()
+                                    .disabled(ports_busy || !has_row)
+                                    .on_click(cx.listener(move |page, _, window, cx| {
+                                        page.port(PortAction::Stop, &target, window, cx)
+                                    })),
+                            )
+                            .into_any_element(),
+                    );
+                }
                 _ => {}
             }
         }
@@ -1972,6 +1989,18 @@ impl DatabasesPage {
             DatabaseKind::Postgres => self.server_details(view, library, cx),
             _ => self.unsupported_details(view, cx),
         };
+        // The details lie over the row's own buttons, so they open the console themselves.
+        let console = !view.removed && supported(database.kind()) && library.console(&database.id);
+        let open = console.then(|| {
+            let target = database.id.clone();
+            div().flex().child(
+                ui::small_button("database-details-open", Some("square-terminal"), "Open")
+                    .primary()
+                    .on_click(cx.listener(move |page, _, window, cx| {
+                        page.launch(Open::Database(target.clone()), window, cx)
+                    })),
+            )
+        });
         div()
             .id("database-details")
             .absolute()
@@ -2023,6 +2052,7 @@ impl DatabasesPage {
                     .gap(rems(1.))
                     .text_size(rems(0.875))
                     .child(title)
+                    .children(open)
                     .children(parts),
             )
             .into_any_element()

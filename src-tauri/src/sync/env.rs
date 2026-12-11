@@ -68,7 +68,7 @@ pub trait SyncEvents: Send + Sync {
     /// `central://status` 與 `records://status`:狀態變了(production 自己組狀態)。
     fn status(&self);
     /// 請背景執行緒立刻再跑一輪。**可以在持有鎖時呼叫**,所以實作必須是不阻塞的送出 —— 不拿 app 狀態的鎖、不等主執行緒、不碰 Tauri
-    /// (`engine::wake` 就是這樣:對背景執行緒的 channel 送出)。
+    /// (桌面的實作就是這樣:對背景執行緒的 channel 送出)。
     fn wake(&self);
     /// 順便的喚醒(視窗取得焦點):同 `wake`,但退避期間要等到退避結束才開始一輪;一樣必須是不阻塞的送出。不分得出差別的實作(測試的
     /// 替身)當成一般的 `wake`。

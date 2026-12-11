@@ -85,9 +85,7 @@ impl PasswordEditor {
 }
 impl RecordsEditor {
     pub(super) fn password_visible(&self, cx: &App) -> bool {
-        let Fields::Host { key, .. } = &self.fields else {
-            return false;
-        };
+        let key = &self.fields.key;
         if let Some(group) = self.details.as_ref().and_then(|d| d.group_auth()) {
             return group == Some(AuthKind::Password);
         }
@@ -197,58 +195,5 @@ impl RecordsEditor {
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(Saved))),
                 ),
         )
-    }
-}
-pub(super) struct KeyOptions {
-    algorithm: Choices<KeyAlgorithm>,
-    comment: Entity<InputState>,
-    passphrase: Entity<InputState>,
-}
-impl KeyOptions {
-    pub fn new(w: &mut Window, cx: &mut Context<RecordsEditor>) -> Self {
-        Self {
-            algorithm: choices(
-                [
-                    ("Ed25519", KeyAlgorithm::Ed25519),
-                    ("RSA 3072", KeyAlgorithm::Rsa3072),
-                    ("RSA 4096", KeyAlgorithm::Rsa4096),
-                    ("ECDSA P-256", KeyAlgorithm::EcdsaP256),
-                ],
-                Some(&KeyAlgorithm::Ed25519),
-                w,
-                cx,
-            ),
-            comment: field("", w, cx),
-            passphrase: cx.new(|cx| InputState::new(w, cx).masked(true)),
-        }
-    }
-    pub fn algorithm(&self, cx: &App) -> KeyAlgorithm {
-        self.algorithm
-            .read(cx)
-            .selected_value()
-            .copied()
-            .unwrap_or(KeyAlgorithm::Ed25519)
-    }
-    pub fn comment(&self, cx: &App) -> String {
-        self.comment.read(cx).value().to_string()
-    }
-    pub fn passphrase(&self, cx: &App) -> Option<HostPasswordValue> {
-        let s = self.passphrase.read(cx).value();
-        (!s.is_empty()).then(|| HostPasswordValue::new(s.to_string()))
-    }
-    /// The new key's algorithm, comment and passphrase, added to `form`.
-    pub fn render(&self, form: Div, busy: bool) -> Div {
-        form.child(ui::field(
-            "Key algorithm",
-            ui::field_size(Select::new(&self.algorithm)).disabled(busy),
-        ))
-        .child(ui::field(
-            "Comment (optional)",
-            ui::field_size(Input::new(&self.comment)).disabled(busy),
-        ))
-        .child(ui::field(
-            "Passphrase (optional)",
-            ui::field_size(Input::new(&self.passphrase)).disabled(busy),
-        ))
     }
 }

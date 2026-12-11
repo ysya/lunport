@@ -6,8 +6,8 @@ use super::*;
 use crate::ui;
 use gpui::{AnyElement, Div, ElementId, FontWeight, Stateful, relative, rems};
 use gpui_component::{
-    ActiveTheme, Disableable, Sizable,
-    button::{Button, ButtonVariants},
+    ActiveTheme, Disableable,
+    button::ButtonVariants,
     input::Input,
     select::Select,
 };
@@ -693,193 +693,6 @@ impl CloudDocument {
         section.child(review_list(rows, true, cx))
     }
 
-    /// The route of a host in the editor's drawer, laid out as the host editor's Connect via lays out Google Cloud IAP.
-    fn route_editor(&self, f: &RouteForm, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let (border, muted, danger, ground) = (theme.border, theme.muted, theme.danger, theme.popover);
-        let busy = self.busy();
-        let writable = self.library.as_ref().is_some_and(|library| library.writable);
-        let locked = busy || !writable;
-        let field = |state: &Entity<InputState>, disabled: bool| {
-            ui::field_size(Input::new(state)).disabled(locked || disabled)
-        };
-        let saved = f.original.as_ref().map(|_| f.unchanged(cx));
-        let inherits_user = f.original.as_ref().is_some_and(|host| host.host.inherits_user);
-        let inherits_port = f.original.as_ref().is_some_and(|host| host.host.inherits_port);
-        let close = Button::new("cloud-close-route")
-            .ghost()
-            .small()
-            .icon(ui::icon("close"))
-            .tooltip("Close editor")
-            .disabled(busy)
-            .on_click(cx.listener(|v, _, _, cx| v.close_form(cx)));
-        let header = ui::editor_header(
-            "server",
-            f.original
-                .as_ref()
-                .map_or_else(|| "New IAP host".to_owned(), |host| host.host.draft.alias.clone()),
-            match saved {
-                None => "Library · Not saved yet",
-                Some(true) => "Library · Saved",
-                Some(false) => "Library · Unsaved changes",
-            },
-            Some(close.into_any_element()),
-            cx,
-        );
-
-        // The username, with OS Login's own while the route uses OS Login.
-        let mut username = ui::field("Username", field(&f.username, inherits_user));
-        if f.iap.os_login() {
-            let project = f.iap.project(cx);
-            let off = busy || project.is_empty() || inherits_user;
-            username = username.child(
-                link("cloud-os-login-username", "Use OS Login username", off, cx)
-                    .text_size(rems(0.75))
-                    .when(!off, |link| {
-                        link.hover(|link| link.underline())
-                            .on_click(cx.listener(|v, _, w, cx| v.os_login_username(w, cx)))
-                    }),
-            );
-            if inherits_user {
-                username = username.child(ui::hint(
-                    "This host takes its username from its Group; change it there, or stop inheriting it in the host editor.",
-                    cx,
-                ));
-            } else if let Some(note) = &f.os_note {
-                username = username.child(ui::hint(note.clone(), cx));
-            }
-        }
-        // Where the save would keep the route: an unchanged route stays where it is, and a new or changed one goes into a library
-        // that uses central sync.
-        let synced = if f.route_unchanged(cx) {
-            f.original
-                .as_ref()
-                .is_some_and(|host| host.route_storage == Some("Synced with library"))
-        } else {
-            self.library.as_ref().is_some_and(|library| library.central)
-        };
-        let port = ui::field("Port", field(&f.port, inherits_port)).into_any_element();
-        let rows = f.iap.render("cloud-route", port, locked, Self::route_fields, Self::route_changed, cx);
-        let via = div()
-            .flex()
-            .flex_col()
-            .gap(rems(1.))
-            .p(rems(1.))
-            .border_1()
-            .border_color(border)
-            .rounded(rems(0.5))
-            .bg(ui::mix(muted, gpui::transparent_black(), 0.2))
-            .child(
-                div()
-                    .child(ui::field_label("Connect via"))
-                    .child(small(
-                        if synced {
-                            "Saved with the host, so it syncs wherever the host does."
-                        } else {
-                            "Saved on this computer only."
-                        },
-                        cx,
-                    )),
-            )
-            .children(rows);
-        let connection = ui::form_section("Connection", "Name this host and choose how to reach it.", cx)
-            .child(
-                ui::field_row()
-                    .child(ui::field("Alias", field(&f.alias, false)))
-                    .child(username),
-            )
-            .child(via);
-        let mut body = ui::editor_body("cloud-route-form")
-            .track_scroll(&self.scroll)
-            .child(connection);
-        if f.original.is_some() {
-            let mut check = ui::form_box("Connection check", cx)
-                .child(ui::hint(
-                    "Check whether this computer reaches the instance's port through IAP with its Google sign-in. Login and server identity are verified separately.",
-                    cx,
-                ))
-                .child(
-                    div().flex().child(
-                        Button::new("cloud-check-route")
-                            .outline()
-                            .small()
-                            .label(if busy { "Checking…" } else { "Check through IAP" })
-                            .disabled(busy)
-                            .on_click(cx.listener(|v, _, w, cx| v.check_route(w, cx))),
-                    ),
-                );
-            if let Some(found) = &f.checked {
-                check = check.child(div().text_size(rems(0.875)).child(found.clone()));
-            }
-            let manage = ui::form_box("Manage route", cx).child(
-                div().flex().child(
-                    Button::new("cloud-remove-route")
-                        .outline()
-                        .small()
-                        .label("Remove route…")
-                        .disabled(locked)
-                        .on_click(cx.listener(|v, _, w, cx| v.remove_route(w, cx))),
-                ),
-            );
-            body = body.child(check).child(manage);
-        }
-        let mut editor = div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(ground)
-            .child(header)
-            .child(body);
-        if let Some(error) = &self.error {
-            editor = editor.child(
-                div()
-                    .flex_none()
-                    .px(rems(ui::EDITOR_INSET))
-                    .pb(rems(0.75))
-                    .text_size(rems(0.75))
-                    .text_color(danger)
-                    .child(error.clone()),
-            );
-        }
-        let state = match saved {
-            Some(true) => "Saved to your library",
-            Some(false) => "Unsaved changes",
-            None => "Save this host before connecting.",
-        };
-        let buttons = div()
-            .child(
-                Button::new("cloud-cancel-route")
-                    .ghost()
-                    .child(ui::button_label("Cancel"))
-                    .disabled(busy)
-                    .on_click(cx.listener(|v, _, _, cx| v.close_form(cx))),
-            )
-            .child(
-                Button::new("cloud-save-route")
-                    .primary()
-                    .child(ui::button_label(if busy {
-                        "Working…"
-                    } else if f.original.is_some() {
-                        "Save changes"
-                    } else {
-                        "Create host"
-                    }))
-                    .disabled(locked || saved == Some(true))
-                    .on_click(cx.listener(|v, _, w, cx| v.submit(w, cx))),
-            );
-        let editor = editor.child(ui::action_bar(state, buttons, cx));
-        let view = cx.weak_entity();
-        ui::layer(
-            "cloud-route-layer",
-            window,
-            move |_, cx| {
-                let _ = view.update(cx, |v, cx| v.close_form(cx));
-            },
-            ui::drawer("cloud-route-drawer", editor, cx),
-        )
-        .into_any_element()
-    }
-
     /// A dialog over the window, closed by a press beside it unless the page is busy.
     fn dialog(
         &self,
@@ -1180,7 +993,6 @@ impl Render for CloudDocument {
             Page::Hosts => self.hosts_panel(cx),
         };
         let overlay = match &self.form {
-            Some(Form::Route(f)) => Some(self.route_editor(f, window, cx)),
             Some(Form::Scope { .. }) => self.scope_dialog(window, cx),
             Some(Form::Grant { .. }) => self.grant_dialog(window, cx),
             None => None,

@@ -143,7 +143,6 @@ pub(super) fn snapshot(
         let core = env.runtime.core.lock().unwrap();
         if core.save_blocked.is_some()
             || core.generation == u64::MAX
-            || core.swap_pending
             || core.unsaved
         {
             return Err(failure("migration source state is not durably writable"));

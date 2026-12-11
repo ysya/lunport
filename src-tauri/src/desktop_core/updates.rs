@@ -210,6 +210,7 @@ fn serve() -> Result<(), String> {
         &current,
         package,
         std::env::consts::ARCH,
+        channel,
     )?;
     let Some(update) = update else {
         return send(&Reply::Current, std::io::stdout());

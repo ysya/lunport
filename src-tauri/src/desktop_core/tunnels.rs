@@ -52,13 +52,14 @@ impl Drop for Ended {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TunnelRow {
     pub view: TunnelView,
     pub prompt: Option<Prompt>,
     generation: Option<u64>,
 }
 
+#[derive(PartialEq, Eq)]
 pub struct TunnelCatalog {
     pub hosts: Vec<(String, String)>,
     pub rows: Vec<TunnelRow>,

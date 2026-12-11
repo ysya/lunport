@@ -174,32 +174,39 @@ impl Connections {
         }
     }
 
+    /// Whether the dialog that adds a key holds a name, a chosen file or a private key that closing it would clear.
+    pub(in crate::connections) fn key_drafted(&self, cx: &App) -> bool {
+        matches!(
+            &self.keys.dialog,
+            Some(KeyDialog::Add(add))
+                if !add.name.read(cx).value().is_empty()
+                    || add.path.is_some()
+                    || !add.private.read(cx).value().is_empty()
+        )
+    }
+
     /// Closes the dialog in front, once its work has finished. A key draft with something in it asks first.
     pub(super) fn close_key_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.keys.busy {
             return;
         }
-        let drafted = match &self.keys.dialog {
-            Some(KeyDialog::Add(add)) => {
-                !add.name.read(cx).value().is_empty()
-                    || add.path.is_some()
-                    || !add.private.read(cx).value().is_empty()
-            }
-            Some(KeyDialog::Deploy(deploy)) if deploy.busy() => return,
-            _ => false,
-        };
-        if !drafted {
+        if matches!(&self.keys.dialog, Some(KeyDialog::Deploy(deploy)) if deploy.busy()) {
+            return;
+        }
+        if !self.key_drafted(cx) {
             self.keys.dialog = None;
             cx.notify();
             return;
         }
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            "Discard key draft?",
-            Some("Your unsaved key name, file selection and private key input will be cleared. The source file stays in place."),
-            &["Keep editing", "Discard draft"],
-            cx,
-        );
+        // The editors' question, with what a key draft holds.
+        let question = Question {
+            detail: Some(
+                "Your unsaved key name, file selection and private key input will be cleared. The source file stays in place."
+                    .into(),
+            ),
+            ..Question::discard()
+        };
+        let answer = window.prompt(PromptLevel::Warning, question.title, question.detail.as_deref(), &question.answers, cx);
         cx.spawn(async move |view, cx| {
             if answer.await.ok() == Some(1) {
                 let _ = view.update(cx, |view, cx| {

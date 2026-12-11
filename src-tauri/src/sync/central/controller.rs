@@ -59,10 +59,9 @@ pub struct Status {
 pub fn enabled() -> bool {
     cfg!(any(
         test,
-        all(
-            feature = "central-sync",
-            any(target_os = "macos", target_os = "linux", windows)
-        )
+        target_os = "macos",
+        target_os = "linux",
+        windows
     ))
 }
 
@@ -75,6 +74,16 @@ pub fn require_enabled() -> Result<(), AppError> {
         ))
     }
 }
+/// Whether this library is linked to a sync account: what [`status`] reports as available and
+/// configured. A page that only shows or hides its sync controls reads this on every refresh,
+/// so it must not verify the library the way `status` does for `can_sync`.
+pub fn linked(env: &SyncEnv) -> bool {
+    enabled() && {
+        let core = env.runtime.core.lock().unwrap();
+        record_runtime::active_state(&core).is_ok_and(|records| records.local.central.is_some())
+    }
+}
+
 pub fn status(env: &SyncEnv) -> Result<Status, AppError> {
     let login_pending = env.runtime.central_login.lock().unwrap().is_some();
     // Status must not wait on a history read holding the unlock worker for network I/O.
@@ -157,7 +166,8 @@ pub fn status(env: &SyncEnv) -> Result<Status, AppError> {
         reconnect_available,
         replacement_pending,
         needs_reconciliation,
-        can_sync: ws.is_some_and(Workspace::can_upload) && has_session,
+        // The upload check verifies every record, so it runs only when its answer can matter.
+        can_sync: has_session && ws.is_some_and(Workspace::can_upload),
         pending: ws
             .and_then(|w| w.replica.as_ref())
             .map_or(0, |r| r.pending.len()),
@@ -888,6 +898,48 @@ mod tests {
             expires_in: std::time::Duration::from_secs(300),
         }
     }
+    #[test]
+    fn linked_agrees_with_status_before_and_after_sign_in() {
+        use serde_json::json;
+        let d = device();
+        let env = d.env();
+        let before = status(&env).unwrap();
+        assert!(!(before.available && before.configured));
+        assert!(!linked(&env));
+
+        let mut server = mockito::Server::new();
+        let cfg = OidcConfig {
+            issuer: "https://identity.test".into(),
+            client_id: "native".into(),
+            scopes: vec!["lunport:sync".into()],
+            audience: Some("api".into()),
+        };
+        let profile = Profile::new(&server.url(), &cfg.issuer, "subject").unwrap();
+        let _register = server
+            .mock("POST", "/v1/session")
+            .with_header("content-type", "application/json")
+            .with_body(
+                json!({"account_id":"a".repeat(64),"account_locator":profile.locator,
+                "device_state":"pending","auth_epoch":1,"expires_at_ms":env.now()+300000})
+                .to_string(),
+            )
+            .create();
+        let _view = server
+            .mock("GET", "/v1/account")
+            .with_header("content-type", "application/json")
+            .with_body(
+                json!({"account_id":"a".repeat(64),"device_state":"pending","auth_epoch":1,"phase":"ready",
+                "proof":null,"genesis_hash":null,"pairing_confirmation":null})
+                .to_string(),
+            )
+            .create();
+        establish(&env, &server.url(), cfg.clone(), tokens(&cfg, "subject"), None).unwrap();
+
+        let after = status(&env).unwrap();
+        assert!(after.available && after.configured);
+        assert!(linked(&env));
+    }
+
     #[test]
     fn sign_in_preserves_local_library_and_keeps_all_credentials_out_of_public_state_and_status() {
         use serde_json::json;

@@ -124,8 +124,9 @@ impl SyncDocument {
             .clone();
         let password = first.read(cx).value().to_string();
         let confirmation = second.read(cx).value().to_string();
-        let ready = !password.is_empty()
-            && (!setup || (password.chars().count() >= 12 && password == confirmation));
+        // A new password says why it cannot be set yet; an existing one is only entered.
+        let blocked = setup.then(|| super::password_block(&password, &confirmation)).flatten();
+        let ready = !password.is_empty() && blocked.is_none();
         let expected = s.clone();
         // As wide as the web interface's form, and narrower only in a narrower card. A width of its own, rather than one
         // taken from the card, lets its notes wrap at the width they are drawn at.
@@ -154,7 +155,7 @@ impl SyncDocument {
             form = form.child(small("Save this password in a password manager. Passkey sign-in cannot recover a forgotten sync password.", cx));
         }
         card.child(div().child(
-            form.child(div().flex().child(
+            form.child(div().flex().flex_wrap().items_center().gap(rems(0.75)).child(
                 ui::button(
                     "submit-password",
                     None,
@@ -169,7 +170,8 @@ impl SyncDocument {
                 .primary()
                 .disabled(net || !ready)
                 .on_click(cx.listener(move |view, _, _, cx| view.submit_password(expected.clone(), cx))),
-            )),
+            )
+            .children(blocked.map(|reason| small(reason, cx)))),
         ))
     }
 }

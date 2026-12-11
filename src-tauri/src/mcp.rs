@@ -647,10 +647,13 @@ impl McpRuntime {
         change_transfer_limit(&self.policy, max_transfer_mib, |policy| self.persist(policy))
     }
 
+    /// Changes how AI operations are approved. A change ends what clients run and denies what waits for the person, since both
+    /// were started under the other mode; choosing the mode already in force does neither.
     pub(crate) fn set_approval_mode(&self, mode: ApprovalMode, risk_acknowledged: bool) -> Result<(), AppError> {
-        change_approval_mode(&self.policy, mode, risk_acknowledged, |policy| self.persist(policy))?;
-        self.cancel_records(None);
-        self.deny_all_pending();
+        if change_approval_mode(&self.policy, mode, risk_acknowledged, |policy| self.persist(policy))? {
+            self.cancel_records(None);
+            self.deny_all_pending();
+        }
         Ok(())
     }
 
@@ -782,10 +785,13 @@ impl McpRuntime {
 
 
 
-fn change_approval_mode(policy:&Mutex<McpPolicy>,mode:ApprovalMode,acknowledged:bool,persist:impl FnOnce(&McpPolicy)->Result<(),AppError>)->Result<(),AppError>{
+/// Puts `mode` in force and saves it. Answers whether the mode changed: the mode already in force is neither saved again nor a
+/// change.
+fn change_approval_mode(policy:&Mutex<McpPolicy>,mode:ApprovalMode,acknowledged:bool,persist:impl FnOnce(&McpPolicy)->Result<(),AppError>)->Result<bool,AppError>{
     let mut current=policy.lock().unwrap();
-    if mode==ApprovalMode::AutoLog && current.approval_mode!=mode && !acknowledged{return Err(AppError::Other("Confirm the risk of allowing AI commands without per-command approval.".into()));}
-    let mut next=current.clone();next.approval_mode=mode;persist(&next)?;*current=next;Ok(())
+    if current.approval_mode==mode{return Ok(false);}
+    if mode==ApprovalMode::AutoLog && !acknowledged{return Err(AppError::Other("Confirm the risk of allowing AI commands without per-command approval.".into()));}
+    let mut next=current.clone();next.approval_mode=mode;persist(&next)?;*current=next;Ok(true)
 }
 
 fn change_transfer_limit(policy: &Mutex<McpPolicy>, max_transfer_mib: u32, persist: impl FnOnce(&McpPolicy) -> Result<(), AppError>) -> Result<(), AppError> {
@@ -901,7 +907,7 @@ fn handle_mcp_message(message: Value) -> Option<Value> {
                 "protocolVersion": MCP_PROTOCOL_VERSION,
                 "capabilities": { "tools": { "listChanged": false } },
                 "serverInfo": { "name": "lunport", "version": env!("CARGO_PKG_VERSION") },
-                "instructions": "Existing hosts are exposed when allowed individually or through an explicitly allowed Group and its descendants in Lunport AI Access. Records create_host always needs native human approval; a saved host can inherit access from an already allowed Group. verify_host_key requests native human review of a new or changed server fingerprint without destination login. ssh_exec, scp_upload and scp_download follow Ask or Auto-log; Auto-log skips per-operation approval. ssh_sudo_exec always asks the person to approve one command, even in Auto-log, and asks for a sudo password only in Lunport's native window when needed. SCP transfers one file at a time, with an absolute local path, and never overwrites an existing local download target. In both modes, credentials, a new or changed server key and a Privileged Access Manager grant the host needs are asked in Lunport's native windows, which name the AI client, and the call continues once the user agrees. Tools that may need a grant accept an optional grant argument ({justification, minutes}) that Lunport only prefills in its Request-a-grant window, capped at the entitlement's maximum; the user reviews it and presses Request, and Lunport never returns the justification the user sent or remembers. Tunnels through permitted hosts can be listed; create_tunnel, update_tunnel and delete_tunnel always need native human approval; start_tunnel follows Ask or Auto-log like ssh_exec, and stop_tunnel never asks. Remote tmux uses the allowed host's saved SSH route. list_tmux_sessions, list_tmux_panes and read_tmux_pane follow Ask or Auto-log; create_tmux_session and send_tmux_input always require native human approval. Copy the discovered session and pane targets rather than guessing IDs. Lunport never retries tmux writes automatically. Never ask for or send passwords, passphrases, private keys or secrets in tool arguments. Databases on a public IP, and databases reached through permitted hosts, can be listed; create_database, update_database and delete_database always need native human approval; start_database follows Ask or Auto-log like start_tunnel, and stop_database never asks. No tool returns or accepts a database port password."
+                "instructions": "Existing hosts are exposed when allowed individually or through an explicitly allowed Group and its descendants in Lunport AI Access. Records create_host always needs native human approval; a saved host can inherit access from an already allowed Group. verify_host_key requests native human review of a new or changed server fingerprint without destination login. ssh_exec, scp_upload and scp_download follow Ask or Auto-log; Auto-log skips per-operation approval. ssh_sudo_exec always asks the person to approve one command, even in Auto-log, and asks for a sudo password only in Lunport's native window when needed. SCP transfers one file at a time, with an absolute local path, and never overwrites an existing local download target. Lunport follows links in the local path and always asks the person, in Auto-log too, when the file is hidden, in a hidden folder or the application data of the home folder, in a Git repository's own files, or outside the home and temporary folders. In both modes, credentials, a new or changed server key and a Privileged Access Manager grant the host needs are asked in Lunport's native windows, which name the AI client, and the call continues once the user agrees. Tools that may need a grant accept an optional grant argument ({justification, minutes}) that Lunport only prefills in its Request-a-grant window, capped at the entitlement's maximum; the user reviews it and presses Request, and Lunport never returns the justification the user sent or remembers. Tunnels through permitted hosts can be listed; create_tunnel, update_tunnel and delete_tunnel always need native human approval; start_tunnel follows Ask or Auto-log like ssh_exec, and stop_tunnel never asks. Remote tmux uses the allowed host's saved SSH route. list_tmux_sessions, list_tmux_panes and read_tmux_pane follow Ask or Auto-log; create_tmux_session and send_tmux_input always require native human approval. Copy the discovered session and pane targets rather than guessing IDs. Lunport never retries tmux writes automatically. Never ask for or send passwords, passphrases, private keys or secrets in tool arguments. Databases on a public IP, and databases reached through permitted hosts, can be listed; create_database, update_database and delete_database always need native human approval; start_database follows Ask or Auto-log like start_tunnel, and stop_database never asks. No tool returns or accepts a database port password."
             }
         })),
         "ping" => Some(json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
@@ -1014,6 +1020,16 @@ mod tests {
         change_approval_mode(&policy,ApprovalMode::AutoLog,true,|_|Ok(())).unwrap();
         change_approval_mode(&policy,ApprovalMode::Ask,false,|_|Ok(())).unwrap();
         assert_eq!(policy.lock().unwrap().approval_mode,ApprovalMode::Ask);
+    }
+
+    #[test]
+    fn choosing_the_approval_mode_already_in_force_changes_nothing() {
+        let policy = Mutex::new(McpPolicy::default());
+        let unchanged = |mode| change_approval_mode(&policy, mode, false, |_| panic!("the mode in force is not saved again"));
+        assert!(!unchanged(ApprovalMode::Ask).unwrap());
+        assert!(change_approval_mode(&policy, ApprovalMode::AutoLog, true, |_| Ok(())).unwrap());
+        assert!(!unchanged(ApprovalMode::AutoLog).unwrap());
+        assert_eq!(policy.lock().unwrap().approval_mode, ApprovalMode::AutoLog);
     }
 
     #[test]

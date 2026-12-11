@@ -2,10 +2,12 @@
 //! everything else to the shared Workspace window.
 use crate::{
     backend::{self, Catalog, Host},
-    databases, settings,
+    databases,
+    quit::{self, Ending, Question},
+    settings,
     workspace::{
         QuickConnect,
-        Closed, Connect, CreatedConnection, Edit, GroupEditor, RecordsEditor, Saved, Source, Workspace,
+        Closed, Connect, Created, CreatedConnection, Edit, GroupEditor, RecordsEditor, Saved, Source, Workspace,
         pages::{self, LibraryPage},
     },
 };
@@ -62,7 +64,6 @@ pub(crate) enum Open {
     Tunnels,
     /// The record of what AI clients did.
     Activity,
-    DatabasePorts,
     Cloud,
     /// A new host that begins on Google Cloud IAP.
     NewIapHost,
@@ -346,8 +347,14 @@ fn new_launcher(
         |window, cx| {
             window.set_window_title("Connections");
             settings::watch_window(window);
-            window.on_window_should_close(cx, |window, cx| !crate::system::background(window, cx));
             let view = cx.new(|cx| Connections::new(window, cx));
+            let closing = view.downgrade();
+            window.on_window_should_close(cx, move |window, cx| {
+                !crate::system::background(window, cx)
+                    && closing
+                        .update(cx, |view, cx| view.may_close(window, cx))
+                        .unwrap_or(true)
+            });
             if let Some(search) = search {
                 view.read(cx)
                     .search
@@ -615,17 +622,97 @@ pub(crate) fn open_tray_host(id: String, cx: &mut App) {
     }
 }
 
-pub(crate) fn request_quit(cx: &mut App) {
-    if let Some((handle, view)) = cx.global::<Windows>().workspace.clone()
-        && handle
-            .update(cx, |_, w, cx| {
-                view.update(cx, |this, cx| this.quit_application(w, cx))
-            })
-            .is_ok_and(|r| r.is_ok())
-    {
-        return;
+/// How many tunnels and how many database ports run on this device.
+pub(crate) fn running(cx: &App) -> (usize, usize) {
+    match &cx.global::<Windows>().source {
+        Source::Owned { core, .. } => (core.active_tunnels(), core.active_database_ports()),
+        _ => (0, 0),
     }
-    cx.quit();
+}
+
+/// Whether `window`, which holds no editor of its own, may close now. Closing the last window quits Lunport, which asks
+/// first while tunnels or database ports run.
+pub(crate) fn last_window_may_close(window: &mut Window, cx: &mut App) -> bool {
+    if !crate::system::last_window(window, cx) {
+        return true;
+    }
+    let (tunnels, databases) = running(cx);
+    let ending = Ending {
+        tunnels,
+        databases,
+        ..Default::default()
+    };
+    match ending.question(true) {
+        Some(question) => {
+            quit::ask(question, window, cx);
+            false
+        }
+        None => true,
+    }
+}
+
+/// Quits Lunport, once the person has agreed to what that ends: open sessions, tunnels and database ports that run, and
+/// changes an editor holds.
+pub(crate) fn request_quit(cx: &mut App) {
+    // The command can arrive while the window in front is being updated, when that window can be neither read nor asked.
+    cx.defer(quit_when_agreed);
+}
+
+fn quit_when_agreed(cx: &mut App) {
+    let (workspace, library) = {
+        let windows = cx.global::<Windows>();
+        (
+            windows.workspace.clone().filter(|(_, view)| view.upgrade().is_some()),
+            windows.connections.clone().filter(|(_, view)| view.upgrade().is_some()),
+        )
+    };
+    let mut ending = Ending::default();
+    (ending.tunnels, ending.databases) = running(cx);
+    if let Some((handle, view)) = &workspace {
+        // The Workspace finishes a file transfer before anything quits.
+        let held = handle.update(cx, |_, window, cx| {
+            view.update(cx, |this, cx| this.held_at_quit(window, cx))
+        });
+        match held {
+            Ok(Ok(Some(sessions))) => ending.sessions = sessions,
+            Ok(Ok(None)) => return,
+            _ => {}
+        }
+    }
+    if let Some((_, view)) = &library
+        && let Some(view) = view.upgrade()
+    {
+        let view = view.read(cx);
+        // The library window is already asking whether its changes may be dropped.
+        if view.closing {
+            return;
+        }
+        ending.unsaved |= view.unsaved(cx);
+    }
+    let Some(question) = ending.question(false) else {
+        cx.quit();
+        return;
+    };
+    // The Workspace answers for its sessions; otherwise the window in front asks.
+    let asked = workspace
+        .as_ref()
+        .filter(|_| ending.sessions)
+        .map(|(handle, _)| *handle)
+        .or_else(|| cx.active_window())
+        .or(library.map(|(handle, _)| handle))
+        .or(workspace.map(|(handle, _)| handle))
+        .or_else(|| cx.windows().into_iter().next());
+    let shown = asked.is_some_and(|handle| {
+        handle
+            .update(cx, |_, window, cx| {
+                crate::system::reveal(window, cx);
+                quit::ask(question, window, cx);
+            })
+            .is_ok()
+    });
+    if !shown {
+        cx.quit();
+    }
 }
 
 fn show_workspace(action: Open, display: Option<DisplayId>, cx: &mut App) -> Result<(), String> {
@@ -713,7 +800,7 @@ struct Entries {
 /// The editor open over the window's right edge, and what follows its saving and closing.
 struct Drawer {
     editor: Entity<RecordsEditor>,
-    _events: [gpui::Subscription; 4],
+    _events: [gpui::Subscription; 5],
 }
 
 /// The Group editor open over the middle of the window, and what follows its saving and closing.
@@ -990,6 +1077,33 @@ impl Scope {
             }
         }
     }
+
+    /// The collection a host that was just created is shown in: the one on the page when it holds the host, otherwise the
+    /// host's own Group, or every host for a host in no Group.
+    fn showing(&self, host: &HostCard, groups: &[GroupRow]) -> Scope {
+        if self.holds(host, groups) {
+            return self.clone();
+        }
+        match &host.group {
+            Some(id) if groups.iter().any(|group| &group.id == id) => Scope::Group(id.clone()),
+            _ => Scope::All,
+        }
+    }
+}
+
+/// A refused move, tag or delete of a host, as the person reads it. The library answers a refusal in its own terms, which
+/// name a record's fields rather than what to do.
+fn organize_refusal(error: &str) -> String {
+    if error.starts_with("RevisionConflict") {
+        "This host changed since its menu opened. Refresh and reopen its menu to review the latest saved version.".into()
+    } else if error.contains("MissingJump") {
+        "Another host connects through this host, so it cannot be removed. Change that host’s route first.".into()
+    } else if error.ends_with('.') {
+        // The library's own sentences end in a full stop; its other refusals are a record error's name and fields.
+        error.to_owned()
+    } else {
+        "Could not change this host. Refresh and reopen its menu to review the latest saved version.".into()
+    }
 }
 
 struct Connections {
@@ -1002,6 +1116,11 @@ struct Connections {
     scope: Scope,
     /// The host whose card is chosen.
     selected: Option<String>,
+    /// A host the editor just created, chosen and brought into view once the library lists it.
+    reveal: Option<String>,
+    /// Where the Hosts page is scrolled to, and the card that was last brought into view in it.
+    hosts_scroll: gpui::ScrollHandle,
+    revealed: Option<(String, gpui::ScrollAnchor)>,
     /// The host whose details the page shows over its right edge.
     inspected: Option<String>,
     host_check: Option<hosts::HostCheck>,
@@ -1032,6 +1151,8 @@ struct Connections {
     databases: Option<Entity<database_page::DatabasesPage>>,
     /// Whether the status bar's Sync now is running a round.
     syncing: bool,
+    /// Whether the window is asking if unsaved changes may be dropped before it closes.
+    closing: bool,
 }
 
 impl Connections {
@@ -1086,6 +1207,9 @@ impl Connections {
             page: Page::Hosts,
             scope: Scope::All,
             selected: None,
+            reveal: None,
+            hosts_scroll: gpui::ScrollHandle::new(),
+            revealed: None,
             inspected: None,
             host_check: None,
             next_host_check: 0,
@@ -1107,6 +1231,7 @@ impl Connections {
             pages: Default::default(),
             databases: None,
             syncing: false,
+            closing: false,
         };
         view.refresh(cx);
         view
@@ -1259,6 +1384,13 @@ impl Connections {
                 this.close_drawer(window, cx);
                 this.refresh(cx);
             }),
+            cx.subscribe_in(&editor, window, |this, _, host: &Created, _, cx| {
+                // Only the Hosts page lists every host; an editor opened from another page leaves that page as it is.
+                if this.page == Page::Hosts {
+                    this.reveal = Some(host.0.clone());
+                    cx.notify();
+                }
+            }),
             cx.subscribe_in(&editor, window, |this, _, _: &Closed, window, cx| {
                 this.close_drawer(window, cx)
             }),
@@ -1354,20 +1486,110 @@ impl Connections {
             || self.group.as_ref().is_some_and(|group| group.editor.read(cx).saving())
     }
 
+    /// Whether an editor of this window holds something the person entered that is not saved.
+    fn unsaved(&self, cx: &App) -> bool {
+        self.drawer
+            .as_ref()
+            .is_some_and(|drawer| drawer.editor.read(cx).edited(cx))
+            || self.group.as_ref().is_some_and(|group| group.editor.read(cx).edited(cx))
+            || self.key_drafted(cx)
+            || self.databases.as_ref().is_some_and(|page| page.read(cx).unsaved(cx))
+            || self.pages.values().any(|page| page.unsaved(cx))
+    }
+
+    /// Whether the window may close now. An editor that holds unsaved changes asks first, and so does closing the last
+    /// window while tunnels or database ports run, because that quits Lunport.
+    fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let unsaved = self.unsaved(cx);
+        if crate::system::last_window(window, cx) {
+            let (tunnels, databases) = running(cx);
+            let ending = Ending {
+                sessions: false,
+                tunnels,
+                databases,
+                unsaved,
+            };
+            if ending.stops_connections()
+                && let Some(question) = ending.question(true)
+            {
+                quit::ask(question, window, cx);
+                return false;
+            }
+        }
+        if !unsaved {
+            return true;
+        }
+        if std::mem::replace(&mut self.closing, true) {
+            return false;
+        }
+        let question = Question::discard();
+        let answer = window.prompt(
+            gpui::PromptLevel::Warning,
+            question.title,
+            question.detail.as_deref(),
+            &question.answers,
+            cx,
+        );
+        cx.spawn_in(window, async move |view, cx| {
+            let discard = answer.await.ok() == Some(1);
+            let _ = view.update_in(cx, |view, window, _| {
+                view.closing = false;
+                if discard {
+                    window.remove_window();
+                }
+            });
+        })
+        .detach();
+        false
+    }
+
+    /// Chooses a host the editor just created and brings its card into view, once the library lists it: in the collection
+    /// on the page when that holds the host, otherwise in its Group or among every host, and with the search cleared when
+    /// the search would hide it.
+    fn reveal_created(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.reveal.clone() else {
+            return;
+        };
+        let query = self.query(cx);
+        let Some((scope, hidden)) = self.entries.as_ref().and_then(|entries| {
+            let host = entries.hosts.iter().find(|host| host.id == id)?;
+            Some((self.scope.showing(host, &entries.groups), !host.matches(&query)))
+        }) else {
+            return;
+        };
+        self.reveal = None;
+        self.scope = scope;
+        if hidden {
+            self.search.update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        self.selected = Some(id.clone());
+        self.inspected = None;
+        let anchor = gpui::ScrollAnchor::for_handle(self.hosts_scroll.clone());
+        // The anchor learns where its card is as this frame is drawn; the next frame scrolls there and is drawn again.
+        anchor.scroll_to(window, cx);
+        window.on_next_frame(|window, _| window.refresh());
+        self.revealed = Some((id, anchor));
+    }
+
     /// Shows one of the window's pages, making the view of a page that has one the first time.
     fn show(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         self.page = page;
         self.compact_browse_open = false;
         self.selected = None;
         self.inspected = None;
+        self.reveal = None;
         if !self.pages.contains_key(&page)
             && let Source::Owned { core, runtime } = cx.global::<Windows>().source.clone()
         {
             let made = match page {
                 Page::Tunnels => Some(pages::tunnels(core, cx)),
-                Page::Cloud => Some(pages::cloud(core, runtime, None, window, cx)),
+                Page::Cloud => Some(pages::cloud(core, runtime, window, cx)),
                 Page::Sync => Some(pages::sync(core, window, cx)),
-                Page::LibraryFiles => Some(pages::library_files(core, window, cx)),
+                Page::LibraryFiles => Some(pages::library_files(core, window, cx, |this, window, cx| {
+                    // Every host, so that the imported ones are among them whichever collection was shown before.
+                    this.scope = Scope::All;
+                    this.show(Page::Hosts, window, cx);
+                })),
                 Page::Activity => Some(LibraryPage::idle(settings::activity_page(window, cx))),
                 Page::Hosts | Page::Keys | Page::Databases => None,
             };
@@ -1428,6 +1650,9 @@ impl Connections {
         let Some(action) = self.page_of(action, window, cx) else {
             return;
         };
+        let Some(action) = self.open_outside(action, cx) else {
+            return;
+        };
         let display = window.display(cx).map(|d| d.id());
         let view = cx.weak_entity();
         cx.defer(move |cx| {
@@ -1438,6 +1663,38 @@ impl Connections {
                 });
             }
         });
+    }
+
+    /// Starts a plain connection in the terminal app chosen in Settings and remembers it among the recent hosts, without showing
+    /// the Workspace, which would have nothing to show for it. Gives back every other action.
+    fn open_outside(&mut self, action: Open, cx: &mut Context<Self>) -> Option<Open> {
+        let external = settings::external_terminal(cx);
+        if !opens_outside(&action, external.is_some()) {
+            return Some(action);
+        }
+        let (Some((terminal, new_tab)), Open::Host(host, _), Source::Owned { core, .. }) =
+            (external, &action, cx.global::<Windows>().source.clone())
+        else {
+            return Some(action);
+        };
+        let host = host.clone();
+        let launch = cx.background_executor().spawn(async move {
+            core.open_external_terminal(&host, terminal.as_deref(), new_tab)?;
+            let _ = core.record_connection(&host);
+            Ok::<(), String>(())
+        });
+        self.error = None;
+        cx.spawn(async move |view, cx| {
+            if let Err(error) = launch.await {
+                let _ = view.update(cx, |this, cx| {
+                    this.error = Some(error);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+        None
     }
 
     fn query(&self, cx: &App) -> String {
@@ -1469,6 +1726,32 @@ fn host_search_action(visible: &[(usize, &HostCard)], selected: Option<&str>, ed
     Some(open_host_action(&host.id, host.ready, editable, false))
 }
 
+/// Whether the library window starts `action` itself in the terminal app chosen in Settings, leaving the Workspace where it
+/// is: a plain connection to a host, when such an app is chosen (`external`). tmux and Files are drawn in the Workspace.
+fn opens_outside(action: &Open, external: bool) -> bool {
+    external && matches!(action, Open::Host(_, false))
+}
+
+/// What is asked before one saved host is deleted, from its card or from its editor: the question and what deleting does.
+/// `synced` is whether the host is the library's, which the other devices hold too.
+pub(crate) fn delete_host_question(name: &str, synced: bool) -> (&'static str, String) {
+    let sync = if synced { " This change syncs to your other devices." } else { "" };
+    (
+        "Delete host?",
+        format!("{name} will be removed from your library with its saved route. The server and saved keys are kept.{sync}"),
+    )
+}
+
+/// What the details of a host that cannot connect yet say under the reason its card gives. `editable` is whether the library
+/// can be changed here, which is what puts Edit beside the buttons the note speaks of.
+fn attention_note(editable: bool) -> &'static str {
+    if editable {
+        "Connect and tmux are off until this is fixed. Choose Edit to review this host’s settings and key."
+    } else {
+        "Connect and tmux are off until this host’s settings and key are reviewed."
+    }
+}
+
 fn open_host_action(id: &str, ready: bool, editable: bool, tmux: bool) -> Open {
     if !ready && editable {
         Open::EditHost(id.to_owned())
@@ -1486,6 +1769,88 @@ fn matches_text(query: &str, fields: &[&str]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plain_connection_goes_to_the_chosen_terminal_app_without_the_workspace() {
+        let web = || "host-web-1".to_owned();
+        assert!(opens_outside(&Open::Host(web(), false), true));
+        // With the in-app terminal chosen, the Workspace shows the shell.
+        assert!(!opens_outside(&Open::Host(web(), false), false));
+        // tmux and Files are drawn in the Workspace whichever terminal is chosen.
+        assert!(!opens_outside(&Open::Host(web(), true), true));
+        assert!(!opens_outside(&Open::HostFiles(web()), true));
+    }
+
+    #[test]
+    fn deleting_a_host_asks_the_same_question_from_its_card_and_its_editor() {
+        assert_eq!(
+            delete_host_question("web-1", false),
+            (
+                "Delete host?",
+                "web-1 will be removed from your library with its saved route. The server and saved keys are kept.".to_owned()
+            )
+        );
+        assert_eq!(
+            delete_host_question("web-1", true).1,
+            "web-1 will be removed from your library with its saved route. The server and saved keys are kept. This change \
+             syncs to your other devices."
+        );
+    }
+
+    #[test]
+    fn a_host_that_cannot_connect_says_what_is_off_and_how_to_fix_it() {
+        assert_eq!(
+            attention_note(true),
+            "Connect and tmux are off until this is fixed. Choose Edit to review this host’s settings and key."
+        );
+        // A library that cannot be changed here offers no Edit.
+        assert_eq!(
+            attention_note(false),
+            "Connect and tmux are off until this host’s settings and key are reviewed."
+        );
+    }
+
+    #[test]
+    fn a_refused_host_change_says_what_to_do_about_it() {
+        assert_eq!(
+            organize_refusal("RevisionConflict { id: \"00000000000000a1\", current: RecordRevision(7) }"),
+            "This host changed since its menu opened. Refresh and reopen its menu to review the latest saved version."
+        );
+        assert_eq!(
+            organize_refusal("Validation(MissingJump { host_id: \"00000000000000a2\", jump_id: \"00000000000000a1\" })"),
+            "Another host connects through this host, so it cannot be removed. Change that host’s route first."
+        );
+        // What the library already says in a sentence is shown as it is.
+        assert_eq!(
+            organize_refusal("Reconnect the sync account before editing this library."),
+            "Reconnect the sync account before editing this library."
+        );
+        assert_eq!(
+            organize_refusal("OrderingOverflow(\"00000000000000a1\")"),
+            "Could not change this host. Refresh and reopen its menu to review the latest saved version."
+        );
+    }
+
+    #[test]
+    fn a_new_host_is_shown_in_a_collection_that_holds_it() {
+        let groups = [GroupRow {
+            id: "europe".into(),
+            name: "europe".into(),
+            parent: None,
+            path: "europe".into(),
+            hosts: 1,
+        }];
+        let grouped = host("web-1", Some("europe"), &[], true);
+        let loose = host("web-2", None, &[], true);
+        // The collection on the page stays when the host is in it.
+        assert!(Scope::All.showing(&grouped, &groups) == Scope::All);
+        assert!(Scope::Group("europe".into()).showing(&grouped, &groups) == Scope::Group("europe".into()));
+        assert!(Scope::Ungrouped.showing(&loose, &groups) == Scope::Ungrouped);
+        // A host that was never connected to is not one of the recent ones, and has no tag yet.
+        assert!(Scope::Recent.showing(&grouped, &groups) == Scope::Group("europe".into()));
+        assert!(Scope::Tag("prod".into()).showing(&loose, &groups) == Scope::All);
+        assert!(Scope::Group("europe".into()).showing(&loose, &groups) == Scope::All);
+    }
 
     fn host(id: &str, group: Option<&str>, tags: &[&str], ready: bool) -> HostCard {
         HostCard {

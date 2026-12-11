@@ -14,6 +14,7 @@ import {
   route as passkeyRoute,
 } from "./passkeys/routes";
 import { validOrigin } from "./protocol";
+import { limiterName } from "../ip-key";
 
 export type CentralRouteEnv = Pick<Env,
   | "ACCOUNT"
@@ -156,7 +157,7 @@ async function route(
     return response({ status: 404 });
 
   const limiter = env.IP_LIMIT.getByName(
-    "ip:" + (request.headers.get("cf-connecting-ip") ?? "unknown"),
+    limiterName(request.headers.get("cf-connecting-ip")),
   );
   if (!checkedIngress && !(await limiter.allow("request")))
     return response({ status: 429 });

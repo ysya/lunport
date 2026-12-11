@@ -100,18 +100,24 @@ fn closing_a_shell_ends_its_reader_and_leaves_the_connection_and_other_shells_al
     second.wait_for_text(10, "STILL_2").expect("the second shell still works");
 }
 
-/// Review focus: the terminal is paused (or the CLI is busy) while the server keeps printing. The engine drains the channel anyway, into a
-/// bounded queue; the connection is not held up (another command runs at once on it), the bytes that did not fit are dropped, and the
-/// stream says so when the reader comes back.
+/// The terminal has stopped reading (it hangs, or the CLI is busy) while the server keeps printing. The engine waits for it only for
+/// `shell_reader_wait`; after that it drains the channel anyway, into a bounded queue: the connection is not held up (another command
+/// runs at once on it), the bytes that did not fit are dropped, and the stream says so when the reader comes back.
 #[test]
 fn a_reader_that_stops_reading_does_not_hold_up_the_connection_and_the_gap_is_announced() {
     let Some(tools) = tools() else { return };
     let server = Server::start(&tools, SHELL_SERVER);
-    let small_queue = RusshEngine::with_options(EngineOptions { shell_queue_bytes: 64 * 1024, worker_threads: 2, ..EngineOptions::default() });
+    let small_queue = RusshEngine::with_options(EngineOptions {
+        shell_queue_bytes: 64 * 1024,
+        shell_reader_wait: Duration::from_millis(500),
+        worker_threads: 2,
+        ..EngineOptions::default()
+    });
     let session = open_session(&small_queue, &server);
 
     let shell = session.shell(pty(80, 24)).unwrap();
-    // Nobody reads yet. `yes` fills the queue in a moment and keeps going.
+    // Nobody reads yet. `yes` fills the queue in a moment and keeps going; the engine has given the reader up well before the two seconds
+    // are over.
     shell.write(b"yes lunport\n").unwrap();
     std::thread::sleep(Duration::from_secs(2));
 
@@ -126,6 +132,107 @@ fn a_reader_that_stops_reading_does_not_hold_up_the_connection_and_the_gap_is_an
     let text = probe.text();
     assert!(text.contains("bytes of output because the terminal fell behind"), "{}", &text[text.len().saturating_sub(300)..]);
     probe.shell.close();
+}
+
+/// Reads a shell on a thread of its own, 4 KiB at a time with a pause after every read: a reader slower than the server.
+struct SlowReader {
+    seen: Arc<Mutex<Vec<u8>>>,
+}
+
+impl SlowReader {
+    fn start(shell: &Arc<dyn ShellChannel>) -> SlowReader {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (reader, sink) = (Arc::clone(shell), Arc::clone(&seen));
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(count @ 1..) = reader.read(&mut buf) {
+                sink.lock().unwrap_or_else(PoisonError::into_inner).extend_from_slice(&buf[..count]);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        SlowReader { seen }
+    }
+
+    /// Everything read, once it holds one of `needles`.
+    fn text_with(&self, seconds: u64, needles: &[&str]) -> String {
+        let mut checked = 0usize;
+        eventually("the end of the output", seconds, || {
+            let seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+            // Only what is new is searched, and a little before it: a needle can lie across two reads.
+            let new = &seen[checked.saturating_sub(64)..];
+            checked = seen.len();
+            needles.iter().any(|needle| new.windows(needle.len()).any(|window| window == needle.as_bytes()))
+        });
+        String::from_utf8_lossy(&self.seen.lock().unwrap_or_else(PoisonError::into_inner)).into_owned()
+    }
+}
+
+/// `text` holds every line of `seq 1 <last>`, in order.
+fn assert_counts_to(text: &str, last: u32) {
+    let numbers: Vec<u32> = text.lines().filter_map(|line| line.trim().parse().ok()).collect();
+    assert_eq!(numbers.len(), last as usize, "every line arrived");
+    assert!(numbers.iter().zip(1..).all(|(number, expected)| *number == expected), "in order");
+}
+
+/// The terminal reads more slowly than the server prints. The engine waits for it, which holds the server back the way a terminal that
+/// cannot keep up always has, and nothing is lost.
+#[test]
+fn a_reader_slower_than_the_server_loses_nothing() {
+    let Some(tools) = tools() else { return };
+    let server = Server::start(&tools, SHELL_SERVER);
+    let small_queue = RusshEngine::with_options(EngineOptions { shell_queue_bytes: 64 * 1024, worker_threads: 2, ..EngineOptions::default() });
+    let session = open_session(&small_queue, &server);
+
+    let shell: Arc<dyn ShellChannel> = Arc::from(session.shell(pty(80, 24)).unwrap());
+    let reader = SlowReader::start(&shell);
+    // The prompt first: a line typed before it is run by dash right behind the prompt, and the first number would share the prompt's line.
+    reader.text_with(20, &["$ "]);
+    // About 1.5 MiB through a 64 KiB queue. "$((6*7))" is typed, "42" is printed: the echo of the typed line does not end the wait.
+    shell.write(b"seq 1 200000; echo LUNPORT_$((6*7))\n").unwrap();
+    let started = Instant::now();
+    let text = reader.text_with(120, &["LUNPORT_42", "Lunport dropped"]);
+    fact("shell.slow_reader.ms", started.elapsed().as_millis());
+    let notice = text.find("Lunport dropped").map(|at| text[at..].chars().take(80).collect::<String>());
+    assert_eq!(notice, None, "output was dropped");
+    assert_counts_to(&text, 200_000);
+    shell.close();
+}
+
+/// A streaming command's output is a protocol (a tmux control client's), with no terminal to print a notice on: a gap would break it, so
+/// a reader that fell behind used to end the command. The engine waits for the reader instead.
+#[test]
+fn a_streaming_command_whose_reader_is_slower_than_the_server_runs_to_its_end() {
+    let Some(tools) = tools() else { return };
+    let server = Server::start(&tools, SHELL_SERVER);
+    let small_queue = RusshEngine::with_options(EngineOptions { shell_queue_bytes: 64 * 1024, worker_threads: 2, ..EngineOptions::default() });
+    let session = open_session(&small_queue, &server);
+
+    let shell: Arc<dyn ShellChannel> = Arc::from(session.stream_exec("seq 1 200000; echo LUNPORT_END").unwrap());
+    let reader = SlowReader::start(&shell);
+    eventually("the command to end", 120, || shell.exited().is_some());
+    assert_eq!(shell.exited(), Some(Exit::Code(0)));
+    assert_counts_to(&reader.text_with(60, &["LUNPORT_END"]), 200_000);
+}
+
+/// The engine is waiting for a reader that reads nothing when the shell is closed: the wait ends with the shell, not when its time is up.
+#[test]
+fn closing_a_shell_ends_the_wait_for_its_reader() {
+    let Some(tools) = tools() else { return };
+    let server = Server::start(&tools, SHELL_SERVER);
+    let patient = RusshEngine::with_options(EngineOptions {
+        shell_queue_bytes: 64 * 1024,
+        shell_reader_wait: Duration::from_secs(600),
+        worker_threads: 2,
+        ..EngineOptions::default()
+    });
+    let session = open_session(&patient, &server);
+
+    let shell = session.shell(pty(80, 24)).unwrap();
+    // Nobody reads. `yes` fills the queue in a moment, and the engine starts to wait.
+    shell.write(b"yes lunport\n").unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    shell.close();
+    eventually("the shell to end", 20, || shell.exited().is_some());
 }
 
 #[test]

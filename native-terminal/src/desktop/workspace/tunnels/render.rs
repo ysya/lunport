@@ -186,14 +186,14 @@ impl TunnelDocument {
             .gap(rems(0.25))
             .child(toggle)
             .child(
-                ui::icon_button(id("tunnel-edit"), "pencil", "Edit tunnel")
+                ui::icon_button(id("tunnel-edit"), "pencil", super::rule_action_tip(active, "Edit tunnel"))
                     .disabled(active || locked)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.edit(Some(edit.clone()), window, cx)
                     })),
             )
             .child(
-                ui::icon_button(id("tunnel-delete"), "trash-2", "Delete tunnel")
+                ui::icon_button(id("tunnel-delete"), "trash-2", super::rule_action_tip(active, "Delete tunnel"))
                     .disabled(active || locked)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.confirm_delete(delete.clone(), window, cx)

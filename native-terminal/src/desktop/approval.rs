@@ -408,15 +408,15 @@ fn time_left(left: Duration) -> String {
 }
 
 /// The parts of a decision window, as the web interface's `DecisionLayout` draws them.
-struct Decision {
-    icon: &'static str,
-    title: &'static str,
-    description: Option<String>,
-    meta: Option<String>,
-    danger: bool,
-    body: Vec<AnyElement>,
-    response: Option<AnyElement>,
-    actions: Vec<AnyElement>,
+pub(crate) struct Decision {
+    pub(crate) icon: &'static str,
+    pub(crate) title: &'static str,
+    pub(crate) description: Option<String>,
+    pub(crate) meta: Option<String>,
+    pub(crate) danger: bool,
+    pub(crate) body: Vec<AnyElement>,
+    pub(crate) response: Option<AnyElement>,
+    pub(crate) actions: Vec<AnyElement>,
 }
 
 /// The web interface's inset of a decision window's content from its sides.
@@ -424,7 +424,7 @@ const DECISION_INSET: f32 = 1.333333;
 
 /// A small window that asks one question: its header, its context in a column that scrolls, the answer and the buttons, which stay
 /// in view.
-fn decision_layout(id: &'static str, parts: Decision, cx: &App) -> gpui::Stateful<Div> {
+pub(crate) fn decision_layout(id: &'static str, parts: Decision, cx: &App) -> gpui::Stateful<Div> {
     let theme = cx.theme();
     let (ground, line, symbol) = if parts.danger {
         (
@@ -534,7 +534,7 @@ fn decision_layout(id: &'static str, parts: Decision, cx: &App) -> gpui::Statefu
 }
 
 /// A line of small text, as the windows' notes are set.
-fn small(text: impl Into<SharedString>, color: Hsla) -> Div {
+pub(crate) fn small(text: impl Into<SharedString>, color: Hsla) -> Div {
     div()
         .text_size(rems(0.75))
         .line_height(rems(1.))
@@ -543,12 +543,12 @@ fn small(text: impl Into<SharedString>, color: Hsla) -> Div {
 }
 
 /// Small text set loosely, as the explanations that are read whole are.
-fn relaxed(text: impl Into<SharedString>, color: Hsla) -> Div {
+pub(crate) fn relaxed(text: impl Into<SharedString>, color: Hsla) -> Div {
     small(text, color).line_height(relative(1.625))
 }
 
 /// Exact text, such as an address or a fingerprint, in the small monospaced type.
-fn exact(text: impl Into<SharedString>, color: Hsla, cx: &App) -> Div {
+pub(crate) fn exact(text: impl Into<SharedString>, color: Hsla, cx: &App) -> Div {
     div()
         .text_size(rems(0.75))
         .line_height(rems(1.))
@@ -1297,8 +1297,10 @@ pub(crate) fn preview(state: &str, cx: &mut App) {
             json!({ "justification": "Investigate the failed deploy on web-1", "minutes": 120, "capped_from": 240 }),
             ai.clone(),
         ),
-        // The AI client's own request, the library migrations and the installation rename have windows of their own.
-        "ai-approval" | "ai-request" | "ai-sudo" | "ai-sql" | "ai-tunnel" => {
+        // A terminal outside the app, the AI client's own request, the library migrations and the installation rename have windows
+        // of their own.
+        "connect" | "connect-once" | "connect-unknown" => return crate::connect_request::preview(state, cx),
+        "ai-approval" | "ai-request" | "ai-sudo" | "ai-long-command" | "ai-sql" | "ai-transfer" | "ai-tunnel" => {
             return crate::ai_request::preview(state, cx);
         }
         migration if migration.starts_with("migration") => {

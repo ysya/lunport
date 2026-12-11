@@ -71,7 +71,14 @@ impl Workspace {
         state.validate()?;
         Ok(state)
     }
+    /// Validation reads nothing but the workspace, and a round that changed nothing asks about
+    /// the same workspace many times, so one equal to a workspace that just passed is not put
+    /// through every signature check again.
     pub fn validate(&self) -> Result<(), AppError> {
+        static PASSED: super::passed::Passed<Workspace> = super::passed::Passed::keeping(2);
+        PASSED.check(self, Self::verify)
+    }
+    fn verify(&self) -> Result<(), AppError> {
         if self
             .identity_slot
             .as_ref()
@@ -651,6 +658,16 @@ pub(crate) mod tests {
         );
         workspace.validate().unwrap();
         workspace
+    }
+    #[test]
+    fn a_changed_copy_of_a_workspace_that_just_passed_is_validated_on_its_own() {
+        let passed = enrolled();
+        passed.validate().unwrap();
+        let mut changed = passed.clone();
+        changed.replica.as_mut().unwrap().checkpoint.history_hash = "9".repeat(63);
+        assert!(changed.validate().is_err());
+        passed.validate().unwrap();
+        assert!(changed.validate().is_err());
     }
     #[test]
     fn account_root_replica_and_cutover_cannot_be_removed_or_rolled_back_by_a_later_publication() {

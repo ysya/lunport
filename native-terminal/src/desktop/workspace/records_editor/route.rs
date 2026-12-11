@@ -213,7 +213,6 @@ impl RecordsEditor {
         let id = match &self.edit {
             Edit::Host(host) | Edit::Duplicate(host) => Some(host.id.clone()),
             Edit::NewHost(_) => None,
-            Edit::NewKey | Edit::Key(_) => return,
         };
         #[cfg(debug_assertions)]
         if let (Some(host), true) = (&id, preview_document().is_some_and(|d| d.starts_with("host-iap"))) {
@@ -466,9 +465,9 @@ impl RecordsEditor {
             ));
             return;
         };
-        if let Fields::Host { user, .. } = &self.fields {
-            user.update(cx, |input, cx| input.set_value(name.clone(), window, cx));
-        }
+        self.fields
+            .user
+            .update(cx, |input, cx| input.set_value(name.clone(), window, cx));
         let unregistered = if profile.key_registered == Some(false) {
             " This key is not registered with OS Login yet; it is registered at the first connection."
         } else {

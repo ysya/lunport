@@ -4,7 +4,9 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+use tokio::sync::Notify;
 
 use super::error::SessionError;
 use super::traits::ShellChannel;
@@ -35,33 +37,43 @@ struct QueueState {
     dropped: u64,
     /// Dropped bytes the stream does not mention yet.
     unannounced: u64,
+    /// The reader read nothing for as long as the producer was willing to wait, and has not read since: it is not waited for again.
+    given_up: bool,
 }
 
 /// Chunks are merged into the last queued chunk while it stays within this many bytes. A writer that sends one byte at a time (a slow
 /// program, or a server doing it on purpose) would otherwise cost a whole `Vec` per byte, about 40 times the bytes it sends.
 pub const MERGE_LIMIT: usize = 16 * 1024;
 
-/// A byte queue with a size limit. The producer (the engine's channel reader) must never wait: russh stalls the whole connection behind a
-/// channel nobody reads. So when the reader is slower than the server (a paused terminal) and the queue is full, new chunks are
-/// discarded and counted instead, and the connection keeps going. The stream says so with a one-line notice that tells how many bytes
-/// are missing: in front of the next chunk that is kept, or as soon as the reader has caught up, whichever comes first.
+/// A byte queue with a size limit, between a producer (the engine's channel reader) and one reading thread.
+///
+/// The producer asks for `room` before it pushes, and waits while the reader is reading: output reaches a slow terminal late, not in
+/// part. Waiting holds the server back, and every other channel of the connection with it (russh hands out what the server sends in the
+/// order it arrives, so it stalls the whole connection behind a channel that is not read). That is why the wait has an end: once the
+/// reader has read nothing for the producer's patience (a terminal that hangs), it is given up on until it reads again, and the
+/// connection keeps going without it. From then on, chunks that do not fit are discarded and counted, and the stream says so with a
+/// one-line notice that tells how many bytes are missing: in front of the next chunk that is kept, or as soon as the reader has caught
+/// up, whichever comes first.
 ///
 /// While the queue is open it holds at most `capacity` bytes plus one notice (a notice is 72 bytes plus the digits of the count), and
 /// `close` can add a second one. The exception is an empty queue, which accepts a chunk of any size, so a chunk larger than `capacity` is
 /// taken whole and progress is always possible. Small chunks are merged (`MERGE_LIMIT`), so the memory the queue uses follows the bytes
-/// it holds (within about twice them, `Vec` growth), not the number of pushes. The queue has one reading thread: `push` wakes a single
-/// waiting reader.
+/// it holds (within about twice them, `Vec` growth), not the number of pushes. The queue has one reading thread and one producer: `push`
+/// wakes a single waiting reader, and a read wakes a single waiting producer.
 pub struct ByteQueue {
     state: Mutex<QueueState>,
     ready: Condvar,
+    /// Wakes the producer that waits for room: after every read that took bytes, and when the queue closes.
+    read: Notify,
     capacity: usize,
 }
 
 impl ByteQueue {
     pub fn new(capacity: usize) -> Arc<ByteQueue> {
         Arc::new(ByteQueue {
-            state: Mutex::new(QueueState { chunks: VecDeque::new(), front_read: 0, bytes: 0, closed: false, dropped: 0, unannounced: 0 }),
+            state: Mutex::new(QueueState { chunks: VecDeque::new(), front_read: 0, bytes: 0, closed: false, dropped: 0, unannounced: 0, given_up: false }),
             ready: Condvar::new(),
+            read: Notify::new(),
             capacity,
         })
     }
@@ -106,6 +118,43 @@ impl ByteQueue {
         self.push_chunk(chunk, false)
     }
 
+    /// Waits for the reader to make room for a chunk of `len` bytes, so that the `push` that follows keeps it (`push_strict` with
+    /// `strict`). The wait lasts for as long as the reader keeps reading: `patience` is how long it may read nothing, and every read
+    /// starts it again. False when the push would not keep the chunk: the reader read nothing for that long (it is then not waited for
+    /// again until it reads), or the chunk can never fit (protocol bytes longer than `capacity`). A closed queue is not waited for: the
+    /// push that follows is refused.
+    pub async fn room(&self, len: usize, strict: bool, patience: Duration) -> bool {
+        loop {
+            let read = self.read.notified();
+            tokio::pin!(read);
+            // Asked for before the look at the queue: a read between the look and the wait is not missed.
+            read.as_mut().enable();
+            {
+                let state = locked(&self.state);
+                if state.closed || self.fits(&state, len, strict) {
+                    return true;
+                }
+                if state.given_up || (strict && len > self.capacity) {
+                    return false;
+                }
+            }
+            if tokio::time::timeout(patience, read).await.is_err() {
+                let mut state = locked(&self.state);
+                // A read that came with the end of the wait counts.
+                if state.closed || self.fits(&state, len, strict) {
+                    return true;
+                }
+                state.given_up = true;
+                return false;
+            }
+        }
+    }
+
+    /// Whether a chunk of `len` bytes is kept: within `capacity`, or of any size when the queue is empty and the chunk is not `strict`.
+    fn fits(&self, state: &QueueState, len: usize, strict: bool) -> bool {
+        state.bytes + len <= self.capacity || (!strict && state.bytes == 0)
+    }
+
     fn push_chunk(&self, chunk: Vec<u8>, announce_loss: bool) -> bool {
         let mut state = locked(&self.state);
         if state.closed {
@@ -114,7 +163,7 @@ impl ByteQueue {
         if chunk.is_empty() {
             return true;
         }
-        if state.bytes + chunk.len() > self.capacity && (!announce_loss || state.bytes != 0) {
+        if !self.fits(&state, chunk.len(), !announce_loss) {
             if announce_loss {
                 state.dropped += chunk.len() as u64;
                 state.unannounced += chunk.len() as u64;
@@ -137,6 +186,7 @@ impl ByteQueue {
         ByteQueue::announce_gap(&mut state);
         state.closed = true;
         self.ready.notify_all();
+        self.read.notify_one();
     }
 
     /// Copies queued bytes into `buf` (at most `buf.len()`, possibly part of a chunk), waiting until `deadline` for some to arrive; with
@@ -165,6 +215,8 @@ impl ByteQueue {
                 } else {
                     state.front_read += taken;
                 }
+                state.given_up = false;
+                self.read.notify_one();
                 return QueueRead::Bytes(taken);
             }
             if state.closed {
@@ -354,6 +406,84 @@ mod tests {
         let all = read_all(&queue);
         assert_eq!(all.len(), 2 * MERGE_LIMIT + 4001);
         assert_eq!((all[MERGE_LIMIT - 1], all[MERGE_LIMIT], all[MERGE_LIMIT + 1]), (1, 2, 3));
+    }
+
+    fn waited<T>(future: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap().block_on(future)
+    }
+    /// Reads `count` bytes of `queue`, one at a time, `every` apart, on a thread of its own.
+    fn slow_reader(queue: &Arc<ByteQueue>, count: usize, every: Duration) -> std::thread::JoinHandle<()> {
+        let queue = queue.clone();
+        std::thread::spawn(move || {
+            for _ in 0..count {
+                std::thread::sleep(every);
+                let mut byte = [0; 1];
+                queue.read_until(&mut byte, None);
+            }
+        })
+    }
+
+    #[test]
+    fn a_full_queue_has_room_again_as_soon_as_the_reader_reads() {
+        let queue = ByteQueue::new(8);
+        assert!(queue.push(vec![1; 8]));
+        let reader = slow_reader(&queue, 4, Duration::from_millis(10));
+        let started = Instant::now();
+        assert!(waited(queue.room(4, false, Duration::from_secs(30))));
+        assert!(started.elapsed() < Duration::from_secs(10), "it did not wait out its patience: {:?}", started.elapsed());
+        reader.join().unwrap();
+        assert!(queue.push(vec![2; 4]));
+        assert_eq!(queue.dropped_bytes(), 0);
+    }
+
+    /// The patience is for a reader that reads nothing, not for the time room takes: every read starts it again.
+    #[test]
+    fn a_reader_that_keeps_reading_is_waited_for_longer_than_the_patience() {
+        let queue = ByteQueue::new(8);
+        assert!(queue.push(vec![1; 8]));
+        let reader = slow_reader(&queue, 8, Duration::from_millis(40));
+        assert!(waited(queue.room(8, false, Duration::from_millis(250))), "eight reads 40 ms apart take longer than 250 ms");
+        reader.join().unwrap();
+    }
+
+    #[test]
+    fn a_reader_that_reads_nothing_is_waited_for_once_until_it_reads_again() {
+        let queue = ByteQueue::new(8);
+        assert!(queue.push(vec![1; 8]));
+        let patience = Duration::from_millis(100);
+        let started = Instant::now();
+        assert!(!waited(queue.room(4, false, patience)));
+        assert!(started.elapsed() >= patience, "it gave up early: {:?}", started.elapsed());
+        // The reader is given up on, so the next chunk is not waited for: the connection is held up once, not once per chunk.
+        let started = Instant::now();
+        assert!(!waited(queue.room(4, false, Duration::from_secs(30))));
+        assert!(started.elapsed() < Duration::from_secs(10), "it waited again: {:?}", started.elapsed());
+        // It reads again, and is waited for again.
+        let mut bytes = [0; 2];
+        queue.read_until(&mut bytes, None);
+        let reader = slow_reader(&queue, 2, Duration::from_millis(10));
+        assert!(waited(queue.room(4, false, Duration::from_secs(30))));
+        reader.join().unwrap();
+    }
+
+    /// What `room` answers with a patience of 30 s, having checked that it answered without waiting.
+    fn at_once(queue: &ByteQueue, len: usize, strict: bool) -> bool {
+        let started = Instant::now();
+        let room = waited(queue.room(len, strict, Duration::from_secs(30)));
+        assert!(started.elapsed() < Duration::from_secs(10), "it waited: {:?}", started.elapsed());
+        room
+    }
+
+    #[test]
+    fn room_is_not_waited_for_when_the_chunk_fits_or_can_never_fit_or_the_queue_is_closed() {
+        let queue = ByteQueue::new(8);
+        assert!(at_once(&queue, 8, true), "it fits");
+        assert!(at_once(&queue, 100, false), "an empty queue takes a chunk of any size");
+        assert!(!at_once(&queue, 100, true), "but not one of protocol bytes, which is never taken in part");
+        assert!(queue.push(vec![1; 8]));
+        assert!(!at_once(&queue, 100, true), "nor when the queue holds something");
+        queue.close();
+        assert!(at_once(&queue, 4, false), "a closed queue is not waited for: the push that follows is refused");
     }
 
     /// A chunk that brings the last one to exactly `MERGE_LIMIT` is merged into it; the chunk at the limit takes nothing more.

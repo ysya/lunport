@@ -19,16 +19,13 @@ impl RecordsEditor {
     }
 
     fn host_sections(&self, body: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
-        let Fields::Host {
+        let Fields {
             alias,
             hostname,
             user,
             port,
             key,
-        } = &self.fields
-        else {
-            return body;
-        };
+        } = &self.fields;
         let saved = match &self.edit {
             Edit::Host(host) => Some(host),
             _ => None,
@@ -90,44 +87,9 @@ impl RecordsEditor {
             body = body
                 .child(self.identity_box(cx))
                 .child(self.connection_check_controls(ui::form_box("Connection check", cx), cx))
-                .child(self.manage_box(cx));
+                .children(self.manage_box(cx));
         }
         body
-    }
-
-    fn key_sections(&self, body: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
-        let Fields::Key(name) = &self.fields else {
-            return body;
-        };
-        let mut section = ui::form_section(
-            "Key",
-            if matches!(self.edit, Edit::NewKey) {
-                "Generate a key on this device, or import an OpenSSH private key from a file."
-            } else {
-                "The name this key is listed and chosen by."
-            },
-            cx,
-        )
-        .child(ui::field("Key name", self.input(name, 0)));
-        if let Edit::Key(key) = &self.edit {
-            section = section.child(ui::field(
-                "Fingerprint",
-                div()
-                    .font_family(ui::mono(cx))
-                    .text_size(rems(0.75))
-                    .child(format!("{}  {}", key.kind, key.fingerprint)),
-            ));
-        }
-        if let Some(options) = &self.key_options {
-            section = options.render(section, self.saving);
-        }
-        let body = body.child(self.key_actions(section, cx));
-        if matches!(self.edit, Edit::Key(_)) {
-            body.children(self.deployment_box(cx))
-                .child(self.manage_box(cx))
-        } else {
-            body
-        }
     }
 }
 
@@ -137,15 +99,13 @@ impl Render for RecordsEditor {
         let (ground, danger) = (theme.popover, theme.danger);
         // Whether a saved record has nothing left to save. A record that is not saved yet has no answer.
         let saved = match &self.edit {
-            Edit::Host(_) | Edit::Key(_) => Some(self.unchanged(cx) && !self.password.pending()),
-            Edit::NewHost(_) | Edit::Duplicate(_) | Edit::NewKey => None,
+            Edit::Host(_) => Some(self.unchanged(cx) && !self.password.pending()),
+            Edit::NewHost(_) | Edit::Duplicate(_) => None,
         };
-        let (symbol, title): (_, SharedString) = match &self.edit {
-            Edit::NewHost(_) => ("server", "New host".into()),
-            Edit::Duplicate(_) => ("server", "Duplicate host".into()),
-            Edit::Host(host) => ("server", host.draft.alias.clone().into()),
-            Edit::NewKey => ("key-round", "New key".into()),
-            Edit::Key(key) => ("key-round", key.name.clone().into()),
+        let title: SharedString = match &self.edit {
+            Edit::NewHost(_) => "New host".into(),
+            Edit::Duplicate(_) => "Duplicate host".into(),
+            Edit::Host(host) => host.draft.alias.clone().into(),
         };
         let close = Button::new("close-editor")
             .ghost()
@@ -155,7 +115,7 @@ impl Render for RecordsEditor {
             .disabled(self.saving)
             .on_click(cx.listener(|this, _, window, cx| this.request_close(window, cx)));
         let header = ui::editor_header(
-            symbol,
+            "server",
             title,
             match saved {
                 None => "Library · Not saved yet",
@@ -169,10 +129,8 @@ impl Render for RecordsEditor {
         let body = ui::editor_body("record-form").track_scroll(&self.scroll);
         let body = if recovering {
             body.child(self.password_recovery(cx))
-        } else if matches!(self.fields, Fields::Host { .. }) {
-            self.host_sections(body, cx)
         } else {
-            self.key_sections(body, cx)
+            self.host_sections(body, cx)
         };
         let mut editor = div()
             .size_full()
@@ -199,7 +157,6 @@ impl Render for RecordsEditor {
         let state = match (&self.edit, saved) {
             (_, Some(true)) => "Saved to your library",
             (_, Some(false)) => "Unsaved changes",
-            (Edit::NewKey, _) => "Not saved yet",
             _ => "Save this host before connecting.",
         };
         let save = if self.saving {
@@ -207,8 +164,7 @@ impl Render for RecordsEditor {
         } else {
             match self.edit {
                 Edit::NewHost(_) | Edit::Duplicate(_) => "Create host",
-                Edit::NewKey => "Generate key",
-                Edit::Host(_) | Edit::Key(_) => "Save changes",
+                Edit::Host(_) => "Save changes",
             }
         };
         let mut buttons = div()
@@ -228,8 +184,7 @@ impl Render for RecordsEditor {
                             .disabled(
                                 self.saving
                                     || saved == Some(true)
-                                    || (matches!(self.fields, Fields::Host { .. })
-                                        && self.route_blocks_save(cx)),
+                                    || self.route_blocks_save(cx),
                             )
                             .on_click(cx.listener(|this, _, _, cx| this.submit(false, cx))),
                     );

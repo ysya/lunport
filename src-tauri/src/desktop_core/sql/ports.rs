@@ -29,7 +29,7 @@ pub(super) struct PortClients {
     live: HashMap<String, Running>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PortRow {
     pub view: DatabaseView,
     pub library_error: Option<String>,
@@ -237,6 +237,11 @@ impl DesktopCore {
         if let Some(sql) = self.sql.get() {
             sql.shutdown_ports();
         }
+    }
+
+    /// How many databases have a local port starting, running or stopping on this device, which quitting ends.
+    pub fn active_database_ports(&self) -> usize {
+        self.sql.get().map_or(0, |sql| sql.ports.active_count())
     }
 
     pub fn start_database_port(

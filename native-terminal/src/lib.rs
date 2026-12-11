@@ -103,8 +103,30 @@ impl vt100::Callbacks for History {
 pub struct TerminalScreen {
     parser: Parser<History>,
     capacity_columns: NonZeroU16,
+    /// The width the history row limit was sized for; a wider terminal needs a smaller limit.
+    reserved_columns: NonZeroU16,
+    history_bytes: usize,
     wheel_remainder: f32,
     selection: Option<Selection>,
+}
+
+/// Widths are reserved in steps, so dragging a window wider rebuilds the history only now and then.
+const RESERVED_COLUMN_STEP: u16 = 16;
+const MAX_HISTORY_ROWS: usize = 8192;
+
+fn reserved_columns(cols: NonZeroU16, capacity_columns: NonZeroU16) -> NonZeroU16 {
+    let stepped = cols
+        .get()
+        .checked_next_multiple_of(RESERVED_COLUMN_STEP)
+        .and_then(NonZeroU16::new)
+        .unwrap_or(NonZeroU16::MAX);
+    stepped.min(capacity_columns).max(cols)
+}
+
+/// The most history rows whose cells fit the byte budget when every row is `reserved` cells wide.
+fn history_rows(bytes: usize, reserved: NonZeroU16) -> usize {
+    let row_bytes = usize::from(reserved.get()) * size_of::<vt100::Cell>();
+    (bytes.min(HISTORY_CELL_BYTES) / row_bytes).min(MAX_HISTORY_ROWS)
 }
 
 impl TerminalScreen {
@@ -127,17 +149,68 @@ impl TerminalScreen {
         capacity_columns: NonZeroU16,
         bytes: usize,
     ) -> Self {
-        // vt100 fixes the row limit when the parser is created. Reserve for the widest
-        // supported resize so parser state and scrollback survive width changes.
-        let row_bytes =
-            usize::from(cols.get().max(MAX_TERMINAL_COLUMNS)) * size_of::<vt100::Cell>();
-        let history_rows = (bytes.min(HISTORY_CELL_BYTES) / row_bytes).min(8192);
+        let capacity_columns = capacity_columns.max(cols);
+        let reserved_columns = reserved_columns(cols, capacity_columns);
         Self {
-            parser: Parser::new_with_callbacks(rows, cols, history_rows, History::default()),
+            parser: Parser::new_with_callbacks(
+                rows,
+                cols,
+                history_rows(bytes, reserved_columns),
+                History::default(),
+            ),
             capacity_columns,
+            reserved_columns,
+            history_bytes: bytes,
             wheel_remainder: 0.,
             selection: None,
         }
+    }
+
+    /// Keeps the history within its byte budget once the terminal is wider than the width
+    /// its row limit was sized for.
+    ///
+    /// vt100 fixes the row limit when a parser is created, so a wider terminal gets a new
+    /// parser with a smaller limit, filled from the old one: the newest history rows, the
+    /// visible screen, the cursor and the input modes. A full-screen application hides the
+    /// primary screen and its history from that copy and adds no history while it runs, so
+    /// the rebuild waits until it leaves.
+    fn fit_history(&mut self) -> bool {
+        let (rows, cols) = self.screen().size();
+        if cols <= self.reserved_columns || self.screen().alternate_screen() {
+            return false;
+        }
+        let reserved = reserved_columns(cols, self.capacity_columns);
+        self.parser.screen_mut().set_scrollback(0);
+        let visible = self.screen().state_formatted();
+        // With the visible rows erased, the full copy is the history followed by blank rows, so
+        // replaying it leaves every history row above an empty screen whatever its width.
+        self.parser.process(b"\x1b[m\x1b[2J");
+        let mut history = String::new();
+        // Writing to a `String` cannot fail.
+        let _ = self.screen().write_contents_formatted_basic(
+            &mut history,
+            vt100::capture::BasicFormattedCaptureRange::Full(&mut Default::default()),
+        );
+        let mut parser = Parser::new_with_callbacks(
+            rows,
+            cols,
+            history_rows(self.history_bytes, reserved),
+            History {
+                discarded_rows: self.parser.callbacks().discarded_rows,
+            },
+        );
+        parser.process(history.replace('\n', "\r\n").as_bytes());
+        // A history row that wrapped onto the screen has no line break after it.
+        for _ in 0..rows.get() {
+            if parser.screen().contents().is_empty() {
+                break;
+            }
+            parser.process(b"\r\n");
+        }
+        parser.process(visible.as_bytes());
+        self.parser = parser;
+        self.reserved_columns = reserved;
+        true
     }
 
     pub fn write(&mut self, bytes: &[u8]) {
@@ -146,6 +219,7 @@ impl TerminalScreen {
         }
         let Some(mut selection) = self.selection else {
             self.parser.process(bytes);
+            self.fit_history();
             return;
         };
         let old_top = self.viewport_top();
@@ -173,6 +247,9 @@ impl TerminalScreen {
         if self.selection.is_some() && self.selected_text() != text {
             self.selection = None;
         }
+        if self.fit_history() {
+            self.selection = None;
+        }
     }
 
     fn viewport_top(&self) -> usize {
@@ -191,6 +268,7 @@ impl TerminalScreen {
             self.selection = None;
             self.wheel_remainder = 0.;
             self.parser.set_size(rows, cols);
+            self.fit_history();
         }
     }
 
@@ -404,6 +482,89 @@ mod tests {
         let standard = TerminalScreen::new(rows, cols);
         assert!(small.screen().scrollback_capacity() > 0);
         assert!(small.screen().scrollback_capacity() < standard.screen().scrollback_capacity());
+    }
+
+    #[test]
+    fn history_rows_are_sized_for_the_terminal_width_rather_than_the_widest_resize() {
+        let terminal = TerminalScreen::new(24.try_into().unwrap(), 80.try_into().unwrap());
+        assert_eq!(
+            terminal.screen().scrollback_capacity(),
+            HISTORY_CELL_BYTES / (80 * size_of::<vt100::Cell>())
+        );
+    }
+
+    #[test]
+    fn widening_past_the_reserved_width_keeps_recent_history_and_terminal_state() {
+        let rows = NonZeroU16::new(3).unwrap();
+        let budget = 64 * 1024;
+        let mut terminal =
+            TerminalScreen::with_history_budget(rows, 80.try_into().unwrap(), budget);
+        for line in 0..40 {
+            terminal.write(format!("line {line}\r\n").as_bytes());
+        }
+        terminal.write(b"\x1b[31mred\x1b[?2004h\x1b[?1h");
+        let narrow = terminal.screen().scrollback_capacity();
+        let contents = terminal.screen().contents();
+        let cursor = terminal.screen().cursor_position();
+
+        terminal.resize(rows, 200.try_into().unwrap());
+
+        let screen = terminal.screen();
+        let capacity = screen.scrollback_capacity();
+        assert!((1..narrow).contains(&capacity));
+        assert!(capacity * 200 * size_of::<vt100::Cell>() <= budget);
+        assert_eq!(screen.scrollback_len(), capacity);
+        assert_eq!(screen.contents(), contents);
+        assert_eq!(screen.cursor_position(), cursor);
+        assert_eq!(screen.cell(2, 0).unwrap().fgcolor(), vt100::Color::Idx(1));
+        assert!(screen.bracketed_paste());
+        assert!(screen.application_cursor());
+        assert!(terminal.scroll_lines(1.));
+        assert_eq!(terminal.screen().contents(), "line 37\nline 38\nline 39");
+        assert!(terminal.scroll_lines(f32::MAX));
+        let oldest = 38 - capacity;
+        assert!(
+            terminal
+                .screen()
+                .contents()
+                .starts_with(&format!("line {oldest}\n"))
+        );
+    }
+
+    #[test]
+    fn widening_inside_an_alternate_screen_keeps_the_primary_history() {
+        let rows = NonZeroU16::new(2).unwrap();
+        let budget = 64 * 1024;
+        let mut terminal =
+            TerminalScreen::with_history_budget(rows, 80.try_into().unwrap(), budget);
+        terminal.write(b"one\r\ntwo\r\nthree\x1b[?1049hVim");
+
+        terminal.resize(rows, 200.try_into().unwrap());
+        assert_eq!(terminal.screen().contents(), "Vim");
+
+        terminal.write(b"\x1b[?1049l");
+        let capacity = terminal.screen().scrollback_capacity();
+        assert!(capacity > 0);
+        assert!(capacity * 200 * size_of::<vt100::Cell>() <= budget);
+        assert_eq!(terminal.screen().contents(), "two\nthree");
+        assert!(terminal.scroll_lines(1.));
+        assert_eq!(terminal.screen().contents(), "one\ntwo");
+    }
+
+    #[test]
+    fn a_line_wrapped_from_history_onto_the_screen_survives_widening() {
+        let rows = NonZeroU16::new(2).unwrap();
+        let mut terminal =
+            TerminalScreen::with_history_budget(rows, 8.try_into().unwrap(), 64 * 1024);
+        terminal.write(b"aaaaaaaabbbb\r\ncc");
+        assert_eq!(terminal.screen().scrollback_len(), 1);
+
+        terminal.resize(rows, 40.try_into().unwrap());
+
+        assert_eq!(terminal.screen().contents(), "bbbb\ncc");
+        assert_eq!(terminal.screen().scrollback_len(), 1);
+        assert!(terminal.scroll_lines(1.));
+        assert_eq!(terminal.screen().contents(), "aaaaaaaa\nbbbb");
     }
 
     #[test]

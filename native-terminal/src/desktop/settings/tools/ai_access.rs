@@ -16,7 +16,7 @@ use gpui_component::{
     switch::Switch,
 };
 use lunport_service::desktop_core::{
-    DesktopCore,
+    DatabaseSummary, DesktopCore,
     activity::recorded_time,
     ai::{
         self, AccessRows, ApprovalMode, ClientAdded, McpStatus, SetupClient, SetupFormat,
@@ -161,6 +161,27 @@ struct DatabasePlace {
     target: String,
     route: String,
     kind: String,
+    /// Whether Lunport can run SQL on it, which a Direct SQL grant needs.
+    sql: bool,
+    /// The library host it is reached through, which an AI client must be allowed as well.
+    route_host: Option<String>,
+}
+
+impl DatabasePlace {
+    fn of(database: &DatabaseSummary) -> Self {
+        Self {
+            target: database.target.clone(),
+            route: database.route.clone(),
+            kind: database.kind.clone(),
+            sql: database.supports_console,
+            route_host: None,
+        }
+    }
+
+    /// Whether the Databases list offers a Direct SQL grant for it.
+    fn grants_sql(&self) -> bool {
+        self.sql
+    }
 }
 
 /// What the library says of the hosts, Groups and databases the grants name.
@@ -172,7 +193,7 @@ struct Library {
 }
 
 impl Library {
-    fn read(core: &DesktopCore) -> Self {
+    fn read(core: &Arc<DesktopCore>) -> Self {
         let Ok(snapshot) = core.snapshot() else {
             return Self::default();
         };
@@ -216,20 +237,16 @@ impl Library {
                 )
             })
             .collect();
-        let databases = snapshot
+        let mut databases: HashMap<String, DatabasePlace> = snapshot
             .databases
             .iter()
-            .map(|database| {
-                (
-                    database.id.clone(),
-                    DatabasePlace {
-                        target: database.target.clone(),
-                        route: database.route.clone(),
-                        kind: database.kind.clone(),
-                    },
-                )
-            })
+            .map(|database| (database.id.clone(), DatabasePlace::of(database)))
             .collect();
+        for view in core.sql().database_views().unwrap_or_default() {
+            if let Some(place) = databases.get_mut(&view.database.id) {
+                place.route_host = view.database.route_host().map(str::to_owned);
+            }
+        }
         Self {
             groups,
             hosts,
@@ -265,9 +282,52 @@ impl Library {
     }
 }
 
+/// What the page reads from the owner on its timer.
+struct Reading {
+    status: Result<McpStatus, String>,
+    rows: Option<AccessRows>,
+    /// The library's places, read again only when the library moved on from the generation the page shows.
+    library: Option<Library>,
+    /// The status as text, or the error that took its place: two readings with the same mark show the same status.
+    mark: String,
+}
+
+impl Reading {
+    /// Reads the owner for a page that shows the library's places as of `generation`. This waits for the owner's locks, which a
+    /// sync round can hold across a network call, so the timer takes it off the window's thread.
+    fn take(core: &Arc<DesktopCore>, generation: Option<&str>) -> Self {
+        let status = core.ai_status();
+        let rows = status
+            .as_ref()
+            .ok()
+            .and_then(|_| core.ai_access_rows().ok());
+        let moved = rows.as_ref().map(|rows| rows.generation.as_str()) != generation;
+        let library = (status.is_ok() && moved).then(|| Library::read(core));
+        let mark = match &status {
+            Ok(status) => format!("{status:?}"),
+            Err(error) => error.clone(),
+        };
+        Self {
+            status,
+            rows,
+            library,
+            mark,
+        }
+    }
+
+    /// Whether showing this reading changes a page that shows `mark` and `rows`.
+    fn changes(&self, mark: Option<&str>, rows: &Option<AccessRows>) -> bool {
+        self.library.is_some() || mark != Some(self.mark.as_str()) || *rows != self.rows
+    }
+}
+
 pub(super) struct AiAccess {
     core: Arc<DesktopCore>,
     polling: bool,
+    /// Counts the readings the page took itself, so one the timer began before a change does not replace what the change showed.
+    revision: u64,
+    /// The mark of the reading the page shows.
+    mark: Option<String>,
     busy: bool,
     status: Option<McpStatus>,
     rows: Option<AccessRows>,
@@ -280,6 +340,8 @@ pub(super) struct AiAccess {
     /// The person is reading what Auto-log allows, and has ticked that they understand it or not.
     risk: Option<bool>,
     limit: Entity<InputState>,
+    /// What saving the limit last answered, and whether it failed. It is shown under the limit, apart from the page's notices.
+    limit_note: Option<(String, bool)>,
     limit_shown: Option<u32>,
     /// The chosen AI tool; `None` is any other agent, set up by hand.
     client: Option<SetupClient>,
@@ -509,6 +571,8 @@ impl AiAccess {
         Self {
             core,
             polling: false,
+            revision: 0,
+            mark: None,
             busy: false,
             status: None,
             rows: None,
@@ -519,6 +583,7 @@ impl AiAccess {
             notice: None,
             risk: None,
             limit: cx.new(|cx| InputState::new(window, cx).placeholder("MiB")),
+            limit_note: None,
             limit_shown: None,
             client: Some(SetupClient::Codex),
             format: 0,
@@ -602,6 +667,7 @@ impl AiAccess {
             .update(cx, |input, cx| input.set_value("64", window, cx));
         page.save_limit(window, cx);
         assert!(page.error.is_none(), "{:?}", page.error);
+        assert_eq!(page.limit_note, Some(("Transfer limit saved: 64 MiB.".into(), false)));
         // Auto-log is refused until its risk is acknowledged.
         page.change(
             |core| core.set_ai_approval_mode(ApprovalMode::AutoLog, false),
@@ -619,7 +685,15 @@ impl AiAccess {
         if self.fixed {
             return;
         }
-        match self.core.ai_status() {
+        self.revision += 1;
+        let reading = Reading::take(&self.core, self.library_generation.as_deref());
+        self.read(reading, window, cx);
+    }
+
+    /// Shows a reading of the owner.
+    fn read(&mut self, reading: Reading, window: &mut Window, cx: &mut Context<Self>) {
+        self.mark = Some(reading.mark);
+        match reading.status {
             Ok(status) => {
                 // The field follows the saved limit until the person types another.
                 if self.limit_shown != Some(status.max_transfer_mib) {
@@ -629,13 +703,13 @@ impl AiAccess {
                         .update(cx, |input, cx| input.set_value(text, window, cx));
                 }
                 self.status = Some(status);
-                self.rows = self.core.ai_access_rows().ok();
-                // The library's places are read again only when the library moved on.
-                let generation = self.rows.as_ref().map(|rows| rows.generation.clone());
-                if generation != self.library_generation {
-                    self.library = Library::read(&self.core);
-                    self.library_generation = generation;
+                // The library's places were read again only when the library moved on.
+                if let Some(library) = reading.library {
+                    self.library = library;
+                    self.library_generation =
+                        reading.rows.as_ref().map(|rows| rows.generation.clone());
                 }
+                self.rows = reading.rows;
             }
             Err(error) => {
                 self.status = None;
@@ -698,17 +772,22 @@ impl AiAccess {
     }
 
     fn save_limit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.limit.read(cx).value().trim().to_string();
-        let Some(limit) = text
-            .parse::<u32>()
-            .ok()
-            .filter(|n| (1..=10_240).contains(n))
-        else {
-            self.error = Some("Choose a transfer limit from 1 to 10240 MiB.".into());
-            cx.notify();
+        // A preview changes nothing that is saved.
+        if self.fixed {
             return;
-        };
-        self.change(move |core| core.set_ai_transfer_limit(limit), window, cx);
+        }
+        let text = self.limit.read(cx).value().to_string();
+        self.limit_note = Some(match transfer_limit(&text) {
+            None => ("Choose a transfer limit from 1 to 10240 MiB.".into(), true),
+            Some(limit) => match self.core.set_ai_transfer_limit(limit) {
+                Ok(()) => (format!("Transfer limit saved: {limit} MiB."), false),
+                Err(error) => (error, true),
+            },
+        });
+        self.reload(window, cx);
+        // A transfer the new limit withdrew leaves its window.
+        cx.defer(crate::ai_request::sync);
+        cx.notify();
     }
 
     fn add_client(&mut self, cx: &mut Context<Self>) {
@@ -1230,7 +1309,7 @@ impl AiAccess {
                             .flex()
                             .items_center()
                             .gap(rems(0.5))
-                            .child(access_badge(allowed, partial, unknown, cx))
+                            .child(access_badge(self.status.as_ref().map(|status| status.enabled), allowed, partial, cx))
                             .child(action),
                     ),
             );
@@ -1378,7 +1457,7 @@ impl AiAccess {
                             .flex()
                             .items_center()
                             .gap(rems(0.5))
-                            .child(access_badge(allowed, false, unknown, cx))
+                            .child(access_badge(self.status.as_ref().map(|status| status.enabled), allowed, false, cx))
                             .child(action),
                     ),
             );
@@ -1397,6 +1476,13 @@ impl AiAccess {
         let mut visible: Vec<_> = rows
             .databases
             .iter()
+            // A database the library no longer describes stays listed, so that its grant can still be removed.
+            .filter(|row| {
+                self.library
+                    .databases
+                    .get(&row.id)
+                    .is_none_or(DatabasePlace::grants_sql)
+            })
             .map(|row| {
                 (
                     row,
@@ -1406,10 +1492,6 @@ impl AiAccess {
                         .cloned()
                         .unwrap_or_default(),
                 )
-            })
-            // Direct SQL is granted on Cloud SQL databases and PostgreSQL connections only.
-            .filter(|(_, place)| {
-                place.kind.is_empty() || matches!(place.kind.as_str(), "Cloud SQL" | "PostgreSQL")
             })
             .filter(|(row, place)| {
                 format!("{} {}", row.name, place.target)
@@ -1448,11 +1530,12 @@ impl AiAccess {
         let mut list = div().flex().flex_col().border_t_1().border_color(border);
         for (index, (row, place)) in visible.into_iter().enumerate() {
             let granted = row.allowed;
-            let sql = match status {
-                None => "Status unavailable",
-                Some(_) if !granted => "Not granted",
-                Some(status) if !status.enabled => "Paused",
-                Some(_) => "Allowed",
+            let route = route_access(place.route_host.as_deref(), &rows.hosts);
+            let sql = sql_status(status.map(|status| status.enabled), granted, route);
+            // The route's line says what the grant still needs, as the database's details do.
+            let route_line = match route {
+                RouteAccess::Refused if granted => format!("{} · Host access required", shown(&place.route)),
+                _ => shown(&place.route),
             };
             let postgres = place.kind == "PostgreSQL";
             let id = row.id.clone();
@@ -1509,9 +1592,7 @@ impl AiAccess {
                                     .child(div().text_color(muted).child("Direct SQL"))
                                     .child(div().font_weight(FontWeight::MEDIUM).child(sql)),
                             )
-                            .when(!place.route.is_empty(), |column| {
-                                column.child(small(shown(&place.route)))
-                            })
+                            .when(!place.route.is_empty(), |column| column.child(small(route_line)))
                             .when(postgres, |column| column.child(small(NO_PASSWORD.into())))
                             .when(postgres && granted, |column| {
                                 column.child(small(READ_ONLY.into()))
@@ -1598,7 +1679,7 @@ impl AiAccess {
                 .flex_wrap()
                 .items_center()
                 .gap(rems(0.5))
-                .child(mode("ai-mode-ask", "Ask", !auto && !unknown).disabled(unknown).on_click(cx.listener(
+                .child(mode("ai-mode-ask", "Ask", !auto && !unknown).disabled(unknown || !auto).on_click(cx.listener(
                     |this, _, window, cx| {
                         this.risk = None;
                         this.change(|core| core.set_ai_approval_mode(ApprovalMode::Ask, false), window, cx);
@@ -1696,7 +1777,7 @@ impl AiAccess {
                 [
                     ui::dialog_header(
                         "Allow AI operations without review?",
-                        Some("Auto-log lets local MCP clients execute ordinary shell commands and transfer files on allowed hosts, including current and future Group members. It also lets them start tunnels or databases and run direct SQL reads on allowed databases without asking you first. The dedicated sudo tool still asks each time, but ordinary commands can also use sudo if the remote account permits it. Commands can delete files or change services, and transfers can replace remote files or copy files to this computer. The audit records public metadata, not command output or file contents; logging cannot undo an action.".into()),
+                        Some("Auto-log lets local AI clients execute ordinary shell commands and transfer files on allowed hosts, including current and future Group members. It also lets them start tunnels or databases and run direct SQL reads on allowed databases without asking you first. The dedicated sudo tool still asks each time, but ordinary commands can also use sudo if the remote account permits it. Commands can delete files or change services, and transfers can replace remote files or copy files to this computer. The audit records public metadata, not command output or file contents; logging cannot undo an action.".into()),
                         cx,
                     )
                     .into_any_element(),
@@ -1749,7 +1830,7 @@ impl AiAccess {
             let chosen = self.client == client;
             let state = state_of(client).map(|row| row.state.as_str());
             let detail = match (client, setup) {
-                (None, _) => "Any local MCP client",
+                (None, _) => "Any local AI client",
                 (_, None) => "Checking…",
                 (_, Some(_)) => state_label(state.unwrap_or("")),
             };
@@ -2180,8 +2261,17 @@ impl AiAccess {
         )
     }
 
-    fn file_transfers(&self, cx: &mut Context<Self>) -> Div {
+    /// The transfer limit's section, which the Connections category shows: the limit holds for the person's own transfers too.
+    pub(super) fn file_transfers(&self, cx: &mut Context<Self>) -> Div {
         let unknown = self.status.is_none();
+        let (muted, danger) = (cx.theme().muted_foreground, cx.theme().danger);
+        let note = self.limit_note.clone().map(|(text, failed)| {
+            div()
+                .mt(rems(0.5))
+                .text_size(rems(0.8))
+                .text_color(if failed { danger } else { muted })
+                .child(text)
+        });
         settings_section(
             "File transfers",
             "Set the largest single file you or an AI client can upload or download through Lunport SCP on this device.",
@@ -2210,7 +2300,13 @@ impl AiAccess {
                 .into_any_element(),
             cx,
         )))
+        .children(note)
     }
+}
+
+/// The single-file transfer limit the field holds, in MiB, when it is one Lunport accepts: 1 to 10,240.
+fn transfer_limit(text: &str) -> Option<u32> {
+    text.trim().parse().ok().filter(|limit| (1..=10_240).contains(limit))
 }
 
 /// A section of the settings: a heading over what it is for, under a rule unless it is the first.
@@ -2315,16 +2411,70 @@ fn empty_line(text: &'static str, cx: &App) -> Div {
         .child(text)
 }
 
+/// How the host a database goes through stands for an AI client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RouteAccess {
+    /// It goes through no host, or through one the client is allowed.
+    Open,
+    /// The host it goes through is no longer in the library.
+    Missing,
+    /// The client is not allowed the host it goes through.
+    Refused,
+}
+
+/// How the host `host` stands, by the hosts' grants: a database that names none goes through none.
+fn route_access(host: Option<&str>, hosts: &[ai::AccessRow]) -> RouteAccess {
+    let Some(host) = host else {
+        return RouteAccess::Open;
+    };
+    match hosts.iter().find(|row| row.id == host) {
+        None => RouteAccess::Missing,
+        Some(row) if row.allowed || row.inherited => RouteAccess::Open,
+        Some(_) => RouteAccess::Refused,
+    }
+}
+
+/// What keeps an AI client from a database whatever its own grant says. `on` is whether AI access is on, `None` while that is
+/// not known.
+pub(crate) fn access_block(on: Option<bool>, route: RouteAccess) -> Option<&'static str> {
+    match (on, route) {
+        (None, _) => Some("Status unavailable"),
+        (Some(false), _) => Some("Paused"),
+        (Some(true), RouteAccess::Missing) => Some("Route unavailable"),
+        (Some(true), RouteAccess::Refused) => Some("Blocked by route"),
+        (Some(true), RouteAccess::Open) => None,
+    }
+}
+
+/// What a database's Direct SQL line says: `granted` is whether its own grant is on.
+pub(crate) fn sql_status(on: Option<bool>, granted: bool, route: RouteAccess) -> &'static str {
+    match on {
+        None => "Status unavailable",
+        Some(_) if !granted => "Not granted",
+        Some(_) => access_block(on, route).unwrap_or("Allowed"),
+    }
+}
+
+/// What a host's or a Group's badge says. A grant does nothing while AI access is off, so it reads as paused, as a database's does.
+fn access_label(on: Option<bool>, allowed: bool, partial: bool) -> &'static str {
+    match on {
+        None => "Unavailable",
+        Some(false) if allowed || partial => "Paused",
+        Some(_) if allowed => "Allowed",
+        Some(true) if partial => "Partial",
+        Some(_) => "Not allowed",
+    }
+}
+
 /// Whether a host or Group is allowed, as a badge: tinted with the success colour when it is, the primary one when only some of a
-/// Group's members are.
-fn access_badge(allowed: bool, partial: bool, unknown: bool, cx: &App) -> Div {
+/// Group's members are, and plain while AI access is off or its status is not known (`on`).
+fn access_badge(on: Option<bool>, allowed: bool, partial: bool, cx: &App) -> Div {
     let theme = cx.theme();
     let tint = |color: Hsla| (color.opacity(0.25), color.opacity(0.1), color);
-    let (line, ground, text) = if unknown {
-        (theme.border, gpui::transparent_black(), theme.foreground)
-    } else if allowed {
+    let live = on == Some(true);
+    let (line, ground, text) = if live && allowed {
         tint(theme.success)
-    } else if partial {
+    } else if live && partial {
         tint(theme.primary)
     } else {
         (theme.border, gpui::transparent_black(), theme.foreground)
@@ -2344,18 +2494,10 @@ fn access_badge(allowed: bool, partial: bool, unknown: bool, cx: &App) -> Div {
         .line_height(relative(1.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(text)
-        .when(allowed && !unknown, |badge| {
+        .when(live && allowed, |badge| {
             badge.child(ui::icon("check").size(rems(0.75)))
         })
-        .child(if unknown {
-            "Unavailable"
-        } else if partial && !allowed {
-            "Partial"
-        } else if allowed {
-            "Allowed"
-        } else {
-            "Not allowed"
-        })
+        .child(access_label(on, allowed, partial))
 }
 
 impl Render for AiAccess {
@@ -2365,6 +2507,19 @@ impl Render for AiAccess {
             cx.spawn(async move |view, cx| {
                 loop {
                     cx.background_executor().timer(REFRESH).await;
+                    let Ok((core, generation, revision)) = view.update(cx, |this, _| {
+                        (
+                            this.core.clone(),
+                            this.library_generation.clone(),
+                            this.revision,
+                        )
+                    }) else {
+                        break;
+                    };
+                    let reading = cx
+                        .background_executor()
+                        .spawn(async move { Reading::take(&core, generation.as_deref()) })
+                        .await;
                     let Some(window) = cx
                         .update(|cx| cx.global::<Settings>().window)
                         .ok()
@@ -2374,7 +2529,15 @@ impl Render for AiAccess {
                     };
                     if window
                         .update(cx, |_, window, cx| {
-                            view.update(cx, |this, cx| this.reload(window, cx))
+                            view.update(cx, |this, cx| {
+                                // A change made while the owner was read shows a newer status than this reading, and one
+                                // equal to what the page shows is not drawn again.
+                                if this.revision == revision
+                                    && reading.changes(this.mark.as_deref(), &this.rows)
+                                {
+                                    this.read(reading, window, cx);
+                                }
+                            })
                         })
                         .is_err()
                     {
@@ -2474,7 +2637,6 @@ impl Render for AiAccess {
                     .child(content),
             )
             .child(self.activity_summary(status.as_ref(), cx))
-            .child(self.file_transfers(cx))
             .children(dialog)
     }
 }
@@ -2573,6 +2735,8 @@ mod preview {
             target: target.into(),
             route: route.into(),
             kind: kind.into(),
+            sql: true,
+            route_host: None,
         };
         page.library = Library {
             groups: HashMap::from([
@@ -2610,7 +2774,7 @@ mod preview {
                     database(
                         "acme-prod-123456:us-central1:orders",
                         "Through web-1",
-                        "Cloud SQL",
+                        "Cloud SQL for PostgreSQL",
                     ),
                 ),
                 (
@@ -2710,6 +2874,71 @@ mod preview {
 mod tests {
     use super::*;
     use lunport_service::identity_migration::McpFailure;
+    use lunport_service::desktop_core::sql::ports::DatabaseEnvironment;
+
+    #[test]
+    fn a_transfer_limit_is_a_whole_number_of_mib_within_the_range() {
+        assert_eq!(transfer_limit("1024"), Some(1024));
+        assert_eq!(transfer_limit(" 1 "), Some(1));
+        assert_eq!(transfer_limit("10240"), Some(10_240));
+        assert_eq!(transfer_limit("0"), None);
+        assert_eq!(transfer_limit("10241"), None);
+        assert_eq!(transfer_limit("1.5"), None);
+        assert_eq!(transfer_limit(""), None);
+    }
+
+    #[test]
+    fn a_database_is_blocked_by_a_route_host_the_client_is_not_allowed() {
+        use RouteAccess::{Missing, Open, Refused};
+        assert_eq!(sql_status(None, true, Open), "Status unavailable");
+        assert_eq!(sql_status(Some(true), false, Refused), "Not granted");
+        assert_eq!(sql_status(Some(false), true, Refused), "Paused");
+        assert_eq!(sql_status(Some(true), true, Missing), "Route unavailable");
+        assert_eq!(sql_status(Some(true), true, Refused), "Blocked by route");
+        assert_eq!(sql_status(Some(true), true, Open), "Allowed");
+        assert_eq!(access_block(Some(true), Open), None);
+        assert_eq!(access_block(Some(false), Open), Some("Paused"));
+    }
+
+    #[test]
+    fn a_route_host_is_open_when_allowed_itself_or_through_a_group() {
+        let row = |id: &str, allowed, inherited| ai::AccessRow { id: id.into(), name: id.into(), allowed, inherited };
+        let hosts = [row("host-own", true, false), row("host-group", false, true), row("host-none", false, false)];
+        assert_eq!(route_access(None, &hosts), RouteAccess::Open);
+        assert_eq!(route_access(Some("host-own"), &hosts), RouteAccess::Open);
+        assert_eq!(route_access(Some("host-group"), &hosts), RouteAccess::Open);
+        assert_eq!(route_access(Some("host-none"), &hosts), RouteAccess::Refused);
+        assert_eq!(route_access(Some("host-gone"), &hosts), RouteAccess::Missing);
+    }
+
+    #[test]
+    fn a_grant_reads_as_paused_while_ai_access_is_off() {
+        assert_eq!(access_label(None, true, false), "Unavailable");
+        assert_eq!(access_label(Some(true), true, false), "Allowed");
+        assert_eq!(access_label(Some(true), false, true), "Partial");
+        assert_eq!(access_label(Some(true), false, false), "Not allowed");
+        assert_eq!(access_label(Some(false), true, false), "Paused");
+        assert_eq!(access_label(Some(false), false, true), "Paused");
+        assert_eq!(access_label(Some(false), false, false), "Not allowed");
+    }
+
+    #[test]
+    fn a_direct_sql_grant_is_offered_for_every_database_lunport_can_query() {
+        let place = |kind: &str, supports_console| {
+            DatabasePlace::of(&DatabaseSummary {
+                environment: DatabaseEnvironment::Prod,
+                id: "database-orders".into(),
+                supports_console,
+                name: "Orders".into(),
+                target: "acme-prod-123456:us-central1:orders".into(),
+                route: "Via web-1".into(),
+                kind: kind.into(),
+            })
+        };
+        assert!(place("Cloud SQL for PostgreSQL", true).grants_sql());
+        assert!(place("PostgreSQL", true).grants_sql());
+        assert!(!place("MySQL", false).grants_sql());
+    }
 
     #[test]
     fn names_are_listed_as_a_sentence_says_them() {
@@ -2745,5 +2974,35 @@ mod tests {
         ));
         assert!(shows_notice(Some(&failing(&[None])), Some(&[code])));
         assert!(!shows_notice(Some(&failing(&[None])), Some(&[None])));
+    }
+
+    fn reading(mark: &str, rows: Option<AccessRows>, places: bool) -> Reading {
+        Reading {
+            status: Err(mark.into()),
+            rows,
+            library: places.then(Library::default),
+            mark: mark.into(),
+        }
+    }
+    fn grants(generation: &str) -> Option<AccessRows> {
+        Some(AccessRows {
+            generation: generation.into(),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn a_reading_equal_to_what_the_page_shows_changes_nothing() {
+        assert!(!reading("on", grants("7"), false).changes(Some("on"), &grants("7")));
+        assert!(!reading("offline", None, false).changes(Some("offline"), &None));
+    }
+
+    #[test]
+    fn another_status_other_grants_and_places_read_again_each_change_the_page() {
+        assert!(reading("on", grants("7"), false).changes(None, &None));
+        assert!(reading("off", grants("7"), false).changes(Some("on"), &grants("7")));
+        assert!(reading("on", grants("8"), false).changes(Some("on"), &grants("7")));
+        assert!(reading("on", None, false).changes(Some("on"), &grants("7")));
+        assert!(reading("on", grants("7"), true).changes(Some("on"), &grants("7")));
     }
 }

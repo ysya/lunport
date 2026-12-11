@@ -24,15 +24,12 @@ pub(in super::super) fn smoke(window: &mut Window, cx: &mut App) {
         )
     });
     editor.update(cx, |view, cx| {
-        let Fields::Host {
+        let Fields {
             alias,
             hostname,
             key,
             ..
-        } = &view.fields
-        else {
-            panic!("expected host")
-        };
+        } = &view.fields;
         hostname.update(cx, |i, cx| i.set_value("web-1.example.com", window, cx));
         assert_eq!(
             view.prepare(cx).err().as_deref(),
@@ -68,20 +65,11 @@ pub(in super::super) fn smoke(window: &mut Window, cx: &mut App) {
     window.replace_root(cx, |window, cx| {
         gpui_component::Root::new(editor.clone(), window, cx)
     });
-    window.on_next_frame(move|window,cx|{
-        let key=cx.new(|cx|RecordsEditor::new(core.clone(),handle.clone(),Edit::NewKey,&snapshot,window,cx));
-        key.update(cx,|v,cx|{
-            let Fields::Key(name)=&v.fields else{panic!("expected key")};
-            name.update(cx,|i,cx|i.set_value("fixture",window,cx));
-            assert!(matches!(v.prepare(cx),Ok(Save::GenerateKey(_,_,KeyAlgorithm::Ed25519,_,None))));
-        });
-        window.replace_root(cx,|window,cx|gpui_component::Root::new(key,window,cx));
-        window.on_next_frame(move|window,cx|{
-            println!("Rendered native SSH password authentication and key generation on an isolated library.");
-            saved_host(handle, window, cx, move |window, cx| {
-                crate::workspace::database_editor::smoke(window, cx);
-                drop((dir, runtime));
-            });
+    window.on_next_frame(move |window, cx| {
+        println!("Rendered native SSH password authentication on an isolated library.");
+        saved_host(handle, window, cx, move |window, cx| {
+            crate::workspace::database_editor::smoke(window, cx);
+            drop((dir, runtime));
         });
     });
 }
@@ -103,9 +91,7 @@ fn grouped_creation(
         cx,
     ));
     editor.update(cx, |editor, cx| {
-        let Fields::Host { alias, hostname, key, user, port } = &editor.fields else {
-            panic!("expected a host editor");
-        };
+        let Fields { alias, hostname, key, user, port } = &editor.fields;
         alias.update(cx, |field, cx| field.set_value("web-3", window, cx));
         hostname.update(cx, |field, cx| field.set_value("web-3.example.com", window, cx));
         user.update(cx, |field, cx| field.set_value("invalid user", window, cx));
