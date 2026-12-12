@@ -98,6 +98,7 @@ pub(in crate::workspace) fn disclosure(
     cx: &App,
 ) -> Stateful<Div> {
     let (muted, foreground) = (cx.theme().muted_foreground, cx.theme().foreground);
+    let label: SharedString = label.into();
     div()
         .id(id)
         .flex()
@@ -107,10 +108,10 @@ pub(in crate::workspace) fn disclosure(
         .text_size(rems(size))
         .line_height(relative(1.45))
         .text_color(muted)
-        .hover(move |summary| summary.text_color(foreground))
+        .group(ui::HOVER)
         .on_click(move |_, window, cx| toggle(window, cx))
-        .child(ui::icon(if open { "chevron-down" } else { "chevron-right" }).size(rems(0.75)))
-        .child(label.into())
+        .child(ui::hover_tint(Some(foreground), move || ui::icon(if open { "chevron-down" } else { "chevron-right" }).size(rems(0.75))))
+        .child(ui::hover_tint(Some(foreground), move || label.clone()))
 }
 
 pub(in crate::workspace) use crate::ui::workflow_steps;

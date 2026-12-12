@@ -370,16 +370,19 @@ pub(super) fn segmented(
                         .text_color(muted)
                 })
                 .when(disabled, |choice| choice.opacity(0.5))
+                .group(ui::HOVER)
                 .when(!disabled, |choice| {
                     choice
                         .cursor_pointer()
-                        .when(!on, |choice| choice.hover(move |choice| choice.text_color(foreground)))
                         .on_click(cx.listener(move |editor, _, window, cx| {
                             choose(editor, index, window, cx);
                             cx.notify();
                         }))
                 })
-                .child(*label)
+                .child({
+                    let label = *label;
+                    ui::hover_tint((!disabled && !on).then_some(foreground), move || label)
+                })
         }))
 }
 

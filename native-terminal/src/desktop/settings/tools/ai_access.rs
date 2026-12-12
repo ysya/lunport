@@ -878,14 +878,12 @@ impl AiAccess {
                     .text_size(rems(0.875))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(if chosen { foreground } else { muted })
-                    .when(!chosen, |tab| {
-                        tab.hover(move |tab| tab.text_color(foreground))
-                    })
+                    .group(ui::HOVER)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.tab = tab;
                         cx.notify();
                     }))
-                    .child(label),
+                    .child(ui::hover_tint((!chosen).then_some(foreground), move || label)),
             );
         }
         list

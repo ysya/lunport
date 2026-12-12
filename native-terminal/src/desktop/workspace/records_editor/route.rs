@@ -622,8 +622,9 @@ impl RecordsEditor {
                 .text_size(rems(0.875))
                 .font_weight(FontWeight::MEDIUM)
                 .whitespace_nowrap()
-                .children(symbol.map(|name| ui::icon(name).size(rems(1.))))
-                .child(label)
+                .group(ui::HOVER)
+                .children(symbol.map(|name| ui::hover_tint((!locked && !on).then_some(foreground), move || ui::icon(name).size(rems(1.)))))
+                .child(ui::hover_tint((!locked && !on).then_some(foreground), move || label))
                 .when(on, |choice| {
                     choice
                         .border_color(input)
@@ -635,7 +636,6 @@ impl RecordsEditor {
                 .when(!locked, |choice| {
                     choice
                         .cursor_pointer()
-                        .when(!on, |choice| choice.hover(move |choice| choice.text_color(foreground)))
                         .on_click(cx.listener(move |this, _, window, cx| this.choose_via(index == 1, window, cx)))
                 })
         };

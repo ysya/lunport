@@ -50,6 +50,33 @@ pub(crate) fn icon(name: &str) -> Icon {
     Icon::default().path(SharedString::from(format!("icons/{name}.svg")))
 }
 
+/// The hover group of an element whose content changes its look under the pointer. A group is looked up from the
+/// content outwards, so the nearest element that named it is the one that counts.
+pub(crate) const HOVER: &str = "hover-content";
+
+/// `content` as `hovered` styles it while the pointer is over the nearest element around it that is
+/// `.group(ui::HOVER)`, and as it is otherwise.
+///
+/// A hover style cannot recolour or underline text and icons: GPUI works one out only while it paints, after they
+/// took their look during layout. So the content is built twice, once as it is and once styled on top of that, and the
+/// pointer decides which of the two is opaque. `content` is told whether it builds the copy for under the pointer, for
+/// content that needs an id of its own in each.
+pub(crate) fn hover_restyle<E: IntoElement>(hovered: impl FnOnce(Div) -> Div, content: impl Fn(bool) -> E) -> Div {
+    div()
+        .relative()
+        .child(div().group_hover(HOVER, |rest| rest.opacity(0.)).child(content(false)))
+        .child(hovered(div().absolute().inset_0()).opacity(0.).group_hover(HOVER, |shown| shown.opacity(1.)).child(content(true)))
+}
+
+/// `content` in `colour` while the pointer is over the nearest element around it that is `.group(ui::HOVER)`. Without
+/// a `colour` the content is only wrapped, so that it is laid out alike either way.
+pub(crate) fn hover_tint<E: IntoElement>(colour: Option<Hsla>, content: impl Fn() -> E) -> Div {
+    match colour {
+        Some(colour) => hover_restyle(|shown| shown.text_color(colour), |_| content()),
+        None => div().child(content()),
+    }
+}
+
 /// A menu entry that ends or removes something, in the danger colour as the web interface's destructive menu items are, at
 /// half strength while `disabled`.
 pub(crate) fn danger_item(
@@ -463,5 +490,74 @@ mod tests {
         assert!((tenth.r - 0.1).abs() < 0.01 && (tenth.a - 1.).abs() < 0.01);
         let faded = gpui::Rgba::from(mix(white, gpui::transparent_black(), 0.65));
         assert!((faded.a - 0.65).abs() < 0.01);
+    }
+
+    fn rust_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap_or_else(|error| panic!("cannot list {}: {error}", dir.display())) {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                found.extend(rust_files(&path));
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                found.push(path);
+            }
+        }
+        found.sort();
+        found
+    }
+
+    /// What each call of `method` in `text` is given, with the line the call is on.
+    fn arguments<'a>(text: &'a str, method: &str) -> Vec<(usize, &'a str)> {
+        let mut found = Vec::new();
+        let mut from = 0;
+        while let Some(at) = text[from..].find(method) {
+            let open = from + at + method.len();
+            let mut depth = 1usize;
+            let mut end = text.len();
+            for (offset, character) in text[open..].char_indices() {
+                match character {
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    _ => {}
+                }
+                if depth == 0 {
+                    end = open + offset;
+                    break;
+                }
+            }
+            found.push((text[..open].lines().count(), &text[open..end]));
+            from = open;
+        }
+        found
+    }
+
+    /// GPUI works out a hover style only while it paints, and the text and icons inside an element took their colour
+    /// before that, during layout. A text colour in a hover style therefore changes nothing on screen: what shows on
+    /// hover is a background, a border or an opacity, and `hover_tint` where the content is to change colour. The
+    /// names searched for are put together at run time, so that this file does not contain them.
+    #[test]
+    fn a_hover_style_sets_no_text_colour() {
+        let source = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src"));
+        let files = rust_files(source);
+        let tabs = "desktop/workspace/terminal_chrome.rs";
+        let hovers = ["hover", "group_hover"].map(|name| format!(".{name}("));
+        let colour = format!(".{}(", "text_color");
+        let mut scanned = Vec::new();
+        let mut offenders = Vec::new();
+        for file in &files {
+            let name = file.strip_prefix(source).unwrap_or(file).components().map(|part| part.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
+            let text = std::fs::read_to_string(file).unwrap_or_else(|error| panic!("cannot read {}: {error}", file.display()));
+            for hover in &hovers {
+                for (line, style) in arguments(&text, hover) {
+                    if style.contains(colour.as_str()) {
+                        offenders.push(format!("{name}:{line}"));
+                    }
+                }
+            }
+            scanned.push(name);
+        }
+        assert!(scanned.iter().any(|name| name == tabs), "the scan did not find {tabs}: it would pass without looking at anything");
+        offenders.sort();
+        assert!(offenders.is_empty(), "a hover style cannot change a text colour, but {} set one:\n{}", offenders.len(), offenders.join("\n"));
     }
 }
