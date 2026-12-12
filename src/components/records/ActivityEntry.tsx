@@ -67,6 +67,7 @@ export function ActivityEntry({ entry, host, expanded, onToggle, showHost }: {
   const action = actionKind(entry);
   const command = action === "command";
   const transfer = action === "transfer";
+  const tmux = action === "tmux";
   const sql = action === "database" && /^(database_(?:not_)?queried|database_(?:not_)?executed|database_write_uncertain)$/.test(entry.outcome);
   const hostNamed = namesHost(entry);
   // The header toggles the details, unless the click selected text or was on the host's button.
@@ -110,7 +111,7 @@ export function ActivityEntry({ entry, host, expanded, onToggle, showHost }: {
     </div>
     {expanded && <div id={detailsId} className="space-y-3 border-t px-3 py-3 text-xs select-text">
       <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1.5">
-        {entry.command && <><dt className="text-muted-foreground">{sql ? "SQL" : transfer ? "Transfer paths" : "Command"}</dt>
+        {entry.command && <><dt className="text-muted-foreground">{sql ? "SQL" : transfer ? "Transfer paths" : tmux ? "tmux operation" : "Command"}</dt>
           <dd><pre className="max-h-48 overflow-auto font-mono whitespace-pre-wrap break-all"><code>{revealHidden(entry.command)}</code></pre></dd></>}
         <dt className="text-muted-foreground">Result</dt><dd>{revealHidden(resultSentence(entry, result))}</dd>
         <dt className="text-muted-foreground">Review</dt><dd>{reviewSentence(entry)}</dd>
@@ -135,7 +136,7 @@ export function ActivityEntry({ entry, host, expanded, onToggle, showHost }: {
             <Button size="sm" variant="outline" disabled aria-describedby={`${detailsId}-gone`}><Server className="size-3.5" />Show host</Button>
             <span id={`${detailsId}-gone`} className="sr-only">{HOST_GONE}</span>
           </span>)}
-        {entry.command && <Button size="sm" variant="outline" onClick={copy}><Copy className="size-3.5" />{sql ? "Copy SQL" : transfer ? "Copy transfer paths" : "Copy command"}</Button>}
+        {entry.command && <Button size="sm" variant="outline" onClick={copy}><Copy className="size-3.5" />{sql ? "Copy SQL" : transfer ? "Copy transfer paths" : tmux ? "Copy operation" : "Copy command"}</Button>}
       </div>}
     </div>}
   </li>;

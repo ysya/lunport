@@ -647,7 +647,7 @@ impl Workspace {
                     )
                     .child(
                         icon_extra_small(("tmux-options", id), "ellipsis", "tmux options")
-                            .dropdown_menu_with_anchor(gpui::Corner::BottomRight, move |menu: PopupMenu, _, cx| {
+                            .dropdown_menu_with_anchor(gpui::Corner::BottomRight, move |menu: PopupMenu, window, cx| {
                                 let (view, tmux) = (view.clone(), tmux.clone());
                                 let find = tmux.clone();
                                 let mut menu = menu
@@ -673,7 +673,7 @@ impl Workspace {
                                         },
                                     ));
                                 if attached {
-                                    menu = menu.separator();
+                                    menu = TmuxView::layout_options(menu, &tmux, window, cx).separator();
                                     for (label, session) in
                                         [("Terminate window…", false), ("Terminate session…", true)]
                                     {

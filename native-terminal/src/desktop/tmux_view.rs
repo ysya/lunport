@@ -9,7 +9,7 @@ use gpui_component::input::{InputEvent, InputState};
 #[cfg(feature = "owned-core")]
 use lunport_service::desktop_core::recent::{TmuxIdentity, TmuxWorkspace};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::HashMap,
     path::{Path, PathBuf},
     rc::Rc,
@@ -17,10 +17,12 @@ use std::{
 };
 
 mod location;
+mod pane_actions;
 mod render;
 mod terminate;
+mod window_actions;
 pub(crate) use render::spinner;
-pub use terminate::SessionTerminated;
+pub use terminate::WorkspaceClosed;
 use location::Location;
 
 const MISSING_RESUME: &str = "The tmux session you were using is no longer available.";
@@ -65,6 +67,7 @@ impl Port {
 struct PaneView {
     terminal: Entity<TerminalView>,
     size: (u16, u16),
+    dead: Rc<Cell<bool>>,
     error: Option<String>,
 }
 
@@ -81,6 +84,7 @@ pub struct TmuxView {
     sessions: Option<Vec<TmuxSession>>,
     name_input: Option<Entity<InputState>>,
     name_error: Option<&'static str>,
+    rename: Option<window_actions::Rename>,
     resume_unavailable: bool,
     snapshot: Option<Snapshot>,
     location: Location,
@@ -127,6 +131,7 @@ impl TmuxView {
             sessions: None,
             name_input: None,
             name_error: None,
+            rename: None,
             resume_unavailable: false,
             snapshot: None,
             location: Location::default(),
@@ -269,6 +274,7 @@ impl TmuxView {
         }
         self.status = reason;
         self.sessions = None;
+        self.rename = None;
         self.port.borrow_mut().session = None;
     }
 
@@ -538,7 +544,10 @@ impl TmuxView {
     fn apply(&mut self, changes: Vec<Update>, cx: &mut Context<Self>) {
         for change in changes {
             match change {
-                Update::Topology => self.command(Control::snapshot),
+                Update::Topology => {
+                    self.command(Control::subscribe_pane_state);
+                    self.command(Control::snapshot);
+                }
                 Update::Snapshot(model) => {
                     let attached = TmuxSession {
                         id: model.session_id.clone(),
@@ -555,7 +564,9 @@ impl TmuxView {
                     if !std::mem::replace(&mut self.recorded, true) {
                         self.remember_connection(cx);
                     }
-                    self.status = model.session_name.clone();
+                    if self.error().is_none() {
+                        self.status = model.session_name.clone();
+                    }
                     self.detach_warning = model.destroy_unattached;
                     if let Some(id) = self.focus_window.as_ref().filter(|id| model.windows.iter().any(|window| &window.id == *id)) {
                         self.location.switch_window(id);
@@ -597,7 +608,11 @@ impl TmuxView {
                     self.focus_window = None;
                     self.status = reason;
                 }
-                Update::SessionEnded => cx.emit(SessionTerminated),
+                Update::CloseWorkspace => {
+                    self.finish("Disconnected".into());
+                    cx.emit(WorkspaceClosed);
+                    break;
+                }
                 Update::Exit(reason) => {
                     self.after_end(reason, false, cx);
                     break;
@@ -623,31 +638,40 @@ impl TmuxView {
             .collect();
         self.panes.retain(|id, _| panes.iter().any(|p| &p.id == id));
         for Pane {
-            id, width, height, ..
+            id, width, height, dead, ..
         } in panes
         {
             let port = self.port.clone();
             let target = id.clone();
-            let pane = self.panes.entry(id.clone()).or_insert_with(|| PaneView {
-                terminal: cx.new(|cx| {
-                    TerminalView::new(
-                        move |bytes| {
-                            let _ = port.borrow_mut().command(|c| c.send_input(&target, bytes));
-                        },
-                        |_, _| {},
-                        cx,
-                    )
-                }),
-                size: (0, 0),
-                error: None,
+            let pane = self.panes.entry(id.clone()).or_insert_with(|| {
+                let dead = Rc::new(Cell::new(dead));
+                let input_dead = dead.clone();
+                PaneView {
+                    terminal: cx.new(|cx| {
+                        TerminalView::new(
+                            move |bytes| {
+                                if !input_dead.get() {
+                                    let _ = port.borrow_mut().command(|c| c.send_input(&target, bytes));
+                                }
+                            },
+                            |_, _| {},
+                            cx,
+                        )
+                    }),
+                    size: (0, 0),
+                    dead,
+                    error: None,
+                }
             });
-            if pane.size != (width, height) {
+            let resized = pane.size != (width, height);
+            let changed_state = pane.dead.replace(dead) != dead;
+            if resized {
                 pane.size = (width, height);
                 pane.terminal
                     .update(cx, |v, cx| v.set_remote_grid(width, height, cx));
-                if self.host.is_some() {
-                    self.request_capture(&id);
-                }
+            }
+            if (resized || changed_state) && self.host.is_some() {
+                self.request_capture(&id);
             }
         }
     }
@@ -682,6 +706,7 @@ impl TmuxView {
                         active_pane_id: "%0".into(),
                         width: 81,
                         height: 24,
+                        zoomed: false,
                         panes: (0..2)
                             .map(|i| Pane {
                                 id: format!("%{i}"),
@@ -691,6 +716,7 @@ impl TmuxView {
                                 height: 24,
                                 visible: true,
                                 active: i == 0,
+                                dead: false,
                             })
                             .collect(),
                     }],
@@ -739,6 +765,7 @@ impl TmuxView {
             height: 30,
             visible: true,
             active,
+            dead: i == 1,
         };
         this.apply(
             vec![
@@ -757,6 +784,7 @@ impl TmuxView {
                             active_pane_id: "%0".into(),
                             width: 121,
                             height: 30,
+                            zoomed: false,
                             panes: vec![pane(0, 0, 60, true), pane(1, 61, 60, false)],
                         },
                         TmuxWindow {
@@ -766,6 +794,7 @@ impl TmuxView {
                             active_pane_id: "%2".into(),
                             width: 121,
                             height: 30,
+                            zoomed: false,
                             panes: vec![pane(2, 0, 121, true)],
                         },
                     ],

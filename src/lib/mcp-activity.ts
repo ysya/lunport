@@ -6,7 +6,7 @@ import type { McpWindow } from "@/bindings/McpWindow";
 /** What became of an AI request, as the AI activity page sorts it; "unknown" is counted under All only. */
 export type ActivityKind = "succeeded" | "failed" | "not_run" | "error" | "unknown";
 /** The kinds of action the page filters by. */
-export type ActionKind = "command" | "transfer" | "tunnel" | "database" | "change" | "server_key";
+export type ActionKind = "command" | "transfer" | "tunnel" | "database" | "tmux" | "change" | "server_key";
 
 export interface ActivityResult { kind: ActivityKind; label: string }
 /** A row's title, the host apart from the words around it. */
@@ -46,6 +46,7 @@ const DONE = new Map([
   ["database_created", "Database created"], ["database_updated", "Database updated"], ["database_deleted", "Database deleted"],
   ["database_started", "Database started"], ["database_stopped", "Database stopped"],
   ["database_queried", "Query completed"], ["database_executed", "Write completed"],
+  ["tmux_succeeded", "Succeeded"],
 ]);
 /** The connection management outcomes that did not complete. */
 const NOT_DONE = new Set([
@@ -53,7 +54,7 @@ const NOT_DONE = new Set([
   "host_creation_not_completed", "host_update_not_completed", "host_key_not_verified", "transport_not_set", "transport_not_removed",
   "tunnel_not_created", "tunnel_not_updated", "tunnel_not_deleted", "tunnel_not_started",
   "database_not_created", "database_not_updated", "database_not_deleted", "database_not_started",
-  "database_not_queried", "database_not_executed",
+  "database_not_queried", "database_not_executed", "tmux_not_completed",
 ]);
 /** What an entry from before review and stop were recorded says when nothing ran; a command's own end is recorded as `allowed`. */
 const OLDER = new Map<string, ActivityResult>([
@@ -88,7 +89,7 @@ function ending(entry: McpAuditEntry): { result: ActivityResult; sentence: strin
 
 /** What became of the request: what stopped it, else what it recorded. Nothing is inferred from a missing exit status. */
 export function activityResult(entry: McpAuditEntry): ActivityResult {
-  if (entry.outcome === "database_write_uncertain") return { kind: "unknown", label: "Write outcome uncertain" };
+  if (entry.outcome === "database_write_uncertain" || entry.outcome === "tmux_write_uncertain") return { kind: "unknown", label: "Write outcome uncertain" };
   if (entry.stop) return STOPS[entry.stop.kind] ?? UNKNOWN;
   if (STARTING.has(entry.outcome)) return STILL_CONNECTING;
   const done = DONE.get(entry.outcome);
@@ -102,6 +103,7 @@ export function actionKind(entry: McpAuditEntry): ActionKind {
   if (entry.outcome.startsWith("scp_")) return "transfer";
   if (entry.outcome.startsWith("tunnel_")) return "tunnel";
   if (entry.outcome.startsWith("database_")) return "database";
+  if (entry.outcome.startsWith("tmux_")) return "tmux";
   if (entry.outcome.startsWith("host_key_")) return "server_key";
   if (entry.outcome.startsWith("transport_") || CHANGES.has(entry.outcome)) return "change";
   return "command";
@@ -143,6 +145,11 @@ const DOWNLOAD_TITLES: Columns = ["Downloaded a file from ", "Asked to download 
  * database on its public IP is reached through no host, so its title ends with its name. */
 export function activityTitle(entry: McpAuditEntry, kind: ActivityKind): ActivityTitle {
   const column = kind === "not_run" ? 1 : kind === "error" ? 2 : 0;
+  if (actionKind(entry) === "tmux") {
+    const before = entry.outcome === "tmux_write_uncertain" ? "tmux write outcome uncertain on "
+      : ["Completed a tmux operation on ", "Asked to use tmux on ", "Could not complete a tmux operation on "][column];
+    return { before, host: entry.alias, after: "" };
+  }
   const verbs = NAMED_VERBS.get(entry.outcome);
   if (verbs && actionKind(entry) === "database") {
     const named = `${verbs[column]} database${entry.database ? ` ${entry.database}` : ""}`;
@@ -186,6 +193,7 @@ export function reviewSentence(entry: McpAuditEntry): string {
         : entry.outcome === "database_queried" || entry.outcome === "database_not_queried" ? "Auto-log: queried without per-query review."
         : actionKind(entry) === "database" ? "Auto-log: started without per-database review."
         : actionKind(entry) === "transfer" ? "Auto-log: transferred without per-transfer review."
+        : actionKind(entry) === "tmux" ? "Auto-log: read tmux without per-operation review."
         : "Auto-log: ran without per-command review.";
     case "not_asked": return "This action has no approval step.";
   }
@@ -203,6 +211,7 @@ const WINDOWS: Record<McpWindow, string> = {
 
 /** What happened, in a sentence: how a command that ran ended, or what stopped the request and in which of Lunport's windows. */
 export function resultSentence(entry: McpAuditEntry, result: ActivityResult): string {
+  if (entry.outcome === "tmux_write_uncertain") return "The write may have completed. Check tmux before acting again. Lunport did not retry it.";
   if (entry.outcome === "database_write_uncertain") return "The write may have completed. Check the database before retrying. Lunport did not retry it.";
   if (entry.stop) {
     if (entry.stop.kind === "not_allowed") return "This host is not allowed for AI access.";

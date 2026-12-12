@@ -128,6 +128,36 @@ const PROPOSAL_WORDS: Record<string, ProposalWords> = {
     button: "Download file", hostLine: hostId,
     note: "The AI client cannot approve this request. Requests expire after 120 seconds.",
   },
+  list_tmux_sessions: {
+    title: "List remote tmux sessions?",
+    description: "Lunport will list sessions on the SSH account's default tmux server.",
+    button: "List sessions", hostLine: hostId,
+    note: "The MCP client cannot approve this request.",
+  },
+  list_tmux_panes: {
+    title: "List panes in this tmux session?",
+    description: "Lunport will list windows and panes in the session below.",
+    button: "List panes", hostLine: hostId,
+    note: "The MCP client cannot approve this request.",
+  },
+  read_tmux_pane: {
+    title: "Read this tmux pane?",
+    description: "Lunport will capture recent plain text from the pane below.",
+    button: "Read pane", hostLine: hostId,
+    note: "The capture is returned to the client. AI activity records only the operation and target.",
+  },
+  create_tmux_session: {
+    title: "Create this remote tmux session?",
+    description: "Lunport will start a named, detached session on the SSH account's default tmux server.",
+    button: "Create session", hostLine: hostId,
+    note: "Creating a session always requires approval, including in Auto-log.",
+  },
+  send_tmux_input: {
+    title: "Send input to this tmux pane?",
+    description: "Review the pane ID, exact text and whether Enter will be sent.",
+    button: "Send input", hostLine: hostId,
+    note: "Sending input always requires approval, including in Auto-log. AI activity records only the operation and target.",
+  },
   sudo_exec: {
     title: "Run this sudo command?",
     description: "Lunport will run this shell text once as root with sudo after you approve it. If sudo asks for a password, enter it in Lunport's separate authorization window. The AI client cannot answer for you.",
@@ -145,6 +175,9 @@ export function McpApprovalCardView({ request, busy, armed, expired = false, onA
   const transfer = proposal?.kind === "scp_upload" || proposal?.kind === "scp_download";
   const sudo = proposal?.kind === "sudo_exec";
   const sql = proposal?.kind === "query_database" || proposal?.kind === "execute_database";
+  const tmuxInput = proposal?.kind === "send_tmux_input";
+  const tmux = tmuxInput || proposal?.kind === "list_tmux_sessions" || proposal?.kind === "list_tmux_panes"
+    || proposal?.kind === "read_tmux_pane" || proposal?.kind === "create_tmux_session";
 
   return (
     <>
@@ -165,11 +198,11 @@ export function McpApprovalCardView({ request, busy, armed, expired = false, onA
               <p>Host: {revealHidden(request.alias)} · {words ? words.hostLine(request) : `ID: ${request.host_id ?? "Legacy alias"}`}</p>
               <p>Resolved: {endpoint}</p>
             </>}
-          {(!proposal || transfer || sudo) && <p>Route: {request.route.length ? request.route.map(revealHidden).join(" → ") : "Direct"}</p>}
+          {(!proposal || transfer || sudo || tmux) && <p>Route: {request.route.length ? request.route.map(revealHidden).join(" → ") : "Direct"}</p>}
           <McpAttribution requestedBy={request.requested_by} requesterId={request.requester_id} clientInfo={request.client_info} />
         </div>
-        {proposal && !sudo && !sql ? (
-          <dl className="space-y-2 rounded-lg border p-3 text-xs">
+        {proposal && !sudo && !sql && !tmuxInput ? (
+          (!tmux || proposal.settings.length > 0) && <dl className="space-y-2 rounded-lg border p-3 text-xs">
             {proposal.settings.map(([label, value]) => (
               <div key={label} className="grid grid-cols-[minmax(0,1fr)_minmax(0,2fr)] gap-3">
                 <dt className="text-muted-foreground">{revealHidden(label)}</dt>
@@ -178,8 +211,8 @@ export function McpApprovalCardView({ request, busy, armed, expired = false, onA
             ))}
           </dl>
         ) : <div className="space-y-1.5">
-          {sql && <dl className="space-y-1 rounded-lg border p-3 text-xs">{proposal?.settings.map(([label, value]) => <div key={label} className="flex gap-2"><dt className="text-muted-foreground">{revealHidden(label)}:</dt><dd>{revealHidden(value)}</dd></div>)}</dl>}
-          <p className="text-xs font-medium text-muted-foreground">{sql ? "SQL statement" : "Remote command"}</p>
+          {(sql || tmuxInput) && <dl className="space-y-1 rounded-lg border p-3 text-xs">{proposal?.settings.map(([label, value]) => <div key={label} className="flex gap-2"><dt className="text-muted-foreground">{revealHidden(label)}:</dt><dd>{revealHidden(value)}</dd></div>)}</dl>}
+          <p className="text-xs font-medium text-muted-foreground">{sql ? "SQL statement" : tmuxInput ? "Exact tmux input" : "Remote command"}</p>
           <pre className="max-h-56 overflow-auto whitespace-pre-wrap break-all rounded-lg border bg-muted/40 p-3 font-mono text-xs leading-relaxed text-foreground">
             {request.command}
           </pre>

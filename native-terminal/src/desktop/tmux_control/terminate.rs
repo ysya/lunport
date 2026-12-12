@@ -37,7 +37,7 @@ mod tests {
         control.feed(b"%begin 2 1 0\n%end 2 1 0\n%session-changed $3 scratch\n");
         control.snapshot().unwrap();
         let layout =
-            b"%begin 2 2 1\n$3|2|4:5|@12|0|1|80|24|0|%0|0|0|80|24|1|off|shell\n%end 2 2 1\n";
+            b"%begin 2 2 1\n$3|2|4:5|@12|0|1|80|24|0|%0|0|0|80|24|1|0|off|shell\n%end 2 2 1\n";
         assert!(matches!(&control.feed(layout)[..], [Update::Snapshot(_)]));
         control
     }
@@ -76,7 +76,7 @@ mod tests {
         wire.extend_from_slice(b"%exit\n");
         assert!(matches!(
             &control.feed(&wire)[..],
-            [Update::SessionEnded, Update::Exit(_)]
+            [Update::CloseWorkspace]
         ));
         assert!(control.kill_session().is_err());
 
@@ -86,6 +86,36 @@ mod tests {
             matches!(&control.feed(&reply("error"))[..], [Update::Error(reason)] if reason == "session not found")
         );
         assert!(!control.closed);
+    }
+
+    #[test]
+    fn losing_the_last_window_closes_the_attached_workspace() {
+        let mut control = attached();
+        control.kill_window("@12").unwrap();
+        assert!(matches!(&control.feed(&reply("end"))[..], [Update::Topology]));
+        control.snapshot().unwrap();
+        assert!(control.feed(b"%ex").is_empty());
+        assert!(matches!(&control.feed(b"it\n")[..], [Update::CloseWorkspace]));
+        assert!(control.tick().is_empty());
+        assert!(control.kill_session().is_err());
+
+        let mut control = attached();
+        assert!(matches!(&control.feed(b"%exit\n")[..], [Update::CloseWorkspace]));
+    }
+
+    #[test]
+    fn moving_to_another_session_closes_the_original_workspace() {
+        let mut control = attached();
+        let updates = control.feed(b"%session-changed $7 other\n%sessions-changed\n");
+        assert!(matches!(&updates[..], [Update::CloseWorkspace]));
+        assert!(control.kill_session().is_err());
+    }
+
+    #[test]
+    fn an_exit_with_a_protocol_error_keeps_the_reason() {
+        let mut control = attached();
+        assert!(matches!(&control.feed(b"%exit too far behind\n")[..],
+            [Update::Exit(reason)] if reason == "too far behind"));
     }
 
     #[test]

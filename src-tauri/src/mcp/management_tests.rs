@@ -407,7 +407,12 @@ fn records_tool_inventory_is_explicit() {
             "start_database",
             "stop_database",
             "query_database",
-            "execute_database"
+            "execute_database",
+            "list_tmux_sessions",
+            "list_tmux_panes",
+            "read_tmux_pane",
+            "create_tmux_session",
+            "send_tmux_input"
         ]
     );
 }

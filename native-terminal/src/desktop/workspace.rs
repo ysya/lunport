@@ -534,11 +534,10 @@ impl Workspace {
         let id = self.next_id;
         self.next_id += 1;
         self.notice = None;
-        // A session ended on request leaves its tab nothing to show.
         cx.subscribe_in(
             &view,
             window,
-            move |this, _, _: &crate::tmux_view::SessionTerminated, window, cx| {
+            move |this, _, _: &crate::tmux_view::WorkspaceClosed, window, cx| {
                 this.close(id, window, cx);
             },
         )
@@ -869,6 +868,9 @@ impl Workspace {
     }
 
     fn close(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        // A remote tmux session can end while the user is typing in another tab.
+        let previous_active = self.layout.active;
+        let closed_terminal_focused = self.terminal_focused(id, window, cx);
         #[cfg(feature = "owned-core")]
         let owner = match self.tab(id).map(|tab| &tab.content) {
             Some(Content::ConsoleTable { owner, view }) => {
@@ -894,7 +896,9 @@ impl Workspace {
         if let Some(owner) = owner {
             self.layout.select(owner);
         }
-        self.focus_tab(self.layout.active, window, cx);
+        if self.layout.active != previous_active || closed_terminal_focused {
+            self.focus_tab(self.layout.active, window, cx);
+        }
         cx.notify();
     }
 

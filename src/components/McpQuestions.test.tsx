@@ -35,6 +35,22 @@ function disabled(html: string, label: string) {
 }
 
 describe("MCP command review", () => {
+  it("shows the exact tmux pane, literal text and Enter choice for send review", () => {
+    const input = "  echo <hello>;  ";
+    const tmux = { ...request, alias: "web-1", command: input, host_proposal: { kind: "send_tmux_input", settings: [
+      ["Session ID", "$12"], ["Window ID", "@4"], ["Pane ID", "%31"], ["Send Enter", "No"],
+    ] as [string, string][] } };
+    const html = renderReview({ request: tmux });
+    expect(html).toContain("Send input to this tmux pane?");
+    expect(html).toContain("Host: web-1");
+    expect(html).toContain("Route: jump-id → stable-host");
+    expect(html).toContain("Pane ID");
+    expect(html).toContain("%31");
+    expect(html).toMatch(/Send Enter:<\/dt><dd>No<\/dd>/);
+    expect(html).toMatch(/>  echo &lt;hello&gt;;  <\/pre>/);
+    expect(html).toContain("Exact tmux input");
+    expect(html).not.toContain("Remote command");
+  });
   it("shows the full SQL and database for mandatory write review", () => {
     const sql = { ...request, alias: "Orders", command: "UPDATE orders SET status = 'done' WHERE id = 1", host_proposal: { kind: "execute_database", settings: [
       ["Saved database ID", "00000000000000b1"], ["Instance", "acme-prod-123456:asia-east1:orders-pg"],

@@ -40,6 +40,17 @@ afterEach(() => {
 });
 
 describe("AI activity results", () => {
+  it("uses tmux operation outcomes without requiring a shell exit status", () => {
+    const row = entry({ outcome: "tmux_succeeded", command: "read_tmux_pane: pane %31", ended: null, exit_code: null, review: "auto_log" });
+    expect(actionKind(row)).toBe("tmux");
+    expect(activityResult(row)).toEqual({ kind: "succeeded", label: "Succeeded" });
+    expect(titleText(activityTitle(row, "succeeded"))).toBe("Completed a tmux operation on web-1");
+    expect(reviewSentence(row)).toBe("Auto-log: read tmux without per-operation review.");
+
+    const uncertain = entry({ ...row, outcome: "tmux_write_uncertain", stop: stop("error") });
+    expect(activityResult(uncertain)).toEqual({ kind: "unknown", label: "Write outcome uncertain" });
+    expect(resultSentence(uncertain, activityResult(uncertain))).toContain("Check tmux before acting again.");
+  });
   it.each([
     [{ stop: stop("refused", "approval") }, "not_run", "Refused by you"],
     [{ stop: stop("no_answer", "server_key") }, "not_run", "No answer"],

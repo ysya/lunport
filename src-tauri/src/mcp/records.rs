@@ -1,5 +1,6 @@
 //! Records execution service shared by the OS-authenticated broker and native UI.
 use super::*;
+use super::tmux::{Operation as TmuxOperation, UNKNOWN_WRITE};
 use crate::session::{
     auth::{KeyStore, Owner, Reply},
     connect::{CancelToken, Connector, HostKeyConfirmer, HostKeyDecision, HostKeyQuestion},
@@ -169,8 +170,11 @@ pub(crate) fn ai_asker(context: &RequestContext, unreviewed: Option<Unreviewed>)
 }
 
 /// The tools whose call may need a Privileged Access Manager grant, and so take a `grant` suggestion.
-pub(crate) const GRANT_TOOLS: [&str; 9] =
-    ["ssh_exec", "ssh_sudo_exec", "scp_upload", "scp_download", "start_tunnel", "start_database", "query_database", "execute_database", "verify_host_key"];
+pub(crate) const GRANT_TOOLS: [&str; 14] = [
+    "ssh_exec", "ssh_sudo_exec", "scp_upload", "scp_download", "start_tunnel", "start_database",
+    "query_database", "execute_database", "verify_host_key", "list_tmux_sessions", "list_tmux_panes",
+    "read_tmux_pane", "create_tmux_session", "send_tmux_input",
+];
 
 /// `params` without its `grant` suggestion, and the suggestion: only `GRANT_TOOLS` take one, and it must be one
 /// (`GrantSuggestion::parse`). Taken out before a tool reads its arguments, so that the tools that check theirs strictly accept it.
@@ -538,7 +542,7 @@ pub(super) fn execute_context(
     context: RequestContext,
     authorize: &(dyn Fn(&McpPolicy, &str) -> Result<(), String> + Sync),
 ) -> Result<Value, String> {
-    execute_command_context(runtime, connector, alias, command, timeout, cancel, owner, approve, context, authorize, false)
+    execute_command_context(runtime, connector, alias, Operation::Shell { command, sudo: false }, timeout, cancel, owner, approve, context, authorize)
 }
 
 pub(super) fn execute_sudo_context(
@@ -553,7 +557,43 @@ pub(super) fn execute_sudo_context(
     context: RequestContext,
     authorize: &(dyn Fn(&McpPolicy, &str) -> Result<(), String> + Sync),
 ) -> Result<Value, String> {
-    execute_command_context(runtime, connector, alias, command, timeout, cancel, owner, approve, context, authorize, true)
+    execute_command_context(runtime, connector, alias, Operation::Shell { command, sudo: true }, timeout, cancel, owner, approve, context, authorize)
+}
+
+fn execute_tmux_context(
+    runtime: &McpRuntime,
+    connector: &Connector<'_>,
+    method: &str,
+    operation: &TmuxOperation,
+    cancel: &CancelToken,
+    owner: &dyn Owner,
+    approve: &(dyn Fn(&McpPendingRequest) -> ApprovalDecision + Sync),
+    context: RequestContext,
+    authorize: &(dyn Fn(&McpPolicy, &str) -> Result<(), String> + Sync),
+) -> Result<Value, String> {
+    execute_command_context(
+        runtime,
+        connector,
+        operation.alias(),
+        Operation::Tmux { method, operation },
+        60,
+        cancel,
+        owner,
+        approve,
+        context,
+        authorize,
+    )
+}
+
+enum Operation<'a> {
+    Shell {
+        command: &'a str,
+        sudo: bool,
+    },
+    Tmux {
+        method: &'a str,
+        operation: &'a TmuxOperation,
+    },
 }
 
 fn shell_quote(value: &str) -> String {
@@ -591,16 +631,23 @@ fn execute_command_context(
     runtime: &McpRuntime,
     connector: &Connector<'_>,
     alias: &str,
-    command: &str,
+    operation: Operation<'_>,
     timeout: u64,
     cancel: &CancelToken,
     owner: &dyn Owner,
     approve: &(dyn Fn(&McpPendingRequest) -> ApprovalDecision + Sync),
     mut context: RequestContext,
     authorize: &(dyn Fn(&McpPolicy, &str) -> Result<(), String> + Sync),
-    sudo: bool,
 ) -> Result<Value, String> {
-    if !display_safe_command(command) {
+    let (command, sudo, tmux) = match operation {
+        Operation::Shell { command, sudo } => (std::borrow::Cow::Borrowed(command), sudo, None),
+        Operation::Tmux { method, operation } => (
+            std::borrow::Cow::Owned(operation.command()), false, Some((method, operation)),
+        ),
+    };
+    // Shell text shown in the approval window has the existing display limit. tmux's
+    // generated script is separate from the bounded, validated fields shown for review.
+    if tmux.is_none() && !display_safe_command(&command) {
         return Err("Command is empty, unsafe to display, or exceeds 16384 bytes.".into());
     }
     if !(1..=300).contains(&timeout) {
@@ -650,13 +697,20 @@ fn execute_command_context(
         runtime,
         id: context.id.clone(),
     };
+    let (proposal, review_command) = if let Some((method, operation)) = tmux {
+        let (settings, text) = operation.review();
+        (Some(McpHostProposal { kind: method.into(), settings }), text)
+    } else {
+        let proposal = sudo.then(|| McpHostProposal { kind: "sudo_exec".into(), settings: Vec::new() });
+        (proposal, command.to_string())
+    };
     let request = McpPendingRequest {
-        host_proposal: sudo.then(|| McpHostProposal { kind: "sudo_exec".into(), settings: Vec::new() }),
+        host_proposal: proposal,
         database_id: None,
         id: context.id.clone(),
         alias: destination.alias.clone(),
         host_id: Some(host_id.clone()),
-        command: command.into(),
+        command: review_command,
         hostname: Some(destination.hostname.clone()),
         user: Some(destination.user.clone()),
         port: Some(destination.port.to_string()),
@@ -671,6 +725,7 @@ fn execute_command_context(
         requested_at_ms: unix_ms(),
     };
     let mode = policy.approval_mode;
+    let must_review = mode == ApprovalMode::Ask || sudo || tmux.is_some_and(|(_, op)| op.requires_review());
     let check = || {
         if cancel.is_cancelled() {
             return Err("MCP request was canceled".into());
@@ -696,7 +751,7 @@ fn execute_command_context(
     let mut decision = None;
     let declines = Declines::default();
     let owner = NotingOwner { inner: owner, declines: &declines };
-    let confirmer = ClientConfirmer::new(connector.confirmer, ai_asker(&context, if sudo { None } else { (mode == ApprovalMode::AutoLog).then_some(Unreviewed::Command) }));
+    let confirmer = ClientConfirmer::new(connector.confirmer, ai_asker(&context, (!must_review).then_some(Unreviewed::Command)));
     let result = std::thread::scope(|scope| {
         // Revoke/disable and disconnect wake native authentication and approval while the worker waits.
         scope.spawn(|| {
@@ -715,7 +770,7 @@ fn execute_command_context(
             if !policy.enabled || authorize(&policy, &host_id).is_err() {
                 return Err("MCP request was denied by host policy".into());
             }
-            if mode == ApprovalMode::Ask || sudo {
+            if must_review {
                 let decided = approve(&request);
                 decision = Some(decided);
                 match decided {
@@ -763,7 +818,7 @@ fn execute_command_context(
                 let mut nonce = [0u8; 16];
                 getrandom::fill(&mut nonce).map_err(|_| "Could not prepare sudo authentication.")?;
                 let marker = format!("LUNPORT_SUDO_{}:", nonce.iter().map(|byte| format!("{byte:02x}")).collect::<String>());
-                let actual = sudo_command(command, &marker);
+                let actual = sudo_command(&command, &marker);
                 let hop = connected.target.hops.last().ok_or("No destination.")?.reference();
                 Some((marker, actual, hop))
             } else { None };
@@ -786,12 +841,23 @@ fn execute_command_context(
                     };
                     connected.session.exec_with_prompt(actual, marker, Duration::from_secs(timeout), 128 * 1024, &ask)
                 } else {
-                    connected.session.exec(command, Duration::from_secs(timeout), 128 * 1024)
+                    let output_limit = tmux.map_or(128 * 1024, |(_, op)| op.max_bytes());
+                    connected.session.exec(&command, Duration::from_secs(timeout), output_limit)
                 };
                 over.store(true, Ordering::SeqCst);
                 output
             });
             connected.session.close();
+            if let Some((_, operation)) = tmux {
+                // A canceled or failed transport may have lost the response to a write
+                // already applied by tmux. Never include raw stdout, stderr or SSH errors.
+                return match output {
+                    Ok(output) if !cancel.is_cancelled() => operation.parse_output(output),
+                    _ if operation.requires_review() => Err(UNKNOWN_WRITE.into()),
+                    _ if cancel.is_cancelled() => Err("MCP request was canceled".into()),
+                    _ => Err("Remote tmux execution failed.".into()),
+                };
+            }
             if cancel.is_cancelled() && output.is_err() {
                 return Ok(
                     json!({"stdout":"","stderr":"","ended":"canceled","exit_code":null,"signal":null,"truncated":false}),
@@ -806,10 +872,10 @@ fn execute_command_context(
         done.store(true, Ordering::SeqCst);
         result
     });
-    let value = result.as_ref().ok();
+    let shell_result = if tmux.is_none() { result.as_ref().ok() } else { None };
     let review = if !allowed {
         None
-    } else if mode == ApprovalMode::AutoLog && !sudo {
+    } else if !must_review {
         Some(McpReview::AutoLog)
     } else {
         decision.and_then(review_of)
@@ -822,7 +888,11 @@ fn execute_command_context(
     runtime.record(McpAuditEntry {
         id: context.id,
         alias: destination.alias.clone(),
-        command: if sudo { format!("sudo: {command}") } else { command.into() },
+        command: match tmux {
+            Some((method, operation)) => format!("{method}: {}", operation.summary()),
+            None if sudo => format!("sudo: {command}"),
+            None => command.into_owned(),
+        },
         client: "mcp".into(),
         host_id: Some(host_id),
         mode,
@@ -831,7 +901,13 @@ fn execute_command_context(
         client_info: context.client_info,
         at_ms: request.requested_at_ms,
         completed_at_ms: unix_ms(),
-        outcome: if cancel.is_cancelled() {
+        outcome: if tmux.is_some() {
+            match &result {
+                Ok(_) if !cancel.is_cancelled() => "tmux_succeeded",
+                Err(error) if error == UNKNOWN_WRITE => "tmux_write_uncertain",
+                _ => "tmux_not_completed",
+            }
+        } else if cancel.is_cancelled() {
             "canceled"
         } else if result.is_ok() {
             "allowed"
@@ -851,11 +927,11 @@ fn execute_command_context(
             "error"
         }
         .into(),
-        ended: value.and_then(|v| v["ended"].as_str().map(str::to_owned)),
-        exit_code: value
+        ended: shell_result.and_then(|v| v["ended"].as_str().map(str::to_owned)),
+        exit_code: shell_result
             .and_then(|v| v["exit_code"].as_u64())
             .and_then(|n| i64::try_from(n).ok()),
-        signal: value.and_then(|v| v["signal"].as_str().map(str::to_owned)),
+        signal: shell_result.and_then(|v| v["signal"].as_str().map(str::to_owned)),
         detail: None,
         review,
         stop,
@@ -1018,6 +1094,11 @@ pub(super) fn validate_method(method: &str) -> Result<(), String> {
             | "get_effective_config"
             | "ssh_exec"
             | "ssh_sudo_exec"
+            | "list_tmux_sessions"
+            | "list_tmux_panes"
+            | "read_tmux_pane"
+            | "create_tmux_session"
+            | "send_tmux_input"
             | "scp_upload"
             | "scp_download"
             | "create_host"
@@ -1208,6 +1289,16 @@ pub(crate) fn dispatch<H: super::host::Host>(
             permissions::ensure_record(&policy, &records, &found.host.id)?;
             metadata(&records, &found)
         }
+        "list_tmux_sessions" | "list_tmux_panes" | "read_tmux_pane" | "create_tmux_session" | "send_tmux_input" => {
+            let operation = TmuxOperation::parse(method, params)?;
+            let asker = if operation.requires_review() {
+                ai_asker(&context, None)
+            } else {
+                asker(&context, policy.approval_mode, Unreviewed::Command)
+            };
+            let owner = host.owner(asker, context.id.clone(), cancel.clone());
+            execute_tmux_context(runtime, connector, method, &operation, cancel, &owner, &approve, context, &authorize)
+        }
         "ssh_exec" | "ssh_sudo_exec" => {
             let sudo = method == "ssh_sudo_exec";
             if sudo && params.as_object().is_none_or(|object| object.keys().any(|key| !matches!(key.as_str(), "alias" | "command" | "timeout_seconds"))) {
@@ -1377,6 +1468,272 @@ mod behavior_tests {
             approve,
         )
     }
+    fn run_tmux(
+        runtime: &McpRuntime,
+        engine: &FakeEngine,
+        method: &str,
+        params: &Value,
+        cancel: &CancelToken,
+        approve: &(dyn Fn(&McpPendingRequest) -> ApprovalDecision + Sync),
+    ) -> Result<Value, String> {
+        let operation = TmuxOperation::parse(method, params)?;
+        let connector = Connector {
+            grants: crate::session::grants::GrantGates::for_tests(),
+            engine,
+            directory: &directory(
+                AuthMethod::Key {
+                    key_id: "k-plain".into(),
+                },
+                true,
+            ),
+            keys: &FakeKeys::new(),
+            keychain: &MemKeychain::default(),
+            confirmer: &FakeConfirmer::default(),
+        };
+        execute_tmux_context(
+            runtime,
+            &connector,
+            method,
+            &operation,
+            cancel,
+            &FakeOwner::default(),
+            approve,
+            RequestContext::default(),
+            &ensure_allowed,
+        )
+    }
+
+    fn tmux_input(enter: bool) -> Value {
+        json!({
+            "alias": "id-web",
+            "target": {"session_id": "$1", "session_created": "2", "server": "3:4", "window_id": "@5", "pane_id": "%6"},
+            "text": "  INPUT_SECRET_SENTINEL  ",
+            "enter": enter
+        })
+    }
+
+    #[test]
+    fn tmux_writes_always_review_the_exact_target_and_literal_input() {
+        for (method, params) in [
+            (
+                "create_tmux_session",
+                json!({"alias": "id-web", "name": "build"}),
+            ),
+            ("send_tmux_input", tmux_input(false)),
+            ("send_tmux_input", tmux_input(true)),
+        ] {
+            let runtime = runtime(ApprovalMode::AutoLog);
+            let engine = FakeEngine::new();
+            let reviewed = AtomicBool::new(false);
+            let result = run_tmux(
+                &runtime,
+                &engine,
+                method,
+                &params,
+                &CancelToken::default(),
+                &|request| {
+                    reviewed.store(true, Ordering::SeqCst);
+                    assert_eq!(request.host_id.as_deref(), Some("id-web"));
+                    let proposal = request.host_proposal.as_ref().unwrap();
+                    assert_eq!(proposal.kind, method);
+                    if method == "send_tmux_input" {
+                        assert_eq!(request.command, params["text"].as_str().unwrap());
+                        for (label, value) in [
+                            ("Session ID", "$1"),
+                            ("Session created", "2"),
+                            ("Server", "3:4"),
+                            ("Window ID", "@5"),
+                            ("Pane ID", "%6"),
+                            (
+                                "Send Enter",
+                                if params["enter"] == true { "Yes" } else { "No" },
+                            ),
+                        ] {
+                            assert!(
+                                proposal.settings.contains(&(label.into(), value.into())),
+                                "{proposal:?}"
+                            );
+                        }
+                    } else {
+                        assert!(request.command.is_empty());
+                        assert!(proposal
+                            .settings
+                            .contains(&("Session name".into(), "build".into())));
+                    }
+                    ApprovalDecision::Deny
+                },
+            );
+            assert!(reviewed.load(Ordering::SeqCst));
+            assert!(result.unwrap_err().contains("denied"));
+            assert!(engine.events().is_empty());
+            let entry = &runtime.status().recent[0];
+            assert_eq!(entry.outcome, "tmux_not_completed");
+            assert!(entry.command.contains(method), "{entry:?}");
+            assert!(!serde_json::to_string(entry)
+                .unwrap()
+                .contains("INPUT_SECRET_SENTINEL"));
+        }
+    }
+
+    #[test]
+    fn tmux_host_policy_revocation_and_cancel_stop_before_remote_execution() {
+        let engine = FakeEngine::new();
+        let runtime = runtime(ApprovalMode::AutoLog);
+        let method = "send_tmux_input";
+        let params = tmux_input(false);
+        let cancel = CancelToken::default();
+        let canceled = run_tmux(&runtime, &engine, method, &params, &cancel, &|_| {
+            ApprovalDecision::Cancel
+        })
+        .unwrap_err();
+        assert!(canceled.contains("canceled"));
+        assert!(cancel.is_cancelled());
+        assert!(engine.events().is_empty());
+
+        let cancel = CancelToken::default();
+        let revoked = run_tmux(&runtime, &engine, method, &params, &cancel, &|_| {
+            runtime.policy.lock().unwrap().allowed_hosts.clear();
+            ApprovalDecision::Allow
+        })
+        .unwrap_err();
+        assert!(
+            revoked.contains("canceled") || revoked.contains("allowed"),
+            "{revoked}"
+        );
+        assert!(engine.events().is_empty());
+
+        let denied = run_tmux(
+            &runtime,
+            &engine,
+            method,
+            &params,
+            &CancelToken::default(),
+            &|_| panic!("denied hosts never ask"),
+        )
+        .unwrap_err();
+        assert!(denied.contains("host policy"));
+        assert_eq!(runtime.status().recent[0].outcome, "tmux_not_completed");
+        assert!(engine.events().is_empty());
+    }
+
+    #[test]
+    fn tmux_reads_follow_approval_mode_and_record_only_metadata() {
+        let method = "read_tmux_pane";
+        let params = json!({"alias": "id-web", "target": tmux_input(false)["target"]});
+        let operation = TmuxOperation::parse(method, &params).unwrap();
+        for mode in [ApprovalMode::Ask, ApprovalMode::AutoLog] {
+            let runtime = runtime(mode);
+            let directory = tempfile::tempdir().unwrap();
+            let audit = directory.path().join("session-log.jsonl");
+            runtime.load_audit(audit.clone());
+            let engine = FakeEngine::new().with_exec(
+                &operation.command(),
+                ExecResult {
+                    stdout: b"LUNPORT_TMUX_READ\nCAPTURE_SECRET_SENTINEL\n".to_vec(),
+                    stderr: Vec::new(),
+                    ended: Ended::Exited,
+                    exit_code: Some(0),
+                    signal: None,
+                    truncated: false,
+                },
+            );
+            let reviewed = AtomicBool::new(false);
+            let response = run_tmux(
+                &runtime,
+                &engine,
+                method,
+                &params,
+                &CancelToken::default(),
+                &|request| {
+                    reviewed.store(true, Ordering::SeqCst);
+                    assert!(request.command.is_empty());
+                    assert_eq!(request.host_proposal.as_ref().unwrap().kind, method);
+                    ApprovalDecision::Allow
+                },
+            )
+            .unwrap();
+            assert_eq!(reviewed.load(Ordering::SeqCst), mode == ApprovalMode::Ask);
+            assert_eq!(
+                response,
+                json!({
+                    "text": "CAPTURE_SECRET_SENTINEL\n",
+                    "lines": 100,
+                    "byte_limit": 65536,
+                    "truncated": false,
+                })
+            );
+            let entry = &runtime.status().recent[0];
+            assert_eq!(entry.outcome, "tmux_succeeded");
+            assert_eq!(
+                entry.review,
+                Some(if mode == ApprovalMode::Ask {
+                    McpReview::Approved
+                } else {
+                    McpReview::AutoLog
+                })
+            );
+            assert!(
+                entry.command.contains(method) && entry.command.contains("%6"),
+                "{entry:?}"
+            );
+            let persisted = std::fs::read_to_string(audit).unwrap();
+            assert!(
+                !persisted.contains("CAPTURE_SECRET_SENTINEL"),
+                "{persisted}"
+            );
+        }
+    }
+
+    #[test]
+    fn lost_or_invalid_tmux_write_response_is_an_audited_error_without_secrets() {
+        let method = "send_tmux_input";
+        let params = tmux_input(true);
+        let operation = TmuxOperation::parse(method, &params).unwrap();
+        for ended in [Ended::Exited, Ended::Disconnected] {
+            let runtime = runtime(ApprovalMode::AutoLog);
+            let engine = FakeEngine::new().with_exec(
+                &operation.command(),
+                ExecResult {
+                    stdout: b"UNEXPECTED_STDOUT_SENTINEL".to_vec(),
+                    stderr: b"UNEXPECTED_STDERR_SENTINEL".to_vec(),
+                    ended,
+                    exit_code: (ended == Ended::Exited).then_some(0),
+                    signal: None,
+                    truncated: false,
+                },
+            );
+            let error = run_tmux(
+                &runtime,
+                &engine,
+                method,
+                &params,
+                &CancelToken::default(),
+                &|_| ApprovalDecision::Allow,
+            )
+            .unwrap_err();
+            assert_eq!(error, UNKNOWN_WRITE);
+            let entry = &runtime.status().recent[0];
+            assert_eq!(entry.outcome, "tmux_write_uncertain");
+            assert_eq!(entry.review, Some(McpReview::Approved));
+            let audit = serde_json::to_string(entry).unwrap();
+            for secret in [
+                "INPUT_SECRET_SENTINEL",
+                "UNEXPECTED_STDOUT_SENTINEL",
+                "UNEXPECTED_STDERR_SENTINEL",
+            ] {
+                assert!(!audit.contains(secret) && !error.contains(secret));
+            }
+            assert_eq!(
+                engine
+                    .events()
+                    .iter()
+                    .filter(|event| matches!(event, FakeEvent::Exec { .. }))
+                    .count(),
+                1
+            );
+        }
+    }
+
     #[test]
     fn denied_host_never_reaches_engine_and_is_audited() {
         let r = runtime(ApprovalMode::Ask);
@@ -2033,13 +2390,18 @@ mod behavior_tests {
     /// Every host key window an AI request opens names the AI client as Lunport observed it, and in Auto-log says that the command runs
     /// without per-command review once the key is trusted.
     #[test]
-    fn take_grant_strips_the_suggestion_for_the_nine_tools() {
+    fn take_grant_strips_the_suggestion_for_supported_tools() {
         use crate::session::protocol::GrantSuggestion;
         assert_eq!(
             GRANT_TOOLS,
-            ["ssh_exec", "ssh_sudo_exec", "scp_upload", "scp_download", "start_tunnel", "start_database", "query_database", "execute_database", "verify_host_key"]
+            [
+                "ssh_exec", "ssh_sudo_exec", "scp_upload", "scp_download", "start_tunnel", "start_database",
+                "query_database", "execute_database", "verify_host_key", "list_tmux_sessions", "list_tmux_panes",
+                "read_tmux_pane", "create_tmux_session", "send_tmux_input",
+            ]
         );
         for tool in GRANT_TOOLS {
+            assert!(validate_method(tool).is_ok(), "{tool}");
             let (params, grant) = take_grant(tool, &json!({"alias": "web-1", "grant": {"minutes": 30}})).unwrap();
             assert_eq!(params, json!({"alias": "web-1"}), "{tool}");
             assert_eq!(grant, Some(GrantSuggestion { justification: None, minutes: Some(30) }), "{tool}");
