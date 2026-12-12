@@ -81,15 +81,12 @@ fn recovery(shell: &Shell, phase: Phase) -> Recovery {
         };
     }
     match phase {
-        Phase::Waiting => {
-            let (attempt, of) = shell.attempt_number();
-            Recovery {
-                title: "Reconnecting automatically".into(),
-                text: format!("Attempt {attempt} of {of} · Enter to retry now"),
-                hint: "Previous output stays here. Reconnect opens a new shell.",
-                needs_key: false,
-            }
-        }
+        Phase::Waiting => Recovery {
+            title: "Reconnecting automatically".into(),
+            text: format!("Attempt {} · Enter to retry now", shell.attempt_number()),
+            hint: "Previous output stays here. Reconnect opens a new shell.",
+            needs_key: false,
+        },
         Phase::Failed => Recovery {
             title: "Connection failed".into(),
             text: shell.status.clone(),

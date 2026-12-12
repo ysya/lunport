@@ -282,18 +282,20 @@ impl TmuxView {
         self.finish(reason);
         match self.recovery.ended(retryable, crate::settings::auto_reconnect(cx), Instant::now()) {
             Next::Stay => {}
-            Next::Paused => self.status = reconnect::PAUSED.into(),
             Next::Retry(number, delay) => {
                 self.status = reconnect::waiting(number);
                 let port = Rc::downgrade(&self.port);
                 self.retry = Some(cx.spawn(async move |view, cx| {
-                    cx.background_executor().timer(delay).await;
+                    let renewed = reconnect::wait(delay, cx.background_executor()).await;
                     let _ = view.update(cx, |this, cx| {
                         if !this.ended || port.as_ptr() != Rc::as_ptr(&this.port) {
                             return;
                         }
                         if let Some(retry) = this.retry.take() {
                             retry.detach();
+                            if renewed {
+                                this.recovery.renew();
+                            }
                             if crate::settings::auto_reconnect(cx) {
                                 this.restart(true, false, cx);
                             } else {
@@ -734,7 +736,7 @@ impl TmuxView {
         self.receive(Event::Opened, cx);
         self.receive(Event::Lost("Connection lost".into()), cx);
         assert!(self.ended && self.retry.is_some());
-        assert_eq!(self.status, "Waiting to reconnect (1/5)");
+        assert_eq!(self.status, "Waiting to reconnect (attempt 1)");
         self.stop_retrying(cx);
         assert!(self.ended && self.retry.is_none() && !self.recovery.retrying());
         assert_eq!(self.status, "Disconnected");
