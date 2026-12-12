@@ -1,5 +1,24 @@
 # Changelog
 
+## [2.5.0](https://github.com/ysya/lunport/compare/v2.4.0...v2.5.0) (2026-12-12)
+
+
+### Features
+
+* **desktop:** streamline host workflows and soften dropdown shadows ([#32](https://github.com/ysya/lunport/issues/32)) ([669732f](https://github.com/ysya/lunport/commit/669732fa69ea40ffad6628d7e2ce309e552e2e5a))
+* **tmux:** add window and pane actions and tmux tools for AI clients ([#40](https://github.com/ysya/lunport/issues/40)) ([c0f6d11](https://github.com/ysya/lunport/commit/c0f6d11e7634c7ba33aab19355473690c6e562af))
+
+
+### Bug Fixes
+
+* **cli:** ask in the app before a terminal outside it connects ([#39](https://github.com/ysya/lunport/issues/39)) ([d02fe76](https://github.com/ysya/lunport/commit/d02fe76a6dcce1cd86fcabea5a8a9a3a4d7ef313))
+* **desktop:** make hover recolour tab names, links and icons ([#41](https://github.com/ysya/lunport/issues/41)) ([324eceb](https://github.com/ysya/lunport/commit/324eceb4702505b7dfd25b31a5aa759e3a7db8c1))
+* **desktop:** resolve UI logic conflicts and remove unreachable surfaces ([#38](https://github.com/ysya/lunport/issues/38)) ([956cae2](https://github.com/ysya/lunport/commit/956cae227001e7a05021a2a28a07d2695e50b3eb))
+* **desktop:** send Tab to the shell instead of moving window focus ([#34](https://github.com/ysya/lunport/issues/34)) ([06998d7](https://github.com/ysya/lunport/commit/06998d71c4d95a5b0bc68a70a56ec65c4a14dd2b))
+* **ssh:** wait for a slow terminal instead of dropping its output ([#37](https://github.com/ysya/lunport/issues/37)) ([33b7062](https://github.com/ysya/lunport/commit/33b70623d2ecb986c09e6b3989acaf633dd82379))
+* tighten AI approvals, terminal history and sync polling ([#35](https://github.com/ysya/lunport/issues/35)) ([6ddbe0e](https://github.com/ysya/lunport/commit/6ddbe0ef732e4f39720fffca67d1d3c2f675f88f))
+* trim idle sync work and bind updates to their release file ([#36](https://github.com/ysya/lunport/issues/36)) ([c2bda23](https://github.com/ysya/lunport/commit/c2bda23db2631f43ea68ffe3ec6b3d686e04e676))
+
 ## [2.4.0](https://github.com/ysya/lunport/compare/v2.2.0...v2.4.0) (2026-12-04)
 
 
