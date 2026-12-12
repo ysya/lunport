@@ -19,6 +19,8 @@ pub(super) enum Phase {
     /// The host's key or a credential is waiting for the person's answer.
     Question,
     Open,
+    /// The shell is open and its server does not answer.
+    Silent,
     /// An automatic attempt to reconnect is waiting for its turn.
     Waiting,
     Failed,
@@ -40,7 +42,7 @@ impl Shell {
                 Phase::Ended
             }
         } else if self.port.ready.get() {
-            Phase::Open
+            if self.health.link.silent() { Phase::Silent } else { Phase::Open }
         } else {
             Phase::Connecting
         }
@@ -151,15 +153,33 @@ fn small(id: impl Into<gpui::ElementId>, icon: Option<&str>, label: impl Into<Sh
     )
 }
 
-/// What a session's state looks like at `size` rems: a turning loader while it connects, an alert when it failed, an unplugged
-/// cable when it ended, otherwise the kind of session.
-fn state_icon(id: impl Into<gpui::ElementId>, state: Option<Phase>, kind: &'static str, size: f32, danger: Hsla) -> gpui::AnyElement {
+/// What a session's state looks like at `size` rems: a turning loader while it connects, an alert when it failed or does not answer,
+/// an unplugged cable when it ended, otherwise the kind of session.
+fn state_icon(id: impl Into<gpui::ElementId>, state: Option<Phase>, kind: &'static str, size: f32, danger: Hsla, warning: Hsla) -> gpui::AnyElement {
     match state {
         Some(Phase::Connecting | Phase::Question | Phase::Waiting) => spinner(id, size).into_any_element(),
         Some(Phase::Failed) => ui::icon("circle-alert").size(rems(size)).text_color(danger).into_any_element(),
+        Some(Phase::Silent) => ui::icon("circle-alert").size(rems(size)).text_color(warning).into_any_element(),
         Some(Phase::Ended) => ui::icon("unplug").size(rems(size)).into_any_element(),
         _ => ui::icon(kind).size(rems(size)).into_any_element(),
     }
+}
+
+/// The glyph of an open connection in the status bar.
+fn link_icon(troubled: bool) -> gpui::AnyElement {
+    ui::icon(if troubled { "circle-alert" } else { "check" }).size(rems(0.75)).into_any_element()
+}
+
+/// The state of a connection in the status bar.
+fn state_label(glyph: gpui::AnyElement, label: String) -> gpui::Div {
+    div()
+        .flex()
+        .flex_none()
+        .max_w(gpui::relative(0.5))
+        .items_center()
+        .gap(rems(0.33))
+        .child(glyph)
+        .child(div().truncate().child(label))
 }
 
 impl Workspace {
@@ -202,6 +222,8 @@ impl Workspace {
                     Phase::Ended
                 } else if view.connecting() {
                     Phase::Connecting
+                } else if view.link().silent() {
+                    Phase::Silent
                 } else {
                     Phase::Open
                 };
@@ -272,14 +294,14 @@ impl Workspace {
             // tab's colour, and its ×.
             let hover = theme.accent;
             let close_hover = if chosen { theme.accent } else { hover.blend(theme.foreground.opacity(0.12)) };
-            let (foreground, danger) = (theme.foreground, theme.danger);
+            let (foreground, danger, warning) = (theme.foreground, theme.danger, theme.warning);
             let label = SharedString::from(Self::tab_label(tab, cx));
             let symbol = if chosen {
-                div().child(state_icon(("tab-state", id), state, kind, 0.875, danger))
+                div().child(state_icon(("tab-state", id), state, kind, 0.875, danger, warning))
             } else {
                 ui::hover_restyle(
                     move |shown| shown.text_color(foreground),
-                    move |shown| state_icon((if shown { "tab-state-hovered" } else { "tab-state" }, id), state, kind, 0.875, danger),
+                    move |shown| state_icon((if shown { "tab-state-hovered" } else { "tab-state" }, id), state, kind, 0.875, danger, warning),
                 )
             };
             strip = strip.child(
@@ -456,34 +478,30 @@ impl Workspace {
                 let label = match phase {
                     Phase::Failed => recovery(shell, phase).title,
                     Phase::Question => "Authentication required".into(),
+                    Phase::Open | Phase::Silent => shell.health.label(),
                     _ => shell.status.clone(),
                 };
+                let troubled = matches!(phase, Phase::Open | Phase::Silent) && shell.health.troubled();
+                let status = label.clone();
                 let glyph = match phase {
                     Phase::Connecting | Phase::Question | Phase::Waiting => {
                         spinner(("status-state", id), 0.75).into_any_element()
                     }
                     Phase::Failed => ui::icon("circle-alert").size(rems(0.75)).into_any_element(),
-                    Phase::Open => ui::icon("check").size(rems(0.75)).into_any_element(),
+                    Phase::Open | Phase::Silent => link_icon(troubled),
                     Phase::Ended => ui::icon("unplug").size(rems(0.75)).into_any_element(),
                 };
                 let address = self.address(Some(&shell.host_id));
                 connection = connection
                     .child(div().min_w_0().truncate().child(address.clone()))
                     .child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .max_w(gpui::relative(0.5))
-                            .items_center()
-                            .gap(rems(0.33))
+                        state_label(glyph, label)
                             .when(phase == Phase::Failed, |status| status.text_color(theme.danger))
-                            .child(glyph)
-                            .child(div().truncate().child(label)),
+                            .when(troubled, |status| status.text_color(theme.warning)),
                     );
                 let searchable = phase != Phase::Question;
                 let (cols, rows) = shell.port.dimensions.get();
                 let name = self.tab(id).map(|tab| tab.name.clone()).unwrap_or_default();
-                let status = shell.status.clone();
                 let waiting = shell.waiting();
                 let reconnects = shell.reconnects(cx);
                 let text_size = crate::settings::terminal_font_size(cx);
@@ -493,7 +511,7 @@ impl Workspace {
                 #[cfg(not(all(debug_assertions, feature = "owned-core")))]
                 let preview_options = false;
                 actions = actions
-                    .when(phase == Phase::Open, |actions| {
+                    .when(matches!(phase, Phase::Open | Phase::Silent), |actions| {
                         actions.child(
                             icon_extra_small(("reconnect", id), "rotate-cw", "Reconnect terminal")
                                 .on_click(cx.listener(move |this, _, window, cx| this.request_reconnect(id, window, cx))),
@@ -594,7 +612,7 @@ impl Workspace {
                                             .on_click(on(|this, id, window, cx| this.request_reconnect(id, window, cx))),
                                     )
                                     .when(
-                                        matches!(phase, Phase::Open | Phase::Connecting | Phase::Question | Phase::Waiting),
+                                        matches!(phase, Phase::Open | Phase::Silent | Phase::Connecting | Phase::Question | Phase::Waiting),
                                         |menu| {
                                             menu.item(
                                                 ui::danger_item(
@@ -635,7 +653,14 @@ impl Workspace {
                     .child(div().min_w_0().truncate().child(self.address(read.host_id())))
                     .children(session.clone().map(|name| {
                         div().min_w_0().truncate().text_color(theme.foreground).child(name)
-                    }));
+                    }))
+                    .when(attached, |connection| {
+                        let silent = read.link().silent();
+                        connection.child(
+                            state_label(link_icon(silent), read.link().label())
+                                .when(silent, |state| state.text_color(theme.warning)),
+                        )
+                    });
                 if read.may_end_on_detach() {
                     warning = Some(
                         div()

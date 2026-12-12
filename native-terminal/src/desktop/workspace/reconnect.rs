@@ -419,6 +419,17 @@ impl Workspace {
             .update(cx, |this, cx| {
                 assert_eq!(this.shell(id).unwrap().attempt, attempt + 2);
                 this.receive(id, attempt + 2, Event::Opened, cx);
+                for (link, phase) in [
+                    (crate::link::Link { round_trip_ms: None, silent_secs: 6 }, terminal_chrome::Phase::Silent),
+                    (crate::link::Link { round_trip_ms: Some(38), silent_secs: 0 }, terminal_chrome::Phase::Open),
+                ] {
+                    this.receive(id, attempt + 2, Event::Link(link), cx);
+                    let shell = this.shell(id).unwrap();
+                    assert!(shell.phase() == phase && !shell.ended);
+                }
+                this.receive(id, attempt + 2, Event::Status("Terminal input is busy or closed".into()), cx);
+                let shell = this.shell(id).unwrap();
+                assert_eq!((shell.status.as_str(), shell.health.label().as_str()), ("Connected", "Terminal input is busy or closed"));
                 this.receive(
                     id,
                     attempt + 2,

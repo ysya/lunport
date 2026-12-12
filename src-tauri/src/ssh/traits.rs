@@ -9,7 +9,7 @@ use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
 use super::error::{AuthError, ConnectError, SessionError};
-use super::types::{DisconnectReason, ExecResult, Exit, HopRef, HostKey, HostKeyVerdict, Prompt, Pty, RemoteListing, RsaHash, Secret, Signature, Target};
+use super::types::{DisconnectReason, Endpoints, ExecResult, Exit, HopRef, HostKey, HostKeyVerdict, Prompt, Pty, RemoteListing, RsaHash, Secret, Signature, Target};
 
 /// Opens connections. Implemented by the russh engine and by the fake used in broker, MCP and CLI tests.
 pub trait SshEngine: Send + Sync {
@@ -97,6 +97,18 @@ pub trait Session: Send + Sync {
     /// before the connection can see its end, so a session found dead answers at once. The default is `None`: an engine without IAP
     /// tunnels.
     fn tunnel_end(&self) -> Option<crate::gcp::iap::IapError> {
+        None
+    }
+
+    /// Asks the destination whether it still answers and returns at once. `answered` is called with the time the answer took, on a thread
+    /// of the engine's, so it must be quick. A question cannot be taken back: on a silent link it is answered when the link recovers,
+    /// and `answered` is dropped without a call when the connection ends first. Ask one question at a time: they share the queue of the
+    /// shells' input. The default never answers.
+    fn ping(&self, _answered: Box<dyn FnOnce(Duration) + Send>) {}
+
+    /// The TCP connection that carries the session, to the first hop. `None` for a Google Cloud IAP tunnel, which carries on over
+    /// another TCP connection when its own is lost, and for an engine that has none.
+    fn endpoints(&self) -> Option<Endpoints> {
         None
     }
 

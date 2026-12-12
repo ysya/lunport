@@ -66,8 +66,14 @@ impl TmuxView {
         !self.ended && self.active().is_some()
     }
 
-    /// The message tmux gave after the session was attached, which the tab shows until it is dismissed.
+    /// What the tab shows below the panes until it is dismissed: what the connection did not take, which also goes by itself once the
+    /// server is heard, or what tmux refused.
     pub(super) fn error(&self) -> Option<&str> {
+        self.health.warning().filter(|_| !self.ended).or_else(|| self.refusal())
+    }
+
+    /// The message tmux gave after the session was attached.
+    pub(super) fn refusal(&self) -> Option<&str> {
         let snapshot = self.snapshot.as_ref().filter(|_| !self.ended)?;
         (!self.status.is_empty() && self.status != snapshot.session_name).then_some(self.status.as_str())
     }
@@ -435,6 +441,7 @@ impl TmuxView {
                     .tooltip("Dismiss error")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.resume_unavailable = false;
+                        this.health.dismiss();
                         if let Some(name) = this.session_name().map(str::to_owned) {
                             this.status = name;
                         }

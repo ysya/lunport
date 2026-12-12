@@ -17,6 +17,7 @@ mod identity;
 #[cfg(all(feature = "owned-core", target_os = "macos"))]
 mod installation;
 mod layout;
+mod link;
 mod network;
 #[cfg(feature = "owned-core")]
 mod migration;

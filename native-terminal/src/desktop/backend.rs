@@ -88,6 +88,8 @@ pub enum Event {
     Output(Vec<u8>),
     Status(String),
     Opened,
+    /// How the server of an open terminal is doing.
+    Link(crate::link::Link),
     #[cfg(feature = "owned-core")]
     Prompt(Option<Box<lunport_service::desktop_core::terminal::Prompt>>),
     TmuxSessions(Vec<TmuxSession>),
@@ -317,6 +319,9 @@ pub(super) fn relay(mut stdout: impl Read, send: &Sender<Event>) -> Result<Event
                         reported = false;
                         Event::Status("Waiting for approval in Lunport".into())
                     }
+                    Some("event") if value["event"] == "link" => {
+                        Event::Link(crate::link::Link::deserialize(&value).map_err(|_| "Invalid terminal event")?)
+                    }
                     Some("event") => {
                         let status = value["text"]
                             .as_str()
@@ -360,6 +365,19 @@ mod tests {
         frame.push(kind);
         frame.extend_from_slice(bytes);
         frame
+    }
+
+    #[test]
+    fn the_state_of_the_link_is_no_status_and_no_reason_for_the_end() {
+        let mut wire = frame(1, br#"{"type":"opened","session_id":"test"}"#);
+        wire.extend(frame(1, br#"{"type":"event","event":"link","round_trip_ms":38,"silent_secs":0}"#));
+        wire.extend(frame(1, br#"{"type":"event","event":"link","round_trip_ms":null,"silent_secs":6}"#));
+        let (send, events) = async_channel::bounded(8);
+        assert!(matches!(relay(&wire[..], &send), Ok(Event::Lost(reason)) if reason == "The SSH service closed the connection"));
+        let link = |round_trip_ms, silent_secs| crate::link::Link { round_trip_ms, silent_secs };
+        assert!(matches!(events.try_recv(), Ok(Event::Opened)));
+        assert!(matches!(events.try_recv(), Ok(Event::Link(told)) if told == link(Some(38), 0)));
+        assert!(matches!(events.try_recv(), Ok(Event::Link(told)) if told == link(None, 6)));
     }
 
     #[test]

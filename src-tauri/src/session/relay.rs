@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use super::auth::printable;
 use super::connect::Connected;
+use super::link_health::{self, Pace};
 use super::protocol::{kinds, Event, ServerMessage, DATA_CHUNK};
 use crate::ssh::{DisconnectKind, DisconnectReason, Exit, Pty, Session, SessionError, ShellChannel, Target};
 
@@ -65,8 +66,8 @@ fn made_safe(message: ServerMessage) -> ServerMessage {
         ServerMessage::Event(Event::Banner { text }) => ServerMessage::Event(Event::Banner { text: printable(&text) }),
         ServerMessage::Exited { code, signal } => ServerMessage::Exited { code, signal: signal.map(|name| signal_name(&name)) },
         // The relay asks no questions (the owner's text is made printable where it is built: `shown_prompt`), `Opened` carries the
-        // broker's own number, and `Connected` carries nothing.
-        message @ (ServerMessage::Opened { .. } | ServerMessage::TmuxSessions { .. } | ServerMessage::Question(_) | ServerMessage::Event(Event::Connected)) => message,
+        // broker's own number, `Connected` carries nothing and `Link` two numbers.
+        message @ (ServerMessage::Opened { .. } | ServerMessage::TmuxSessions { .. } | ServerMessage::Question(_) | ServerMessage::Event(Event::Connected | Event::Link { .. })) => message,
     }
 }
 
@@ -117,8 +118,8 @@ enum Over {
 struct Life {
     /// When the shell opened; the settle time counts from then.
     opened_at: Option<Instant>,
-    /// It has printed something.
-    printed: bool,
+    /// When it printed something last.
+    printed: Option<Instant>,
     /// It has ended and its output was read to the end: there is nothing left to close.
     ended: bool,
 }
@@ -134,13 +135,15 @@ pub struct ShellControl {
     gone: AtomicBool,
     /// The shell was asked to close (once is enough).
     closed: AtomicBool,
-    /// Set when the app ends the session (it is quitting): the sentence the client is told.
+    /// Set when the app ends the session (it is quitting, or the connection is given up as lost): the sentence the client is told.
     ended_by_app: Mutex<Option<String>>,
     life: Mutex<Life>,
     /// Notified when `life` changes: the shell printed something, or ended.
     life_changed: Condvar,
     settle: Duration,
     tmux: bool,
+    /// The client asked to be told how the connection is doing, at this pace.
+    link_pace: Option<Pace>,
 }
 
 impl Default for ShellControl {
@@ -171,7 +174,13 @@ impl ShellControl {
             life_changed: Condvar::new(),
             settle,
             tmux: false,
+            link_pace: None,
         }
+    }
+
+    /// The same, for a client that asked to be told how the connection is doing while the shell is open.
+    pub(super) fn reporting(self, pace: Pace) -> ShellControl {
+        ShellControl { link_pace: Some(pace), ..self }
     }
 
     /// The client's terminal has this size: remembered, and sent to the shell when it is open. Sent under the lock of the
@@ -229,10 +238,10 @@ impl ShellControl {
         self.close_settled();
     }
 
-    /// The app ends the session (it is quitting), whatever it is doing: the client is told `reason`, then the shell is closed as for
-    /// `owner_gone`. Before the shell is open the reason is left for `run_shell`, which opens none, or closes the one the engine was
-    /// still opening. A shell that ended by itself before it was closed reports its own end, not this reason. Blocks for at most the
-    /// settle time; call it from a plain thread.
+    /// The app ends the session (it is quitting, or `link_health` gave the connection up), whatever it is doing: the client is told
+    /// `reason`, then the shell is closed as for `owner_gone`. Before the shell is open the reason is left for `run_shell`, which opens
+    /// none, or closes the one the engine was still opening. A shell that ended by itself before it was closed reports its own end, not
+    /// this reason. Blocks for at most the settle time; call it from a plain thread.
     pub fn end(&self, reason: &str) {
         *locked(&self.ended_by_app) = Some(reason.to_string());
         self.close_settled();
@@ -264,7 +273,7 @@ impl ShellControl {
             return;
         }
         let mut life = locked(&self.life);
-        while !life.printed && !life.ended {
+        while life.printed.is_none() && !life.ended {
             let Some(opened) = life.opened_at else { break };
             let left = (opened + self.settle).saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -296,10 +305,14 @@ impl ShellControl {
 
     fn printed(&self) {
         let mut life = locked(&self.life);
-        if !life.printed {
-            life.printed = true;
+        if life.printed.replace(Instant::now()).is_none() {
             self.life_changed.notify_all();
         }
+    }
+
+    /// When the shell printed something last.
+    pub(super) fn last_output(&self) -> Option<Instant> {
+        locked(&self.life).printed
     }
 
     /// The shell's output was read to the end: a wait to close it need not go on.
@@ -446,6 +459,14 @@ pub(super) fn run_terminal(connected: Connected, request: ChannelRequest, link: 
             // of its own: this one reads what the shell prints, which is how the wait learns that it has.
             scope.spawn(|| control.close_settled());
         }
+        // Ends with this scope, so that nothing is said of the link after the shell's end. A host whose keepalive is off is not asked.
+        let destination = target.hops.last().filter(|hop| forwarding && !hop.keepalive_every.is_zero());
+        let _watch = control.link_pace.zip(destination).map(|(pace, hop)| {
+            let (over, notes) = link_health::notes();
+            let (session, asking) = (session.as_ref(), over.asking());
+            scope.spawn(move || link_health::watch(session, link, control, hop, pace, asking, notes));
+            over
+        });
         let mut buf = vec![0u8; DATA_CHUNK];
         loop {
             let count = match shell.read(&mut buf) {
@@ -590,11 +611,16 @@ mod tests {
 
     /// Like `start_to`, with the session opened by `engine`, which wraps `fake` (so that the tests can see what `fake` was asked).
     fn start_on(fake: Arc<FakeEngine>, engine: &dyn SshEngine, control: ShellControl, link: Recorder) -> Running {
-        let session = engine.connect(&target(), &*crate::ssh::testing::doubles::TestPolicy::trusting(), &crate::ssh::testing::doubles::VaultAuth::new()).unwrap();
+        start_at(fake, engine, target(), control, link)
+    }
+
+    /// Like `start_on`, with a shell on the last hop of `target`.
+    fn start_at(fake: Arc<FakeEngine>, engine: &dyn SshEngine, target: Target, control: ShellControl, link: Recorder) -> Running {
+        let session = engine.connect(&target, &*crate::ssh::testing::doubles::TestPolicy::trusting(), &crate::ssh::testing::doubles::VaultAuth::new()).unwrap();
         let (link, control) = (Arc::new(link), Arc::new(control));
         let pump = {
             let (link, control) = (Arc::clone(&link), Arc::clone(&control));
-            std::thread::spawn(move || run_shell(Connected { session, target: target() }, pty(), link.as_ref(), &control, "7"))
+            std::thread::spawn(move || run_shell(Connected { session, target }, pty(), link.as_ref(), &control, "7"))
         };
         Running { engine: fake, link, control, pump: Some(pump) }
     }
@@ -625,6 +651,143 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(10));
             }
             pump.join().unwrap();
+        }
+    }
+
+    /// The watch over the link, at a pace a test can wait for.
+    fn quick_pace() -> Pace {
+        let moment = Duration::from_millis(40);
+        Pace { ask_every: moment, silent_after: moment, look_every: moment / 4, moved: moment * 2, woken: moment * 4 }
+    }
+
+    fn reporting() -> ShellControl {
+        ShellControl::with_settle(Duration::from_millis(100)).reporting(quick_pace())
+    }
+
+    impl Recorder {
+        /// What the client was told about the link, in order.
+        fn links(&self) -> Vec<(Option<u32>, u32)> {
+            let told = |message| match message {
+                ServerMessage::Event(Event::Link { round_trip_ms, silent_secs }) => Some((round_trip_ms, silent_secs)),
+                _ => None,
+            };
+            self.split().1.into_iter().filter_map(told).collect()
+        }
+    }
+
+    const ANSWERED: (Option<u32>, u32) = (Some(crate::ssh::fake::FAKE_ROUND_TRIP.as_millis() as u32), 0);
+
+    #[test]
+    fn a_client_that_asked_is_told_how_long_the_server_takes_and_that_it_fell_silent_and_answers_again() {
+        use crate::ssh::testing::eventually;
+        let mut running = start(FakeEngine::new(), reporting());
+        let shell = running.wait_for_shell();
+        eventually("two answers", 5, || running.link.links().len() >= 2);
+        assert!(running.link.links().iter().all(|told| *told == ANSWERED), "{:?}", running.link.links());
+
+        running.engine.fall_silent();
+        eventually("the silence to be told", 5, || running.link.links().last().is_some_and(|(_, silent)| *silent > 0));
+        running.engine.answer_again();
+        eventually("the answer to be told", 5, || running.link.links().last() == Some(&ANSWERED));
+
+        shell.end(Exit::Code(0));
+        running.finish();
+        let messages = running.link.split().1;
+        assert_eq!(messages.last(), Some(&ServerMessage::Exited { code: Some(0), signal: None }), "nothing follows the end");
+    }
+
+    /// The same over the real engine: a shell on a scratch sshd behind a link that goes quiet, carries on and is cut.
+    #[test]
+    fn a_real_shell_over_a_link_that_goes_quiet_and_comes_back_is_reported_and_kept() {
+        use crate::ssh::testing::{eventually, fixture::{Server, SH_SHELL}, harness::tools, proxy::{Mode, Proxy}};
+        let Some(tools) = tools() else { return };
+        let server = Server::start(&tools, &[SH_SHELL]);
+        let proxy = Proxy::start(server.sshd.port);
+        let target = Target { hops: vec![server.hop_with("web", proxy.port, AuthMethod::Key { key_id: "k1".into() })] };
+        let engine = crate::ssh::russh_engine::RusshEngine::with_options(crate::ssh::russh_engine::EngineOptions { worker_threads: 2, ..Default::default() });
+        let session = engine.connect(&target, &*crate::ssh::testing::doubles::TestPolicy::trusting(), &server.vault("k1")).unwrap();
+        let (link, control) = (Arc::new(Recorder::default()), Arc::new(reporting()));
+        let pump = {
+            let (link, control) = (Arc::clone(&link), Arc::clone(&control));
+            std::thread::spawn(move || run_shell(Connected { session, target }, pty(), link.as_ref(), &control, "7"))
+        };
+        let answered = || link.links().last().is_some_and(|(_, silent)| *silent == 0);
+        eventually("the server to answer", 20, || link.links().iter().any(|(round_trip, _)| round_trip.is_some()));
+
+        proxy.set(Mode::Blackhole);
+        eventually("the silence to be told", 10, || !answered());
+        proxy.set(Mode::Forward);
+        eventually("the answer to be told", 10, answered);
+        control.input(b"echo still-$((40 + 2))\n", link.as_ref());
+        eventually("the same shell to go on", 10, || String::from_utf8_lossy(&link.split().0).contains("still-42"));
+
+        // Given up while the link is silent, the shell ends for the client at once, although nothing can be closed on the server.
+        proxy.set(Mode::Blackhole);
+        let given_up = Instant::now();
+        control.end("Connection to web lost.");
+        eventually("the client to be told", 10, || matches!(link.split().1.last(), Some(ServerMessage::Exited { .. })));
+        println!("told after {:?}", given_up.elapsed());
+        assert!(given_up.elapsed() < Duration::from_secs(2), "told after {:?}", given_up.elapsed());
+        let messages = link.split().1;
+        let reason = "Connection to web lost.".to_string();
+        assert_eq!(messages[messages.len() - 2..], [ServerMessage::Event(Event::Disconnected { reason }), ServerMessage::Exited { code: None, signal: None }]);
+        proxy.set(Mode::Cut);
+        eventually("the shell's thread to finish", 10, || pump.is_finished());
+        pump.join().unwrap();
+    }
+
+    #[test]
+    fn a_client_that_did_not_ask_and_a_host_without_keepalive_are_left_alone() {
+        let mut silent = start(FakeEngine::new(), ShellControl::new());
+        let mut untended = {
+            let fake = Arc::new(FakeEngine::new());
+            let mut target = target();
+            target.hops[0].keepalive_every = Duration::ZERO;
+            start_at(Arc::clone(&fake), fake.as_ref(), target, reporting(), Recorder::default())
+        };
+        for running in [&mut silent, &mut untended] {
+            let shell = running.wait_for_shell();
+            std::thread::sleep(quick_pace().ask_every * 3);
+            shell.end(Exit::Code(0));
+            running.finish();
+            assert_eq!(running.link.links(), []);
+        }
+    }
+
+    /// A connection from an address this computer does not have (it is reserved for documentation) to a server it can reach.
+    fn moved() -> crate::ssh::Endpoints {
+        crate::ssh::Endpoints { local: ([192, 0, 2, 10], 50000).into(), peer: ([127, 0, 0, 1], 22).into() }
+    }
+
+    #[test]
+    fn a_silent_connection_whose_address_is_gone_is_ended_as_lost() {
+        let mut running = start(FakeEngine::new().with_endpoints(moved()).with_shell_output(b"$ "), reporting());
+        running.wait_for_shell();
+        running.engine.fall_silent();
+        running.finish();
+        let messages = running.link.split().1;
+        let reason = "Connection to web lost (this computer's network changed).".to_string();
+        let end = [ServerMessage::Event(Event::Disconnected { reason }), ServerMessage::Exited { code: None, signal: None }];
+        assert_eq!(messages[messages.len() - 2..], end);
+        assert!(running.engine.events().contains(&crate::ssh::fake::FakeEvent::Closed), "the session is closed");
+    }
+
+    #[test]
+    fn a_connection_is_kept_while_it_answers_and_where_keepalive_never_gives_up() {
+        let mut answering = start(FakeEngine::new().with_endpoints(moved()), reporting());
+        let mut patient = {
+            let fake = Arc::new(FakeEngine::new().with_endpoints(moved()));
+            fake.fall_silent();
+            let mut target = target();
+            target.hops[0].keepalive_max_missed = 0;
+            start_at(Arc::clone(&fake), fake.as_ref(), target, reporting(), Recorder::default())
+        };
+        for running in [&mut answering, &mut patient] {
+            let shell = running.wait_for_shell();
+            std::thread::sleep(quick_pace().moved * 5);
+            assert!(!running.link.split().1.iter().any(|message| matches!(message, ServerMessage::Exited { .. })));
+            shell.end(Exit::Code(0));
+            running.finish();
         }
     }
 

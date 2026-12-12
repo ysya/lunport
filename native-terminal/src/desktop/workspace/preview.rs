@@ -21,8 +21,8 @@ Active: \x1b[32mactive (running)\x1b[0m since Mon 2026-11-24 05:33:10 UTC\r\nfra
 impl Workspace {
     /// Shows the state named after `workspace-`. Returns whether the name is one of the terminals' states.
     pub(super) fn preview_terminals(&mut self, state: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        const STATES: [&str; 23] = [
-            "tabs", "terminal-options", "connecting", "reconnecting", "reconnect-attempt", "disconnected", "failed", "missing-key", "hostkey", "split", "tmux", "tmux-reconnecting", "tmux-picker", "tmux-picker-stale", "tmux-resume-stale", "files",
+        const STATES: [&str; 27] = [
+            "tabs", "terminal-options", "latency", "not-responding", "input-warning", "connecting", "reconnecting", "reconnect-attempt", "disconnected", "failed", "missing-key", "hostkey", "split", "tmux", "tmux-not-responding", "tmux-reconnecting", "tmux-picker", "tmux-picker-stale", "tmux-resume-stale", "files",
             "palette", "palette-search", "palette-tmux", "palette-fuzzy", "palette-environments", "palette-database", "palette-empty",
         ];
         if !STATES.contains(&state) {
@@ -41,6 +41,15 @@ impl Workspace {
                 self.select(shell, window, cx);
                 self.preview_terminal_options = true;
                 cx.on_next_frame(window, |_, _, cx| cx.notify());
+            }
+            "latency" | "not-responding" | "input-warning" => {
+                self.preview_shell(WEB_2, "web-2", Some("frank@web-2:~$ "), window, cx);
+                let id = self.preview_shell(WEB_1, "web-1", Some(SESSION), window, cx);
+                self.receive(id, 0, Event::Link(crate::link::Link::preview(state == "not-responding")), cx);
+                if state == "input-warning" {
+                    let warning = "What you typed did not reach web-1 in time: the connection is not responding.";
+                    self.receive(id, 0, Event::Status(warning.into()), cx);
+                }
             }
             "connecting" => {
                 self.preview_shell(WEB_2, "web-2", Some("frank@web-2:~$ "), window, cx);
@@ -101,12 +110,14 @@ impl Workspace {
                 let shell = self.preview_shell(WEB_1, "web-1", Some(SESSION), window, cx);
                 self.dock(shell, window, cx);
             }
-            "tmux" | "tmux-reconnecting" | "tmux-picker" | "tmux-picker-stale" | "tmux-resume-stale" => {
+            "tmux" | "tmux-not-responding" | "tmux-reconnecting" | "tmux-picker" | "tmux-picker-stale" | "tmux-resume-stale" => {
                 let view = cx.new(|cx| {
                     let mut view = crate::tmux_view::TmuxView::preview(WEB_1, cx);
                     if state == "tmux-reconnecting" {
                         view.preview_waiting(cx);
-                    } else if state != "tmux" {
+                    } else if matches!(state, "tmux" | "tmux-not-responding") {
+                        view.preview_link(state == "tmux-not-responding");
+                    } else {
                         view.preview_picker(state);
                     }
                     view

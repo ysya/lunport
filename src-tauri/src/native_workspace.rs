@@ -134,8 +134,9 @@ pub(crate) fn relay_session(
                 rows,
                 term: "xterm-256color".into(),
             },
+            report_link: true,
         },
-        None => ClientMessage::OpenTmux { host },
+        None => ClientMessage::OpenTmux { host, report_link: true },
     };
     protocol::write_control(&mut writer, &request).map_err(|e| e.to_string())?;
     let selecting = Arc::new(AtomicBool::new(false));

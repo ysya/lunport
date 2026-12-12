@@ -150,6 +150,7 @@ struct Shell {
     view: Entity<TerminalView>,
     port: Rc<TerminalPort>,
     status: String,
+    health: crate::link::Health,
     ended: bool,
     /// The connection dropped or failed rather than the shell ending on its own.
     failed: bool,
@@ -738,6 +739,7 @@ impl Workspace {
             view: terminal,
             port,
             status: "Connecting…".into(),
+            health: Default::default(),
             ended: false,
             failed: false,
             recovery: Default::default(),
@@ -767,8 +769,11 @@ impl Workspace {
         match event {
             Event::Output(bytes) => {
                 shell.view.update(cx, |view, cx| view.output(&bytes, cx));
-                return;
+                if !shell.health.heard(std::time::Instant::now()) {
+                    return;
+                }
             }
+            Event::Link(link) => shell.health.measured(link, std::time::Instant::now()),
             #[cfg(feature = "owned-core")]
             Event::Prompt(prompt) => {
                 shell.port.awaiting_approval.set(prompt.is_some());
@@ -800,6 +805,7 @@ impl Workspace {
             Event::TmuxSessions(_) => {
                 shell.status = "Unexpected tmux session list for an SSH shell.".into()
             }
+            Event::Status(warning) if shell.port.ready.get() => shell.health.warn(warning, std::time::Instant::now()),
             Event::Status(status) => shell.status = status,
             Event::Ended(reason) | Event::Lost(reason) => {
                 #[cfg(feature = "owned-core")]

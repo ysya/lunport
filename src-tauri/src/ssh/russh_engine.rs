@@ -45,7 +45,7 @@ use super::channel::{ByteQueue, ExitCell, QueuedShell, ShellInput};
 use super::error::{AuthError, ConnectError, SessionError};
 use super::traits::{AuthSource, HostKeyPolicy, Session, ShellChannel, SshEngine};
 use super::types::{
-    AuthMethod, DisconnectKind, DisconnectReason, Ended, ExecResult, Exit, Hop, HopRef, HostKey, HostKeyVerdict, IapTarget, Phase, Prompt, Pty, RsaHash, Secret,
+    AuthMethod, DisconnectKind, DisconnectReason, Ended, Endpoints, ExecResult, Exit, Hop, HopRef, HostKey, HostKeyVerdict, IapTarget, Phase, Prompt, Pty, RsaHash, Secret,
     Target, Transport,
 };
 use crate::gcp::auth::{user_agent, FileStore, TokenSource};
@@ -168,6 +168,8 @@ struct HopShared {
     no_login_method: std::sync::atomic::AtomicBool,
     /// Banner text the server sent during the login, not yet handed to the auth source (`deliver_banners`); bounded, see `Banners`.
     banners: Mutex<Banners>,
+    /// For a hop on a TCP connection of its own: the ends of that connection.
+    endpoints: std::sync::OnceLock<Endpoints>,
     /// For a hop carried by a Google Cloud IAP tunnel: where the tunnel writes why it ended, which explains the connection's end better
     /// than the end-of-file russh then sees.
     tunnel: Mutex<Option<iap::TunnelEnd>>,
@@ -181,6 +183,7 @@ impl HopShared {
             ended: Mutex::new(None),
             no_login_method: std::sync::atomic::AtomicBool::new(false),
             banners: Mutex::new(Banners::default()),
+            endpoints: std::sync::OnceLock::new(),
             tunnel: Mutex::new(None),
         })
     }
@@ -558,6 +561,9 @@ async fn connect_hop(hop: &Hop, via: Option<&Established>, host_keys: &dyn HostK
                 let tcp = TcpStream::connect((hop.hostname.as_str(), hop.port)).await.map_err(|error| ConnectError::Unreachable { hop: reference.clone(), reason: describe_io(&error) })?;
                 if hop.nodelay {
                     let _ = tcp.set_nodelay(true);
+                }
+                if let (Ok(local), Ok(peer)) = (tcp.local_addr(), tcp.peer_addr()) {
+                    let _ = shared.endpoints.set(Endpoints { local, peer });
                 }
                 let (tcp, closer) = SocketGuard::new(tcp).map_err(|error| ConnectError::Unreachable { hop: reference.clone(), reason: describe_io(&error) })?;
                 phase.set(Phase::Handshake);
@@ -1176,6 +1182,31 @@ impl Session for RusshSession {
         if !self.is_alive() { return Err(SessionError::Closed); }
         let destination = self.connection.destination()?;
         self.runtime.handle().block_on(sftp_list_on(destination, remote_path, timeout))
+    }
+
+    fn ping(&self, answered: Box<dyn FnOnce(Duration) + Send>) {
+        let connection = Arc::clone(&self.connection);
+        self.runtime.handle().spawn(async move {
+            let Ok(destination) = connection.destination() else { return };
+            let asked = std::time::Instant::now();
+            // Holding the connection for an answer that never comes would keep a closed one's socket open.
+            let over = async {
+                while connection.is_open() {
+                    tokio::time::sleep(WATCH_EVERY).await;
+                }
+            };
+            tokio::select! {
+                // russh says `Ok` for a question that the end of the connection left open, too; its handle is closed by then.
+                Ok(()) = destination.handle.send_ping() => if !destination.handle.is_closed() {
+                    answered(asked.elapsed());
+                },
+                () = over => {}
+            }
+        });
+    }
+
+    fn endpoints(&self) -> Option<Endpoints> {
+        self.connection.hops.first()?.shared.endpoints.get().copied()
     }
 
     fn is_alive(&self) -> bool {
