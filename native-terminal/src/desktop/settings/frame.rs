@@ -228,13 +228,10 @@ pub(super) fn segmented(
                         .when(chosen, |option| {
                             option.bg(background).text_color(foreground).shadow_sm()
                         })
-                        .when(!chosen, |option| {
-                            option
-                                .text_color(muted)
-                                .hover(move |option| option.text_color(foreground))
-                        })
-                        .child(ui::icon(icon).size(rems(0.875)))
-                        .child(label)
+                        .when(!chosen, |option| option.text_color(muted))
+                        .group(ui::HOVER)
+                        .child(ui::hover_tint((!chosen).then_some(foreground), move || ui::icon(icon).size(rems(0.875))))
+                        .child(ui::hover_tint((!chosen).then_some(foreground), move || label))
                 }),
         )
 }
@@ -262,9 +259,9 @@ pub(super) fn disclosure(
         .flex()
         .items_center()
         .gap(rems(0.25))
-        .hover(move |summary| summary.text_color(foreground))
-        .child(ui::icon(if open { "chevron-down" } else { "chevron-right" }).size(rems(0.75)))
-        .child(label)
+        .group(ui::HOVER)
+        .child(ui::hover_tint(Some(foreground), move || ui::icon(if open { "chevron-down" } else { "chevron-right" }).size(rems(0.75))))
+        .child(ui::hover_tint(Some(foreground), move || label))
 }
 
 /// A row of the category column: its icon and name, and a dot when it needs attention.
@@ -297,12 +294,10 @@ pub(super) fn navigation_item(
             item.bg(ui::mix(theme.primary, gpui::transparent_black(), 0.12))
                 .text_color(foreground)
         })
-        .when(!current, |item| {
-            item.text_color(theme.muted_foreground)
-                .hover(move |item| item.bg(hover).text_color(foreground))
-        })
-        .child(ui::icon(icon).size(rems(1.)).flex_none())
-        .child(div().min_w_0().truncate().child(label))
+        .when(!current, |item| item.text_color(theme.muted_foreground).hover(move |item| item.bg(hover)))
+        .group(ui::HOVER)
+        .child(ui::hover_tint((!current).then_some(foreground), move || ui::icon(icon).size(rems(1.))).flex_none())
+        .child(div().min_w_0().truncate().child(ui::hover_tint((!current).then_some(foreground), move || label)))
         .when(attention, |item| {
             item.child(div().ml_auto().child(ui::dot(theme.primary)))
         })

@@ -1198,12 +1198,12 @@ fn host_link(element: ElementId, host: String, id: String, cx: &App) -> gpui::St
         .id(element)
         .cursor_pointer()
         .rounded(rems(0.2))
-        .hover(move |link| link.text_color(primary).underline())
+        .group(ui::HOVER)
         .on_click(move |_, _, cx| {
             cx.stop_propagation();
             crate::connections::show_host_in_library(id.clone(), cx);
         })
-        .child(host)
+        .child(ui::hover_restyle(move |link| link.text_color(primary).underline(), move |_| host.clone()))
 }
 
 /// A badge in the colour of what became of a request: a faint ground and line of that colour, or a plain line without one.
@@ -1273,11 +1273,9 @@ fn chip(
         .when(chosen, |chip| {
             chip.border_color(theme.primary).bg(theme.primary)
         })
-        .when(!chosen, |chip| {
-            chip.border_color(theme.border)
-                .hover(move |chip| chip.bg(hover).text_color(foreground))
-        })
-        .child(label)
+        .when(!chosen, |chip| chip.border_color(theme.border).hover(move |chip| chip.bg(hover)))
+        .group(ui::HOVER)
+        .child(ui::hover_tint((!chosen).then_some(foreground), move || label))
         .child(
             div()
                 .text_color(ui::mix(text, gpui::transparent_black(), 0.8))

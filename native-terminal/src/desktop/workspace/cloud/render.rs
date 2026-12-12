@@ -527,9 +527,9 @@ impl CloudDocument {
                             .cursor_pointer()
                             .text_size(rems(0.75))
                             .text_color(foreground)
-                            .hover(move |summary| summary.text_color(primary))
-                            .child(ui::icon(if open { "chevron-down" } else { "chevron-right" }).size(rems(0.75)))
-                            .child(format!("View {count} {}", if count == 1 { "role" } else { "roles" }))
+                            .group(ui::HOVER)
+                            .child(ui::hover_tint(Some(primary), move || ui::icon(if open { "chevron-down" } else { "chevron-right" }).size(rems(0.75))))
+                            .child(ui::hover_tint(Some(primary), move || format!("View {count} {}", if count == 1 { "role" } else { "roles" })))
                             .on_click(cx.listener(move |v, _, _, cx| {
                                 if !v.roles.remove(&key) {
                                     v.roles.insert(key.clone());
@@ -655,15 +655,16 @@ impl CloudDocument {
                     ..
                 } = &host.route.as_ref().expect("only routed hosts are listed").kind;
                 let chosen = host.clone();
+                let name = host.host.draft.alias.clone();
                 let alias = div()
                     .id(ElementId::NamedInteger("cloud-route-host".into(), index as u64))
                     .text_size(rems(0.875))
                     .font_weight(FontWeight::MEDIUM)
-                    .child(host.host.draft.alias.clone())
+                    .group(ui::HOVER)
+                    .child(ui::hover_tint((!locked).then_some(primary), move || name.clone()))
                     .when(!locked, |alias| {
                         alias
                             .cursor_pointer()
-                            .hover(move |alias| alias.text_color(primary))
                             .on_click(move |_, _, cx| crate::connections::edit_host_in_library(Some(chosen.host.id.clone()), cx))
                     });
                 let mut about = div()

@@ -479,10 +479,10 @@ impl Connections {
                         .items_center()
                         .cursor_pointer()
                         .text_color(muted)
-                        .hover(move |edit| edit.text_color(primary))
+                        .group(ui::HOVER)
                         .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Edit group").build(window, cx))
                         .on_click(cx.listener(move |this, _, window, cx| this.launch(Open::EditGroup(id.clone()), window, cx)))
-                        .child(ui::icon("ellipsis").size(rems(1.))),
+                        .child(ui::hover_tint(Some(primary), || ui::icon("ellipsis").size(rems(1.)))),
                 );
             }
             if reorder {
@@ -561,9 +561,9 @@ impl Connections {
             div()
                 .id(id)
                 .cursor_pointer()
-                .hover(move |link| link.text_color(primary))
+                .group(ui::HOVER)
                 .on_click(cx.listener(move |this, _, window, cx| this.browse(scope.clone(), window, cx)))
-                .child(label)
+                .child(ui::hover_tint(Some(primary), move || label.clone()))
                 .into_any_element()
         };
         let mut parts: Vec<AnyElement> = vec![link("crumb-hosts".into(), "Hosts".into(), Scope::All, cx)];

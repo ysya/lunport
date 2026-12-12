@@ -358,12 +358,14 @@ pub(crate) fn tabs_with_disabled(
                             .text_color(foreground)
                     })
                     .when(index != chosen, |tab| {
-                        tab.border_color(gpui::transparent_black())
-                            .text_color(muted)
-                            .when(!disabled, |tab| tab.hover(move |tab| tab.text_color(foreground)))
+                        tab.border_color(gpui::transparent_black()).text_color(muted)
                     })
+                    .group(super::HOVER)
                     .when(!disabled, |tab| tab.on_click(move |_, window, cx| choose(index, window, cx)))
-                    .child(*label)
+                    .child({
+                        let label = *label;
+                        super::hover_tint((index != chosen && !disabled).then_some(foreground), move || label)
+                    })
             })),
     )
 }

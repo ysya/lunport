@@ -69,15 +69,16 @@ impl TunnelDocument {
         let locked = self.busy || view.blocked || !catalog.editable;
         let id = |name: &'static str| ElementId::NamedInteger(name.into(), index as u64);
         // The rule's name opens its editor while the tunnel is not running.
+        let label = rule.name.clone();
         let name = div()
             .id(id("tunnel-name"))
             .truncate()
             .font_weight(FontWeight::MEDIUM)
-            .child(rule.name.clone())
+            .group(ui::HOVER)
+            .child(ui::hover_tint((!active && !locked).then_some(primary), move || label.clone()))
             .when(!active && !locked, |name| {
                 let rule = rule.clone();
                 name.cursor_pointer()
-                    .hover(move |name| name.text_color(primary))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.edit(Some(rule.clone()), window, cx)
                     }))

@@ -271,25 +271,35 @@ impl Workspace {
             });
             #[cfg(not(feature = "owned-core"))]
             let environment: Option<(gpui::Rgba, bool)> = None;
-            let group = SharedString::from(format!("session-tab-{id}"));
-            let close_colour = if chosen { theme.muted_foreground } else { gpui::transparent_black() };
+            // Under the pointer a tab that is not the chosen one gets a ground, its name and symbol in the chosen
+            // tab's colour, and its ×.
+            let hover = theme.accent;
+            let close_hover = if chosen { theme.accent } else { hover.blend(theme.foreground.opacity(0.12)) };
+            let (foreground, danger) = (theme.foreground, theme.danger);
+            let label = SharedString::from(Self::tab_label(tab, cx));
+            let symbol = if chosen {
+                div().child(state_icon(("tab-state", id), state, kind, 0.875, danger))
+            } else {
+                ui::hover_restyle(
+                    move |shown| shown.text_color(foreground),
+                    move |shown| state_icon((if shown { "tab-state-hovered" } else { "tab-state" }, id), state, kind, 0.875, danger),
+                )
+            };
             strip = strip.child(
                 div()
-                    .group(group.clone())
+                    .group(ui::HOVER)
                     .relative()
                     .h_full()
                     .flex()
                     .flex_none()
                     .items_center()
-                    .gap(rems(0.27))
                     .min_w_0()
                     .max_w(rems(14.))
-                    .pl(rems(0.8))
-                    .pr(rems(0.53))
                     .border_b(px(2.))
                     .border_color(if chosen { theme.primary } else { gpui::transparent_black() })
                     .text_color(if chosen { theme.foreground } else { theme.muted_foreground })
                     .when(chosen, |tab| tab.bg(theme.background))
+                    .when(!chosen, |tab| tab.hover(|tab| tab.bg(hover)))
                     .children(environment.map(|(color, _)| {
                         div().absolute().top_0().left_0().right_0().h(rems(0.1875)).bg(color)
                     }))
@@ -302,12 +312,13 @@ impl Workspace {
                             .gap(rems(0.47))
                             .min_w_0()
                             .h_full()
+                            .pl(rems(0.8))
+                            .pr(rems(0.27))
                             .cursor_pointer()
                             .text_size(rems(0.8))
-                            .hover(|tab| tab.text_color(theme.foreground))
-                            .child(state_icon(("tab-state", id), state, kind, 0.875, theme.danger))
+                            .child(symbol.flex_none())
                             .child(div().min_w_0().flex().flex_col()
-                                .child(div().truncate().child(Self::tab_label(tab, cx)))
+                                .child(div().truncate().child(ui::hover_tint((!chosen).then_some(foreground), move || label.clone())))
                                 .children(source.map(|name| div().truncate().text_size(rems(0.7)).text_color(theme.muted_foreground).child(name))))
                             .children(environment.filter(|(_, prod)| *prod).map(|(color, _)| {
                                 div().flex_none().px(rems(0.25)).border_1().border_color(color)
@@ -326,12 +337,13 @@ impl Workspace {
                             .justify_center()
                             .w(rems(1.47))
                             .h(rems(1.6))
+                            .mr(rems(0.53))
                             .rounded(rems(0.27))
                             .cursor_pointer()
-                            .text_color(close_colour)
-                            .group_hover(group, |close| close.text_color(theme.muted_foreground))
-                            .hover(|close| close.bg(theme.accent).text_color(theme.foreground))
-                            .child(ui::icon("close").size(rems(0.75)))
+                            .opacity(if chosen { 1. } else { 0. })
+                            .group_hover(ui::HOVER, |close| close.opacity(1.))
+                            .hover(|close| close.bg(close_hover))
+                            .child(ui::icon("close").size(rems(0.75)).text_color(theme.muted_foreground))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
                                 this.request_close(id, window, cx);
