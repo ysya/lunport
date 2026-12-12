@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { createManifest, releaseAssets, checkStableVersion } from "./native-release-assets.mjs";
 
 const tag = "v2.3.1";
@@ -56,10 +61,33 @@ test("every asset name carries its version where the updater reads it", () => {
   }
 });
 
-test("the stable package version must have a core above the existing beta", () => {
-  for (const release of ["v2.2.1", "v2.3.0", "v2.3.1-1"]) assert.throws(() => checkStableVersion(release));
-  checkStableVersion("v2.3.1");
-  checkStableVersion("v2.4.0");
-  assert.throws(() => checkStableVersion("v2.4.0", "2.4.0-1"));
-  checkStableVersion("v2.4.1", "2.4.0-1");
+test("the stable package version must have a core above the offered beta", () => {
+  for (const release of ["v2.2.1", "v2.3.0", "v2.3.1-1"]) assert.throws(() => checkStableVersion(release, "2.3.0-2"), /core above/);
+  checkStableVersion("v2.3.1", "2.3.0-2");
+  // Linux packages rank 2.5.0-7 above 2.5.0, so that stable release would not reach its Beta users.
+  assert.throws(() => checkStableVersion("v2.5.0", "2.5.0-7"), /core above/);
+  checkStableVersion("v2.5.1", "2.5.0-7");
+  checkStableVersion("v2.6.0", "2.5.0-7");
+  assert.throws(() => checkStableVersion("v2.6.0"), /X\.Y\.Z/);
+});
+
+test("check-stable compares with the version the Beta channel offers now", { skip: process.platform === "win32" }, () => {
+  const directory = mkdtempSync(join(tmpdir(), "lunport-check-stable-"));
+  try {
+    const script = fileURLToPath(new URL("./native-release-assets.mjs", import.meta.url));
+    const check = (tag, answer) => {
+      writeFileSync(join(directory, "gh"), `#!/bin/sh\n${answer}\n`, { mode: 0o755 });
+      return spawnSync(process.execPath, [script, "check-stable", tag], {
+        encoding: "utf8", env: { ...process.env, PATH: directory + delimiter + process.env.PATH },
+      });
+    };
+    const offers = `case "$*" in *updater-beta*latest.json*) echo '{"version":"2.5.0-7"}' ;; *) exit 1 ;; esac`;
+    const refused = check("v2.5.0", offers);
+    assert.notEqual(refused.status, 0);
+    assert.match(refused.stderr, /core above the published Beta release/);
+    assert.equal(check("v2.6.0", offers).status, 0);
+    assert.notEqual(check("v2.6.0", "exit 1").status, 0, "an unreadable channel is not a pass");
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });
