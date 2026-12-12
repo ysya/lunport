@@ -25,15 +25,16 @@ pub(crate) const PAGE_INSET: f32 = 1.6;
 pub(crate) const WEIGHT_550: FontWeight = FontWeight(550.);
 pub(crate) const WEIGHT_650: FontWeight = FontWeight(650.);
 
-/// The icons compiled into the binary, served to the interface by their path.
+/// The icons compiled into the binary and the prompt symbols of a terminal, served to the interface by their path.
 pub(crate) struct Assets;
 
 impl gpui::AssetSource for Assets {
     fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
-        Ok(icons::ICONS
-            .iter()
-            .find(|(name, _)| *name == path)
-            .map(|(_, bytes)| Cow::Borrowed(*bytes)))
+        let icon = icons::ICONS.iter().find(|(name, _)| *name == path);
+        match icon {
+            Some((_, bytes)) => Ok(Some(Cow::Borrowed(*bytes))),
+            None => lunport_terminal_replay::symbols::Assets.load(path),
+        }
     }
 
     fn list(&self, path: &str) -> gpui::Result<Vec<SharedString>> {
@@ -480,6 +481,8 @@ mod tests {
             assert!(Assets.load(&format!("icons/{needed}.svg")).unwrap().is_some(), "{needed}");
         }
         assert!(Assets.load("icons/absent.svg").unwrap().is_none());
+        // A terminal asks for its prompt symbols here too.
+        assert!(Assets.load(&lunport_terminal_replay::symbols::asset('\u{e0a0}')).unwrap().is_some());
         assert_eq!(Assets.list("icons/").unwrap().len(), icons::ICONS.len());
     }
 

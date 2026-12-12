@@ -53,7 +53,8 @@ export function selectChecks(files, readRevision, force = false) {
       || /^src-tauri\/(?:src\/(?:desktop_core(?:\.rs|\/)|native_workspace(?:\.rs|\/)|session\/|mcp(?:\.rs|\/)|mcp_setup\.rs$)|Cargo\.(?:toml|lock)$)/.test(path)
       || path === "scripts/bundle-native-desktop.mjs"
       || path === "scripts/dev-native-desktop.mjs" || path === "scripts/native-icons.mjs" || path === "scripts/validate-native-wayland.sh" || /^scripts\/validate-native-window\.(?:sh|ps1)$/.test(path)
-      || ["src/lib/color-presets.json", "src/lib/theme-notices.txt", "src/brand/product.json",
+      || ["src/lib/color-presets.json", "src/lib/theme-notices.txt", "src/lib/terminal-notices.txt",
+          "src/assets/fonts/SymbolsNerdFontMono-Regular.ttf", "src/brand/product.json",
           "tests/browser/fixtures/ubuntu-vim-startup.json"].includes(path)) checks.gpui = true;
     if (/^(src\/|public\/|tests\/browser\/|patches\/|index\.html$|package\.json$|pnpm-(lock|workspace)\.yaml$|vite\.config\.|tsconfig)/.test(path)) checks.frontend = true;
     // The release-profile test links the app library and checks profile selection,

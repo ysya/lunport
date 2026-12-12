@@ -1,4 +1,6 @@
 pub mod colors;
+#[cfg(feature = "desktop")]
+pub mod symbols;
 mod terminal_search;
 pub use terminal_search::SearchMatch;
 
