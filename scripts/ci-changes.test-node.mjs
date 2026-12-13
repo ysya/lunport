@@ -222,7 +222,8 @@ test("native development and window checks select the GPUI workspace", () => {
 });
 
 test("terminal patches, workspace configuration and browser regressions run frontend checks", () => {
-  for (const path of ["tests/browser/fixtures/ubuntu-vim-startup.json", "src/lib/color-presets.json", "src/lib/theme-notices.txt", "src/brand/product.json"]) {
+  for (const path of ["tests/browser/fixtures/ubuntu-vim-startup.json", "src/lib/color-presets.json", "src/lib/theme-notices.txt", "src/lib/terminal-notices.txt",
+    "src/assets/fonts/SymbolsNerdFontMono-Regular.ttf", "src/brand/product.json"]) {
     assert.deepEqual(selectChecks([path], noRead), { ...unchanged, frontend: true, gpui: true }, path);
   }
   for (const path of ["patches/@wterm__dom@0.6.0.patch", "pnpm-workspace.yaml", "tests/browser/terminal-qa.mjs", "tests/browser/terminal-harness.ts", "tests/browser/terminal.html"]) {

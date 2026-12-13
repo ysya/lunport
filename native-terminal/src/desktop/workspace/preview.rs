@@ -17,12 +17,19 @@ frank@web-1:~$ ls /srv\r\napp  backups  releases\r\n\
 frank@web-1:~$ systemctl status app --no-pager | head -3\r\n\
 \x1b[32m●\x1b[0m app.service - Application server\r\n     Loaded: loaded (/etc/systemd/system/app.service; enabled)\r\n     \
 Active: \x1b[32mactive (running)\x1b[0m since Mon 2026-11-24 05:33:10 UTC\r\nfrank@web-1:~$ ";
+/// A prompt of coloured segments with Powerline separators, and a listing with Nerd Font icons.
+const PROMPT: &str = "\x1b[44;30m \u{f015} /srv/app \x1b[42;34m\u{e0b0}\x1b[30m \u{e0a0} main \x1b[0;32m\u{e0b0}\x1b[0m ls\r\n\
+\x1b[34m\u{f07b} releases  \u{f07b} shared\x1b[0m  \u{e73c} app.py  \u{e718} package.json  \u{f48a} README.md\r\n\r\n\
+\x1b[34m\u{e0b6}\x1b[44;30m web-1 \x1b[0;34m\u{e0b4}\x1b[0m \x1b[33m\u{e0b2}\x1b[43;30m \u{f017} 09:14 \x1b[0m\r\n\
+one \u{e0b1} two \u{e0b3} three \u{e0b5} four \u{e0b7} \x1b[41m a \x1b[0;31m\u{e0bc}\x1b[0m \x1b[31m\u{e0ba}\x1b[41;37m b \x1b[0;31m\u{e0b8}\x1b[0m \
+\x1b[35m\u{e0c0}\u{e0c8}\u{e0d2}\u{e0d4}\x1b[0m \x1b[4m\u{e0a0} under\x1b[0m\u{f07b}x\u{f07b}\u{f07b}\r\n\r\n\
+\x1b[44;30m \u{f015} /srv/app \x1b[42;34m\u{e0b0}\x1b[30m \u{e0a0} main \x1b[0;32m\u{e0b0}\x1b[0m ";
 
 impl Workspace {
     /// Shows the state named after `workspace-`. Returns whether the name is one of the terminals' states.
     pub(super) fn preview_terminals(&mut self, state: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        const STATES: [&str; 23] = [
-            "tabs", "terminal-options", "connecting", "reconnecting", "reconnect-attempt", "disconnected", "failed", "missing-key", "hostkey", "split", "tmux", "tmux-reconnecting", "tmux-picker", "tmux-picker-stale", "tmux-resume-stale", "files",
+        const STATES: [&str; 24] = [
+            "tabs", "prompt", "terminal-options", "connecting", "reconnecting", "reconnect-attempt", "disconnected", "failed", "missing-key", "hostkey", "split", "tmux", "tmux-reconnecting", "tmux-picker", "tmux-picker-stale", "tmux-resume-stale", "files",
             "palette", "palette-search", "palette-tmux", "palette-fuzzy", "palette-environments", "palette-database", "palette-empty",
         ];
         if !STATES.contains(&state) {
@@ -35,6 +42,9 @@ impl Workspace {
                 let web_1 = self.preview_shell(WEB_1, "web-1", Some(SESSION), window, cx);
                 self.preview_shell(WEB_2, "web-2", Some("frank@web-2:~$ "), window, cx);
                 self.select(web_1, window, cx);
+            }
+            "prompt" => {
+                self.preview_shell(WEB_1, "web-1", Some(PROMPT), window, cx);
             }
             "terminal-options" => {
                 let shell = self.preview_shell(WEB_1, "web-1", Some(SESSION), window, cx);

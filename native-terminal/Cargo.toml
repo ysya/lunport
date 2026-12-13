@@ -8,7 +8,7 @@ license = "LicenseRef-PolyForm-Noncommercial-1.0.0"
 
 [features]
 default = ["desktop"]
-desktop = ["dep:gpui", "dep:async-channel", "dep:gpui-component"]
+desktop = ["dep:gpui", "dep:async-channel", "dep:gpui-component", "dep:ttf-parser"]
 owned-core = ["desktop", "dep:lunport-service", "dep:tokio", "dep:tray-icon", "dep:global-hotkey", "dep:gtk", "dep:x11rb", "dep:ashpd", "dep:async-io", "dep:wayland-client", "dep:wayland-protocols", "dep:futures-util", "dep:raw-window-handle", "dep:objc2", "dep:windows-sys", "dep:lsp-types", "dep:tree-sitter-sequel"]
 development-profile = ["lunport-service?/development-profile"]
 
@@ -34,6 +34,8 @@ base64 = "0.22"
 gpui = { version = "0.2.2", features = ["runtime_shaders"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Reads the outlines of the bundled prompt symbols, in the version GPUI's SVG renderer already uses.
+ttf-parser = { version = "0.25.1", optional = true, default-features = false, features = ["std"] }
 vt100 = "0.18.1"
 
 raw-window-handle = { version = "0.6", optional = true }
