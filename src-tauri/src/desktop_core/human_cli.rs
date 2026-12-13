@@ -372,6 +372,7 @@ mod tests {
                     rows: 24,
                     term: "xterm".into(),
                 },
+                report_link: false,
             },
         )
         .unwrap();
@@ -404,7 +405,7 @@ mod tests {
         stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         write_control(&mut stream, &ClientMessage::Hello { client: ClientKind::Connect, version: PROTOCOL_VERSION, client_info: None }).unwrap();
         let pty = PtyRequest { cols: 80, rows: 24, term: "xterm".into() };
-        write_control(&mut stream, &ClientMessage::OpenShell { host: HostQuery::Alias(alias.into()), pty }).unwrap();
+        write_control(&mut stream, &ClientMessage::OpenShell { host: HostQuery::Alias(alias.into()), pty, report_link: false }).unwrap();
         stream
     }
 

@@ -22,7 +22,7 @@ mod types;
 pub(crate) use error::{AuthError, ConnectError, SessionError};
 pub(crate) use traits::{AuthSource, HostKeyPolicy, Session, ShellChannel, SshEngine};
 pub(crate) use types::{
-    AuthMethod, DisconnectKind, DisconnectReason, Exit, Hop, HopRef, HostId, HostKey, HostKeyVerdict, IapTarget, Prompt, Pty, RsaHash, Secret, Signature, Target,
+    AuthMethod, DisconnectKind, DisconnectReason, Endpoints, Exit, Hop, HopRef, HostId, HostKey, HostKeyVerdict, IapTarget, Prompt, Pty, RsaHash, Secret, Signature, Target,
     Transport,
 };
 // Execution types shared by Records MCP and the human deployment integration.

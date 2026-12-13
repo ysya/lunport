@@ -214,7 +214,7 @@ impl Client {
         let client = Client { phase: Phase::Connecting, typeahead, reason: None, pause_on_error, cancelled: false };
         let actions = vec![
             Action::Send(ClientMessage::Hello { client: ClientKind::Connect, version: PROTOCOL_VERSION, client_info: None }),
-            Action::Send(ClientMessage::OpenShell { host, pty: PtyRequest { cols: size.0, rows: size.1, term } }),
+            Action::Send(ClientMessage::OpenShell { host, pty: PtyRequest { cols: size.0, rows: size.1, term }, report_link: false }),
         ];
         (client, actions)
     }
@@ -285,7 +285,8 @@ impl Client {
                 self.reason = Some(printable(&text));
                 Vec::new()
             }
-            ServerMessage::Event(Event::Connected) => Vec::new(),
+            // `lunport connect` does not ask for the state of the link.
+            ServerMessage::Event(Event::Connected | Event::Link { .. }) => Vec::new(),
             ServerMessage::Exited { code, signal } => {
                 let reason = self.reason.take();
                 self.finish(false, reason, exit_code(code, signal.as_deref()))
@@ -497,7 +498,7 @@ mod tests {
             actions,
             [
                 Action::Send(ClientMessage::Hello { client: ClientKind::Connect, version: PROTOCOL_VERSION, client_info: None }),
-                Action::Send(ClientMessage::OpenShell { host: HostQuery::Id("0123456789abcdef".into()), pty: PtyRequest { cols: 132, rows: 43, term: "screen-256color".into() } }),
+                Action::Send(ClientMessage::OpenShell { host: HostQuery::Id("0123456789abcdef".into()), pty: PtyRequest { cols: 132, rows: 43, term: "screen-256color".into() }, report_link: false }),
             ]
         );
     }

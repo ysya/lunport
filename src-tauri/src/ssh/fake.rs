@@ -13,7 +13,7 @@ use super::channel::{ByteQueue, ExitCell, QueuedShell, ShellInput};
 use super::error::{ConnectError, SessionError};
 use super::forward::{ForwardSpec, ForwardStatus, Forwarder};
 use super::traits::{AuthSource, HostKeyPolicy, Session, ShellChannel, SshEngine};
-use super::types::{AuthMethod, DisconnectKind, DisconnectReason, Ended, ExecResult, Exit, Hop, HopRef, HostKey, HostKeyVerdict, Prompt, Pty, RsaHash, Secret, Target};
+use super::types::{AuthMethod, DisconnectKind, DisconnectReason, Ended, Endpoints, ExecResult, Exit, Hop, HopRef, HostKey, HostKeyVerdict, Prompt, Pty, RsaHash, Secret, Target};
 use crate::gcp::iap::IapError;
 use crate::sync::slot_rules::test_keys;
 
@@ -132,7 +132,14 @@ struct Script {
     disconnect: Option<DisconnectReason>,
     banner: Option<String>,
     prompt_wait: Option<Duration>,
+    endpoints: Option<Endpoints>,
 }
+
+/// What answers a question of `Session::ping`.
+type Answered = Box<dyn FnOnce(Duration) + Send>;
+
+/// How long the fake's answer to a ping takes.
+pub const FAKE_ROUND_TRIP: Duration = Duration::from_millis(38);
 
 struct Shared {
     script: Mutex<Script>,
@@ -141,6 +148,8 @@ struct Shared {
     sessions: Mutex<Vec<Weak<SessionState>>>,
     /// The remote side of every shell opened, in order, for the tests that act as the server.
     shells: Mutex<Vec<FakeShell>>,
+    /// The pings left open while the server is silent; `None` while it answers.
+    unanswered: Mutex<Option<Vec<Answered>>>,
 }
 
 impl Shared {
@@ -180,8 +189,9 @@ impl FakeEngine {
             disconnect: None,
             banner: None,
             prompt_wait: None,
+            endpoints: None,
         };
-        let shared = Shared { script: Mutex::new(script), events: Mutex::new(Vec::new()), sessions: Mutex::new(Vec::new()), shells: Mutex::new(Vec::new()) };
+        let shared = Shared { script: Mutex::new(script), events: Mutex::new(Vec::new()), sessions: Mutex::new(Vec::new()), shells: Mutex::new(Vec::new()), unanswered: Mutex::new(None) };
         FakeEngine { shared: Arc::new(shared) }
     }
 
@@ -282,6 +292,24 @@ impl FakeEngine {
     /// and at least 60 s (`EngineOptions::prompt_wait`).
     pub fn with_prompt_wait(self, wait: Duration) -> FakeEngine {
         self.script(|script| script.prompt_wait = Some(wait))
+    }
+
+    /// The TCP connection of every session has these ends.
+    pub fn with_endpoints(self, endpoints: Endpoints) -> FakeEngine {
+        self.script(|script| script.endpoints = Some(endpoints))
+    }
+
+    /// From now on no ping is answered, until `answer_again`.
+    pub fn fall_silent(&self) {
+        locked(&self.shared.unanswered).get_or_insert_default();
+    }
+
+    /// The server answers again, the pings it left open first.
+    pub fn answer_again(&self) {
+        let open = locked(&self.shared.unanswered).take();
+        for answered in open.into_iter().flatten() {
+            answered(FAKE_ROUND_TRIP);
+        }
     }
 
     /// Everything the code under test has done so far.
@@ -726,6 +754,19 @@ impl Session for FakeSession {
         if !self.is_alive() { return Err(SessionError::Closed); }
         self.shared.record(FakeEvent::ExecWithPrompt { command: command.into(), marker: prompt_marker.into(), timeout, output_cap });
         Ok(ExecResult { ended: Ended::Exited, exit_code: Some(0), signal: None, stdout: Vec::new(), stderr: Vec::new(), truncated: false })
+    }
+
+    /// Answered at once, or held while the server is silent (`FakeEngine::fall_silent`).
+    fn ping(&self, answered: Answered) {
+        if let Some(open) = locked(&self.shared.unanswered).as_mut() {
+            open.push(answered);
+            return;
+        }
+        answered(FAKE_ROUND_TRIP);
+    }
+
+    fn endpoints(&self) -> Option<Endpoints> {
+        locked(&self.shared.script).endpoints
     }
 
     fn is_alive(&self) -> bool {

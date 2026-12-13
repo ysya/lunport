@@ -2,7 +2,7 @@
 use super::*;
 use std::time::{Duration, Instant};
 
-/// How long each automatic attempt waits before it starts. After the last one the person decides.
+/// How long the first automatic attempts wait before they start.
 const RETRY_DELAYS: [Duration; 5] = [
     Duration::from_secs(2),
     Duration::from_secs(5),
@@ -10,10 +10,10 @@ const RETRY_DELAYS: [Duration; 5] = [
     Duration::from_secs(20),
     Duration::from_secs(30),
 ];
-/// A connection that stayed open this long has earned a full set of attempts again.
+/// How long every later attempt waits, until a shell opens or the person stops them.
+const LATER: Duration = Duration::from_secs(60);
+/// After a connection that stayed open this long the waits start over.
 const STABLE_CONNECTION: Duration = Duration::from_secs(10);
-pub(crate) const PAUSED: &str =
-    "Automatic reconnect paused after 5 attempts. Try again when the connection is available.";
 const STOPPED: &str = "Disconnected";
 
 /// What a shell tab remembers from one connection to the next.
@@ -29,8 +29,6 @@ pub(crate) struct Recovery {
 pub(crate) enum Next {
     /// Wait, then make the attempt with this number.
     Retry(usize, Duration),
-    /// Every automatic attempt failed.
-    Paused,
     /// The terminal stays ended until the person reconnects.
     Stay,
 }
@@ -52,12 +50,15 @@ impl Recovery {
         if !retryable || !automatic || (opened.is_none() && !recovering) {
             return Next::Stay;
         }
-        let Some(delay) = RETRY_DELAYS.get(self.retries) else {
-            return Next::Paused;
-        };
+        let delay = RETRY_DELAYS.get(self.retries).copied().unwrap_or(LATER);
         self.retries += 1;
         self.recovering = true;
-        Next::Retry(self.retries, *delay)
+        Next::Retry(self.retries, delay)
+    }
+
+    /// The network came back, or the computer woke up: the attempt that starts now counts as the first.
+    pub(crate) fn renew(&mut self) {
+        self.retries = 1;
     }
 
     pub(crate) fn retrying(&self) -> bool {
@@ -65,7 +66,7 @@ impl Recovery {
     }
 
     pub(crate) fn reconnecting(&self) -> String {
-        format!("Reconnecting… ({}/{})", self.retries, RETRY_DELAYS.len())
+        format!("Reconnecting… (attempt {})", self.retries)
     }
 
     /// The person asked for a connection, so the attempts start over.
@@ -80,10 +81,25 @@ impl Recovery {
 }
 
 pub(crate) fn waiting(attempt: usize) -> String {
-    format!(
-        "Waiting to reconnect ({attempt}/{})",
-        RETRY_DELAYS.len()
-    )
+    format!("Waiting to reconnect (attempt {attempt})")
+}
+
+/// Waits for `delay` before an automatic attempt, or until the computer wakes up or its network comes back or changes. Returns
+/// whether that is what ended the wait.
+pub(crate) async fn wait(delay: Duration, executor: &gpui::BackgroundExecutor) -> bool {
+    let until = Instant::now() + delay;
+    let mut network = crate::network::Watch::start();
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        let step = left.min(crate::network::LOOK_EVERY);
+        executor.timer(step).await;
+        if network.changed(step) {
+            return true;
+        }
+    }
 }
 
 impl Shell {
@@ -98,9 +114,9 @@ impl Shell {
         self.retry.is_some()
     }
 
-    /// The number of the automatic attempt that is waiting, and how many there are in all.
-    pub(super) fn attempt_number(&self) -> (usize, usize) {
-        (self.recovery.retries, RETRY_DELAYS.len())
+    /// The number of the automatic attempt that is waiting.
+    pub(super) fn attempt_number(&self) -> usize {
+        self.recovery.retries
     }
 
     /// Shows the first automatic attempt waiting for its turn, a turn that never comes.
@@ -127,15 +143,14 @@ impl Shell {
         let automatic = self.reconnects(cx);
         match self.recovery.ended(retryable, automatic, Instant::now()) {
             Next::Stay => {}
-            Next::Paused => self.status = PAUSED.into(),
             Next::Retry(number, delay) => {
                 self.status = waiting(number);
                 let attempt = self.attempt;
                 self.retry = Some(cx.spawn(async move |workspace, cx| {
-                    cx.background_executor().timer(delay).await;
+                    let renewed = wait(delay, cx.background_executor()).await;
                     let _ = window.update(cx, |_, window, cx| {
                         let _ = workspace
-                            .update(cx, |this, cx| this.retry_shell(id, attempt, window, cx));
+                            .update(cx, |this, cx| this.retry_shell(id, attempt, renewed, window, cx));
                     });
                 }));
             }
@@ -181,11 +196,7 @@ impl Workspace {
         match started {
             Some(mut shell) => {
                 if automatic {
-                    shell.status = format!(
-                        "Reconnecting… ({}/{})",
-                        recovery.retries,
-                        RETRY_DELAYS.len()
-                    );
+                    shell.status = recovery.reconnecting();
                 }
                 shell.recovery = recovery;
                 shell.reconnects = reconnects;
@@ -207,12 +218,14 @@ impl Workspace {
         cx.notify();
     }
 
-    /// The wait before an automatic attempt is over. Nothing happens when the tab closed, the person
-    /// reconnected or stopped the attempt meanwhile, or turned automatic reconnection off.
+    /// The wait before an automatic attempt is over, because the network is `renewed` or the time is up.
+    /// Nothing happens when the tab closed, the person reconnected or stopped the attempt meanwhile, or
+    /// turned automatic reconnection off.
     fn retry_shell(
         &mut self,
         id: usize,
         attempt: u64,
+        renewed: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -228,6 +241,9 @@ impl Workspace {
             return;
         }
         shell.retry = None;
+        if renewed {
+            shell.recovery.renew();
+        }
         self.restart_shell(id, true, window, cx);
     }
 
@@ -384,7 +400,7 @@ impl Workspace {
                 assert_eq!(shell.attempt, attempt + 1);
                 assert_eq!(shell.view.entity_id(), entity);
                 assert!(!shell.ended && !shell.waiting());
-                assert_eq!(shell.status, "Reconnecting… (1/5)");
+                assert_eq!(shell.status, "Reconnecting… (attempt 1)");
                 assert!(shell.view.read(cx).is_focused(window));
                 this.receive(id, attempt, lost(), cx);
                 assert!(!this.shell(id).unwrap().ended);
@@ -403,6 +419,17 @@ impl Workspace {
             .update(cx, |this, cx| {
                 assert_eq!(this.shell(id).unwrap().attempt, attempt + 2);
                 this.receive(id, attempt + 2, Event::Opened, cx);
+                for (link, phase) in [
+                    (crate::link::Link { round_trip_ms: None, silent_secs: 6 }, terminal_chrome::Phase::Silent),
+                    (crate::link::Link { round_trip_ms: Some(38), silent_secs: 0 }, terminal_chrome::Phase::Open),
+                ] {
+                    this.receive(id, attempt + 2, Event::Link(link), cx);
+                    let shell = this.shell(id).unwrap();
+                    assert!(shell.phase() == phase && !shell.ended);
+                }
+                this.receive(id, attempt + 2, Event::Status("Terminal input is busy or closed".into()), cx);
+                let shell = this.shell(id).unwrap();
+                assert_eq!((shell.status.as_str(), shell.health.label().as_str()), ("Connected", "Terminal input is busy or closed"));
                 this.receive(
                     id,
                     attempt + 2,
@@ -444,22 +471,33 @@ mod tests {
     }
 
     #[test]
-    fn a_dropped_connection_is_retried_with_longer_waits_and_then_paused() {
+    fn a_dropped_connection_is_retried_with_longer_waits_until_a_shell_opens() {
         let now = Instant::now();
         let mut recovery = Recovery::default();
         recovery.opened(now);
-        for (index, seconds) in [2, 5, 10, 20, 30].into_iter().enumerate() {
+        for (index, seconds) in [2, 5, 10, 20, 30, 60, 60, 60].into_iter().enumerate() {
             assert_eq!(
                 lost(&mut recovery, now),
                 Next::Retry(index + 1, Duration::from_secs(seconds))
             );
         }
-        assert_eq!(lost(&mut recovery, now), Next::Paused);
-        assert_eq!(lost(&mut recovery, now), Next::Stay);
-        assert_eq!(
-            waiting(2),
-            "Waiting to reconnect (2/5)"
-        );
+        assert!(recovery.retrying());
+        assert_eq!(waiting(8), "Waiting to reconnect (attempt 8)");
+        assert_eq!(recovery.reconnecting(), "Reconnecting… (attempt 8)");
+    }
+
+    #[test]
+    fn a_network_that_came_back_starts_the_waits_over() {
+        let now = Instant::now();
+        let mut recovery = Recovery::default();
+        recovery.opened(now);
+        for _ in 0..7 {
+            lost(&mut recovery, now);
+        }
+        recovery.renew();
+        assert!(recovery.retrying());
+        assert_eq!(recovery.reconnecting(), "Reconnecting… (attempt 1)");
+        assert_eq!(lost(&mut recovery, now), Next::Retry(2, RETRY_DELAYS[1]));
     }
 
     #[test]

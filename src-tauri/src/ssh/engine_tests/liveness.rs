@@ -70,6 +70,54 @@ fn a_keepalive_limit_of_zero_never_gives_up_on_a_silent_link() {
     assert_eq!(session.exec("echo back", Duration::from_secs(10), MIB).unwrap().stdout, b"back\n");
 }
 
+/// A question is answered within a moment on a live link, waits on a silent one for as long as that stays silent, and is answered when the
+/// link recovers. One that the end of the connection leaves open is never answered.
+#[test]
+fn a_ping_is_answered_by_a_live_link_waits_out_a_silent_one_and_dies_with_the_connection() {
+    let Some(tools) = tools() else { return };
+    let server = Server::start(&tools, &[]);
+    let (session, proxy) = session_through_a_proxy(&server, Duration::from_secs(30), 3);
+    let ping = || {
+        let (answered, answer) = std::sync::mpsc::channel();
+        session.ping(Box::new(move |round_trip| answered.send(round_trip).unwrap()));
+        answer
+    };
+
+    let round_trip = ping().recv_timeout(Duration::from_secs(5)).expect("a live link answers");
+    assert!(round_trip < Duration::from_secs(5));
+    let ends = session.endpoints().expect("a TCP connection has two ends");
+    assert!(ends.local.ip().is_loopback());
+    assert_eq!(ends.peer.port(), proxy.port);
+
+    proxy.set(Mode::Blackhole);
+    let waiting = ping();
+    assert_eq!(waiting.recv_timeout(Duration::from_secs(2)), Err(std::sync::mpsc::RecvTimeoutError::Timeout));
+    proxy.set(Mode::Forward);
+    let late = waiting.recv_timeout(Duration::from_secs(5)).expect("the answer comes when the link recovers");
+    assert!(late >= Duration::from_secs(2), "{late:?}");
+
+    proxy.set(Mode::Blackhole);
+    let never = ping();
+    proxy.set(Mode::Cut);
+    assert_eq!(never.recv_timeout(Duration::from_secs(5)), Err(std::sync::mpsc::RecvTimeoutError::Disconnected));
+}
+
+/// Closing a silent connection lets go of it although a question is still open: nothing keeps the link's socket once it is closed.
+#[test]
+fn an_open_ping_does_not_keep_a_closed_connection() {
+    let Some(tools) = tools() else { return };
+    let server = Server::start(&tools, &[]);
+    let (session, proxy) = session_through_a_proxy(&server, Duration::from_secs(30), 3);
+    proxy.set(Mode::Blackhole);
+    let (answered, answer) = std::sync::mpsc::channel();
+    session.ping(Box::new(move |round_trip| answered.send(round_trip).unwrap()));
+    session.close();
+    assert_eq!(answer.recv_timeout(Duration::from_secs(5)), Err(std::sync::mpsc::RecvTimeoutError::Disconnected));
+    drop(session);
+    proxy.set(Mode::Forward);
+    eventually("the proxy to see the connection closed", 5, || proxy.open_connections() == 0);
+}
+
 #[test]
 fn a_link_that_is_cut_while_idle_is_noticed_as_a_lost_connection() {
     let Some(tools) = tools() else { return };

@@ -324,6 +324,13 @@ pub enum DisconnectKind {
     Other,
 }
 
+/// The two ends of the TCP connection that carries a session: this computer's, and the first host's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Endpoints {
+    pub local: std::net::SocketAddr,
+    pub peer: std::net::SocketAddr,
+}
+
 /// The first recorded end of a connection, taken from the outermost hop that recorded one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DisconnectReason {

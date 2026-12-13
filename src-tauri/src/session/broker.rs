@@ -19,6 +19,7 @@ use super::connect::{CancelToken, ConnectFailure, Connector, HostKeyConfirmer, C
 use super::grants::GrantGates;
 use super::directory::HostDirectory;
 use super::protocol::{decode, kinds, read_frame, write_control, write_data, ClientKind, ClientMessage, Event, Frame, FrameError, HostQuery, Question, QuestionKind, ServerMessage, TmuxTarget, PROTOCOL_VERSION};
+use super::link_health::Pace;
 use super::relay::{run_terminal, tell, tell_all, ChannelRequest, ClientLink, ShellControl, SETTLE};
 use crate::ipc::peer::{self, ProcInfo};
 use crate::ipc::server::{Handler, Stream};
@@ -388,11 +389,11 @@ impl Broker {
         // pipe's bound is one deadline, which this sets again.)
         let _ = set_read_timeout(&reader, Some(self.hello_wait));
         let requested_by = requester_of(pid);
-        let (host, pty) = match first_frame(&mut reader) {
+        let (host, pty, report_link) = match first_frame(&mut reader) {
             First::Silent => return,
             First::Control(payload) => match decode::<ClientMessage>(&payload) {
-                Ok(ClientMessage::OpenShell { host, pty }) => (host, Some(pty)),
-                Ok(ClientMessage::OpenTmux { host }) if activate.is_none() => (host, None),
+                Ok(ClientMessage::OpenShell { host, pty, report_link }) => (host, Some(pty), report_link),
+                Ok(ClientMessage::OpenTmux { host, report_link }) if activate.is_none() => (host, None, report_link),
                 Ok(ClientMessage::Exec {}) => return refuse(kinds::UNSUPPORTED, "Running a command through Lunport's sessions is not supported yet."),
                 Ok(_) | Err(_) => return refuse(kinds::PROTOCOL, "Lunport expected open_shell."),
             },
@@ -412,7 +413,7 @@ impl Broker {
                 (ShellControl::for_tmux(), Some(sender), TerminalRequest::Tmux(receiver))
             }
         };
-        let control = Arc::new(control);
+        let control = Arc::new(if report_link { control.reporting(Pace::default()) } else { control });
         let cancel = CancelToken::default();
         let Ok(closer) = reader.try_clone() else { return };
         let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1062,7 +1063,7 @@ mod tests {
 
         fn open(&mut self, alias: &str) {
             self.hello();
-            self.send(&ClientMessage::OpenShell { host: HostQuery::Alias(alias.into()), pty: PtyRequest { cols: 80, rows: 24, term: "xterm-256color".into() } });
+            self.send(&ClientMessage::OpenShell { host: HostQuery::Alias(alias.into()), pty: PtyRequest { cols: 80, rows: 24, term: "xterm-256color".into() }, report_link: false });
         }
 
         fn type_text(&mut self, text: &str) {
@@ -1391,7 +1392,7 @@ mod tests {
         let world = world(FakeEngine::new());
         let mut client = Client::connect(&world.sock);
         client.hello();
-        client.send(&ClientMessage::OpenTmux { host: HostQuery::Alias("web".into()) });
+        client.send(&ClientMessage::OpenTmux { host: HostQuery::Alias("web".into()), report_link: false });
         assert_eq!(client.next_message(), ServerMessage::TmuxSessions { sessions: Vec::new() });
         world.engine.disconnect_now(DisconnectReason {
             hop: Hop::new("id-web", "web", "web.example.com", 22, "deploy", AuthMethod::Password).reference(),
@@ -1694,7 +1695,7 @@ mod tests {
         let broker = Arc::clone(&world.broker);
         std::thread::spawn(move || broker.serve(theirs, None));
         write_control(&mut ours, &ClientMessage::Hello { client: ClientKind::Connect, version: PROTOCOL_VERSION, client_info: None }).unwrap();
-        write_control(&mut ours, &ClientMessage::OpenShell { host: HostQuery::Alias("web".into()), pty: PtyRequest { cols: 80, rows: 24, term: "dumb".into() } }).unwrap();
+        write_control(&mut ours, &ClientMessage::OpenShell { host: HostQuery::Alias("web".into()), pty: PtyRequest { cols: 80, rows: 24, term: "dumb".into() }, report_link: false }).unwrap();
         let mut client = Client { stream: ours };
         client.stream.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
         assert_eq!(client.next_message(), ServerMessage::Opened { session_id: "1".into() });
@@ -2568,7 +2569,7 @@ mod windows_tests {
 
         fn open(&mut self, alias: &str) {
             self.hello();
-            self.send(&ClientMessage::OpenShell { host: HostQuery::Alias(alias.into()), pty: PtyRequest { cols: 80, rows: 24, term: "xterm-256color".into() } });
+            self.send(&ClientMessage::OpenShell { host: HostQuery::Alias(alias.into()), pty: PtyRequest { cols: 80, rows: 24, term: "xterm-256color".into() }, report_link: false });
         }
 
         fn type_text(&mut self, text: &str) {

@@ -160,7 +160,7 @@ impl Terminals {
         )
         .map_err(|e| e.to_string())?;
         let open = if tmux {
-            ClientMessage::OpenTmux { host }
+            ClientMessage::OpenTmux { host, report_link: false }
         } else {
             ClientMessage::OpenShell {
                 host,
@@ -169,6 +169,7 @@ impl Terminals {
                     rows,
                     term: "xterm-256color".into(),
                 },
+                report_link: false,
             }
         };
         protocol::write_control(&mut writer, &open).map_err(|e| e.to_string())?;

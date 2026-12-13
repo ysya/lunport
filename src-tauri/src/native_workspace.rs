@@ -134,8 +134,9 @@ pub(crate) fn relay_session(
                 rows,
                 term: "xterm-256color".into(),
             },
+            report_link: true,
         },
-        None => ClientMessage::OpenTmux { host },
+        None => ClientMessage::OpenTmux { host, report_link: true },
     };
     protocol::write_control(&mut writer, &request).map_err(|e| e.to_string())?;
     let selecting = Arc::new(AtomicBool::new(false));
@@ -347,6 +348,7 @@ mod tests {
         let broker = fixture_broker(&server);
         let (mut desktop, serving, bridge) = start_bridge(&broker, Some((80, 24)));
         let mut opened = false;
+        let mut measured = false;
         let mut sent = false;
         let mut output = Vec::new();
         loop {
@@ -354,30 +356,32 @@ mod tests {
                 .unwrap()
                 .expect("shell must report exit")
             {
-                Frame::Data(bytes) => {
-                    output.extend_from_slice(&bytes);
-                    if opened && !sent && output.windows(2).any(|pair| pair == b"$ ") {
-                        protocol::write_control(
-                            &mut desktop,
-                            &ClientMessage::WindowChange { cols: 97, rows: 43 },
-                        )
-                        .unwrap();
-                        protocol::write_data(
-                            &mut desktop,
-                            b"stty size; printf 'terminal-%s\\n' done; exit 7\r",
-                        )
-                        .unwrap();
-                        sent = true;
-                    }
-                }
+                Frame::Data(bytes) => output.extend_from_slice(&bytes),
                 Frame::Control(bytes) => match protocol::decode::<ServerMessage>(&bytes).unwrap() {
                     ServerMessage::Opened { .. } => opened = true,
+                    ServerMessage::Event(protocol::Event::Link { round_trip_ms, .. }) => {
+                        assert!(opened);
+                        measured |= round_trip_ms.is_some();
+                    }
                     ServerMessage::Exited { code, .. } => {
                         assert_eq!(code, Some(7));
                         break;
                     }
                     _ => {}
                 },
+            }
+            if measured && !sent && output.windows(2).any(|pair| pair == b"$ ") {
+                protocol::write_control(
+                    &mut desktop,
+                    &ClientMessage::WindowChange { cols: 97, rows: 43 },
+                )
+                .unwrap();
+                protocol::write_data(
+                    &mut desktop,
+                    b"stty size; printf 'terminal-%s\\n' done; exit 7\r",
+                )
+                .unwrap();
+                sent = true;
             }
         }
         let text = String::from_utf8_lossy(&output);
@@ -489,10 +493,11 @@ mod tests {
                 let Some(Frame::Control(frame)) = protocol::read_frame(&mut broker).unwrap() else {
                     panic!("missing control frame")
                 };
-                assert_eq!(
-                    protocol::decode::<serde_json::Value>(&frame).unwrap()["type"],
-                    wanted
-                );
+                let message = protocol::decode::<serde_json::Value>(&frame).unwrap();
+                assert_eq!(message["type"], wanted);
+                if wanted.starts_with("open_") {
+                    assert_eq!(message["report_link"], true, "the desktop shows how the connection is doing");
+                }
             }
             drop(broker);
             worker.join().unwrap().unwrap();

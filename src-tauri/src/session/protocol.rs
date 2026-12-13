@@ -205,8 +205,18 @@ pub enum ClientMessage {
         #[serde(default)]
         client_info: Option<serde_json::Value>,
     },
-    OpenShell { host: HostQuery, pty: PtyRequest },
-    OpenTmux { host: HostQuery },
+    /// `report_link` asks for `event{link}` while the shell is open. A broker that does not know it leaves it out.
+    OpenShell {
+        host: HostQuery,
+        pty: PtyRequest,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        report_link: bool,
+    },
+    OpenTmux {
+        host: HostQuery,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        report_link: bool,
+    },
     TmuxSelect { target: TmuxTarget },
     /// A command without a terminal (not served yet). Read so that it can be refused by name; its fields are not looked at.
     Exec {},
@@ -234,8 +244,10 @@ impl fmt::Debug for ClientMessage {
             ClientMessage::Hello { client, version, client_info } => {
                 f.debug_struct("Hello").field("client", client).field("version", version).field("client_info", client_info).finish()
             }
-            ClientMessage::OpenShell { host, pty } => f.debug_struct("OpenShell").field("host", host).field("pty", pty).finish(),
-            ClientMessage::OpenTmux { host } => f.debug_struct("OpenTmux").field("host", host).finish(),
+            ClientMessage::OpenShell { host, pty, report_link } => {
+                f.debug_struct("OpenShell").field("host", host).field("pty", pty).field("report_link", report_link).finish()
+            }
+            ClientMessage::OpenTmux { host, report_link } => f.debug_struct("OpenTmux").field("host", host).field("report_link", report_link).finish(),
             ClientMessage::TmuxSelect { .. } => f.write_str("TmuxSelect"),
             ClientMessage::Exec {} => f.write_str("Exec"),
             ClientMessage::WindowChange { cols, rows } => f.debug_struct("WindowChange").field("cols", cols).field("rows", rows).finish(),
@@ -490,6 +502,14 @@ pub enum Event {
     Error { kind: String, text: String },
     /// The server's banner, with control characters already replaced.
     Banner { text: String },
+    /// How the connection of an open shell is doing, for a client that asked for it (`report_link`): how long the server took to answer
+    /// last, and for how many seconds it has been silent, 0 when it is not.
+    Link {
+        #[serde(default)]
+        round_trip_ms: Option<u32>,
+        #[serde(default)]
+        silent_secs: u32,
+    },
 }
 
 /// The `kind` words of `Event::Error`.
@@ -735,12 +755,18 @@ mod tests {
             ),
             (
                 r#"{"type":"open_shell","host":{"alias":"web"},"pty":{"cols":120,"rows":40,"term":"xterm-256color"}}"#,
-                ClientMessage::OpenShell { host: HostQuery::Alias("web".into()), pty: PtyRequest { cols: 120, rows: 40, term: "xterm-256color".into() } },
+                ClientMessage::OpenShell { host: HostQuery::Alias("web".into()), pty: PtyRequest { cols: 120, rows: 40, term: "xterm-256color".into() }, report_link: false },
             ),
             (
                 r#"{"type":"open_shell","host":{"id":"0123456789abcdef"},"pty":{"cols":80,"rows":24,"term":"dumb"}}"#,
-                ClientMessage::OpenShell { host: HostQuery::Id("0123456789abcdef".into()), pty: PtyRequest { cols: 80, rows: 24, term: "dumb".into() } },
+                ClientMessage::OpenShell { host: HostQuery::Id("0123456789abcdef".into()), pty: PtyRequest { cols: 80, rows: 24, term: "dumb".into() }, report_link: false },
             ),
+            (
+                r#"{"type":"open_shell","host":{"alias":"web"},"pty":{"cols":80,"rows":24,"term":"dumb"},"report_link":true}"#,
+                ClientMessage::OpenShell { host: HostQuery::Alias("web".into()), pty: PtyRequest { cols: 80, rows: 24, term: "dumb".into() }, report_link: true },
+            ),
+            (r#"{"type":"open_tmux","host":{"alias":"web"}}"#, ClientMessage::OpenTmux { host: HostQuery::Alias("web".into()), report_link: false }),
+            (r#"{"type":"open_tmux","host":{"alias":"web"},"report_link":true}"#, ClientMessage::OpenTmux { host: HostQuery::Alias("web".into()), report_link: true }),
             (r#"{"type":"window_change","cols":100,"rows":30}"#, ClientMessage::WindowChange { cols: 100, rows: 30 }),
             (
                 r#"{"type":"answer","question_id":"q1","value":"hunter2","cancel":false}"#,
@@ -785,6 +811,8 @@ mod tests {
             (r#"{"type":"event","event":"disconnected","reason":"Connection to web lost."}"#, ServerMessage::Event(Event::Disconnected { reason: "Connection to web lost.".into() })),
             (r#"{"type":"event","event":"error","kind":"auth","text":"Authentication failed."}"#, ServerMessage::Event(Event::Error { kind: "auth".into(), text: "Authentication failed.".into() })),
             (r#"{"type":"event","event":"banner","text":"Authorized use only.\n"}"#, ServerMessage::Event(Event::Banner { text: "Authorized use only.\n".into() })),
+            (r#"{"type":"event","event":"link","round_trip_ms":38,"silent_secs":0}"#, ServerMessage::Event(Event::Link { round_trip_ms: Some(38), silent_secs: 0 })),
+            (r#"{"type":"event","event":"link","round_trip_ms":null,"silent_secs":12}"#, ServerMessage::Event(Event::Link { round_trip_ms: None, silent_secs: 12 })),
             (r#"{"type":"exited","code":3,"signal":null}"#, ServerMessage::Exited { code: Some(3), signal: None }),
             (r#"{"type":"exited","code":null,"signal":"KILL"}"#, ServerMessage::Exited { code: None, signal: Some("KILL".into()) }),
         ];

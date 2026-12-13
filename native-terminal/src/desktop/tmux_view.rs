@@ -81,6 +81,7 @@ pub struct TmuxView {
     approval: Option<Entity<crate::terminal::question::Asked>>,
     focus: FocusHandle,
     status: String,
+    health: crate::link::Health,
     sessions: Option<Vec<TmuxSession>>,
     name_input: Option<Entity<InputState>>,
     name_error: Option<&'static str>,
@@ -128,6 +129,7 @@ impl TmuxView {
             approval: None,
             focus: cx.focus_handle(),
             status: "Looking up remote tmux sessions…".into(),
+            health: Default::default(),
             sessions: None,
             name_input: None,
             name_error: None,
@@ -282,18 +284,20 @@ impl TmuxView {
         self.finish(reason);
         match self.recovery.ended(retryable, crate::settings::auto_reconnect(cx), Instant::now()) {
             Next::Stay => {}
-            Next::Paused => self.status = reconnect::PAUSED.into(),
             Next::Retry(number, delay) => {
                 self.status = reconnect::waiting(number);
                 let port = Rc::downgrade(&self.port);
                 self.retry = Some(cx.spawn(async move |view, cx| {
-                    cx.background_executor().timer(delay).await;
+                    let renewed = reconnect::wait(delay, cx.background_executor()).await;
                     let _ = view.update(cx, |this, cx| {
                         if !this.ended || port.as_ptr() != Rc::as_ptr(&this.port) {
                             return;
                         }
                         if let Some(retry) = this.retry.take() {
                             retry.detach();
+                            if renewed {
+                                this.recovery.renew();
+                            }
                             if crate::settings::auto_reconnect(cx) {
                                 this.restart(true, false, cx);
                             } else {
@@ -340,6 +344,10 @@ impl TmuxView {
 
     pub fn ended(&self) -> bool {
         self.ended
+    }
+
+    pub(crate) fn link(&self) -> crate::link::Link {
+        self.health.link
     }
 
     /// Whether the connection waits on the person's answer to a question in its own window.
@@ -409,11 +417,14 @@ impl TmuxView {
                 self.port.borrow_mut().control = Control::new();
                 self.status = "Loading tmux workspace…".into();
             }
+            Event::Link(link) => self.health.measured(link, Instant::now()),
+            Event::Status(warning) if self.snapshot.is_some() => self.health.warn(warning, Instant::now()),
             Event::Status(message) => self.status = message,
             Event::Ended(message) => self.after_end(message, false, cx),
             Event::Lost(message) => self.after_end(message, true, cx),
             Event::TmuxSessions(sessions) => self.discover_sessions(sessions, cx),
             Event::Output(bytes) => {
+                self.health.heard(Instant::now());
                 let changes = self.port.borrow_mut().control.feed(&bytes);
                 self.apply(changes, cx);
             }
@@ -564,7 +575,7 @@ impl TmuxView {
                     if !std::mem::replace(&mut self.recorded, true) {
                         self.remember_connection(cx);
                     }
-                    if self.error().is_none() {
+                    if self.refusal().is_none() {
                         self.status = model.session_name.clone();
                     }
                     self.detach_warning = model.destroy_unattached;
@@ -623,7 +634,7 @@ impl TmuxView {
         let error = self.port.borrow_mut().error.take();
         if let Some(reason) = error.filter(|_| !self.ended) {
             self.layout_from_pane = None;
-            self.status = reason;
+            self.health.warn(reason, Instant::now());
             cx.notify();
         }
     }
@@ -732,9 +743,13 @@ impl TmuxView {
     /// Exercises the connection-loss and cancellation paths on the synthetic tmux session.
     pub(crate) fn smoke_reconnect(&mut self, cx: &mut Context<Self>) {
         self.receive(Event::Opened, cx);
+        self.receive(Event::Link(crate::link::Link { round_trip_ms: None, silent_secs: 6 }), cx);
+        assert!(self.link().silent() && self.attached());
+        self.receive(Event::Status("Terminal input is busy or closed".into()), cx);
+        assert_eq!(self.error(), Some("Terminal input is busy or closed"));
         self.receive(Event::Lost("Connection lost".into()), cx);
         assert!(self.ended && self.retry.is_some());
-        assert_eq!(self.status, "Waiting to reconnect (1/5)");
+        assert_eq!(self.status, "Waiting to reconnect (attempt 1)");
         self.stop_retrying(cx);
         assert!(self.ended && self.retry.is_none() && !self.recovery.retrying());
         assert_eq!(self.status, "Disconnected");
@@ -750,6 +765,12 @@ impl TmuxView {
             self.status = reconnect::waiting(number);
             self.retry = Some(cx.spawn(async |_, _| std::future::pending::<()>().await));
         }
+    }
+
+    /// The synthetic session while its server answers after 38 ms, or not at all.
+    #[cfg(all(debug_assertions, feature = "owned-core"))]
+    pub(crate) fn preview_link(&mut self, silent: bool) {
+        self.health.measured(crate::link::Link::preview(silent), Instant::now());
     }
 
     /// A session on `host_id` with two windows, the first split side by side, as the preview shows it without a connection.
