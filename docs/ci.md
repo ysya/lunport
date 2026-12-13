@@ -136,8 +136,7 @@ identity for both profiles. `scripts/native-dependencies.test-node.mjs` checks t
 lockfiles and the reference frontend hold no Tauri desktop or WebView framework and that the
 release and verification workflows package with the standalone scripts;
 `scripts/native-release-assets.test-node.mjs` checks the release asset names, the update
-manifest's aliases and that a stable version is above the existing beta. Every Node script
-test runs locally with:
+manifest's aliases and the rule for stable versions. Every Node script test runs locally with:
 
 ```sh
 node --test scripts/*.test-node.mjs
@@ -211,6 +210,12 @@ single signing and manifest job. Published URLs use the release tag. For a
 Stable release, compare the draft's signed assets with the exact candidate
 used in the upgrade tests before promotion. The existing manifests retain the
 format older clients understand.
+
+A Stable version needs a higher X.Y.Z than the Beta channel offers: Linux packages
+rank `2.5.0-7` above `2.5.0`, so Stable 2.5.0 would not reach those Beta users. The
+release PR's Policy job and the release workflow compare the two before anything is
+built. When the check refuses a version, give the next one with a `Release-As: X.Y.Z`
+footer in a commit on `main`.
 
 Workflow artifacts explicitly retain ZIP archiving for the existing `gh run
 download` consumers. Windows candidate provenance checks use the workflow file

@@ -218,7 +218,7 @@ fn run() -> Result<(), String> {
         return Err("Choose either --smoke or --benchmark".into());
     }
     let replay = Replay::load(&recording(path)?, four)?;
-    Application::new().run(move |cx: &mut App| {
+    Application::new().with_assets(lunport_terminal_replay::symbols::Assets).run(move |cx: &mut App| {
         cx.bind_keys([
             KeyBinding::new("space", Restart, None),
             KeyBinding::new(

@@ -56,6 +56,12 @@ jobs:
         run: node --test scripts/native-linux-bundle.test-node.mjs scripts/native-windows-bundle.test-node.mjs scripts/native-dependencies.test-node.mjs
       - name: Verify release asset names and update manifests
         run: node --test scripts/native-release-assets.test-node.mjs
+      # Merging the release PR creates the tag, so a version Beta users could not update to is refused here.
+      - name: Check the proposed Stable version against the Beta channel
+        if: startsWith(github.head_ref, 'release-please--')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/native-release-assets.mjs check-stable "v$(jq -er '."."' .release-please-manifest.json)"
       - name: Select checks and verify version consistency
         id: select
         env:
