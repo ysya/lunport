@@ -21,11 +21,11 @@ function compareCore(left, right) {
   return left.slice(0, 3).map((part, index) => part - right[index]).find(value => value !== 0) ?? 0;
 }
 
-export function checkStableVersion(tag, offeredBeta = "2.3.0-2") {
+/** `offeredBeta` is what the Beta channel offers now. Linux packages rank X.Y.Z-N above X.Y.Z, so only a higher core reaches Beta users. */
+export function checkStableVersion(tag, offeredBeta) {
   if (!tag.startsWith("v")) throw new Error("A stable release tag must start with v");
   const parts = versionParts(tag.slice(1));
-  if (parts[3] !== null || compareCore(parts, versionParts("2.3.0-2")) <= 0 ||
-      compareCore(parts, versionParts(offeredBeta)) <= 0) {
+  if (parts[3] !== null || compareCore(parts, versionParts(offeredBeta)) <= 0) {
     throw new Error("The Stable package version must have a core above the published Beta release");
   }
 }
@@ -75,6 +75,8 @@ function command(program, args, { input, suppressOutput = false } = {}) {
 }
 
 const gh = args => command("gh", args);
+
+const offeredBeta = () => JSON.parse(gh(["release", "download", "updater-beta", "--pattern", "latest.json", "--output", "-"])).version;
 
 function metadata(tag) {
   const list = gh(["api", "--paginate", `repos/{owner}/{repo}/releases?per_page=100`, "--jq",
@@ -153,8 +155,7 @@ function checkDraft(tag, revision, channel) {
   if (!/^[a-f0-9]{40}$/.test(revision)) throw new Error("The exact candidate commit is required");
   const parts = versionParts(tag.slice(1));
   if (channel === "stable") {
-    const beta = JSON.parse(gh(["release", "download", "updater-beta", "--pattern", "latest.json", "--output", "-"]));
-    checkStableVersion(tag, beta.version);
+    checkStableVersion(tag, offeredBeta());
     const latest = gh(["release", "view", "--json", "tagName", "--jq", ".tagName"]).trim();
     const previous = versionParts(latest.slice(1));
     if (compareCore(parts, previous) <= 0) throw new Error("The draft Stable release is older than or equal to the published Stable release");
@@ -211,7 +212,7 @@ function publishVerifiedDraft(repository, tag, revision, channel, work, expected
 }
 
 function main([operation, ...args]) {
-  if (operation === "check-stable") return checkStableVersion(args[0]);
+  if (operation === "check-stable") return checkStableVersion(args[0], offeredBeta());
   if (!["prepare-draft", "publish-verified"].includes(operation)) throw new Error("Expected check-stable, prepare-draft or publish-verified");
   const [repository, tag, revision, channel, directory] = args;
   if (!/^v[\d.-]+$/.test(tag) || !/^[\w.-]+\/[\w.-]+$/.test(repository)) throw new Error("Invalid repository or tag");
