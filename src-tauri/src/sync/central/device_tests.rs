@@ -646,10 +646,20 @@ fn install_fresh_library_routes(server: &mut mockito::ServerGuard, state: &Arc<M
             })
             .create();
     }
+    // As the relay: a batch with a record signed for another membership is refused whole.
+    let stale = |s: &Account, incoming: &[crypto::RecordEnvelope]| {
+        let chain = s.chain().unwrap();
+        incoming.iter().any(|envelope| envelope.header.membership_head != chain.current().head())
+    };
     let account = Arc::clone(state);
-    server.mock("POST",mockito::Matcher::Regex("^/v1/vaults/[0-9a-f]{64}/records$".into())).with_body_from_request(move |r| {
+    let refuse = Arc::clone(state);
+    server.mock("POST",mockito::Matcher::Regex("^/v1/vaults/[0-9a-f]{64}/records$".into())).with_status_code_from_request(move |r| {
+        let body: Value = serde_json::from_slice(r.body().unwrap()).unwrap();
+        if stale(&refuse.lock().unwrap(), &serde_json::from_value::<Vec<_>>(body["records"].clone()).unwrap()) { 403 } else { 200 }
+    }).with_body_from_request(move |r| {
         let body:Value=serde_json::from_slice(r.body().unwrap()).unwrap();let mut s=account.lock().unwrap();let chain=s.chain().unwrap();let mut receipts=vec![];
         let incoming:Vec<crypto::RecordEnvelope>=serde_json::from_value(body["records"].clone()).unwrap();
+        if stale(&s, &incoming) { return b"{}".to_vec(); }
         for envelope in incoming { envelope.verify(&chain.current().devices()[&envelope.header.author].signing).unwrap();let row=append_automatic_row(&mut s.history,envelope);
             receipts.push(json!({"operation_id":row.envelope.header.operation_id,"record_id":row.envelope.header.record_id,"revision":row.revision,"sequence":row.sequence,"digest":row.digest,"history_hash":row.history_hash})); }
         json!({"receipts":receipts,"sequence":s.history.len().to_string(),"history_hash":s.history.last().map_or(super::rotation::ZERO,|r|r.history_hash.as_str())}).to_string().into_bytes()

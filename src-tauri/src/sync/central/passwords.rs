@@ -143,6 +143,15 @@ impl Material {
         }
     }
 }
+/// Whether two versions of a password record say the same: both a removal, or one password saved for one server. Each saving has a nonce
+/// of its own, so their contents differ.
+pub(super) fn same(one: &Data, other: &Data) -> bool {
+    match (one, other) {
+        (Data::Deleted, Data::Deleted) => true,
+        (Data::Password(one), Data::Password(other)) => one.binding == other.binding && one.value == other.value,
+        _ => false,
+    }
+}
 fn binding(host: &HostView) -> Result<HostBinding, AppError> {
     if host.group_error.is_some() {
         return Err(invalid());
@@ -469,7 +478,11 @@ pub(super) fn capture_removed_settled(
             )) => false,
             Err(_) => return Err(invalid()),
         };
-        if !live {
+        // A host another device added with its password reaches this device's rows at the end of the round that read it.
+        let host = Identity { kind: "host".into(), ..row.identity.clone() }.opaque(keys)?;
+        let arriving = !replica.pending.contains_key(&host)
+            && replica.current.get(&host).is_some_and(|base| !base.version.envelope.header.deleted);
+        if !live && !arriving {
             next = enqueue(&next, keys, signer, row.identity, Data::Deleted)?;
         }
     }

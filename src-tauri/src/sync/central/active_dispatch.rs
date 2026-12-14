@@ -315,6 +315,19 @@ fn merge_catalog(env: &SyncEnv, state: &SyncStateV3, keys: &VaultKeys, signer: &
     })?;
     Ok(true)
 }
+/// The waiting changes put right for this push (`unsent::refresh`), saved as `merge_catalog` saves and under the same gates. A push follows
+/// a pull that read the whole library under the membership of this session. Whether it saved.
+fn refresh_unsent(env: &SyncEnv, state: &SyncStateV3, keys: &VaultKeys, signer: &DeviceKeys) -> Result<bool, AppError> {
+    if super::unsent::refresh(state, keys, signer)?.is_none() {
+        return Ok(false);
+    }
+    super::migration_flow::refresh_edit_gate(env)?;
+    if env.runtime.core.lock().unwrap().central_migration_frozen {
+        return Ok(false);
+    }
+    record_runtime::mutate_records(env, |latest| Ok(super::unsent::refresh(latest, keys, signer)?.unwrap_or_else(|| latest.clone())))?;
+    Ok(true)
+}
 pub(super) fn prepare(env: &SyncEnv, after: Option<&str>) -> Result<Batch, AppError> {
     super::controller::require_enabled()?;
     let _life = env.runtime.lifecycle.lock().unwrap();
@@ -331,6 +344,13 @@ pub(super) fn prepare(env: &SyncEnv, after: Option<&str>) -> Result<Batch, AppEr
     if context.session().is_none_or(|s| !Arc::ptr_eq(s, &session)) {
         return Err(crate::sync::runtime::superseded());
     }
+    let (before, generation) = if refresh_unsent(env, &before, context.keys(), context.signer())? {
+        let (before, generation) = record_runtime::snapshot(env)?;
+        fresh(&session, &before)?;
+        (before, generation)
+    } else {
+        (before, generation)
+    };
     let (before, generation) = if merge_catalog(env, &before, context.keys(), context.signer())? {
         let (before, generation) = record_runtime::snapshot(env)?;
         fresh(&session, &before)?;
