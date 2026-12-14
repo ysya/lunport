@@ -73,7 +73,7 @@ fn three_devices(run: impl Fn(&Service, &TestDevice, &TestDevice, &TestDevice)) 
 }
 
 /// A round that fails, as when the connection is cut, and the wait after it over.
-fn cut_off(d: &TestDevice) {
+pub(super) fn cut_off(d: &TestDevice) {
     assert!(automatic::step(&d.env()).is_err());
     d.env().runtime.core.lock().unwrap().central_poll.retry_at = None;
 }
@@ -425,11 +425,11 @@ fn a_device_lost_while_it_changes_the_key_can_be_removed_too() {
 }
 
 /// `minutes` pass on every one of `devices`.
-fn later(service: &Service, devices: &[&TestDevice], minutes: u64) {
+pub(super) fn later(service: &Service, devices: &[&TestDevice], minutes: u64) {
+    let now = devices.iter().map(|d| d.env().now()).max().unwrap() + minutes * 60_000;
     for d in devices {
-        d.clock.advance(minutes * 60_000);
+        d.clock.advance(now.saturating_sub(d.env().now()));
     }
-    let now = devices.iter().map(|d| d.env().now()).max().unwrap();
     service.state.lock().unwrap().session_expires_at_ms = Some(now + 300_000);
 }
 /// The keys the server was asked to begin, each once.

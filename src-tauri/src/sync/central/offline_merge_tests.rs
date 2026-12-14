@@ -833,7 +833,9 @@ impl Keys {
 }
 
 /// Three devices edit at random while apart and meet again in a random order, over and over on one library. More join while changes
-/// wait, and now and then one is removed, after which the others change the key and go on editing. What they cannot settle themselves is chosen at random. `LUNPORT_MERGE_SEED` and `LUNPORT_MERGE_TIMES` run another or a longer sequence.
+/// wait, and now and then one is removed, after which the others change the key and go on editing. The device that makes the key may be
+/// cut off and stay away until long after another made one. What they cannot settle themselves is chosen at random.
+/// `LUNPORT_MERGE_SEED` and `LUNPORT_MERGE_TIMES` run another or a longer sequence.
 #[test]
 fn any_changes_made_apart_end_in_one_usable_library() {
     let number = |name: &str, default| std::env::var(name).ok().and_then(|value| value.parse().ok()).unwrap_or(default);
@@ -862,20 +864,31 @@ fn any_changes_made_apart_end_in_one_usable_library() {
             }
             if devices.len() < 5 && random.below(4) == 0 {
                 let later = device(["merge-d", "merge-e"][devices.len() - 3]);
+                super::device_removal::later(&service, &[&devices[0], &later], 0);
                 join(&service, &later);
                 devices.push(later);
             }
-            let mut edits = 0;
+            let (mut edits, mut away) = (0, None);
             if let Some(gone) = leaves {
-                let by = &devices[random.below(devices.len())];
+                let at = random.below(devices.len());
+                let by = &devices[at];
                 // A device that joined just now ended every session; a round signs in again.
                 round(by);
                 super::device_removal::remove(by, &gone);
                 edits = random.below(5);
+                if random.below(2) == 0 {
+                    service.state.lock().unwrap().lose_stage_response_once = true;
+                    super::device_removal::cut_off(by);
+                    away = Some(at);
+                }
             }
             for turn in 0.. {
-                assert!(turn < 100, "{name}: the devices never agree");
-                let d = &devices[random.below(devices.len())];
+                assert!(turn < 140, "{name}: the devices never agree");
+                let at = random.below(devices.len());
+                if away == Some(at) && turn < 40 {
+                    continue;
+                }
+                let d = &devices[at];
                 round(d);
                 if turn < edits {
                     let before = servers(d);
@@ -885,6 +898,7 @@ fn any_changes_made_apart_end_in_one_usable_library() {
                 }
                 // A choice needs the key, so it waits for the new one.
                 if state(d).local.central.unwrap().control.phase == crate::sync::central::client_state::Phase::Rekey {
+                    super::device_removal::later(&service, &devices.iter().map(|d| &**d).collect::<Vec<_>>(), 6);
                     continue;
                 }
                 for found in conflicts::review(&d.env()).unwrap().into_iter().filter(|found| found.can_resolve).take(1) {
