@@ -20,7 +20,7 @@ use crate::sync::{
 use crate::vault::store::{self, EntryOrigin};
 use std::{
     fs,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     time::Duration,
 };
 fn state(d: &TestDevice) -> crate::sync::records_v3::SyncStateV3 {
@@ -249,6 +249,85 @@ fn fixture_with_service_at(mut service: Service, version: u32) -> Fixture {
         lose_response,
     }
 }
+/// A library that uses central sync, as the disk and the credential store hold it while the app is closed, and its account service.
+pub(crate) struct ClosedLibrary {
+    pub home: tempfile::TempDir,
+    pub keychain: Arc<crate::sync::testkit::MemKeychain>,
+    service: Service,
+}
+/// The provider a library's account signs in with.
+pub(crate) struct Provider {
+    server: mockito::ServerGuard,
+    /// 503: it is out of order. Any other status answers a renewal.
+    pub answer: Arc<AtomicUsize>,
+    pub renewals: Arc<AtomicUsize>,
+}
+impl Provider {
+    pub fn new() -> Self {
+        let mut server = mockito::Server::new();
+        let issuer = server.url();
+        let answer = Arc::new(AtomicUsize::new(200));
+        let renewals = Arc::new(AtomicUsize::new(0));
+        let order = answer.clone();
+        server
+            .mock("GET", "/.well-known/openid-configuration")
+            .with_status_code_from_request(move |_| if order.load(Ordering::SeqCst) == 503 { 503 } else { 200 })
+            .with_header("content-type", "application/json")
+            .with_body(json!({"issuer":issuer,"authorization_endpoint":format!("{issuer}/authorize"),"token_endpoint":format!("{issuer}/token"),"jwks_uri":format!("{issuer}/jwks"),"response_types_supported":["code"],"subject_types_supported":["public"],"id_token_signing_alg_values_supported":["RS256"]}).to_string())
+            .create();
+        server
+            .mock("GET", "/jwks")
+            .with_header("content-type", "application/json")
+            .with_body("{\"keys\":[]}")
+            .create();
+        let (status, count) = (answer.clone(), renewals.clone());
+        server
+            .mock("POST", "/token")
+            .with_status_code_from_request(move |_| {
+                count.fetch_add(1, Ordering::SeqCst);
+                status.load(Ordering::SeqCst)
+            })
+            .with_header("content-type", "application/json")
+            .with_body(json!({"access_token":"renewed access","refresh_token":"renewed refresh","token_type":"Bearer","expires_in":300}).to_string())
+            .create();
+        Self { server, answer, renewals }
+    }
+}
+impl ClosedLibrary {
+    pub fn new() -> Self {
+        Self::of(fixture())
+    }
+    pub fn signed_in_with(provider: &Provider) -> Self {
+        Self::of(fixture_with_service(Service::with_issuer(None, &provider.server.url())))
+    }
+    fn of(f: Fixture) -> Self {
+        round::sync_once(&f.d.env()).unwrap();
+        let d = Arc::into_inner(f.d).unwrap();
+        Self {
+            home: d.home,
+            keychain: Arc::new(d.keychain),
+            service: f.service,
+        }
+    }
+    /// A new sign-in to the library's own account.
+    pub fn sign_in(&self, env: &crate::sync::env::SyncEnv) {
+        self.service.state.lock().unwrap().session_expires_at_ms = Some(env.now() + 300_000);
+        let tokens = LoginTokens {
+            issuer: self.service.config.issuer.clone(),
+            subject: "opaque".into(),
+            nonce: Zeroizing::new("synthetic nonce".into()),
+            access: Zeroizing::new("synthetic access".into()),
+            refresh: Some(Zeroizing::new("synthetic refresh".into())),
+            expires_in: Duration::from_secs(300),
+        };
+        controller::establish(env, &self.service.origin, self.service.config.clone(), tokens, None).unwrap();
+    }
+    /// The kinds of the versions the service holds, in the order they arrived.
+    pub fn uploaded(&self) -> Vec<String> {
+        let account = self.service.state.lock().unwrap();
+        account.history.iter().map(|row| row.envelope.header.kind.clone()).collect()
+    }
+}
 fn assert_finished(f: &Fixture) {
     let state = state(&f.d);
     let owner = state.local.central.as_ref().unwrap();
@@ -288,6 +367,91 @@ fn normal_round_confirms_public_then_private_and_automatically_reuses_the_protec
         vault
     );
     assert_eq!(round::sync_once(&f.d.env()).unwrap().requests, 1);
+}
+#[test]
+fn a_library_is_offline_while_it_retries_by_itself_and_asks_for_a_sign_in_only_once_one_is_needed() {
+    let provider = Provider::new();
+    let f = fixture_with_service(Service::with_issuer(None, &provider.server.url()));
+    let phase = || {
+        let status = controller::status(&f.d.env()).unwrap();
+        // A round can run, and conflicts can be settled, without a sign-in held in memory.
+        assert_eq!(status.can_sync, status.automatic_phase != "sign_in_required");
+        status.automatic_phase
+    };
+    // The sign-in is kept in memory for minutes; the next round renews it.
+    let lapse = || {
+        let mut core = f.d.runtime.core.lock().unwrap();
+        core.central_session = None;
+        core.central_poll.retry_at = None;
+    };
+    round::sync_once(&f.d.env()).unwrap();
+    assert_eq!(phase(), "ready");
+    lapse();
+    assert_eq!(phase(), "ready", "the next round signs in again by itself");
+
+    provider.answer.store(503, Ordering::SeqCst);
+    for _ in 0..2 {
+        lapse();
+        assert!(round::sync_once(&f.d.env()).is_err());
+        assert_eq!(phase(), "offline");
+    }
+    assert_eq!(provider.renewals.load(Ordering::SeqCst), 0);
+    provider.answer.store(200, Ordering::SeqCst);
+    lapse();
+    round::sync_once(&f.d.env()).unwrap();
+    assert_eq!((phase(), provider.renewals.load(Ordering::SeqCst)), ("ready", 1));
+
+    provider.answer.store(400, Ordering::SeqCst);
+    for _ in 0..2 {
+        lapse();
+        assert!(round::sync_once(&f.d.env()).is_err());
+        assert_eq!(phase(), "sign_in_required");
+    }
+    assert_eq!(provider.renewals.load(Ordering::SeqCst), 2, "a refused sign-in is not presented again");
+}
+/// Counts how often the interface is told that the state changed.
+#[derive(Default)]
+struct Notices(AtomicUsize);
+impl crate::sync::env::SyncEvents for Notices {
+    fn status(&self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+    fn wake(&self) {}
+}
+#[test]
+fn the_interface_hears_once_that_the_account_went_out_of_reach_outside_a_round() {
+    let provider = Provider::new();
+    let f = fixture_with_service(Service::with_issuer(None, &provider.server.url()));
+    round::sync_once(&f.d.env()).unwrap();
+    f.d.runtime.core.lock().unwrap().central_session = None;
+    provider.answer.store(503, Ordering::SeqCst);
+    let notices = Notices::default();
+    let mut env = f.d.env();
+    env.events = &notices;
+    for _ in 0..2 {
+        assert!(controller::resume(&env, false).is_err());
+        assert_eq!(controller::status(&env).unwrap().automatic_phase, "offline");
+        assert_eq!(notices.0.load(Ordering::SeqCst), 1);
+    }
+}
+#[test]
+fn a_service_that_stops_answering_during_a_sign_in_leaves_the_library_offline() {
+    let mut f = fixture();
+    round::sync_once(&f.d.env()).unwrap();
+    let phase = |d: &TestDevice| controller::status(&d.env()).unwrap().automatic_phase;
+    let broken = f
+        .service
+        .server
+        .mock("GET", mockito::Matcher::Regex("^/v1/vaults/.*".into()))
+        .with_status(503)
+        .create();
+    assert!(round::sync_once(&f.d.env()).is_err());
+    assert_eq!(phase(&f.d), "offline");
+    assert!(controller::status(&f.d.env()).unwrap().has_session);
+    broken.remove();
+    f.d.runtime.core.lock().unwrap().central_poll.retry_at = None;
+    round::sync_once(&f.d.env()).unwrap();
+    assert_eq!(phase(&f.d), "ready");
 }
 #[test]
 fn a_lost_push_response_is_reconciled_from_history_before_private_material_is_released() {

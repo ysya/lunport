@@ -167,7 +167,7 @@ fn fresh_capability_requires_an_explicit_expected_account_and_rejects_a_differen
     assert_eq!(http.exchanges.load(Ordering::SeqCst), calls);
 }
 #[test]
-fn protected_background_renewal_uses_the_passkey_endpoint_and_never_replays_uncertain_refresh() {
+fn protected_background_renewal_uses_the_passkey_endpoint_and_stops_once_the_sign_in_is_refused() {
     use crate::sync::{
         central::{
             authentication::Config as LoginConfig,

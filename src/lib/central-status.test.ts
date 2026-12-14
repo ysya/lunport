@@ -21,6 +21,16 @@ describe("central sync status",()=>{
     expect(syncSummary({...base,cooldown_seconds:30}).ready).toBe(false);
     expect(syncSummary({...base,conflicts:2}).action).toBe("Review conflicts");
   });
+  it("asks for a sign-in only when one is needed, not between rounds or while offline",()=>{
+    const lapsed={...base,has_session:false,automatic_phase:"ready"} as CentralStatus;
+    expect(syncSummary(lapsed)).toMatchObject({text:"Automatic encrypted sync",ready:true});
+    const offline={...lapsed,automatic_phase:"offline",error:"Could not contact the account service."} as CentralStatus;
+    expect(syncSummary(offline)).toMatchObject({text:"Offline · Changes are saved on this device",action:"Sync now",ready:true});
+    expect(syncSummary({...offline,pending:1}).text).toBe("Offline · 1 change waiting to sync");
+    const ended={...lapsed,automatic_phase:"sign_in_required",can_sync:false} as CentralStatus;
+    expect(syncSummary(ended)).toMatchObject({text:"Sign in to resume sync",action:"Sign in",ready:false});
+    expect(syncSummary({...ended,phase:"signed_out",automatic_phase:"signed_out",pending:2}).text).toBe("Sign in to sync 2 changes");
+  });
   it("maps server failures to useful recovery instructions",()=>{
     expect(syncProblem("Invalid central sync protocol data.")).toContain("app and server are up to date");
     expect(syncProblem("The account changed.")).toContain("different account");

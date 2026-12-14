@@ -1,5 +1,18 @@
 import type { CentralStatus } from "./central-sync";
 
+export const changes = (count: number) => `${count} ${count === 1 ? "change" : "changes"}`;
+
+/** How the page offers to sign in again: it is needed, or the next round needs none as far as is known ("aside"). */
+export function signInOffer(s: CentralStatus): "needed" | "aside" | null {
+  const phase = s.automatic_phase;
+  const attention = s.needs_recovery || s.replacement_pending || s.needs_reconciliation || s.phase === "revoked" || s.phase === "rekey";
+  // Between two rounds such a library holds no session, and the next round takes care of that by itself.
+  const unattended = phase === "ready" || phase === "syncing" || phase === "offline";
+  if (phase === "signed_out" || phase === "sign_in_required") return "needed";
+  if (!s.account_authenticated && ((attention && s.account_authenticated === false) || (!s.has_session && !unattended))) return "needed";
+  return phase === "offline" && !s.has_session ? "aside" : null;
+}
+
 /** One public summary for Sync, Keys and the workspace status bar. */
 export function syncSummary(s: CentralStatus | undefined) {
   if (!s) return { text: "Checking sync status…", action: "Open sync", ready: false };
@@ -10,7 +23,10 @@ export function syncSummary(s: CentralStatus | undefined) {
   if (s.replacement_pending) return { text: "Device replacement needs attention", action: "Review recovery", ready: false };
   if (s.needs_recovery) return { text: "Reconnect this device to unlock sync", action: "Review recovery", ready: false };
   if (s.needs_reconciliation) return { text: "Restored history needs review", action: "Review history", ready: false };
-  if (!s.has_session || s.phase === "signed_out") return { text: "Sign in to resume sync", action: "Sign in", ready: false };
+  if (s.automatic_phase === "signed_out" || s.automatic_phase === "sign_in_required" || (s.phase === "rekey" && !s.has_session))
+    return { text: s.pending ? `Sign in to sync ${changes(s.pending)}` : "Sign in to resume sync", action: "Sign in", ready: false };
+  if (s.automatic_phase === "offline")
+    return { text: s.pending ? `Offline · ${changes(s.pending)} waiting to sync` : "Offline · Changes are saved on this device", action: "Sync now", ready: s.can_sync };
   if (s.phase === "rekey") return { text: "Finishing encryption key rotation…", action: "Review sync", ready: false };
   if (s.phase === "setup" || s.phase === "backup_required") return { text: "Create your sync password", action: "Set password", ready: false };
   if (s.phase === "awaiting_approval") return { text: "Unlock your library to sync", action: "Unlock", ready: false };

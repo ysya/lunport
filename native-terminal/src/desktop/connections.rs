@@ -513,6 +513,25 @@ pub(crate) fn preview(document: &str, cx: &mut App) {
             }))
         }
         "hosts-attention" => return cx.defer(library(|view| view.scope = Scope::NeedsAttention)),
+        // A host whose jump host has been deleted, made up in memory once the library is read.
+        "hosts-attention-route" => {
+            return when_read(
+                |view, _, cx| {
+                    view.scope = Scope::NeedsAttention;
+                    if let Some(host) = view.entries.as_mut().and_then(|entries| entries.hosts.first_mut()) {
+                        (host.ready, host.readiness) = (false, "Needs review");
+                        host.problem = Some(format!(
+                            "The jump host of “{0}” is not in the library: it was deleted, or never saved here. Edit “{0}” and choose another jump host, or remove it.",
+                            host.name
+                        ));
+                        view.selected = Some(host.id.clone());
+                        view.inspected = Some(host.id.clone());
+                    }
+                    cx.notify();
+                },
+                cx,
+            );
+        }
         // Recent, with connections made up in memory once the library is read: a preview records none.
         "hosts-recent" | "hosts-recent-empty" => {
             let made_up = document == "hosts-recent";
@@ -586,7 +605,7 @@ pub(crate) fn preview(document: &str, cx: &mut App) {
     let action = match document {
         name if name.starts_with("workspace") => Open::Workspace,
         _ => {
-            eprintln!("Preview documents: ai-migration-toast, details, collapsed, hosts-group, hosts-selecting, hosts-attention, hosts-recent, hosts-recent-empty; host, host-end, host-iap, host-iap-options, host-duplicate, new-host, new-iap-host, new-key, group, new-group; keys…, key-…, databases, databases-empty, databases-earlier, database, database-server, database-unsupported, database-grant, database-server-grant, database-create-tunnel, ports, new-database…, database-edit…, activity…, tunnels, new-tunnel, cloud…, sync…, import…, settings-…, ask-…, workspace-….");
+            eprintln!("Preview documents: ai-migration-toast, details, collapsed, hosts-group, hosts-selecting, hosts-attention, hosts-attention-route, hosts-recent, hosts-recent-empty; host, host-end, host-iap, host-iap-options, host-duplicate, new-host, new-iap-host, new-key, group, new-group; keys…, key-…, databases, databases-empty, databases-earlier, database, database-server, database-unsupported, database-grant, database-server-grant, database-create-tunnel, ports, new-database…, database-edit…, activity…, tunnels, new-tunnel, cloud…, sync…, import…, settings-…, ask-…, workspace-….");
             return;
         }
     };
@@ -750,6 +769,8 @@ struct HostCard {
     ready: bool,
     /// What keeps it from connecting, when something does.
     readiness: &'static str,
+    /// What to change about its saved route, when that is what keeps it.
+    problem: Option<String>,
     /// Whether it is reached through Google Cloud IAP.
     iap: bool,
     port: u16,
@@ -815,55 +836,6 @@ struct SavedWorkspaces {
     _closed: gpui::Subscription,
 }
 
-/// One summary of sync for the status bar, in the web interface's words.
-fn sync_summary(s: &lunport_service::desktop_core::sync_ui::Status) -> (String, &'static str) {
-    let fixed = |text: &str, action| (text.to_owned(), action);
-    if s.login_pending {
-        fixed("Waiting for browser sign-in…", "Open sync")
-    } else if !s.available || !s.configured {
-        fixed("Local library · Sync is optional", "Set up sync")
-    } else if s.connecting {
-        fixed("Unlocking and connecting this device…", "Open sync")
-    } else if s.phase == "revoked" {
-        fixed("This device’s access was revoked", "Review device access")
-    } else if s.replacement_pending {
-        fixed("Device replacement needs attention", "Review recovery")
-    } else if s.needs_recovery {
-        fixed("Reconnect this device to unlock sync", "Review recovery")
-    } else if s.needs_reconciliation {
-        fixed("Restored history needs review", "Review history")
-    } else if !s.has_session || s.phase == "signed_out" {
-        fixed("Sign in to resume sync", "Sign in")
-    } else if s.phase == "rekey" {
-        fixed("Finishing encryption key rotation…", "Review sync")
-    } else if s.phase == "setup" || s.phase == "backup_required" {
-        fixed("Create your sync password", "Set password")
-    } else if s.phase == "awaiting_approval" {
-        fixed("Unlock your library to sync", "Unlock")
-    } else if s.conflicts > 0 {
-        (
-            format!(
-                "{} sync {} review",
-                s.conflicts,
-                if s.conflicts == 1 { "conflict needs" } else { "conflicts need" }
-            ),
-            "Review conflicts",
-        )
-    } else if s.cooldown_seconds > 0 {
-        fixed("Sync paused by server · Changes saved locally", "View waiting time")
-    } else if s.error.is_some() {
-        fixed("Sync interrupted · Changes saved locally", "Review sync")
-    } else if s.syncing || s.phase == "enrolled" {
-        fixed("Syncing encrypted library…", "Open sync")
-    } else if s.pending > 0 {
-        (format!("{} changes saved, waiting to sync", s.pending), "Sync now")
-    } else if s.automatic_sync {
-        fixed("Automatic encrypted sync", "Sync now")
-    } else {
-        fixed("Encrypted library connected", "Sync now")
-    }
-}
-
 impl Entries {
     fn load(source: &Source) -> Result<Self, String> {
         match source {
@@ -912,6 +884,7 @@ impl Entries {
                         tags: host.details.tags.clone(),
                         ready: host.ready,
                         readiness: host.readiness,
+                        problem: host.problem.clone(),
                         iap: host.route.is_some(),
                         port: host.effective_port,
                         authentication: host.auth_label.clone(),
@@ -941,7 +914,7 @@ impl Entries {
                     hosts,
                     groups,
                     editable: !snapshot.account_locked,
-                    sync: sync_status.as_ref().map(sync_summary),
+                    sync: sync_status.as_ref().map(crate::workspace::sync::summary),
                     sync_status,
                     keys: snapshot
                         .keys
@@ -987,6 +960,7 @@ impl Entries {
                     tags: Vec::new(),
                     ready: true,
                     readiness: "Ready",
+                    problem: None,
                     iap: false,
                     port: 22,
                     authentication: String::new(),
@@ -1742,13 +1716,14 @@ pub(crate) fn delete_host_question(name: &str, synced: bool) -> (&'static str, S
     )
 }
 
-/// What the details of a host that cannot connect yet say under the reason its card gives. `editable` is whether the library
-/// can be changed here, which is what puts Edit beside the buttons the note speaks of.
-fn attention_note(editable: bool) -> &'static str {
-    if editable {
-        "Connect and tmux are off until this is fixed. Choose Edit to review this host’s settings and key."
-    } else {
-        "Connect and tmux are off until this host’s settings and key are reviewed."
+/// What the details of a host that cannot connect yet say under the reason its card gives: `problem` where its saved route says what
+/// to change. `editable` is whether the library can be changed here, which is what puts Edit beside the buttons the note speaks of.
+fn attention_note(editable: bool, problem: Option<&str>) -> String {
+    match (problem, editable) {
+        (Some(problem), true) => format!("Connect and tmux are off until this is fixed. {problem}"),
+        (Some(problem), false) => format!("Connect and tmux are off until this is fixed, on a device that can change the library. {problem}"),
+        (None, true) => "Connect and tmux are off until this is fixed. Choose Edit to review this host’s settings and key.".into(),
+        (None, false) => "Connect and tmux are off until this host’s settings and key are reviewed.".into(),
     }
 }
 
@@ -1800,13 +1775,22 @@ mod tests {
     #[test]
     fn a_host_that_cannot_connect_says_what_is_off_and_how_to_fix_it() {
         assert_eq!(
-            attention_note(true),
+            attention_note(true, None),
             "Connect and tmux are off until this is fixed. Choose Edit to review this host’s settings and key."
         );
         // A library that cannot be changed here offers no Edit.
         assert_eq!(
-            attention_note(false),
+            attention_note(false, None),
             "Connect and tmux are off until this host’s settings and key are reviewed."
+        );
+        // A route that cannot be followed names the record to change, which may be another host or a Group.
+        assert_eq!(
+            attention_note(true, Some("The jump host of “web-1” is gone. Edit “web-1”.")),
+            "Connect and tmux are off until this is fixed. The jump host of “web-1” is gone. Edit “web-1”."
+        );
+        assert_eq!(
+            attention_note(false, Some("The jump host of “web-1” is gone. Edit “web-1”.")),
+            "Connect and tmux are off until this is fixed, on a device that can change the library. The jump host of “web-1” is gone. Edit “web-1”."
         );
     }
 
@@ -1822,8 +1806,8 @@ mod tests {
         );
         // What the library already says in a sentence is shown as it is.
         assert_eq!(
-            organize_refusal("Reconnect the sync account before editing this library."),
-            "Reconnect the sync account before editing this library."
+            organize_refusal("Restore this device’s access in Sync before editing this library."),
+            "Restore this device’s access in Sync before editing this library."
         );
         assert_eq!(
             organize_refusal("OrderingOverflow(\"00000000000000a1\")"),
@@ -1863,6 +1847,7 @@ mod tests {
             tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
             ready,
             readiness: if ready { "Ready" } else { "Needs key" },
+            problem: None,
             iap: false,
             port: 22,
             authentication: "SSH key".into(),

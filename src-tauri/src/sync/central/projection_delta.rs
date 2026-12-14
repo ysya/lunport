@@ -26,6 +26,8 @@ pub struct Delta {
     plan: Plan,
     required: BTreeSet<String>,
     catalogue_deferred: bool,
+    settled: Vec<super::notices::Settled>,
+    repaired: bool,
 }
 /// Native-only result; this value alone is not permission for an ordinary state writer.
 pub struct Verified {
@@ -300,6 +302,35 @@ pub(super) fn catalog(
     }
     Ok(())
 }
+/// The hosts and groups this device deleted and another one kept, because it had changed them.
+fn returned(before: &SyncStateV3, after: &SyncStateV3, plan: &Plan) -> Vec<super::notices::Settled> {
+    use super::notices::{Record, Settled};
+    let row = |state: &SyncStateV3, receipt: &Receipt, kind: RecordKind| {
+        let rows = match receipt.scope.as_ref()? {
+            HostScope::Local if kind == RecordKind::Group => &state.local.groups,
+            HostScope::Local => &state.local.hosts,
+            HostScope::Space { space_id } => &state.spaces.get(space_id)?.records,
+        };
+        rows.get(&record_key(kind, &receipt.id)).map(|row| row.record.clone())
+    };
+    let (Some(ledger), Some(owner)) = (&before.local.central_projection, &before.local.central) else {
+        return vec![];
+    };
+    plan.rows()
+        .iter()
+        .filter_map(|(opaque, public)| {
+            let (kind, record, name) = match &public.data {
+                PublicData::Host(host) => (RecordKind::Host, Record::Host, &host.alias),
+                PublicData::Group(group) => (RecordKind::Group, Record::Group, &group.name),
+                _ => return None,
+            };
+            let gone = row(before, &public.receipt, kind).is_some_and(|row| row.deleted) && row(after, &public.receipt, kind).is_some_and(|row| !row.deleted);
+            // The deletion read last was this device's own, or it was not published yet.
+            let here = ledger.bases.get(opaque).is_some_and(|basis| !basis.remote.deleted || basis.remote.author == owner.control.device.id);
+            (gone && here).then(|| Settled::Kept { record, name: name.clone(), deleted_here: true })
+        })
+        .collect()
+}
 impl Delta {
     /// Requires durable capture of current public B. It cannot silently acknowledge/overwrite it.
     pub fn prepare(state: &SyncStateV3, keys: &VaultKeys, observed: u64) -> Result<Self, AppError> {
@@ -482,12 +513,22 @@ impl Delta {
         }
         let next = ledger.merge_bases(&plan, &accepted, keys)?;
         candidate.local.central_projection = Some(next);
+        // The received versions stay acknowledged as they are: what a repair changes is this device's own edit, captured and sent
+        // like any other. A library it cannot read through is published as received.
+        let (candidate, mut settled) = super::relations::repair(state, &candidate, keys, observed).unwrap_or((candidate, vec![]));
+        let repaired = !settled.is_empty();
+        settled.extend(returned(state, &candidate, &plan));
+        if candidate != *state {
+            settled.extend(super::relations::lost_jumps(state, &candidate));
+        }
         Ok(Self {
             before: state.clone(),
             candidate,
             plan,
             required,
             catalogue_deferred,
+            settled,
+            repaired,
         })
     }
     pub fn before(&self) -> &SyncStateV3 {
@@ -495,6 +536,14 @@ impl Delta {
     }
     pub fn has_changes(&self) -> bool {
         self.candidate != self.before || !self.required.is_empty()
+    }
+    /// Whether this device put something right between its own changes and the ones it read (`relations::repair`), which it has to send.
+    pub fn repaired(&self) -> bool {
+        self.repaired
+    }
+    /// What the person is told of: those repairs, the records deleted here that another device kept, and the jump hosts that are gone.
+    pub fn settled(&self) -> &[super::notices::Settled] {
+        &self.settled
     }
     pub fn required_material(&self) -> &BTreeSet<String> {
         &self.required

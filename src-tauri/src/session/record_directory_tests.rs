@@ -172,6 +172,14 @@ fn imported_review_and_a_missing_jump_refuse_without_reading_material() {
     ));
 }
 #[test]
+fn a_connection_over_a_deleted_jump_host_fails_with_what_to_change() {
+    let mut s = add(&add(&state(), GATE, payload("gate")), WEB, HostPayload { jump: vec![GATE.into()], ..payload("web") });
+    s.local.hosts.remove(&record_key(RecordKind::Host, GATE));
+    let (d, _, _) = fixture(s, true, true);
+    let refusal = d.resolve(&HostQuery::Id(WEB.into())).unwrap_err().to_string();
+    assert!(refusal.ends_with("Edit “web” and choose another jump host, or remove it."), "{refusal}");
+}
+#[test]
 fn pinning_and_replacing_obey_the_existing_contract_and_stamp_server_time() {
     let (d, s, _) = fixture(add(&state(), WEB, payload("web")), true, true);
     let t = d.resolve(&HostQuery::Alias("web".into())).unwrap();

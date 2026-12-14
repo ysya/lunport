@@ -330,8 +330,12 @@ impl SessionAttempt {
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum RefreshState {
+    /// No provider has seen it since it was saved.
     Ready,
+    /// It was presented, and what became of that is not known: the provider may have replaced it.
     InFlight,
+    /// The provider turned it down. Only a new sign-in helps.
+    Refused,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -420,13 +424,45 @@ fn store_refresh<C: Clone+Into<LoginConfig>>(
     }
     Ok(())
 }
+/// What became of the request that presents the saved credential to the provider.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Delivery {
+    /// It never left this device, so the credential is unused.
+    Unsent,
+    /// It left, and no whole reply came back.
+    Unanswered,
+    Answered(u16),
+}
+/// Passes a renewal's requests on and notes what became of the one that carries the credential, the only POST among them.
+struct Observed<'a, H> {
+    http: &'a H,
+    delivery: std::cell::Cell<Delivery>,
+}
+impl<H: openidconnect::SyncHttpClient<Error = std::io::Error>> openidconnect::SyncHttpClient for Observed<'_, H> {
+    type Error = std::io::Error;
+    fn call(&self, request: openidconnect::HttpRequest) -> Result<openidconnect::HttpResponse, Self::Error> {
+        let presents = request.method() == openidconnect::http::Method::POST;
+        let result = self.http.call(request);
+        if presents {
+            self.delivery.set(match &result {
+                Ok(reply) => Delivery::Answered(reply.status().as_u16()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotConnected => Delivery::Unsent,
+                Err(_) => Delivery::Unanswered,
+            });
+        }
+        result
+    }
+}
+/// Exchanges the saved credential for a new access token and the next credential. An error that `may_pass` leaves the saved
+/// credential usable, so a later call can go on by itself; every other error needs a new sign-in.
+///
 /// Caller serializes refresh/sign-in/logout with the owning SyncRuntime lifecycle lock.
 pub fn renew<C: Clone+Into<LoginConfig>>(
     keychain: &dyn Keychain,
     profile: &Profile,
     config: &C,
     interactive: bool,
-    http: &impl openidconnect::SyncHttpClient,
+    http: &impl openidconnect::SyncHttpClient<Error = std::io::Error>,
 ) -> Result<LoginTokens, AppError> {
     let config: LoginConfig=config.clone().into();
     if profile.issuer != config.issuer() {
@@ -447,10 +483,8 @@ pub fn renew<C: Clone+Into<LoginConfig>>(
         return Err(invalid());
     }
     let stored: RefreshEntry = serde_json::from_str(&encoded).map_err(|_| invalid())?;
-    if !matches!(
-        (stored.version, stored.state),
-        (1, None) | (2, Some(RefreshState::Ready | RefreshState::InFlight))
-    ) || stored.locator != profile.locator
+    if !matches!((stored.version, stored.state), (1, None) | (2, Some(_)))
+        || stored.locator != profile.locator
         || stored.client_id != config.client_id()
         || stored.refresh.is_empty()
         || stored.refresh.len() > 16384
@@ -458,30 +492,62 @@ pub fn renew<C: Clone+Into<LoginConfig>>(
     {
         return Err(invalid());
     }
-    if stored.state == Some(RefreshState::InFlight) {
-        return Err(AppError::Other("Sign in again: the previous credential renewal was interrupted. Local data is retained.".into()));
+    // Presenting a credential twice ends the whole sign-in at a provider that has already replaced it. The account service's own
+    // passkey sign-in takes a repeated renewal whose reply was lost, and signing in again is all that is left either way. Another
+    // provider may end every session the person has there, so its credential is never presented twice.
+    let repeatable = matches!(config, LoginConfig::Passkey(_));
+    match stored.state {
+        Some(RefreshState::Refused) => return Err(refused()),
+        Some(RefreshState::InFlight) if !repeatable => return Err(AppError::Other(
+            "Sign in again: the previous credential renewal was interrupted. Local data is retained.".into(),
+        )),
+        _ => {}
     }
-    // Mark the old family durably before any provider request. A response loss, crash or failed
-    // rotated-token save leaves InFlight, so a restart cannot replay the potentially consumed token.
+    // Mark the credential durably before any provider request: a response loss, a crash or a failed save of the next one leaves
+    // InFlight, so a restart knows it may have been consumed.
     let background = Background(keychain);
     let writer: &dyn Keychain = if interactive { keychain } else { &background };
-    store_refresh(writer, profile, &config, &stored.nonce, &stored.refresh, RefreshState::InFlight)
+    let mark = |state| store_refresh(writer, profile, &config, &stored.nonce, &stored.refresh, state);
+    mark(RefreshState::InFlight)
         .map_err(|_| AppError::Other("Sign in again: credential renewal could not be prepared securely. Local data is retained.".into()))?;
+    let observed = Observed { http, delivery: std::cell::Cell::new(Delivery::Unsent) };
     let tokens = match &config {
-        LoginConfig::Oidc(c)=>oidc::refresh(c,&profile.subject,&stored.nonce,&stored.refresh,http),
-        LoginConfig::Passkey(c)=>super::passkey::refresh(c,&profile.subject,&stored.nonce,&stored.refresh,http),
-    }
-    .map_err(|_| {
-        AppError::Other(
-            "Sign in again: account credential renewal did not complete. Local data is retained."
-                .into(),
-        )
-    })?;
-    // Persist and read back the new family before exposing access. Any uncertain attempt retains
-    // InFlight; it cannot be replayed by a later worker or after a crash.
+        LoginConfig::Oidc(c)=>oidc::refresh(c,&profile.subject,&stored.nonce,&stored.refresh,&observed),
+        LoginConfig::Passkey(c)=>super::passkey::refresh(c,&profile.subject,&stored.nonce,&stored.refresh,&observed),
+    };
+    let tokens = match (tokens, observed.delivery.get()) {
+        (Ok(tokens), _) => tokens,
+        (Err(_), Delivery::Answered(400 | 401)) => {
+            // Without this mark the next attempt only asks once more and is turned down again.
+            let _ = mark(RefreshState::Refused);
+            return Err(refused());
+        }
+        (Err(_), delivery) => {
+            let unused = matches!(delivery, Delivery::Unsent | Delivery::Answered(429))
+                && mark(RefreshState::Ready).is_ok();
+            return Err(if !unused && !repeatable {
+                AppError::Other(
+                    "Sign in again: account credential renewal did not complete. Local data is retained."
+                        .into(),
+                )
+            } else if matches!(delivery, Delivery::Answered(_)) {
+                AppError::Unavailable(
+                    "The account service could not renew access to this account. Local changes are retained.".into(),
+                )
+            } else {
+                AppError::Unreachable(
+                    "Could not contact the account service. Local changes are retained.".into(),
+                )
+            });
+        }
+    };
+    // Persist and read back the next credential before exposing access.
     save_refresh(writer, profile, &config, &tokens).map_err(|_| AppError::Other(
         "Sign in again: the renewed account credential could not be saved securely. Local data is retained.".into()))?;
     Ok(tokens)
+}
+fn refused() -> AppError {
+    AppError::Other("Sign in again: this sign-in has ended. Local data is retained.".into())
 }
 pub fn forget_session_attempt(
     keychain: &dyn Keychain,
@@ -828,6 +894,126 @@ mod tests {
         assert!(!pending.contains("lost-rotation"));
         assert!(renew(&NoPrompt(&memory, true), &profile, &config, false, &http).is_err());
         response_lost.assert();
+    }
+    /// What becomes of the one request that presents the saved credential.
+    #[derive(Clone, Copy, Debug)]
+    enum Sent {
+        /// It never left this device.
+        Never,
+        /// It left, and no reply came back.
+        Lost,
+        /// The provider answered with this status.
+        Answered(u16),
+    }
+    const PASSKEY_ORIGIN: &str = "https://passkey.test";
+    /// A sign-in provider of both kinds, which meets every renewal with `next` and counts the ones that reached it.
+    struct Provider {
+        next: std::cell::Cell<Sent>,
+        reached: std::cell::Cell<usize>,
+    }
+    impl Provider {
+        fn new() -> Self {
+            Self { next: std::cell::Cell::new(Sent::Answered(200)), reached: std::cell::Cell::new(0) }
+        }
+        fn logins() -> [(&'static str, LoginConfig, Profile); 2] {
+            let issuer = "https://id.test";
+            let oidc = LoginConfig::Oidc(OidcConfig {
+                issuer: issuer.into(),
+                client_id: "native".into(),
+                scopes: vec![],
+                audience: Some("api".into()),
+            });
+            let passkey = LoginConfig::Passkey(crate::sync::central::passkey::Config {
+                origin: PASSKEY_ORIGIN.into(),
+                rp_id: "passkey.test".into(),
+            });
+            [
+                ("oidc", oidc, Profile::new("https://relay.test", issuer, "opaque-subject").unwrap()),
+                (
+                    "passkey",
+                    passkey,
+                    Profile::new(PASSKEY_ORIGIN, &format!("{PASSKEY_ORIGIN}/v2/auth/passkey"), &"c".repeat(64)).unwrap(),
+                ),
+            ]
+        }
+    }
+    impl openidconnect::SyncHttpClient for Provider {
+        type Error = std::io::Error;
+        fn call(&self, request: openidconnect::HttpRequest) -> Result<openidconnect::HttpResponse, Self::Error> {
+            use serde_json::json;
+            let reply = |status: u16, body: serde_json::Value| {
+                Ok(openidconnect::http::Response::builder()
+                    .status(status)
+                    .header("content-type", "application/json")
+                    .body(serde_json::to_vec(&body).unwrap())
+                    .unwrap())
+            };
+            let issuer = "https://id.test";
+            let rotation = match request.uri().path() {
+                "/.well-known/openid-configuration" => {
+                    return reply(200, json!({"issuer":issuer,"authorization_endpoint":format!("{issuer}/authorize"),"token_endpoint":format!("{issuer}/token"),"jwks_uri":format!("{issuer}/jwks"),"response_types_supported":["code"],"subject_types_supported":["public"],"id_token_signing_alg_values_supported":["RS256"]}));
+                }
+                "/jwks" => return reply(200, json!({"keys":[]})),
+                "/token" => json!({"access_token":"renewed-access","refresh_token":"renewed-refresh","token_type":"Bearer","expires_in":300}),
+                "/v1/auth/passkey/refresh" => json!({"issuer":format!("{PASSKEY_ORIGIN}/v2/auth/passkey"),"subject":"c".repeat(64),"access_token":format!("lpka1.{}.{}","d".repeat(32),"e".repeat(64)),"refresh_token":format!("lpkr1.{}.{}","d".repeat(32),"f".repeat(64)),"expires_in":300}),
+                path => panic!("unexpected provider request: {path}"),
+            };
+            match self.next.get() {
+                Sent::Never => Err(std::io::ErrorKind::NotConnected.into()),
+                Sent::Lost => {
+                    self.reached.set(self.reached.get() + 1);
+                    Err(std::io::Error::other("synthetic reply loss"))
+                }
+                Sent::Answered(status) => {
+                    self.reached.set(self.reached.get() + 1);
+                    reply(status, if status == 200 { rotation } else { json!({"error":"synthetic"}) })
+                }
+            }
+        }
+    }
+    #[test]
+    fn a_renewal_that_did_not_come_through_is_tried_again_unless_the_sign_in_itself_was_refused() {
+        // What the first attempt meets, whether the failure may pass by itself, and whether a later attempt presents the saved
+        // credential again: for an OpenID Connect provider, and for the service's own passkey sign-in, which takes a repeated
+        // renewal whose reply was lost.
+        let cases = [
+            (Sent::Never, [true, true]),
+            (Sent::Lost, [false, true]),
+            (Sent::Answered(429), [true, true]),
+            (Sent::Answered(500), [false, true]),
+            (Sent::Answered(503), [false, true]),
+            (Sent::Answered(403), [false, true]),
+            (Sent::Answered(400), [false, false]),
+            (Sent::Answered(401), [false, false]),
+        ];
+        for (first, again) in cases {
+            for ((name, config, profile), again) in Provider::logins().into_iter().zip(again) {
+                let case = format!("{name}, {first:?}");
+                let memory = Memory::default();
+                let tokens = LoginTokens {
+                    issuer: profile.issuer.clone(),
+                    subject: profile.subject.clone(),
+                    nonce: Zeroizing::new("nonce".into()),
+                    access: Zeroizing::new("old-access".into()),
+                    refresh: Some(Zeroizing::new("old-refresh".into())),
+                    expires_in: std::time::Duration::from_secs(300),
+                };
+                save_refresh(&memory, &profile, &config, &tokens).unwrap();
+                let provider = Provider::new();
+                provider.next.set(first);
+                let keychain = NoPrompt(&memory, true);
+                let failed = renew(&keychain, &profile, &config, false, &provider).err().unwrap();
+                assert_eq!(failed.may_pass(), again, "{case}: {failed}");
+                assert_eq!(failed.to_string().contains("Sign in again"), !again, "{case}: {failed}");
+                let reached = provider.reached.get();
+                assert_eq!(reached, usize::from(!matches!(first, Sent::Never)), "{case}");
+
+                provider.next.set(Sent::Answered(200));
+                let next = renew(&keychain, &profile, &config, false, &provider);
+                assert_eq!(next.is_ok(), again, "{case}");
+                assert_eq!(provider.reached.get() - reached, usize::from(again), "{case}");
+            }
+        }
     }
     #[test]
     fn refresh_is_scoped_to_exact_issuer_subject_and_client_and_logout_preserves_device_keys() {

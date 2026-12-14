@@ -10,6 +10,11 @@ import { CATALOG_CHOICE_NOTE, CATALOG_TITLE, CatalogConflictView, catalogChoiceT
 
 type Option = "local" | "remote" | "copy_remote";
 
+/** Whether only the settings listed are chosen: a host or Group both devices hold merges setting by setting. */
+const merges=(row:CentralConflict)=>(row.kind==="host"||row.kind==="group")&&!row.local_deleted&&!row.remote_deleted;
+const effect=(row:CentralConflict|null, local:boolean)=>row&&merges(row)?`${local?"This device’s":"The synced"} values will be used for the settings listed. Every other change from both devices stays.`
+  :local?"Your current device’s version will replace the synced version for this record.":"The reviewed synced version will replace this device’s current record.";
+
 /** One record in conflict: the Catalog as its colliding items, any other record as its two versions. */
 export function ConflictRow({row, overview, disabled, busy, pick}: {row:CentralConflict; overview?:RecordOverview; disabled:boolean; busy:boolean; pick:(row:CentralConflict, option:Option)=>void}) {
   const pending=!row.can_resolve&&<p className="text-sm text-muted-foreground">Sync must verify the pending write receipt before this conflict can be resolved.</p>;
@@ -50,7 +55,7 @@ export function CentralConflicts({status, disabled, update, onBusyChange, overvi
     {query.isError&&<p role="alert" className="app-error">Could not load conflict review. Refresh the account or retry loading.</p>}
     {query.data?.map(row=><ConflictRow key={row.id} row={row} overview={overview} disabled={disabled} busy={busy} pick={(row,option)=>{setChoice(option);setSelection(row);setAlias(`${row.name}-copy`);setError(null);}} />)}
     <Button variant="ghost" size="sm" disabled={disabled||busy||query.isFetching} onClick={()=>void query.refetch()}>Refresh conflicts</Button>
-    <Dialog open={!!selection} onOpenChange={open=>{if(!open&&!busy)setSelection(null);}}><DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-xl">{selection?.catalog&&choice!=="copy_remote"?<DialogHeader><DialogTitle>{catalogChoiceTitle(choice)}</DialogTitle><DialogDescription>{CATALOG_CHOICE_NOTE}</DialogDescription></DialogHeader>:<DialogHeader><DialogTitle>{choice==="copy_remote"?"Keep both host versions?":"Use this version?"}</DialogTitle><DialogDescription>{choice==="local"?"Your current device’s version will replace the synced version for this record.":choice==="remote"?"The reviewed synced version will replace this device’s current record.":"Keep this device’s host and create a separate host using the synced settings. Assign and verify its authentication before connecting."} Previous versions are kept in an encrypted local recovery snapshot on this device.</DialogDescription></DialogHeader>}
+    <Dialog open={!!selection} onOpenChange={open=>{if(!open&&!busy)setSelection(null);}}><DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-xl">{selection?.catalog&&choice!=="copy_remote"?<DialogHeader><DialogTitle>{catalogChoiceTitle(choice)}</DialogTitle><DialogDescription>{CATALOG_CHOICE_NOTE}</DialogDescription></DialogHeader>:<DialogHeader><DialogTitle>{choice==="copy_remote"?"Keep both host versions?":"Use this version?"}</DialogTitle><DialogDescription>{choice==="local"||choice==="remote"?effect(selection,choice==="local"):"Keep this device’s host and create a separate host using the synced settings. Assign and verify its authentication before connecting."} Previous versions are kept in an encrypted local recovery snapshot on this device.</DialogDescription></DialogHeader>}
       <p className="text-sm break-all">{selection&&(selection.catalog?CATALOG_TITLE:revealHidden(selection.name))}</p>
       {choice==="copy_remote"&&<label className="text-sm">New host name<Input value={alias} onChange={event=>setAlias(event.target.value)} disabled={busy} maxLength={128}/></label>}
       {error&&<div className="space-y-2"><p role="alert" className="app-error whitespace-pre-wrap">{revealHidden(error)}</p><Button variant="outline" disabled={busy} onClick={() => void query.refetch().then(result => { const current=result.data?.find(row=>row.id===selection?.id); if(current){setSelection(current);setError(null);}else if(result.data){setSelection(null);} })}>Refresh review</Button></div>}
@@ -62,11 +67,12 @@ export function CentralConflicts({status, disabled, update, onBusyChange, overvi
 const labels: Record<string, string> = {
   alias: "Host name", hostname: "Address", port: "Port", user: "User", auth: "Authentication", key_id: "SSH key",
   jump: "Jump hosts", group_id: "Group", parent_id: "Parent Group", name: "Name", tags: "Tags", notes: "Notes",
-  fingerprint: "Fingerprint", type: "Key type", keepalive_secs: "Keepalive interval", keepalive_max_missed: "Missed keepalives", connect_timeout_secs: "Connection timeout",
+  fingerprint: "Fingerprint", server_key: "Server key", type: "Key type", keepalive_secs: "Keepalive interval", keepalive_max_missed: "Missed keepalives", connect_timeout_secs: "Connection timeout",
 };
 function entries(value: Record<string, unknown> | null): Record<string, unknown> {
   if (!value) return {};
-  const { schema: _schema, host_key: _pin, imported: _imported, defaults, ...rest } = value;
+  const { schema: _schema, host_key: pin, imported: _imported, defaults, ...rest } = value;
+  if (pin && typeof pin === "object") rest.server_key = (pin as { fingerprint?: unknown }).fingerprint;
   if (defaults && typeof defaults === "object") {
     for (const [field, item] of Object.entries(defaults)) {
       if (field === "authentication" && item && typeof item === "object") Object.assign(rest, item);
@@ -87,5 +93,5 @@ export function ConflictComparison({ row, overview }: { row: CentralConflict; ov
     return typeof value === "object" ? JSON.stringify(value, (_, item) => typeof item === "string" ? revealHidden(item) : item) : revealHidden(String(value));
   };
   if (!fields.length) return <p className="text-sm text-muted-foreground">{row.kind === "password" ? `Saved ${row.database ? "database" : "SSH"} passwords differ. Choose which version to keep; passwords are never displayed.` : row.kind === "key" ? "Private key material differs. It stays inside Lunport and is never displayed." : "The saved versions differ in protected metadata. Review the choice before continuing."}</p>;
-  return <div className="max-h-72 overflow-auto rounded-md border"><table className="w-full table-fixed text-left text-xs" aria-label="Version differences"><thead><tr className="border-b bg-muted"><th className="w-1/4 p-2">Setting</th><th className="p-2">This device</th><th className="p-2">Synced version</th></tr></thead><tbody>{fields.map(field => <tr key={field} className="border-b last:border-0"><th className="p-2 align-top font-medium break-words">{labels[field] ?? field.replace(/_/g, " ")}</th><td className="p-2 align-top whitespace-pre-wrap break-all">{row.local_deleted ? "Deleted" : display(field, left[field])}</td><td className="p-2 align-top whitespace-pre-wrap break-all">{row.remote_deleted ? "Deleted" : display(field, right[field])}</td></tr>)}</tbody></table></div>;
+  return <>{merges(row)&&<p className="text-sm">Both devices changed these settings. Every other change from both devices is kept, whichever version you choose.</p>}<div className="max-h-72 overflow-auto rounded-md border"><table className="w-full table-fixed text-left text-xs" aria-label="Version differences"><thead><tr className="border-b bg-muted"><th className="w-1/4 p-2">Setting</th><th className="p-2">This device</th><th className="p-2">Synced version</th></tr></thead><tbody>{fields.map(field => <tr key={field} className="border-b last:border-0"><th className="p-2 align-top font-medium break-words">{labels[field] ?? field.replace(/_/g, " ")}</th><td className="p-2 align-top whitespace-pre-wrap break-all">{row.local_deleted ? "Deleted" : display(field, left[field])}</td><td className="p-2 align-top whitespace-pre-wrap break-all">{row.remote_deleted ? "Deleted" : display(field, right[field])}</td></tr>)}</tbody></table></div></>;
 }

@@ -15,6 +15,14 @@ pub enum AppError {
     #[error("{0}")]
     Other(String),
 
+    /// A service did not answer: the network is away, or the service is.
+    #[error("{0}")]
+    Unreachable(String),
+
+    /// A service answered that it cannot serve this now.
+    #[error("{0}")]
+    Unavailable(String),
+
     #[error("parse error at line {line}: {msg}")]
     Parse { msg: String, line: usize },
 
@@ -22,6 +30,13 @@ pub enum AppError {
     /// front end can prompt the user to reload rather than clobber concurrent external edits.
     #[error("file changed on disk since it was loaded: {0}")]
     Conflict(String),
+}
+
+impl AppError {
+    /// Whether the same attempt may succeed later without anyone changing anything.
+    pub fn may_pass(&self) -> bool {
+        matches!(self, Self::Unreachable(_) | Self::Unavailable(_))
+    }
 }
 
 impl Serialize for AppError {

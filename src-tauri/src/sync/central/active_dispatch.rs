@@ -348,6 +348,28 @@ fn merge_catalog(env: &SyncEnv, state: &SyncStateV3, keys: &VaultKeys, signer: &
     })?;
     Ok(true)
 }
+/// The automatic merge of Hosts and Groups, as `merge_catalog` merges the Catalog and under the same gates: changes two devices made
+/// to different settings of one record are joined, and a record one of them deleted while the other changed it is kept, which the
+/// person is told (`record_conflict::merge_automatically`). Whether it saved.
+fn merge_records(env: &SyncEnv, state: &SyncStateV3, keys: &VaultKeys, signer: &DeviceKeys) -> Result<bool, AppError> {
+    let now = env.now();
+    if super::record_conflict::merge_automatically(state, keys, signer, now)?.is_none() {
+        return Ok(false);
+    }
+    super::migration_flow::refresh_edit_gate(env)?;
+    if env.runtime.core.lock().unwrap().central_migration_frozen {
+        return Ok(false);
+    }
+    let mut settled = vec![];
+    record_runtime::mutate_records(env, |latest| {
+        Ok(super::record_conflict::merge_automatically(latest, keys, signer, now)?.map_or_else(|| latest.clone(), |(next, kept)| {
+            settled = kept;
+            *next
+        }))
+    })?;
+    super::notices::add(env, &settled);
+    Ok(true)
+}
 /// The waiting changes put right for this push (`unsent::refresh`), saved as `merge_catalog` saves and under the same gates. A push follows
 /// a pull that read the whole library under the membership of this session. Whether it saved.
 fn refresh_unsent(env: &SyncEnv, state: &SyncStateV3, keys: &VaultKeys, signer: &DeviceKeys) -> Result<bool, AppError> {
@@ -377,27 +399,20 @@ pub(super) fn prepare(env: &SyncEnv, after: Option<&str>) -> Result<Batch, AppEr
     if context.session().is_none_or(|s| !Arc::ptr_eq(s, &session)) {
         return Err(crate::sync::runtime::superseded());
     }
-    let (before, generation) = if refresh_unsent(env, &before, context.keys(), context.signer())? {
-        let (before, generation) = record_runtime::snapshot(env)?;
-        fresh(&session, &before)?;
-        (before, generation)
-    } else {
-        (before, generation)
-    };
-    let (before, generation) = if merge_catalog(env, &before, context.keys(), context.signer())? {
-        let (before, generation) = record_runtime::snapshot(env)?;
-        fresh(&session, &before)?;
-        (before, generation)
-    } else {
-        (before, generation)
-    };
-    let (before, generation) = if publish_local_routes(env, &before, context.keys())? {
-        let (before, generation) = record_runtime::snapshot(env)?;
-        fresh(&session, &before)?;
-        (before, generation)
-    } else {
-        (before, generation)
-    };
+    let (mut before, mut generation) = (before, generation);
+    let (keys, signer) = (context.keys(), context.signer());
+    let steps: [&dyn Fn(&SyncStateV3) -> Result<bool, AppError>; 4] = [
+        &|state| refresh_unsent(env, state, keys, signer),
+        &|state| merge_catalog(env, state, keys, signer),
+        &|state| merge_records(env, state, keys, signer),
+        &|state| publish_local_routes(env, state, keys),
+    ];
+    for step in steps {
+        if step(&before)? {
+            (before, generation) = record_runtime::snapshot(env)?;
+            fresh(&session, &before)?;
+        }
+    }
     let adopted = super::passwords::adopt_saved(env, &before, context.keys(), context.signer())?;
     let adopted = super::passwords::adopt_saved_databases(env, &adopted, context.keys(), context.signer())?;
     let (captured, settled) = super::projection_capture::public_candidate_settled(&adopted, context.keys(), context.signer())?;

@@ -6,6 +6,7 @@ use super::{
     membership::TrustAnchor,
     oidc::{LoginTokens, OidcConfig},
     pairing::PendingPairing,
+    round::Access,
     wire::invalid,
     workspace::Workspace,
 };
@@ -48,6 +49,8 @@ pub struct Status {
     pub authorization_epoch: Option<String>,
     pub pending: usize,
     pub conflicts: usize,
+    /// What syncing settled by itself that the person has not dismissed yet, the oldest first.
+    pub notices: Vec<super::notices::Shown>,
     pub error: Option<String>,
     pub cooldown_seconds: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -84,6 +87,26 @@ pub fn linked(env: &SyncEnv) -> bool {
     }
 }
 
+/// Whether the account cannot use this device until it is recovered: the service refused it, its saved identity is gone, or the
+/// account lists it while this library has no trusted root.
+fn needs_recovery(session: &Session, owner: Option<&Workspace>) -> bool {
+    session.device_access_denied
+        || session.identity.is_none()
+        || session.device.as_ref().is_some_and(|d| d.device_state == DeviceState::Active)
+            && owner.is_some_and(|w| w.control.anchor.is_none())
+}
+
+/// Whether the library is read-only on this device: its account took the device's access away, or cannot use the device until it is
+/// recovered. Being offline, signed out or past the sign-in's end is neither: edits wait here, encrypted, for the next round.
+pub fn read_only(env: &SyncEnv) -> Result<bool, AppError> {
+    let core = env.runtime.core.lock().unwrap();
+    let owner = record_runtime::active_state(&core)?.local.central.as_ref();
+    Ok(owner.is_some_and(|owner| {
+        owner.control.access_revoked()
+            || core.central_session.as_ref().is_some_and(|session| needs_recovery(session, Some(owner)))
+    }))
+}
+
 /// What a device says once the account does not let it in any more, as after it was removed.
 pub(super) const ACCESS_REFUSED: &str =
     "This device's cloud authorization was refused. Account access is retained for device management and recovery; local trust and data are unchanged.";
@@ -114,18 +137,16 @@ pub fn status(env: &SyncEnv) -> Result<Status, AppError> {
     let device = session.and_then(|s| s.device.as_ref());
     let account_authenticated = session.is_some_and(|s| s.tokens_started.elapsed() < s.tokens.expires_in);
     let has_session = device.is_some_and(|d| !d.expired());
-    let needs_recovery = session.is_some_and(|s| {
-        s.device_access_denied
-            || s.identity.is_none()
-            || device.is_some_and(|d| d.device_state == DeviceState::Active)
-                && ws.is_some_and(|w| w.control.anchor.is_none())
-    });
+    let needs_recovery = session.is_some_and(|s| needs_recovery(s, ws));
     let reconnect_available = ws.is_some_and(|w| w.bootstrap.is_none()
         && w.recovery.as_ref().is_none_or(|r| !r.requires_cleanup())
         && w.replacement.as_ref().is_none_or(|i| i.route == super::replacement::Route::SyncPassword));
     let replacement_pending = ws.is_some_and(|w| w.replacement.is_some());
     let needs_reconciliation = ws.is_some_and(super::replacement_reconciliation::required);
     let device_recovery = needs_recovery || phase == "revoked" || replacement_pending;
+    // The session lives in memory for minutes, and a round renews it by itself: a library without one is not signed out.
+    let library = matches!(phase, "enrolled" | "active");
+    let access = core.central_poll.access;
     let automatic_phase = if reconnect_available && account_authenticated && device_recovery {
         if connecting { "connecting" } else { "password_recovery" }
     } else if device_recovery || needs_reconciliation || phase == "rekey" {
@@ -134,7 +155,9 @@ pub fn status(env: &SyncEnv) -> Result<Status, AppError> {
         "signed_out"
     } else if connecting {
         "connecting"
-    } else if !has_session {
+    } else if library && access == Access::Offline {
+        "offline"
+    } else if !has_session && (!library || access == Access::SignIn) {
         "sign_in_required"
     } else {
         match phase {
@@ -174,8 +197,11 @@ pub fn status(env: &SyncEnv) -> Result<Status, AppError> {
         reconnect_available,
         replacement_pending,
         needs_reconciliation,
-        // The upload check verifies every record, so it runs only when its answer can matter.
-        can_sync: has_session && ws.is_some_and(Workspace::can_upload),
+        // The next round signs in by itself. The upload check verifies every record, so it runs only when its answer can matter.
+        can_sync: library
+            && !needs_recovery
+            && (has_session || access != Access::SignIn)
+            && ws.is_some_and(Workspace::can_upload),
         pending: ws
             .and_then(|w| w.replica.as_ref())
             .map_or(0, |r| r.pending.len()),
@@ -183,6 +209,7 @@ pub fn status(env: &SyncEnv) -> Result<Status, AppError> {
         conflicts: ws
             .and_then(|w| w.replica.as_ref())
             .map_or(0, |r| r.conflicts.len()),
+        notices: records.local.central_projection.as_ref().map_or_else(Vec::new, |ledger| super::notices::shown(env, &ledger.vault)),
         error: core.central_user_action.clone(),
         cooldown_seconds: cooldown.as_secs() + u64::from(cooldown.subsec_nanos() > 0),
         cooldown_until_ms: (!cooldown.is_zero()).then(|| {
@@ -650,6 +677,7 @@ fn establish_locked(
         core.migration_plan = None;
         core.migration_verifier = None;
         core.central_session = Some(Arc::new(session));
+        core.central_poll.access = Access::Open;
     }
     drop(commit_gate);
     Ok(())
@@ -680,6 +708,36 @@ fn resume_with_budget(
         return Ok(false);
     }
     let lifecycle = env.runtime.lifecycle.lock().unwrap();
+    let seen = || {
+        let core = env.runtime.core.lock().unwrap();
+        (core.central_session.clone(), core.central_poll.access)
+    };
+    let before = seen();
+    let resumed = resume_locked(env, force_session, budget, interactive);
+    {
+        let poll = &mut env.runtime.core.lock().unwrap().central_poll;
+        match &resumed {
+            Ok(true) => poll.access = Access::Open,
+            Err(error) if error.may_pass() => poll.unavailable(),
+            Err(error) if !super::request_budget::Budget::exhausted(error)
+                && error.to_string() != crate::sync::runtime::SUPERSEDED => poll.access = Access::SignIn,
+            _ => {}
+        }
+    }
+    let after = seen();
+    let changed = after.0.as_ref().map(Arc::as_ptr) != before.0.as_ref().map(Arc::as_ptr) || after.1 != before.1;
+    drop(lifecycle);
+    if changed {
+        env.events.status();
+    }
+    resumed
+}
+fn resume_locked(
+    env: &SyncEnv,
+    force_session: bool,
+    budget: Option<&super::request_budget::Budget>,
+    interactive: bool,
+) -> Result<bool, AppError> {
     if env.runtime.central_login.lock().unwrap().is_some() {
         return Ok(false);
     }
@@ -788,8 +846,6 @@ fn resume_with_budget(
         .central_session
         .as_ref()
         .is_some_and(|s| s.device.as_ref().is_some_and(|d| !d.expired()));
-    drop(lifecycle);
-    env.events.status();
     Ok(ready)
 }
 pub fn context(env: &SyncEnv) -> Result<Arc<Session>, AppError> {

@@ -13,8 +13,19 @@ use crate::{
 use serde::Deserialize;
 use std::time::{Duration, Instant};
 
+/// What stood between this device and its account the last time it asked for it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Access {
+    #[default]
+    Open,
+    /// The service did not answer, or could not serve. The next round tries again by itself.
+    Offline,
+    /// The saved sign-in no longer works. Only a new one helps.
+    SignIn,
+}
 #[derive(Default)]
 pub struct Polling {
+    pub access: Access,
     pub retry_at: Option<Instant>,
     pub service_retry_at: Option<Instant>,
     pub failures: u32,
@@ -23,6 +34,27 @@ pub struct Polling {
     /// The encryption key another device is making, as its rotation and how much of it the service holds, and since when it has stood
     /// there.
     pub(super) key_under_way: Option<((String, String), u64)>,
+}
+impl Polling {
+    /// Notes that the service could not be used for now. One that asks for a pause is there, and is not asked again before its end.
+    pub(super) fn unavailable(&mut self) {
+        if self.service_retry_at.is_none_or(|deadline| deadline <= Instant::now()) {
+            self.access = Access::Offline;
+        }
+    }
+    /// Notes a round that ended with `error`, and how long the next one waits. A network that is away costs the service nothing,
+    /// so the wait for it stays at its shortest and changes go up soon after it is back.
+    fn failed(&mut self, error: &AppError) {
+        if error.may_pass() {
+            self.unavailable();
+        }
+        self.failures = match error {
+            AppError::Unreachable(_) => 1,
+            _ => self.failures.saturating_add(1),
+        };
+        let deadline = Instant::now() + crate::sync::relay::backoff_delay(self.failures);
+        self.retry_at = Some(self.retry_at.map_or(deadline, |known| known.max(deadline)));
+    }
 }
 #[derive(Default)]
 pub struct Report {
@@ -66,7 +98,7 @@ pub fn check_cooldown(env: &SyncEnv) -> Result<(), AppError> {
     let limited = env.runtime.core.lock().unwrap().central_poll.service_retry_at
         .is_some_and(|deadline| deadline > Instant::now());
     if limited {
-        Err(AppError::Other("The account service requested a cooldown. Local changes are retained; retry after the waiting period.".into()))
+        Err(AppError::Unavailable("The account service requested a cooldown. Local changes are retained; retry after the waiting period.".into()))
     } else {
         Ok(())
     }
@@ -121,6 +153,11 @@ struct Page {
     epoch: u64,
     phase: String,
 }
+/// A round the person asked for. It does not wait out an earlier failure, only a pause the service itself asked for.
+pub(super) fn sync_now(env: &SyncEnv) -> Result<Report, AppError> {
+    env.runtime.core.lock().unwrap().central_poll.retry_at = None;
+    sync_once(env)
+}
 pub fn sync_once(env: &SyncEnv) -> Result<Report, AppError> {
     if !configured(env) || !cooldown(env).is_zero() {
         return Ok(Report::default());
@@ -153,6 +190,7 @@ pub fn sync_once(env: &SyncEnv) -> Result<Report, AppError> {
             }
             if report.requests > 0 {
                 core.central_user_action = None;
+                core.central_poll.access = Access::Open;
             }
         }
         Err(error) if error.to_string() == crate::sync::runtime::SUPERSEDED => {
@@ -161,14 +199,7 @@ pub fn sync_once(env: &SyncEnv) -> Result<Report, AppError> {
         Err(error) => {
             let mut core = env.runtime.core.lock().unwrap();
             core.central_poll.requests = report.requests.saturating_add(1).min(32);
-            core.central_poll.failures = core.central_poll.failures.saturating_add(1);
-            let deadline =
-                Instant::now() + crate::sync::relay::backoff_delay(core.central_poll.failures);
-            core.central_poll.retry_at = Some(
-                core.central_poll
-                    .retry_at
-                    .map_or(deadline, |known| known.max(deadline)),
-            );
+            core.central_poll.failed(error);
             core.central_user_action = Some(error.to_string());
         }
     }
@@ -328,5 +359,26 @@ fn stage(env: &SyncEnv, report: &mut Report) -> Result<(), AppError> {
         if !report.more || report.requests >= 32 || start.elapsed() >= Duration::from_secs(30) {
             return Ok(());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_network_that_is_away_is_tried_again_soon_and_a_failing_service_is_left_alone_for_longer() {
+        let mut poll = Polling::default();
+        for _ in 0..6 {
+            poll.failed(&AppError::Unreachable("no answer".into()));
+            assert_eq!(poll.failures, 1);
+        }
+        for failures in 2..6 {
+            poll.failed(&AppError::Unavailable("out of order".into()));
+            assert_eq!(poll.failures, failures);
+        }
+        let wait = poll.retry_at.unwrap().saturating_duration_since(Instant::now());
+        assert!(wait > Duration::from_secs(600), "{wait:?}");
+        poll.failed(&AppError::Other("another problem".into()));
+        assert_eq!(poll.failures, 6);
     }
 }

@@ -3644,7 +3644,7 @@ fn replacement_ui_invocations_cannot_revive_cancelled_starts_or_control_a_newer_
 
 #[cfg(any(unix, windows))]
 #[path = "active_cycle_tests.rs"]
-mod active_cycle_tests;
+pub(crate) mod active_cycle_tests;
 
 #[test]
 fn automatic_password_setup_commits_only_ciphertext_before_cleanup_and_new_device_unlock_is_additive(

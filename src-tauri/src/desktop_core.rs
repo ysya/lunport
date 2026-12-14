@@ -23,6 +23,8 @@ pub(crate) mod database_routes;
 mod database_routes_tests;
 #[cfg(test)]
 mod postgres_test_cluster;
+#[cfg(all(test, any(unix, windows)))]
+mod offline_tests;
 pub mod preferences;
 pub mod recent;
 pub mod host_files;
@@ -243,7 +245,7 @@ impl DesktopCore {
     pub fn resume_account(&self) -> Result<(), String> {
         self.with_env(|env| {
             if !crate::sync::central::controller::resume_foreground(env)?
-                || Self::account_locked(env)?
+                || crate::sync::central::controller::read_only(env)?
             {
                 return Err(AppError::Other(
                     "Sign in or complete account recovery before editing this library.".into(),
@@ -255,20 +257,14 @@ impl DesktopCore {
         .map_err(|e| e.to_string())
     }
 
-    fn account_locked(env: &SyncEnv) -> Result<bool, AppError> {
-        let status = crate::sync::central::controller::status(env)?;
-        Ok(status.configured
-            && (!status.has_session || !status.account_authenticated || status.needs_recovery))
-    }
-
     fn with_edit_env<T>(
         &self,
         edit: impl FnOnce(&SyncEnv) -> Result<T, AppError>,
     ) -> Result<T, AppError> {
         self.with_env(|env| {
-            if Self::account_locked(env)? {
+            if crate::sync::central::controller::read_only(env)? {
                 return Err(AppError::Other(
-                    "Reconnect the sync account before editing this library.".into(),
+                    "Restore this device’s access in Sync before editing this library.".into(),
                 ));
             }
             edit(env)

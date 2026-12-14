@@ -129,7 +129,7 @@ pub(crate) fn password(env: &SyncEnv, password: &str) -> Result<Progress, AppErr
     status(env)
 }
 pub(crate) fn step(env: &SyncEnv) -> Result<Progress, AppError> {
-    super::round::sync_once(env)?;
+    super::round::sync_now(env)?;
     status(env)
 }
 pub(super) fn background(

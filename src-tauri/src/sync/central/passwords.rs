@@ -218,7 +218,7 @@ pub(super) fn enqueue(
     data: Data,
 ) -> Result<SyncStateV3, AppError> {
     let before = state.local.central.as_ref().ok_or_else(invalid)?;
-    if !before.can_upload() || signer.public() != before.control.device.keys {
+    if !before.can_queue() || signer.public() != before.control.device.keys {
         return Err(invalid());
     }
     let anchor = before.control.anchor.as_ref().ok_or_else(invalid)?;
@@ -378,6 +378,33 @@ pub(super) fn adopt_saved_databases(
     }
     Ok(next)
 }
+/// The saved password of a host that outlives its deletion stays with it: deleting the host removed its password row, here or on the
+/// other device, and the one this device last synced takes its place again.
+pub(super) fn keep_with_host(state: &SyncStateV3, keys: &VaultKeys, signer: &DeviceKeys, host: &Identity) -> Result<SyncStateV3, AppError> {
+    let id = Identity { kind: "password".into(), ..host.clone() };
+    let opaque = id.opaque(keys)?;
+    let ledger = state.local.central_projection.as_ref().ok_or_else(invalid)?;
+    let Some(basis) = ledger.bases.get(&opaque).map(|basis| &basis.wire).filter(|basis| !basis.version.envelope.header.deleted) else {
+        return Ok(state.clone());
+    };
+    let saved = open(state, keys, &basis.version.envelope, &basis.content_hash)?.data;
+    let mut next = state.clone();
+    let replica = next.local.central.as_mut().and_then(|owner| owner.replica.as_mut()).ok_or_else(invalid)?;
+    if replica.conflicts.contains_key(&opaque) {
+        return Ok(next);
+    }
+    if let Some(pending) = replica.pending.get(&opaque) {
+        // A password saved since stays, and a removal already sent is the server's to answer.
+        if !pending.latest.envelope.header.deleted || pending.sent.is_some() {
+            return Ok(next);
+        }
+        replica.pending.remove(&opaque);
+    }
+    if replica.current.get(&opaque).is_some_and(|current| current.version.envelope.header.deleted) {
+        return enqueue(&next, keys, signer, id, saved);
+    }
+    Ok(next)
+}
 /// Reconcile a password edit once the projected Catalog confirms its database was removed.
 fn retire_deleted_database_edit(replica: &mut super::replica::Replica, opaque: &str) {
     let conflicted = replica.conflicts.remove(opaque).is_some();
@@ -478,7 +505,7 @@ pub(super) fn capture_removed_settled(
             )) => false,
             Err(_) => return Err(invalid()),
         };
-        // A host another device added with its password reaches this device's rows at the end of the round that read it.
+        // A host another device kept, or added with its password, reaches this device's rows at the end of the round that read it.
         let host = Identity { kind: "host".into(), ..row.identity.clone() }.opaque(keys)?;
         let arriving = !replica.pending.contains_key(&host)
             && replica.current.get(&host).is_some_and(|base| !base.version.envelope.header.deleted);
@@ -566,6 +593,14 @@ pub(crate) fn change(
     env.events.wake();
     Ok(())
 }
+/// Signing out of the account puts the passwords the library holds out of reach on this device, even those saved since: they can
+/// be replaced or removed, not used. Being offline does not.
+fn require_account(state: &SyncStateV3) -> Result<(), AppError> {
+    if !state.local.central.as_ref().is_some_and(|owner| owner.can_upload()) {
+        return Err(AppError::Other("Sign in to this library's account to use its saved passwords.".into()));
+    }
+    Ok(())
+}
 /// Read only after the broker's locally confirmed host-key decision. Every value remains native.
 pub(crate) fn read(env: &SyncEnv, id: &str) -> Result<Option<Zeroizing<String>>, AppError> {
     let _life = env.runtime.lifecycle.lock().unwrap();
@@ -578,6 +613,7 @@ pub(crate) fn read(env: &SyncEnv, id: &str) -> Result<Option<Zeroizing<String>>,
         };
         return Ok(value.filter(|s| !s.is_empty()).map(Zeroizing::new));
     }
+    require_account(&state)?;
     let context = Context::load(env, &state)?;
     let value = match latest(&state, context.keys(), &identity(&host))? {
         Latest::Conflict => return Ok(None),
@@ -673,6 +709,7 @@ pub(crate) fn read_database(env: &SyncEnv, id: &str) -> Result<DatabaseLogin, Ap
     let _life = env.runtime.lifecycle.lock().unwrap();
     let (state, generation) = record_runtime::snapshot(env)?;
     databases::library_database(&state, id).ok_or_else(invalid)?;
+    require_account(&state)?;
     let context = Context::load(env, &state)?;
     let login = match latest(&state, context.keys(), &database_identity(id))? {
         Latest::Absent => DatabaseLogin::Absent,

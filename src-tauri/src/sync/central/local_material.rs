@@ -543,7 +543,7 @@ pub(in crate::sync) fn prepare_new(
         .ok_or_else(invalid)?;
     let account = state.account.as_ref().ok_or_else(invalid)?;
     if !before.control.cutover
-        || !before.can_upload()
+        || !before.can_queue()
         || signer.public() != before.control.device.keys
         || !hex(&context.operation, 32)
         || !hex(&context.key_id, 32)
@@ -1026,7 +1026,7 @@ pub(super) mod tests {
             "physical",
             "operation",
             "not-cutover",
-            "signed-out",
+            "access-revoked",
         ] {
             let mut state = state.clone();
             let id = "b".repeat(32);
@@ -1068,9 +1068,10 @@ pub(super) mod tests {
                     state.local.central_projection = None;
                     state.local.central.as_mut().unwrap().control.cutover = false;
                 }
-                "signed-out" => {
-                    state.local.central.as_mut().unwrap().control.phase =
-                        super::super::client_state::Phase::SignedOut
+                "access-revoked" => {
+                    let owner = state.local.central.as_mut().unwrap();
+                    let own = owner.control.device.id.clone();
+                    owner.control = owner.control.remember_denials([own.as_str()]).unwrap();
                 }
                 "basis" => {
                     let ledger = state.local.central_projection.as_mut().unwrap();

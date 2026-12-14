@@ -85,7 +85,7 @@ impl DesktopCore {
         let _editing = self.tunnels.live.editing();
         self.with_env(|env| {
             let state = record_runtime::snapshot(env)?.0;
-            let editable = !Self::account_locked(env)?
+            let editable = !crate::sync::central::controller::read_only(env)?
                 && !(state.account.is_some()
                     && crate::sync::records_v3::account_writes_blocked(&state));
             let hosts = record_repository::list_hosts(&state)

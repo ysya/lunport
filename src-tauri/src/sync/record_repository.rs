@@ -324,6 +324,41 @@ fn route_indices(hosts: &[HostView], id: &str) -> Result<Vec<usize>, RecordValid
     Ok(out)
 }
 
+/// Why the route to this host cannot be followed and which record to change, as the person reads it; `None` while it can.
+pub fn route_problem(library: &RepositorySnapshot, id: &str) -> Option<String> {
+    let error = route_indices(&library.hosts, id).err()?;
+    let host = |id: &str| library.hosts.iter().find(|view| view.host.id == id);
+    let alias = |id: &str| host(id).map(|view| view.host.payload.alias.clone());
+    let name = alias(id)?;
+    Some(match error {
+        RecordValidationError::MissingJump { host_id, .. } => {
+            let holder = host(&host_id)?;
+            let holder_name = &holder.host.payload.alias;
+            let group = holder
+                .inherited_from
+                .get(InheritedField::Jump.as_str())
+                .and_then(|from| library.groups.iter().find(|view| &view.group.id == from))
+                .map(|view| &view.group.payload.name);
+            let through = if host_id == id { String::new() } else { format!("“{name}” connects through “{holder_name}”. ") };
+            let (whose, edit) = match group {
+                Some(group) => (format!("The jump host that Group “{group}” sets for “{holder_name}”"), format!("Group “{group}”")),
+                None => (format!("The jump host of “{holder_name}”"), format!("“{holder_name}”")),
+            };
+            format!("{through}{whose} is not in the library: it was deleted, or never saved here. Edit {edit} and choose another jump host, or remove it.")
+        }
+        RecordValidationError::JumpCycle(_) => {
+            format!("The jump hosts of “{name}” lead back to a host that is already on the route. Change the jump hosts of one of them.")
+        }
+        RecordValidationError::RepeatedJump { jump_id, .. } => {
+            format!("“{name}” connects through “{}” more than once. Remove it from one place.", alias(&jump_id)?)
+        }
+        RecordValidationError::JumpDepth(_) => {
+            format!("The route to “{name}” has more than {MAX_JUMPS} jump hosts, counting those of its first jump host. Remove some of them.")
+        }
+        _ => return None,
+    })
+}
+
 /// Relationship conflicts can arise from valid remote records; retain them for explicit repair.
 pub fn snapshot(state: &SyncStateV3) -> Result<RepositorySnapshot, RepositoryError> {
     validate_header(state)?;

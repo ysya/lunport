@@ -1,6 +1,8 @@
 //! Explicit, generation-bound review of already verified central conflicts.
 //! Private material stays native. A user choice changes no membership, checkpoint or projection receipt.
 use super::{
+    catalog_merge::Side,
+    record_conflict::Body,
     controller,
     crypto::{self, DeviceKeys, VaultKeys},
     payload::{self, Admitted, Data},
@@ -124,8 +126,14 @@ fn views(state: &SyncStateV3, generation: u64, keys: &VaultKeys) -> Result<Vec<V
             return Err(invalid());
         }
         let kind = local.identity.kind.clone();
-        let local_value = public(&local.data)?;
-        let remote_value = public(&other.data)?;
+        // A Host or Group shows what each choice would leave, so the two differ only in what the choice decides.
+        let choices = match super::record_conflict::versions(state, keys, id)? {
+            Some(versions) => versions.choices()?.map(|(mine, synced)| (Data::from(&mine), Data::from(&synced))),
+            None => None,
+        };
+        let (local_data, remote_data) = choices.as_ref().map_or((&local.data, &other.data), |(mine, synced)| (mine, synced));
+        let local_value = public(local_data)?;
+        let remote_value = public(remote_data)?;
         let name = local_value
             .as_ref()
             .or(remote_value.as_ref())
@@ -167,50 +175,26 @@ fn views(state: &SyncStateV3, generation: u64, keys: &VaultKeys) -> Result<Vec<V
     }
     Ok(rows)
 }
-/// Replace only a reviewed public cache row, retaining monotonic local ordering. Ordinary
-/// repository checks reject new alias/relationship defects and normal commit clears stale pins.
-fn public_remote(
+/// Writes `data` as this device's row of the Host or Group `identity`, retaining monotonic local ordering.
+pub(super) fn write_row(
     state: &SyncStateV3,
-    admitted: &Admitted,
+    identity: &payload::Identity,
+    data: &Data,
     now: u64,
 ) -> Result<SyncStateV3, AppError> {
-    let identity = &admitted.identity;
     let scope = identity.scope.as_ref().ok_or_else(invalid)?;
     let kind = match identity.kind.as_str() {
         "host" => RecordKind::Host,
         "group" => RecordKind::Group,
         _ => return Err(invalid()),
     };
-    let mut body = match &admitted.data {
-        Data::Host(host) => {
-            let mut host = host.clone();
-            host.host_key = None;
-            serde_json::to_value(host).map_err(|_| invalid())?
-        }
+    let body = match data {
+        Data::Host(host) => serde_json::to_value(host).map_err(|_| invalid())?,
         Data::Group(group) => serde_json::to_value(group).map_err(|_| invalid())?,
         Data::Deleted => serde_json::Value::Null,
         _ => return Err(invalid()),
     };
-    if kind == RecordKind::Host && !matches!(admitted.data, Data::Deleted) {
-        body.as_object_mut().ok_or_else(invalid)?.remove("host_key");
-    }
     let key = record_key(kind, &identity.id);
-    let rows = match scope {
-        HostScope::Local if kind == RecordKind::Group => &state.local.groups,
-        HostScope::Local => &state.local.hosts,
-        HostScope::Space { space_id } => &state.spaces.get(space_id).ok_or_else(invalid)?.records,
-    };
-    let previous = rows.get(&key);
-    let mut record = repo::ordered_record(
-        state,
-        &identity.id,
-        body,
-        matches!(admitted.data, Data::Deleted),
-        now,
-        &previous.map(|row| vec![&row.record]).unwrap_or_default(),
-    )
-    .map_err(|e| AppError::Other(e.to_string()))?;
-    record.kind = kind;
     let mut next = state.clone();
     let rows = match scope {
         HostScope::Local if kind == RecordKind::Group => &mut next.local.groups,
@@ -219,13 +203,19 @@ fn public_remote(
             &mut next.spaces.get_mut(space_id).ok_or_else(invalid)?.records
         }
     };
-    rows.insert(
-        key,
-        repo::cached(record, previous.map_or(0, |row| row.seq), scope),
-    );
-    crate::sync::record_groups::validate_groups(&next, scope)
-        .map_err(|e| AppError::Other(e.to_string()))?;
-    repo::validate_transition(state, &next).map_err(|e| AppError::Other(e.to_string()))?;
+    let previous = rows.get(&key);
+    let mut record = repo::ordered_record(
+        state,
+        &identity.id,
+        body,
+        matches!(data, Data::Deleted),
+        now,
+        &previous.map(|row| vec![&row.record]).unwrap_or_default(),
+    )
+    .map_err(|e| AppError::Other(e.to_string()))?;
+    record.kind = kind;
+    let seq = previous.map_or(0, |row| row.seq);
+    rows.insert(key, repo::cached(record, seq, scope));
     Ok(next)
 }
 fn candidate(
@@ -262,7 +252,6 @@ fn candidate(
     // The Catalog merges both versions; the choice settles only the items both devices changed.
     if local.identity.kind == "meta" {
         use super::catalog_conflict::{apply, Outcome};
-        use super::catalog_merge::Side;
         let side = match choice {
             Choice::Local => Side::Local,
             Choice::Remote => Side::Remote,
@@ -274,18 +263,27 @@ fn candidate(
             Outcome::Collides(_) => Err(invalid()),
         };
     }
+    // A Host or Group merges both versions too; the choice settles only the settings both devices changed. A name or group that no
+    // longer fits the rest of the library is put right when the round reads the library (`relations::repair`).
+    if matches!(local.identity.kind.as_str(), "host" | "group") && !matches!(choice, Choice::CopyRemote) {
+        let side = if matches!(choice, Choice::Local) { Side::Local } else { Side::Remote };
+        let merged = super::record_conflict::apply(state, keys, signer, id, Some(side), now)?.ok_or_else(invalid)?;
+        return Ok(merged.state);
+    }
     let mut next = state.clone();
+    let mut kept = local.data;
     match choice {
-        Choice::Remote => {
-            if other.identity.kind != "password" {
-                next = public_remote(&next, &other, now)?;
-            }
-        }
         Choice::CopyRemote => {
-            let Data::Host(host) = &other.data else {
+            let Data::Host(mut host) = other.data else {
                 return Err(invalid());
             };
-            let mut host = host.clone();
+            // Both hosts hold every change that needed no choice, and each its own device's version of the rest.
+            let versions = super::record_conflict::versions(state, keys, id)?.ok_or_else(invalid)?;
+            if let Some((Body::Host(mine), Body::Host(synced))) = versions.choices()? {
+                host = synced;
+                kept = Data::Host(mine);
+                next = write_row(&next, &local.identity, &kept, now)?;
+            }
             host.host_key = None;
             host.alias = copy_alias.ok_or_else(invalid)?.trim().into();
             next = repo::create_host(
@@ -297,9 +295,11 @@ fn candidate(
             )
             .map_err(|e| AppError::Other(e.to_string()))?;
         }
-        Choice::Local => {}
+        // A key's name has no synced version to take (`View::can_remote`).
+        Choice::Remote if local.identity.kind != "password" => return Err(invalid()),
+        Choice::Local | Choice::Remote => {}
     }
-    let draft = (!matches!(choice, Choice::Remote)).then_some((&local.identity, &local.data));
+    let draft = (!matches!(choice, Choice::Remote)).then_some((&local.identity, &kept));
     retire_conflict(next, keys, signer, id, draft, remote)
 }
 /// Retires the conflict of record `id` in `state`: this device's pending draft is replaced by `draft` (the version kept, written
@@ -740,9 +740,8 @@ mod tests {
         .is_err());
     }
     #[test]
-    fn remote_group_uses_the_group_cache_and_rejects_dangling_parent_relationships() {
-        let (mut state, keys, signer, id) = fixture();
-        // Reuse the verified conflict envelope boundary with typed Group data.
+    fn a_group_row_is_written_to_the_group_cache() {
+        let (mut state, _, _, _) = fixture();
         let group_id = "0000000000000003";
         let identity = payload::Identity {
             kind: "group".into(),
@@ -760,54 +759,18 @@ mod tests {
             100,
         )
         .unwrap();
-        let mut remote = original;
-        remote.name = "synced-group".into();
-        let admitted = Admitted {
-            identity: identity.clone(),
-            data: Data::Group(remote.clone()),
-        };
-        let next = public_remote(&state, &admitted, 101).unwrap();
-        assert_eq!(
-            next.local.groups[&record_key(RecordKind::Group, group_id)]
-                .record
-                .payload["name"],
-            "synced-group"
-        );
+        let remote = Data::Group(records_v3::GroupPayload { name: "synced-group".into(), ..original });
+        let next = write_row(&state, &identity, &remote, 101).unwrap();
+        let row = &next.local.groups[&record_key(RecordKind::Group, group_id)].record;
+        assert_eq!((row.payload["name"].as_str(), row.updated_at_ms), (Some("synced-group"), 101));
         assert!(!next
             .local
             .hosts
             .contains_key(&record_key(RecordKind::Group, group_id)));
-        remote.parent_id = Some("f".repeat(16));
-        assert!(public_remote(
-            &state,
-            &Admitted {
-                identity,
-                data: Data::Group(remote)
-            },
-            101
-        )
-        .is_err());
-        assert_eq!(
-            state
-                .local
-                .central
-                .as_ref()
-                .unwrap()
-                .replica
-                .as_ref()
-                .unwrap()
-                .conflicts[&id],
-            next.local
-                .central
-                .as_ref()
-                .unwrap()
-                .replica
-                .as_ref()
-                .unwrap()
-                .conflicts[&id]
-        );
-        let _ = keys;
-        let _ = signer;
+        assert_eq!(state.local.central, next.local.central, "the conflict itself is the caller's to retire");
+        let deleted = write_row(&next, &identity, &Data::Deleted, 101).unwrap();
+        let row = &deleted.local.groups[&record_key(RecordKind::Group, group_id)].record;
+        assert!(row.deleted && row.updated_at_ms > 101, "a row written again is always newer");
     }
 
     #[cfg(any(unix, windows))]
@@ -953,7 +916,7 @@ mod tests {
         let ready = controller::status(&d.env()).unwrap();
         assert!(serde_json::to_value(&ready).unwrap().get("cooldown_until_ms").is_none());
         assert!(!ready.connecting);
-        assert_eq!(serde_json::to_value(&ready).unwrap()["automatic_phase"], "sign_in_required");
+        assert_eq!(serde_json::to_value(&ready).unwrap()["automatic_phase"], "ready");
         assert!(
             ready.observation.parse::<u64>().unwrap() > status.observation.parse::<u64>().unwrap()
         );

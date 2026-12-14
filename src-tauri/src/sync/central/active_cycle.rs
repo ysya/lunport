@@ -14,6 +14,8 @@ use crate::{
 };
 /// How many pushes the relay may refuse for a stale revision before a round fails as it does for any refusal.
 const MAX_REFUSED_PUSHES: usize = 3;
+/// How many times a round sends what it put right in the library it read before it leaves the rest to the next one.
+const MAX_REPAIRS: usize = 3;
 fn rekey_required() -> AppError {
     AppError::Other("Verified library reconciliation is required before this device can resume synchronization. Local edits and protected keys are retained.".into())
 }
@@ -47,6 +49,7 @@ pub(super) fn with_budget(
     }
     let mut renewed = false;
     let mut refusals = 0;
+    let mut repairs = 0;
     loop {
         budget.remaining()?;
         let state = record_runtime::snapshot(env)?.0;
@@ -110,7 +113,10 @@ pub(super) fn with_budget(
         let batch = active_dispatch::prepare(env, cursor.as_deref())?;
         let Some(operation) = batch.operation else {
             // Complete authenticated history first; private dependencies can span several pages.
-            let _ = active_dispatch::apply::once(env)?;
+            if active_dispatch::apply::once(env)?.repaired && repairs < MAX_REPAIRS {
+                repairs += 1;
+                continue;
+            }
             report.more = false;
             // Every version is pulled and read into this device's rows, and nothing is left to push.
             report.completed = true;

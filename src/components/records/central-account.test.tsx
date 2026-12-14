@@ -81,6 +81,25 @@ describe("automatic encrypted sync", () => {
     expect(buttonTag(html,"Sign in again")).not.toContain(DISABLED);
     expect(text(html)).not.toContain("Set password and sync");
   });
+  it("says that editing goes on while the server cannot be reached and offers a retry before a sign-in", () => {
+    const html=render({has_session:false,account_authenticated:false,phase:"active",automatic_phase:"offline",pending:2,error:"Could not contact the account service."});
+    expect(text(html)).toContain("You can keep editing");
+    expect(text(html)).toContain("2 changes waiting to sync.");
+    expect(text(html)).not.toContain("Could not complete sync.");
+    expect(buttonTag(html,"Retry sync")).not.toContain(DISABLED);
+    expect(buttonTag(html,"Sign in again")).not.toContain(DISABLED);
+    expect(text(html).indexOf("Retry sync")).toBeLessThan(text(html).indexOf("Sign in again"));
+    expect(text(html)).not.toContain("Use a separate account…");
+    const lapsed=text(render({has_session:false,account_authenticated:false,phase:"active",automatic_phase:"ready"}));
+    expect(lapsed).toContain("Sync now");
+    expect(lapsed).not.toContain("Sign in again");
+  });
+  it("offers to sign out only while signed in", () => {
+    expect(text(render({phase:"active",automatic_phase:"ready"}))).toContain("Sign out");
+    const html=render({has_session:false,account_authenticated:false,phase:"signed_out",automatic_phase:"signed_out",pending:2});
+    expect(buttonTag(html,"Sign in again")).not.toContain(DISABLED);
+    expect(text(html)).not.toContain("Sign out");
+  });
   it("keeps credential recovery separate from creating a fresh encrypted root", () => {
     const html=render({needs_recovery:true,has_session:false, automatic_phase: "needs_attention"});
     expect(text(html)).toContain("saved credentials");
