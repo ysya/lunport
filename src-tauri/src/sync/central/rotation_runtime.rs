@@ -172,6 +172,56 @@ pub fn advance(env: &SyncEnv, report: &mut Report) -> Result<bool, AppError> {
         }
     }
 }
+/// How long the key another device is making may stand still before this device makes one in its place.
+const STANDS_STILL_MS: u64 = 10 * 60_000;
+/// Another device is making the new key. This one waits for it, and takes over once it has stood still for too long: the service lets
+/// any device of the account give a key up that is not finished, and the device that began it takes the new one when it is back.
+fn wait_for(
+    env: &SyncEnv,
+    report: &mut Report,
+    api: &Api,
+    device: &super::api::DeviceSession,
+    vault: &str,
+    journal: &RemoteJournal,
+) -> Result<Step, AppError> {
+    let now = env.now();
+    let seen = (journal.manifest.body.rotation_id.clone(), journal.staged.clone());
+    let since = {
+        let mut core = env.runtime.core.lock().unwrap();
+        let known = core.central_poll.key_under_way.get_or_insert_with(|| (seen.clone(), now));
+        // It got on, or this computer's clock was set back.
+        if known.0 != seen || known.1 > now {
+            *known = (seen, now);
+        }
+        known.1
+    };
+    if now - since < STANDS_STILL_MS {
+        return Ok(Step::Idle);
+    }
+    let body = serde_json::json!({"rotation":journal.manifest.body.rotation_id});
+    let reply = api.rekey(device, vault, RekeyAction::Abort, &body)?;
+    Ok(answered(env, report, api, device, vault, &journal.manifest, reply)?.map_or(Step::Idle, |_| Step::Again))
+}
+/// The service's `reply` about the key `manifest` names. `None` when another device was faster: the service has that key under way no
+/// more, which is no error, and the next round goes on from what there is.
+fn answered(
+    env: &SyncEnv,
+    report: &mut Report,
+    api: &Api,
+    device: &super::api::DeviceSession,
+    vault: &str,
+    manifest: &SignedRekey,
+    reply: Reply,
+) -> Result<Option<Reply>, AppError> {
+    if reply.status == 409 {
+        let now: RemoteStatus = checked(env, report, api.vault(device, vault, VaultResource::Rekey)?)?.decode()?;
+        if now.journal.is_none_or(|journal| journal.manifest != *manifest) {
+            report.requests += 1;
+            return Ok(None);
+        }
+    }
+    checked(env, report, reply).map(Some)
+}
 fn step(env: &SyncEnv, report: &mut Report) -> Result<Step, AppError> {
     let before = record_runtime::snapshot(env)?
         .0
@@ -365,10 +415,10 @@ fn step(env: &SyncEnv, report: &mut Report) -> Result<Step, AppError> {
     }
     match &before.rotation {
         None => {
-            if remote.journal.is_some() {
-                // In a library in use another device that saw the removal first is at it. This one waits for the key it will get.
+            if let Some(journal) = &remote.journal {
+                // In a library in use another device that saw the removal first is at it.
                 if before.control.cutover {
-                    return Ok(Step::Idle);
+                    return wait_for(env, report, &api, device, &replica.vault, journal);
                 }
                 return Err(AppError::Other("Another device has an unfinished encryption key rotation. Resume it on that device.".into()));
             }
@@ -473,7 +523,7 @@ fn step(env: &SyncEnv, report: &mut Report) -> Result<Step, AppError> {
             if let Some(journal) = &remote.journal {
                 if journal.manifest != *manifest {
                     if before.control.cutover {
-                        return Ok(Step::Idle);
+                        return wait_for(env, report, &api, device, &replica.vault, journal);
                     }
                     return Err(AppError::Other("Another encryption key rotation is in progress. This device's plan is retained.".into()));
                 }
@@ -485,37 +535,49 @@ fn step(env: &SyncEnv, report: &mut Report) -> Result<Step, AppError> {
                     },
                 )?;
             }
-            let staged: Staged = checked(
-                env,
-                report,
-                api.rekey(
-                    device,
-                    &replica.vault,
-                    RekeyAction::Begin,
-                    &serde_json::json!({"manifest":manifest,"wraps":wraps}),
-                )?,
-            )?
-            .decode()?;
+            let begun = api.rekey(
+                device,
+                &replica.vault,
+                RekeyAction::Begin,
+                &serde_json::json!({"manifest":manifest,"wraps":wraps}),
+            )?;
+            if begun.given_up_rotation() {
+                // Another device gave this one's key up and has not begun its own.
+                report.requests += 1;
+                let mut next = before.clone();
+                next.rotation = Some(Journal::Source {
+                    membership_head: chain.current().head().into(),
+                    authorization_epoch: before.control.auth_epoch,
+                    source: advertised,
+                    rows: vec![],
+                });
+                save(env, &before, next)?;
+                return Ok(Step::Again);
+            }
+            let Some(begun) = answered(env, report, &api, device, &replica.vault, manifest, begun)? else {
+                return Ok(Step::Idle);
+            };
+            let staged: Staged = begun.decode()?;
             let count = staged_position(rows, &staged)?;
             if count < rows.len() as u64 {
                 // The immutable local plan is already persisted. Exact retries after an uncertain
                 // response send the same nonce, ciphertext, signature and operation identifiers.
                 let end = (count as usize + 32).min(rows.len());
-                let ack:Staged=checked(env,report,api.rekey(device,&replica.vault,RekeyAction::Stage,&serde_json::json!({"rotation":manifest.body.rotation_id,"after":count.to_string(),"rows":&rows[count as usize..end]}))?)?.decode()?;
+                let body = serde_json::json!({"rotation":manifest.body.rotation_id,"after":count.to_string(),"rows":&rows[count as usize..end]});
+                let reply = api.rekey(device, &replica.vault, RekeyAction::Stage, &body)?;
+                let Some(reply) = answered(env, report, &api, device, &replica.vault, manifest, reply)? else {
+                    return Ok(Step::Idle);
+                };
+                let ack: Staged = reply.decode()?;
                 if staged_position(rows, &ack)? < end as u64 {
                     return Err(invalid());
                 }
             } else {
-                checked(
-                    env,
-                    report,
-                    api.rekey(
-                        device,
-                        &replica.vault,
-                        RekeyAction::Commit,
-                        &serde_json::json!({"rotation":manifest.body.rotation_id}),
-                    )?,
-                )?;
+                let body = serde_json::json!({"rotation":manifest.body.rotation_id});
+                let reply = api.rekey(device, &replica.vault, RekeyAction::Commit, &body)?;
+                if answered(env, report, &api, device, &replica.vault, manifest, reply)?.is_none() {
+                    return Ok(Step::Idle);
+                }
             }
             Ok(Step::Again)
         }

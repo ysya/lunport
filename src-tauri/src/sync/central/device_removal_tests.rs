@@ -424,6 +424,158 @@ fn a_device_lost_while_it_changes_the_key_can_be_removed_too() {
     });
 }
 
+/// `minutes` pass on every one of `devices`.
+fn later(service: &Service, devices: &[&TestDevice], minutes: u64) {
+    for d in devices {
+        d.clock.advance(minutes * 60_000);
+    }
+    let now = devices.iter().map(|d| d.env().now()).max().unwrap();
+    service.state.lock().unwrap().session_expires_at_ms = Some(now + 300_000);
+}
+/// The keys the server was asked to begin, each once.
+fn begun(service: &Service) -> usize {
+    service.state.lock().unwrap().begun_rotations.iter().collect::<std::collections::BTreeSet<_>>().len()
+}
+/// `two` removes `gone`, begins the new key and is cut off.
+fn maker_stops(service: &Service, two: &TestDevice, gone: &TestDevice) {
+    remove(two, gone);
+    service.state.lock().unwrap().lose_stage_response_once = true;
+    cut_off(two);
+}
+/// A round that finds nothing it can do, and says nothing.
+fn waits(d: &TestDevice) {
+    assert!(!crate::sync::central::round::sync_once(&d.env()).unwrap().more);
+    assert!(controller::status(&d.env()).unwrap().error.is_none());
+    assert_eq!(state(d).local.central.unwrap().control.phase, crate::sync::central::client_state::Phase::Rekey);
+}
+
+#[test]
+fn another_device_makes_the_key_when_the_one_at_it_does_not_go_on() {
+    three_devices(|service, one, two, gone| {
+        note(two, H1, "rack 4");
+        maker_stops(service, two, gone);
+        automatic::step(&one.env()).unwrap();
+        waits(one);
+        later(service, &[one, two], 9);
+        waits(one);
+        assert_eq!(begun(service), 1);
+        later(service, &[one, two], 1);
+        meet(&[one]);
+        assert_eq!((begun(service), key_epoch(service)), (2, 2));
+        set_password(one, H1, Some(SSH_PASSWORD));
+        meet(&[one]);
+        // The first device comes back, takes the key and sends what waited there.
+        meet(&[two, one]);
+        assert_eq!((begun(service), key_epoch(service)), (2, 2));
+        for d in [one, two] {
+            assert_eq!(notes(d, H1), "rack 4");
+            assert_eq!(password(d, H1).as_deref(), Some(SSH_PASSWORD));
+        }
+    });
+}
+
+#[test]
+fn a_key_that_gets_on_is_left_to_the_device_that_makes_it() {
+    three_devices(|service, one, two, gone| {
+        // More versions than one request takes.
+        for at in 0..40 {
+            note(two, H1, &format!("rack {at}"));
+            settle(two);
+        }
+        meet(&[one, two]);
+        maker_stops(service, two, gone);
+        automatic::step(&one.env()).unwrap();
+        waits(one);
+        later(service, &[one, two], 9);
+        service.state.lock().unwrap().lose_stage_response_once = true;
+        cut_off(two);
+        waits(one);
+        later(service, &[one, two], 9);
+        waits(one);
+        assert_eq!(begun(service), 1);
+        later(service, &[one, two], 1);
+        meet(&[one, two]);
+        assert_eq!((begun(service), key_epoch(service)), (2, 2));
+    });
+}
+
+#[test]
+fn a_device_whose_key_was_given_up_makes_another_or_waits_for_the_one_under_way() {
+    for other_goes_on in [false, true] {
+        three_devices(|service, one, two, gone| {
+            note(two, H1, "rack 4");
+            maker_stops(service, two, gone);
+            automatic::step(&one.env()).unwrap();
+            waits(one);
+            later(service, &[one, two], 10);
+            if other_goes_on {
+                // `one` takes over and is cut off as well.
+                service.state.lock().unwrap().lose_stage_response_once = true;
+                cut_off(one);
+                waits(two);
+                assert_eq!(begun(service), 2);
+                later(service, &[one, two], 10);
+            } else {
+                // `one` gave up the first key and got no further.
+                service.state.lock().unwrap().abort_rotation();
+            }
+            meet(&[two]);
+            meet(&[one, two]);
+            assert_eq!(key_epoch(service), 2);
+            assert_eq!(notes(one, H1), "rack 4");
+        });
+    }
+}
+
+#[test]
+fn a_device_whose_key_is_given_up_while_it_is_at_it_says_nothing_and_goes_on() {
+    for request in ["stage", "commit"] {
+        three_devices(|service, one, two, gone| {
+            note(two, H1, "rack 4");
+            remove(two, gone);
+            service.state.lock().unwrap().meanwhile = Some((request, Box::new(Account::abort_rotation)));
+            automatic::step(&two.env()).unwrap();
+            assert!(service.state.lock().unwrap().meanwhile.is_none());
+            assert!(controller::status(&two.env()).unwrap().error.is_none());
+            meet(&[two, one]);
+            assert_eq!((begun(service), key_epoch(service)), (2, 2));
+            assert_eq!(notes(one, H1), "rack 4");
+        });
+    }
+}
+
+#[test]
+fn a_key_the_server_does_not_take_is_an_error_when_nobody_else_is_at_it() {
+    three_devices(|service, one, two, gone| {
+        remove(two, gone);
+        service.state.lock().unwrap().refuse_commit_once = true;
+        assert!(automatic::step(&two.env()).is_err());
+        assert!(controller::status(&two.env()).unwrap().error.is_some());
+        two.env().runtime.core.lock().unwrap().central_poll.retry_at = None;
+        meet(&[two, one]);
+        assert_eq!((begun(service), key_epoch(service)), (1, 2));
+    });
+}
+
+#[test]
+fn a_device_that_takes_over_yields_to_what_happened_meanwhile() {
+    three_devices(|service, one, two, gone| {
+        maker_stops(service, two, gone);
+        automatic::step(&one.env()).unwrap();
+        waits(one);
+        later(service, &[one, two], 10);
+        // The request is cut off, and repeated without another wait.
+        service.state.lock().unwrap().refuse_abort_once = true;
+        cut_off(one);
+        assert_eq!(begun(service), 1);
+        // A third device was faster.
+        service.state.lock().unwrap().meanwhile = Some(("abort", Box::new(Account::abort_rotation)));
+        meet(&[one, two]);
+        assert!(service.state.lock().unwrap().meanwhile.is_none());
+        assert_eq!((begun(service), key_epoch(service)), (2, 2));
+    });
+}
+
 #[test]
 fn of_two_devices_that_change_the_key_at_once_one_waits_for_the_other() {
     three_devices(|service, one, two, gone| {
