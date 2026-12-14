@@ -69,7 +69,8 @@ CREATE INDEX IF NOT EXISTS passkey_subject ON passkeys(subject);
 CREATE TABLE IF NOT EXISTS flows(id TEXT PRIMARY KEY,value TEXT NOT NULL,expires INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS codes(id TEXT PRIMARY KEY,secret_hash TEXT NOT NULL,subject TEXT NOT NULL,challenge TEXT NOT NULL,redirect TEXT NOT NULL,expires INTEGER NOT NULL,authenticated_at INTEGER NOT NULL,credential TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS auth_families(id TEXT PRIMARY KEY,subject TEXT NOT NULL,refresh_hash TEXT NOT NULL,access_hash TEXT NOT NULL,access_expires INTEGER NOT NULL,expires INTEGER NOT NULL,revoked INTEGER NOT NULL,authenticated_at INTEGER,renewed INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS spent_refresh(family TEXT NOT NULL,secret_hash TEXT NOT NULL,expires INTEGER NOT NULL,PRIMARY KEY(family,secret_hash));`;
+CREATE TABLE IF NOT EXISTS spent_refresh(family TEXT NOT NULL,secret_hash TEXT NOT NULL,expires INTEGER NOT NULL,PRIMARY KEY(family,secret_hash));
+CREATE TABLE IF NOT EXISTS unconfirmed_refresh(family TEXT PRIMARY KEY,held_hash TEXT NOT NULL,expires INTEGER NOT NULL);`;
 function failed(status = 400): Result {
   return { status };
 }
@@ -94,6 +95,10 @@ export class PasskeyStore extends DurableObject<Env> {
     this.ctx.storage.sql.exec("DELETE FROM codes WHERE expires<=?", now);
     this.ctx.storage.sql.exec(
       "DELETE FROM spent_refresh WHERE expires<=?",
+      now,
+    );
+    this.ctx.storage.sql.exec(
+      "DELETE FROM unconfirmed_refresh WHERE expires<=?",
       now,
     );
     this.ctx.storage.sql.exec(
@@ -749,15 +754,30 @@ export class PasskeyStore extends DurableObject<Env> {
       .exec<Family>("SELECT * FROM auth_families WHERE id=?", parsed.family)
       .toArray()[0];
     const checkedNow = Math.max(now, Date.now());
-    return live &&
-      live.subject === family.subject &&
-      !live.revoked &&
-      live.expires > checkedNow &&
-      live.access_expires > checkedNow &&
-      live.access_hash === secret
-      ? { locator: accountLocator, authenticatedAt: live.authenticated_at }
-      : null;
+    if (
+      !live ||
+      live.subject !== family.subject ||
+      live.revoked ||
+      live.expires <= checkedNow ||
+      live.access_expires <= checkedNow ||
+      live.access_hash !== secret
+    )
+      return null;
+    // The client has the pair this token came in, so the refresh token it held before is spent for good.
+    this.ctx.storage.sql.exec(
+      "DELETE FROM unconfirmed_refresh WHERE family=?",
+      parsed.family,
+    );
+    return {
+      locator: accountLocator,
+      authenticatedAt: live.authenticated_at,
+    };
   }
+  /**
+   * Replaces the pair of tokens a client holds. The refresh token it replaces stays good until the client uses the new pair: the
+   * reply may be lost on its way, and the client then has nothing but the old one. After that a spent token that comes back was
+   * copied, and ends the sign-in for everyone who holds a part of it.
+   */
   async refresh(
     origin: string,
     value: string,
@@ -772,12 +792,19 @@ export class PasskeyStore extends DurableObject<Env> {
       refresh = random();
     const ah = await hash(new TextEncoder().encode(access)),
       rh = await hash(new TextEncoder().encode(refresh));
-    const subject = this.ctx.storage.transactionSync(() => {
+    const renewed = this.ctx.storage.transactionSync((): string | number => {
       const family = this.ctx.storage.sql
         .exec<Family>("SELECT * FROM auth_families WHERE id=?", parsed.family)
         .toArray()[0];
-      if (!family || family.revoked || family.expires <= now) return null;
-      if (family.refresh_hash !== digest) {
+      if (!family || family.revoked || family.expires <= now) return 401;
+      const current = family.refresh_hash === digest;
+      const held = this.ctx.storage.sql
+        .exec<{ held_hash: string }>(
+          "SELECT held_hash FROM unconfirmed_refresh WHERE family=?",
+          parsed.family,
+        )
+        .toArray()[0];
+      if (!current && held?.held_hash !== digest) {
         if (
           this.ctx.storage.sql
             .exec(
@@ -791,10 +818,10 @@ export class PasskeyStore extends DurableObject<Env> {
             "UPDATE auth_families SET revoked=1 WHERE id=?",
             parsed.family,
           );
-        return null;
+        return 401;
       }
+      if (now - family.renewed < 15_000) return 429;
       if (
-        now - family.renewed < 15_000 ||
         this.ctx.storage.sql
           .exec<{ n: number }>(
             "SELECT count(*) n FROM spent_refresh WHERE family=?",
@@ -805,9 +832,16 @@ export class PasskeyStore extends DurableObject<Env> {
           .exec<{ n: number }>("SELECT count(*) n FROM spent_refresh")
           .one().n >= 262144
       )
-        return null;
+        return 401;
+      // Either the token presented now, or the one of a pair that never arrived.
       this.ctx.storage.sql.exec(
         "INSERT INTO spent_refresh VALUES(?,?,?)",
+        parsed.family,
+        family.refresh_hash,
+        family.expires,
+      );
+      this.ctx.storage.sql.exec(
+        "INSERT OR REPLACE INTO unconfirmed_refresh VALUES(?,?,?)",
         parsed.family,
         digest,
         family.expires,
@@ -822,9 +856,9 @@ export class PasskeyStore extends DurableObject<Env> {
       );
       return family.subject;
     });
-    return subject
-      ? this.tokens(origin, subject, parsed.family, access, refresh)
-      : failed(401);
+    return typeof renewed === "string"
+      ? this.tokens(origin, renewed, parsed.family, access, refresh)
+      : failed(renewed);
   }
   async logout(origin: string, value: string): Promise<Result> {
     this.open(origin);
