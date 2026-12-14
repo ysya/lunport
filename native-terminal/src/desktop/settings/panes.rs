@@ -9,13 +9,19 @@ use lunport_terminal_replay::colors::{Preset, preset};
 use std::rc::Rc;
 
 /// The color themes in the order the web interface offers them.
-const THEMES: [&str; 6] = [
+const THEMES: [&str; 12] = [
     "lunport",
     "nord",
     "dracula",
     "catppuccin",
     "tokyo-night",
     "solarized",
+    "one-dark-pro",
+    "github",
+    "gruvbox",
+    "rose-pine",
+    "everforest",
+    "kanagawa",
 ];
 
 /// The line under a color theme's name.

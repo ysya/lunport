@@ -28,9 +28,9 @@ Drag a Group within its current level to reorder it. **Groups → ⋯ → Sort g
 
 ## Appearance and color themes
 
-Open **Settings → Appearance → Color theme** to choose Lunport, Nord, Dracula, Catppuccin, Tokyo Night or Solarized. The miniature previews follow the selected **System / Light / Dark** mode. Selections apply immediately and are remembered on this installation; the original Lunport palette remains the default. Settings search also finds themes by name.
+Open **Settings → Appearance → Color theme** to choose Lunport, Nord, Dracula, Catppuccin, Tokyo Night, Solarized, One Dark Pro, GitHub, Gruvbox, Rosé Pine, Everforest or Kanagawa. The miniature previews follow the selected **System / Light / Dark** mode. Selections apply immediately and are remembered on this installation; the original Lunport palette remains the default. Settings search also finds themes by name.
 
-Each preset covers the workspace, sidebar, cards, dialogs and status colors. Dracula uses Alucard in light mode; Catppuccin uses Latte/Mocha, and Tokyo Night uses Day/Night. Surface roles and status colors are adapted for interface text contrast. **Theme credits** includes palette sources and licenses. External terminals such as iTerm2 and Terminal keep their own color preferences.
+Each preset covers the workspace, sidebar, cards, dialogs and status colors. Dracula uses Alucard in light mode, and One Dark Pro uses Atom's One Light; Catppuccin uses Latte/Mocha, Tokyo Night uses Day/Night, Rosé Pine uses Dawn/Main, and Kanagawa uses Lotus/Wave. Surface roles and status colors are adapted for interface text contrast. **Theme credits** includes palette sources and licenses. External terminals such as iTerm2 and Terminal keep their own color preferences.
 
 ## Server identities and connection checks
 

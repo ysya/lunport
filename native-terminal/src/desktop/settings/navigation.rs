@@ -100,7 +100,7 @@ const ENTRIES: &[Entry] = &[
     Entry { category: Category::General, title: "Startup & window", detail: "Menu bar, tray icon, close behavior and launch at login" },
     Entry { category: Category::General, title: "Quick connect", detail: "Global keyboard hotkey shortcut" },
     Entry { category: Category::General, title: "Language", detail: "Interface language: English" },
-    Entry { category: Category::Appearance, title: "Color theme", detail: "Lunport, Nord, Dracula, Catppuccin, Tokyo Night, Solarized; palette colors; system, light or dark mode" },
+    Entry { category: Category::Appearance, title: "Color theme", detail: "Lunport, Nord, Dracula, Catppuccin, Tokyo Night, Solarized, One Dark Pro, GitHub, Gruvbox, Rosé Pine, Everforest, Kanagawa; palette colors; system, light or dark mode" },
     Entry { category: Category::Appearance, title: "Display", detail: "Text and font size; reduced motion" },
     Entry { category: Category::Connections, title: "Terminal", detail: "Default terminal and new tab connections" },
     Entry { category: Category::Connections, title: "In-app terminal", detail: "SSH sessions, terminal font text size, blink cursor, search, keyboard shortcuts and colors" },
@@ -121,9 +121,14 @@ const ENTRIES: &[Entry] = &[
     Entry { category: Category::Diagnostics, title: "Workspace capabilities", detail: "Built-in SSH engine, local data and AI access boundaries" },
 ];
 
+/// Lower case and without the one accent the sections' words have, so "rose pine" finds Rosé Pine.
+fn plain(text: &str) -> String {
+    text.to_lowercase().replace('é', "e")
+}
+
 /// The sections every word of `query` is found in, by the category's name, the section's title or its words.
 pub(super) fn search(query: &str) -> Vec<&'static Entry> {
-    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    let words: Vec<String> = query.split_whitespace().map(plain).collect();
     if words.is_empty() {
         return Vec::new();
     }
@@ -131,8 +136,8 @@ pub(super) fn search(query: &str) -> Vec<&'static Entry> {
         .iter()
         .filter(|entry| entry.category.available())
         .filter(|entry| {
-            let text = format!("{} {} {}", entry.category.label(), entry.title, entry.detail)
-                .to_lowercase();
+            let text =
+                plain(&format!("{} {} {}", entry.category.label(), entry.title, entry.detail));
             words.iter().all(|word| text.contains(word))
         })
         .collect()
@@ -166,6 +171,15 @@ mod tests {
         let terminal = search("connections terminal");
         assert!(terminal.iter().all(|entry| entry.category == Category::Connections));
         assert!(search("theme nothing-like-this").is_empty());
+    }
+
+    #[test]
+    fn every_color_theme_is_found_by_its_name_with_or_without_its_accent() {
+        let names = lunport_terminal_replay::colors::presets().map(|(_, theme)| theme.name.as_str());
+        for name in names.chain(["rose pine"]) {
+            let found: Vec<_> = search(name).iter().map(|entry| entry.title).collect();
+            assert!(found.contains(&"Color theme"), "{name}: {found:?}");
+        }
     }
 
     #[test]
