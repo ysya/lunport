@@ -20,6 +20,9 @@ pub struct Polling {
     pub failures: u32,
     pub requests: usize,
     pub(super) dispatch_cursor: Option<String>,
+    /// The encryption key another device is making, as its rotation and how much of it the service holds, and since when it has stood
+    /// there.
+    pub(super) key_under_way: Option<((String, String), u64)>,
 }
 #[derive(Default)]
 pub struct Report {

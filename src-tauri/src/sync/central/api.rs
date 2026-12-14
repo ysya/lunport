@@ -37,11 +37,18 @@ impl Reply {
     /// The relay refused the batch because a record's expected revision is no longer current (409 `revision_conflict`,
     /// `relay/src/v2/store.ts`): nothing of it was written, and a pull reads what changed.
     pub fn refused_revision(&self) -> bool {
+        self.conflict("revision_conflict")
+    }
+    /// The relay does not begin a key that was given up (409 `rotation_aborted`, `relay/src/v2/store.ts`): another one is needed.
+    pub fn given_up_rotation(&self) -> bool {
+        self.conflict("rotation_aborted")
+    }
+    fn conflict(&self, error: &str) -> bool {
         #[derive(Deserialize)]
         struct Refusal {
             error: String,
         }
-        self.status == 409 && self.decode::<Refusal>().is_ok_and(|refusal| refusal.error == "revision_conflict")
+        self.status == 409 && self.decode::<Refusal>().is_ok_and(|refusal| refusal.error == error)
     }
     pub fn success(&self) -> Result<(), AppError> {
         if (200..300).contains(&self.status) {

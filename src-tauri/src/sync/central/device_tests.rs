@@ -58,6 +58,13 @@ struct Account {
     lose_stage_response_once: bool,
     lose_commit_response_once: bool,
     begun_rotations: Vec<String>,
+    aborted_rotations: Vec<String>,
+    /// The next request to give a key up is not taken.
+    refuse_abort_once: bool,
+    /// The next request to finish a key is a conflict, though nobody else is at it.
+    refuse_commit_once: bool,
+    /// What another device does just before the next request of this kind about a change of the key (`stage`, `abort`) arrives.
+    meanwhile: Option<(&'static str, Box<dyn FnOnce(&mut Account) + Send>)>,
     lose_access_response_once: bool,
     duplicate_access_row: bool,
     on_pull: Option<Box<dyn Fn() + Send + Sync>>,
@@ -100,6 +107,27 @@ impl Account {
     fn ended(&self, r: &mockito::Request) -> bool {
         let header = r.header("authorization")[0].to_str().unwrap();
         self.sessions[header.split('.').nth(2).unwrap()].1 != self.epoch
+    }
+    /// Another device gives up the change of the key that is under way.
+    fn abort_rotation(&mut self) {
+        let (manifest, ..) = self.rotation.take().unwrap();
+        self.aborted_rotations.push(manifest.body.rotation_id);
+    }
+    /// As the relay: what it answers to a request about another change of the key than the one under way, or than it would begin.
+    fn refuses_rotation(&mut self, request: &'static str, r: &mockito::Request) -> Option<Value> {
+        if self.meanwhile.as_ref().is_some_and(|(before, _)| *before == request) {
+            (self.meanwhile.take().unwrap().1)(self);
+        }
+        let body: Value = serde_json::from_slice(r.body().unwrap()).unwrap();
+        let under_way = self.rotation.as_ref().map(|(manifest, ..)| manifest.body.rotation_id.as_str());
+        if request != "begin" {
+            return (body["rotation"].as_str() != under_way).then(|| json!({}));
+        }
+        let id = body["manifest"]["body"]["rotation_id"].as_str().unwrap();
+        if self.aborted_rotations.iter().any(|aborted| aborted == id) {
+            return Some(json!({"error":"rotation_aborted"}));
+        }
+        under_way.is_some_and(|known| known != id).then(|| json!({"error":"rekey_in_progress"}))
     }
 }
 /// As the relay: a change of the membership names exactly these fields, follows the latest one, and only an approval carries a
@@ -820,19 +848,27 @@ fn install_rotation_routes(server: &mut mockito::ServerGuard, state: &Arc<Mutex<
             "commits":s.commits,"journal":s.rotation.as_ref().map(|(m,_,rows)|json!({"manifest":m,"staged":rows.len().to_string(),"history_hash":rows.last().map_or(rotation::ZERO,|r|r.history_hash.as_str())}))}).to_string().into_bytes()
     }).create();
     let account = Arc::clone(state);
-    server.mock("POST",mockito::Matcher::Regex("^/v1/vaults/[0-9a-f]{64}/rekey/begin$".into())).with_body_from_request(move |r| {
+    let refusal = Arc::clone(state);
+    server.mock("POST",mockito::Matcher::Regex("^/v1/vaults/[0-9a-f]{64}/rekey/begin$".into())).with_status_code_from_request(move |r|if refusal.lock().unwrap().refuses_rotation("begin",r).is_some(){409}else{200}).with_body_from_request(move |r| {
+        if let Some(refusal)=account.lock().unwrap().refuses_rotation("begin",r) {return refusal.to_string().into_bytes();}
         let body:Value=serde_json::from_slice(r.body().unwrap()).unwrap(); let manifest:rekey::SignedRekey=serde_json::from_value(body["manifest"].clone()).unwrap();let wraps:Vec<WrappedKeys>=serde_json::from_value(body["wraps"].clone()).unwrap();
         let mut s=account.lock().unwrap();let chain=s.chain().unwrap();
         assert!(!chain.current().devices().keys().any(|id|s.denied.contains(id)));
         rekey::verify_committed_wraps(&chain,&manifest,&wraps).unwrap();
         s.begun_rotations.push(manifest.body.rotation_id.clone());
-        if let Some((old,_,_))=&s.rotation {assert_eq!(old,&manifest);}else{s.rotation=Some((manifest,wraps,vec![]));}
+        if s.rotation.is_none(){s.rotation=Some((manifest,wraps,vec![]));}
         let rows=&s.rotation.as_ref().unwrap().2;
         json!({"staged":rows.len().to_string(),"history_hash":rows.last().map_or(rotation::ZERO,|r|r.history_hash.as_str())}).to_string().into_bytes()
     }).create();
+    let refusal = Arc::clone(state);
+    let account = Arc::clone(state);
+    server.mock("POST",mockito::Matcher::Regex("^/v1/vaults/[0-9a-f]{64}/rekey/abort$".into())).with_status_code_from_request(move |r|{let mut s=refusal.lock().unwrap();if s.refuse_abort_once{503}else if s.refuses_rotation("abort",r).is_some(){409}else{204}}).with_body_from_request(move |r| {
+        let mut s=account.lock().unwrap();if !std::mem::take(&mut s.refuse_abort_once)&&s.refuses_rotation("abort",r).is_none(){s.abort_rotation();}vec![]
+    }).create();
     let account = Arc::clone(state);
     let response = Arc::clone(state);
-    server.mock("POST",mockito::Matcher::Regex("^/v1/vaults/[0-9a-f]{64}/rekey/stage$".into())).with_status_code_from_request(move |_|if std::mem::take(&mut response.lock().unwrap().lose_stage_response_once){503}else{200}).with_body_from_request(move |r| {
+    server.mock("POST",mockito::Matcher::Regex("^/v1/vaults/[0-9a-f]{64}/rekey/stage$".into())).with_status_code_from_request(move |r|{let mut s=response.lock().unwrap();if s.refuses_rotation("stage",r).is_some(){409}else if std::mem::take(&mut s.lose_stage_response_once){503}else{200}}).with_body_from_request(move |r| {
+        if let Some(refusal)=account.lock().unwrap().refuses_rotation("stage",r) {return refusal.to_string().into_bytes();}
         let body:Value=serde_json::from_slice(r.body().unwrap()).unwrap(); let after:usize=body["after"].as_str().unwrap().parse().unwrap();let rows:Vec<rekey::Version>=serde_json::from_value(body["rows"].clone()).unwrap();
         let mut s=account.lock().unwrap();let (manifest,_,saved)=s.rotation.as_mut().unwrap(); assert_eq!(body["rotation"],manifest.body.rotation_id);assert_eq!(after,saved.len());assert!(rows.len()<=32);saved.extend(rows);
         json!({"staged":saved.len().to_string(),"history_hash":saved.last().unwrap().history_hash}).to_string().into_bytes()
@@ -844,15 +880,24 @@ fn install_rotation_routes(server: &mut mockito::ServerGuard, state: &Arc<Mutex<
             "POST",
             mockito::Matcher::Regex("^/v1/vaults/[0-9a-f]{64}/rekey/commit$".into()),
         )
-        .with_status_code_from_request(move |_| {
-            if std::mem::take(&mut response.lock().unwrap().lose_commit_response_once) {
+        .with_status_code_from_request(move |r| {
+            let mut s = response.lock().unwrap();
+            if s.refuse_commit_once || s.refuses_rotation("commit", r).is_some() {
+                409
+            } else if std::mem::take(&mut s.lose_commit_response_once) {
                 503
             } else {
                 200
             }
         })
-        .with_body_from_request(move |_| {
+        .with_body_from_request(move |r| {
             let mut s = account.lock().unwrap();
+            if std::mem::take(&mut s.refuse_commit_once) {
+                return json!({"error":"staging_incomplete"}).to_string().into_bytes();
+            }
+            if let Some(refusal) = s.refuses_rotation("commit", r) {
+                return refusal.to_string().into_bytes();
+            }
             let (manifest, wraps, rows) = s.rotation.take().unwrap();
             assert_eq!(rows.len(), s.history.len());
             assert_eq!(
@@ -1637,6 +1682,20 @@ fn native_rotation_resumes_the_same_plan_after_lost_stage_and_commit_responses_a
     let mut forgotten = saved.clone();
     forgotten.rotation = None;
     assert!(saved.verify_transition(&forgotten).is_err());
+    // Another plan may take the place of one the service gave up, but not of one it committed.
+    let mut another = saved.clone();
+    another.rotation = Some(rotation::Journal::Source {
+        membership_head: saved.control.highwater.as_ref().unwrap().head.clone(),
+        authorization_epoch: saved.control.auth_epoch,
+        source: saved.replica.as_ref().unwrap().checkpoint.clone(),
+        rows: vec![],
+    });
+    saved.verify_transition(&another).unwrap();
+    let mut committed = saved.clone();
+    if let Some(rotation::Journal::Sending { verified, .. }) = &mut committed.rotation {
+        *verified = 1;
+    }
+    assert!(committed.verify_transition(&another).is_err());
     let mut tampered = saved.clone();
     if let Some(rotation::Journal::Sending { rows, .. }) = &mut tampered.rotation {
         rows.pop();

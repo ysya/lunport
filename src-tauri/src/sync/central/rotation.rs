@@ -365,6 +365,15 @@ impl Journal {
             {
                 Ok(())
             }
+            // The service said that this plan was given up, so it can never be committed, and another one starts. None of its rows
+            // was read back from the service, which happens only to a committed plan.
+            (Self::Sending { verified: 0, .. }, Some(Self::Source { source, rows, .. }))
+                if rows.is_empty()
+                    && source.epoch == from.epoch
+                    && after.control.phase == super::client_state::Phase::Rekey =>
+            {
+                Ok(())
+            }
             // A different, authenticated committed rotation at this epoch supersedes an upload plan.
             (Self::Sending { .. }, Some(Self::Receiving { manifest: m, .. }))
                 if m.body.from_epoch == manifest.body.from_epoch =>
