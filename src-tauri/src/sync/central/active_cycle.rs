@@ -19,6 +19,14 @@ const MAX_REPAIRS: usize = 3;
 fn rekey_required() -> AppError {
     AppError::Other("Verified library reconciliation is required before this device can resume synchronization. Local edits and protected keys are retained.".into())
 }
+/// Why a round ends when the session it renewed does not open the account.
+fn not_renewed(env: &SyncEnv) -> AppError {
+    if controller::refused(env) {
+        AppError::Other(controller::ACCESS_REFUSED.into())
+    } else {
+        rekey_required()
+    }
+}
 pub(super) fn run(env: &SyncEnv, report: &mut Report) -> Result<(), AppError> {
     let budget = Budget::new();
     let result = with_budget(env, report, &budget);
@@ -46,6 +54,10 @@ pub(super) fn with_budget(
         budget.remaining()?;
         let state = record_runtime::snapshot(env)?.0;
         let owner = state.local.central.as_ref().ok_or_else(invalid)?;
+        if owner.control.phase == super::client_state::Phase::Rekey {
+            report.more = true;
+            return Ok(());
+        }
         if !owner.control.cutover || !owner.can_upload() {
             return Err(rekey_required());
         }
@@ -63,7 +75,7 @@ pub(super) fn with_budget(
             budget.remaining()?;
             renewed = true;
             if !controller::resume_bounded(env, true, budget)? {
-                return Err(rekey_required());
+                return Err(not_renewed(env));
             }
             continue;
         }
@@ -77,12 +89,14 @@ pub(super) fn with_budget(
             renewed = true;
             budget.remaining()?;
             if !controller::resume_bounded(env, true, budget)? {
-                return Err(rekey_required());
+                return Err(not_renewed(env));
             }
             continue;
         }
+        // Another key, or one on its way. The next round gets it (`rotation_runtime`).
         if pulled.revalidate {
-            return Err(rekey_required());
+            report.more = true;
+            return Ok(());
         }
         if pulled.more {
             continue;
@@ -113,7 +127,7 @@ pub(super) fn with_budget(
             budget.remaining()?;
             renewed = true;
             if !controller::resume_bounded(env, true, budget)? {
-                return Err(rekey_required());
+                return Err(not_renewed(env));
             }
             continue;
         }

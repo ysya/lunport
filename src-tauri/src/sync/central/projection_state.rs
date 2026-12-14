@@ -345,6 +345,56 @@ impl Ledger {
         next.validate(plan.before())?;
         Ok(next)
     }
+    /// This ledger in the epoch of `checkpoint`: `carried` gives each version it rests on as the new history holds it. What it says of
+    /// the library stays.
+    pub(in crate::sync::central) fn in_epoch(
+        &self,
+        owner: &Workspace,
+        checkpoint: Checkpoint,
+        carried: impl Fn(&super::replica::Base) -> Result<super::replica::Base, AppError>,
+    ) -> Result<Self, AppError> {
+        let mut next = self.clone();
+        next.checkpoint = checkpoint;
+        for basis in next.bases.values_mut() {
+            basis.wire = carried(&basis.wire)?;
+            let header = &basis.wire.version.envelope.header;
+            basis.remote.envelope_digest = basis.wire.version.digest.clone();
+            basis.remote.author = header.author.clone();
+            basis.remote.membership_head = header.membership_head.clone();
+            basis.remote.key_epoch = super::wire::number(&header.key_epoch, false)?;
+        }
+        for receipt in next.materials.values_mut() {
+            receipt.public = next.bases.get(&receipt.public.opaque).ok_or_else(invalid)?.remote.clone();
+            receipt.private = next.bases.get(&receipt.private.opaque).ok_or_else(invalid)?.remote.clone();
+        }
+        next.validate(owner)?;
+        Ok(next)
+    }
+    /// Whether `other` says the same of the library, whatever key its versions are sealed with.
+    pub(in crate::sync::central) fn same_library(&self, other: &Self) -> bool {
+        let sealed_alike = |ledger: &Self| {
+            let mut plain = ledger.clone();
+            let receipt = |receipt: &mut Receipt| {
+                (receipt.key_epoch, receipt.envelope_digest, receipt.author, receipt.membership_head) = Default::default();
+            };
+            for material in plain.materials.values_mut() {
+                receipt(&mut material.public);
+                receipt(&mut material.private);
+            }
+            plain.bases.values_mut().for_each(|basis| receipt(&mut basis.remote));
+            (plain.checkpoint.epoch, plain.checkpoint.history_hash) = Default::default();
+            let wires: Vec<_> = std::mem::take(&mut plain.bases)
+                .into_iter()
+                .map(|(opaque, basis)| {
+                    let version = basis.wire.version;
+                    let operation = version.envelope.header.operation_id;
+                    (opaque, basis.remote, basis.local_hash, basis.wire.content_hash, version.revision, version.sequence, operation)
+                })
+                .collect();
+            (plain, wires)
+        };
+        sealed_alike(self) == sealed_alike(other)
+    }
     pub(in crate::sync::central) fn has_material(&self, id: &str, plan: &Plan) -> bool {
         self.materials
             .get(id)

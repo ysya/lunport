@@ -566,3 +566,5 @@ fn a_password_that_arrives_before_the_catalog_naming_its_database_is_kept() {
 mod waiting_change;
 #[path = "offline_merge_tests.rs"]
 mod offline_merge;
+#[path = "device_removal_tests.rs"]
+mod device_removal;

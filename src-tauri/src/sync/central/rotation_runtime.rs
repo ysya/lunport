@@ -88,7 +88,7 @@ fn checked(env: &SyncEnv, report: &mut Report, reply: Reply) -> Result<Reply, Ap
     round::require_success(env, &reply)?;
     Ok(reply)
 }
-fn open_keys(
+pub(super) fn open_keys(
     workspace: &Workspace,
     identity: &super::credentials::DeviceIdentity,
     epoch: u64,
@@ -366,6 +366,10 @@ fn step(env: &SyncEnv, report: &mut Report) -> Result<Step, AppError> {
     match &before.rotation {
         None => {
             if remote.journal.is_some() {
+                // In a library in use another device that saw the removal first is at it. This one waits for the key it will get.
+                if before.control.cutover {
+                    return Ok(Step::Idle);
+                }
                 return Err(AppError::Other("Another device has an unfinished encryption key rotation. Resume it on that device.".into()));
             }
             let mut next = before.clone();
@@ -467,6 +471,12 @@ fn step(env: &SyncEnv, report: &mut Report) -> Result<Step, AppError> {
                 &identity.id,
             )?;
             if let Some(journal) = &remote.journal {
+                if journal.manifest != *manifest {
+                    if before.control.cutover {
+                        return Ok(Step::Idle);
+                    }
+                    return Err(AppError::Other("Another encryption key rotation is in progress. This device's plan is retained.".into()));
+                }
                 staged_position(
                     rows,
                     &Staged {
@@ -474,9 +484,6 @@ fn step(env: &SyncEnv, report: &mut Report) -> Result<Step, AppError> {
                         history_hash: journal.history_hash.clone(),
                     },
                 )?;
-                if journal.manifest != *manifest {
-                    return Err(AppError::Other("Another encryption key rotation is in progress. This device's plan is retained.".into()));
-                }
             }
             let staged: Staged = checked(
                 env,
@@ -624,7 +631,12 @@ fn receive(
     let chain = before.control.verified_chain()?;
     let keys = rekey::open_committed_keys(&chain, manifest, wraps, &identity.id, &identity.keys)?;
     let next = rotation::activate(before, manifest, wraps, suffix, rows, &keys)?;
-    save(env, before, next)?;
+    let state = record_runtime::snapshot(env)?.0;
+    if state.local.central_projection.is_some() {
+        super::active_dispatch::change_key(env, before, |state| super::epoch_carry::carry(state, next, rows, &keys, identity))?;
+    } else {
+        save(env, before, next)?;
+    }
     checked(
         env,
         report,

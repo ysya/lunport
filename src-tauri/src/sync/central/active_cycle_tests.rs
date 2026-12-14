@@ -507,7 +507,7 @@ fn a_rekey_notice_blocks_all_uploads_and_does_not_activate_an_unverified_epoch()
     let f = fixture();
     let before = state(&f.d);
     f.service.state.lock().unwrap().rekey_pending = true;
-    assert!(round::sync_once(&f.d.env()).is_err());
+    assert!(round::sync_once(&f.d.env()).unwrap().more, "the next round gets the new key");
     let after = state(&f.d);
     assert_eq!(
         after.local.central.as_ref().unwrap().control.phase,

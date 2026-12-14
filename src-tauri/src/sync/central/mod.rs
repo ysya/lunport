@@ -69,6 +69,7 @@ mod record_conflict;
 mod relations;
 mod unsent;
 pub mod notices;
+mod epoch_carry;
 mod projection_delta;
 pub(super) use projection_delta::Delta as LibraryDelta;
 mod unlock_envelope;

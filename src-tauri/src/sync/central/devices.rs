@@ -427,7 +427,7 @@ pub fn revoke(
         let reply = api.control(
             session.device.as_ref().ok_or_else(invalid)?,
             Control::Membership,
-            &serde_json::json!({"node":node,"wraps":{}}),
+            &serde_json::json!({"node":node,"wraps":{},"confirmation":null}),
         )?;
         super::round::require_success(env, &reply)?;
     }
