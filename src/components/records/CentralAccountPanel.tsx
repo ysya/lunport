@@ -8,7 +8,7 @@ import { CentralConflicts } from "./CentralConflicts";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "@/components/ui/dialog";
 import type { RecordOverview } from "@/lib/records";
 import { revealHidden } from "@/lib/reveal-hidden";
-import { syncSummary, syncProblem } from "@/lib/central-status";
+import { changes, signInOffer, syncSummary, syncProblem } from "@/lib/central-status";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { CentralDevices } from "./CentralDevices";
@@ -63,7 +63,8 @@ export function CentralAccountSection({
 }
 const phaseText = {
   signed_out: "Use your own server to sync hosts, Groups, tunnels, saved SSH passwords and all managed SSH keys.",
-  sign_in_required: "Sign in again to resume automatic sync.",
+  sign_in_required: "Sign in again to resume automatic sync. You can keep editing: changes are saved on this device until then.",
+  offline: "The sync server can’t be reached. You can keep editing: changes are saved on this device and sync by themselves once it can be reached again.",
   password_setup: "Set your sync unlock password once to protect your encrypted library.",
   password_recovery: "Reconnect this device with your sync password. Your existing local library is retained.",
   password_unlock: "Enter the sync unlock password you set on your first device.",
@@ -72,6 +73,8 @@ const phaseText = {
   ready: "Your encrypted library syncs automatically.",
   needs_attention: "Sync needs your attention.",
 } as const;
+/** A library signed out of the account it still belongs to. */
+const signedOutText = "Automatic sync is off on this device. You can keep editing: changes are saved here and sync after you sign in again. Synced SSH and database passwords can’t be used here until then.";
 export function CentralAccountPanel({ status, observedAt, disabled = false, onBusyChange, update, overview, onOpenImport }: {
   onOpenImport?: () => void; overview?: RecordOverview; status: CentralStatus; observedAt: number; disabled?: boolean; onBusyChange?: (busy: boolean) => void; update: (status: CentralStatus) => void;
 }) {
@@ -101,6 +104,7 @@ export function CentralAccountPanel({ status, observedAt, disabled = false, onBu
   const serviceOrigin = service.trim().replace(/\/$/, "");
   const changed = !!status.service && serviceOrigin !== status.service;
   const summary = syncSummary(status);
+  const signInNeed = signInOffer(status);
   const discovery = useQuery({ queryKey: ["central-server-capabilities", discoveryOrigin],
     queryFn: () => centralServerCapabilities(discoveryOrigin), enabled: !status.configured && !!discoveryOrigin,
     retry: false, staleTime: 60000, refetchOnWindowFocus: false });
@@ -153,12 +157,13 @@ export function CentralAccountPanel({ status, observedAt, disabled = false, onBu
   const serviceField = <RecordField label="Account service"><Input type="url" value={service} onChange={(e) => setService(e.target.value)}
     placeholder="https://sync.example.com" autoComplete="off" spellCheck={false} disabled={blocked || login} /></RecordField>;
   const StatusIcon = setup || unlock ? LockKeyhole : phase === "ready" ? CloudCheck : phase === "connecting" || phase === "syncing" ? LoaderCircle : Cloud;
-  const heading = recovering ? phase === "connecting" ? "Reconnecting this device" : "Reconnect this device" : setup ? "Create your sync password" : unlock ? "Unlock your library" : phase === "ready" ? "Automatic sync" : "Sync across your devices";
+  const heading = recovering ? phase === "connecting" ? "Reconnecting this device" : "Reconnect this device" : setup ? "Create your sync password" : unlock ? "Unlock your library" : phase === "ready" ? "Automatic sync" : phase === "offline" ? "Offline" : "Sync across your devices";
+  const signInButton = <Button variant={signInNeed === "aside" ? "outline" : undefined} disabled={networkBlocked || changed || !serviceOrigin} onClick={() => void signIn(status.configured ? undefined : "passkey")}>{status.configured ? "Sign in again" : "Sign in and sync with Passkey"}</Button>;
   return <section className="app-notice w-full max-w-3xl space-y-5" aria-label="Sync account">
     <div className="flex items-start gap-3">
       <span className="rounded-xl bg-primary/10 p-2.5 text-primary"><StatusIcon className={`size-5 ${phase === "connecting" || phase === "syncing" ? "animate-spin motion-reduce:animate-none" : ""}`} aria-hidden="true" /></span>
       <div className="min-w-0"><h2 className="font-medium">{heading}</h2>
-        <p className="mt-1 text-sm text-muted-foreground" role="status">{status.login_pending || attention || phase === "ready" ? summary.text : phaseText[phase]}</p>
+        <p className="mt-1 text-sm text-muted-foreground" role="status">{status.login_pending || attention || phase === "ready" ? summary.text : phase === "signed_out" && status.configured ? signedOutText : phaseText[phase]}</p>
         {status.service && <p className="mt-1 break-all text-xs text-muted-foreground">{status.service}</p>}
       </div>
     </div>
@@ -173,7 +178,7 @@ export function CentralAccountPanel({ status, observedAt, disabled = false, onBu
     </div>}
     {status.needs_reconciliation && !status.needs_recovery && !status.replacement_pending && <CentralLibraryMigration status={status} disabled={blocked} update={update} onBusyChange={setDeviceBusy} />}
     {status.conflicts > 0 && status.can_sync && <CentralConflicts key={`${status.root_fingerprint}:${status.membership_head}:${status.authorization_epoch}`} overview={overview} status={status} disabled={blocked} onBusyChange={setDeviceBusy} update={update} />}
-    {phase === "ready" && status.conflicts === 0 && <p className="text-sm text-muted-foreground">{status.pending > 0 ? `${status.pending} changes waiting to sync.` : "Hosts, Groups, tunnels, saved SSH passwords and managed SSH keys sync across your devices."}</p>}
+    {(phase === "ready" || (status.pending > 0 && (phase === "offline" || phase === "signed_out" || phase === "sign_in_required"))) && status.conflicts === 0 && <p className="text-sm text-muted-foreground">{status.pending > 0 ? `${changes(status.pending)} waiting to sync.` : "Hosts, Groups, tunnels, saved SSH passwords and managed SSH keys sync across your devices."}</p>}
     {!status.configured && <p className="text-sm text-muted-foreground">Create an account in your browser using an email as its name and a Passkey. Email verification and email recovery are not used.</p>}
     {!status.service && <p className="text-sm text-muted-foreground">Deploy your own sync server with Cloudflare Workers or Docker, then enter its HTTPS URL. Local mode works without an account.</p>}
     {(setup || unlock) && !login && !changed && <form className="max-w-lg space-y-3" onSubmit={(e) => {
@@ -192,14 +197,15 @@ export function CentralAccountPanel({ status, observedAt, disabled = false, onBu
     </form>}
     {cooldown > 0 && <p role="status" className="rounded-lg border p-3 text-sm">Server cooldown: retry in {cooldown} seconds. Local changes are retained; automatic sync will resume.</p>}
     {problem && <div className="space-y-2" role="alert">
-      <p className="app-error">{syncProblem(problem)}</p>
+      {phase !== "offline" && <p className="app-error">{syncProblem(problem)}</p>}
       <details className="text-xs text-muted-foreground"><summary className="cursor-pointer">Technical details</summary><pre className="mt-2 max-h-32 overflow-auto whitespace-pre-wrap select-text">{revealHidden(problem)}</pre></details>
     </div>}
     <div className="flex flex-wrap gap-2">
       {login ? <Button variant="outline" onClick={() => void centralCancelSignIn().then(centralStatus).then(update).catch(() => setError("Could not cancel sign-in."))}>Cancel sign-in</Button> : <>
-        {((!status.has_session && !status.account_authenticated) || (attention && status.account_authenticated === false) || phase === "signed_out" || phase === "sign_in_required") && <Button disabled={networkBlocked || changed || !serviceOrigin} onClick={() => void signIn(status.configured ? undefined : "passkey")}>{status.configured ? "Sign in again" : "Sign in and sync with Passkey"}</Button>}
-        {status.has_session && !attention && (phase === "ready" || error || status.error) && <Button variant="outline" disabled={networkBlocked} onClick={() => void run(async () => publish(await centralAutomaticStep()))}>{phase === "ready" && !error && !status.error ? "Sync now" : "Retry sync"}</Button>}
-        {status.configured && <Button variant="outline" disabled={blocked} onClick={() => void run(async () => { update(await centralSignOut()); })}>Sign out</Button>}
+        {signInNeed === "needed" && signInButton}
+        {!attention && (phase === "ready" || phase === "offline" || (problem && (status.has_session || phase === "syncing"))) && <Button variant="outline" disabled={networkBlocked} onClick={() => void run(async () => publish(await centralAutomaticStep()))}>{phase === "ready" && !error && !status.error ? "Sync now" : "Retry sync"}</Button>}
+        {signInNeed === "aside" && signInButton}
+        {status.configured && status.phase !== "signed_out" && <Button variant="outline" disabled={blocked} onClick={() => void run(async () => { update(await centralSignOut()); })}>Sign out</Button>}
       </>}
     </div>
     {!status.has_session && !status.configured && !login && <p className="text-sm text-muted-foreground">Signing in enables automatic sync for this library, saved SSH passwords and all managed SSH private keys.</p>}
@@ -207,7 +213,7 @@ export function CentralAccountPanel({ status, observedAt, disabled = false, onBu
       {status.configured && serviceField}
       {status.account_id && <p className="break-all text-xs text-muted-foreground">Account ID: {status.account_id}</p>}
       {status.device_id && <p className="break-all text-xs text-muted-foreground">Device ID: {status.device_id}</p>}
-      {status.configured && !status.has_session && !login && !changed && <div className="space-y-2">
+      {status.configured && signInNeed === "needed" && !login && !changed && <div className="space-y-2">
         <p className="text-sm text-muted-foreground">To register a new account on this server, open an empty local library. Lunport restarts and open terminal sessions close.</p>
         <Button variant="outline" disabled={blocked || !serviceOrigin} onClick={() => setChangeOpen(true)}>Use a separate account…</Button>
       </div>}

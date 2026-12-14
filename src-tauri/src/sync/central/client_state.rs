@@ -419,10 +419,19 @@ impl State {
         )
     }
     pub fn cloud_writes_allowed(&self) -> bool {
+        self.phase == Phase::Active && self.local_writes_allowed()
+    }
+    /// Whether this device may change the account's library on its own disk. A signed-out device may; its changes wait there.
+    pub fn local_writes_allowed(&self) -> bool {
         self.cutover
-            && self.phase == Phase::Active
+            && matches!(self.phase, Phase::Active | Phase::SignedOut)
             && self.library.is_some()
+            && !self.access_revoked()
             && self.validate().is_ok()
+    }
+    /// Whether the account took this device's access away. Signing out afterwards changes the phase, not the denial.
+    pub fn access_revoked(&self) -> bool {
+        self.phase == Phase::Revoked || self.denied_devices.contains(&self.device.id)
     }
 }
 #[cfg(test)]

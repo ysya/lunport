@@ -85,7 +85,7 @@ pub(super) fn public_candidate_settled(
         .as_ref()
         .ok_or_else(invalid)?;
     let before = state.local.central.as_ref().ok_or_else(invalid)?;
-    if !before.can_upload() || signer.public() != before.control.device.keys {
+    if !before.can_queue() || signer.public() != before.control.device.keys {
         return Err(invalid());
     }
     let changes = ledger.public_changes(state, keys)?;

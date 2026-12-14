@@ -375,7 +375,7 @@ impl Connections {
                     .rounded(rems(0.5))
                     .text_size(rems(0.8))
                     .child(div().font_weight(FontWeight::SEMIBOLD).text_color(danger).child(host.readiness))
-                    .child(div().mt(rems(0.35)).child(super::attention_note(editable))),
+                    .child(div().mt(rems(0.35)).child(super::attention_note(editable, host.problem.as_deref().map(reveal).as_deref()))),
             );
         }
         let connection = match route {
@@ -471,7 +471,7 @@ impl Connections {
                 (status, failed)
             });
         let (state, action) = if owned && (entries.is_some() || failed || status.is_some()) {
-            let (text, action) = status.as_ref().map(sync_summary).unwrap_or_else(|| {
+            let (text, action) = status.as_ref().map(crate::workspace::sync::summary).unwrap_or_else(|| {
                 ("Checking sync status…".to_owned(), "Open sync")
             });
             let text = if failed { "Sync status unavailable · Open to retry".to_owned() } else { text };
@@ -529,7 +529,7 @@ impl Connections {
             );
         }
         if entries.is_some_and(|rows| owned && !rows.editable) {
-            bar = bar.child("Reconnect the sync account to edit this library.");
+            bar = bar.child("Restore this device’s access in Sync to edit this library.");
         }
         bar.child(div().flex_1()).children(owned.then(|| self.terminal_options(cx)))
     }

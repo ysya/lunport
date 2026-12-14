@@ -26,6 +26,34 @@ fn draft(alias: &str) -> HostDraft {
 }
 
 #[test]
+fn a_host_whose_jump_host_is_gone_says_which_record_to_change_and_a_ready_one_says_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let owner = open_fixture(root.path(), Arc::new(MemKeychain::default())).unwrap();
+    owner.create_host(&draft("web-1")).unwrap();
+    let jump = owner.snapshot().unwrap().hosts.remove(0);
+    let details = HostDetails { jump: vec![jump.id.clone()], ..HostDetails::default() };
+    owner.save_host_details(None, &draft("web-2"), &details, HostAuthentication::Keep).unwrap();
+    let problems = |owner: &DesktopCore| -> Vec<_> {
+        owner.snapshot().unwrap().hosts.into_iter().map(|host| (host.draft.alias, host.ready, host.problem)).collect()
+    };
+    assert!(problems(&owner).iter().all(|(_, ready, problem)| *ready && problem.is_none()));
+    // As a deletion made on another device arrives.
+    owner
+        .with_env(|env| {
+            crate::sync::record_commands::edit_records(env, |state, _| {
+                let mut next = state.clone();
+                next.local.hosts.remove(&crate::sync::record::record_key(crate::sync::record::RecordKind::Host, &jump.id));
+                Ok(next)
+            })
+        })
+        .unwrap();
+    let left = problems(&owner);
+    let [(alias, ready, Some(problem))] = &left[..] else { panic!("{left:?}") };
+    assert_eq!((alias.as_str(), *ready), ("web-2", false));
+    assert!(problem.starts_with("The jump host of “web-2” is not in the library"), "{problem}");
+}
+
+#[test]
 fn tags_notes_and_jump_hosts_are_saved_with_the_host_and_kept_by_other_edits() {
     let root = tempfile::tempdir().unwrap();
     let owner = open_fixture(root.path(), Arc::new(MemKeychain::default())).unwrap();

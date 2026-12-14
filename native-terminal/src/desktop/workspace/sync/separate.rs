@@ -17,7 +17,7 @@ impl SyncDocument {
         let login = self.browser.is_some() || status.login_pending;
         let changed = self.server_changed(status, cx);
         // Only a library signed out of its account offers another account, as the web interface does.
-        if status.configured && !status.has_session && !login && !changed {
+        if status.configured && super::sign_in_offer(status) == Some(super::SignIn::Needed) && !login && !changed {
             let expected = status.clone();
             let origin = service.clone();
             area = area.child(

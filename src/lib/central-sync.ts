@@ -3,7 +3,7 @@ import type { HostTransport } from "@/bindings/HostTransport";
 import type { SavedDatabase } from "@/bindings/SavedDatabase";
 import type { TunnelRule } from "@/bindings/TunnelRule";
 import type { HostScope } from "@/lib/records";
-export type AutomaticSyncPhase = "signed_out" | "sign_in_required" | "password_setup" | "password_unlock" | "password_recovery" | "connecting" | "syncing" | "ready" | "needs_attention";
+export type AutomaticSyncPhase = "signed_out" | "sign_in_required" | "password_setup" | "password_unlock" | "password_recovery" | "connecting" | "syncing" | "ready" | "offline" | "needs_attention";
 
 export type CentralStatus = {
   automatic_phase: AutomaticSyncPhase;

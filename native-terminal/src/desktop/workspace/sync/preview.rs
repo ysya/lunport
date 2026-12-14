@@ -34,6 +34,7 @@ fn ready() -> Status {
         authorization_epoch: Some("1".into()),
         pending: 0,
         conflicts: 0,
+        notices: vec![],
         error: None,
         cooldown_seconds: 0,
         cooldown_until_ms: None,
@@ -44,7 +45,8 @@ fn ready() -> Status {
 }
 
 impl SyncDocument {
-    /// The page in the state the preview names after `sync`: `-ready`, `-failure`, `-conflicts`, `-devices` (scrolled to its lists), `-cooldown`
+    /// The page in the state the preview names after `sync`: `-ready`, `-failure`, `-offline`, `-signed-out`, `-sign-in` (the
+    /// sign-in has ended), `-conflicts`, `-notices` (what syncing settled by itself), `-devices` (scrolled to its lists), `-cooldown`
     /// (counting down), `-setup`, `-unlock`, `-revoked`, `-reconnecting`, `-signing-in` (a new account waiting for the browser),
     /// `-settings` (the settings open before their lists arrive), `-stale` (the last read failed over a status already shown) or
     /// `-unreadable` (a new server whose sign-in methods could not be read) or `-unavailable` (the first status read failed).
@@ -75,6 +77,21 @@ impl SyncDocument {
             "ready" => {}
             "failure" => status.error = Some("Invalid central sync protocol data.".into()),
             "cooldown" => status.cooldown_seconds = 25,
+            "offline" | "signed-out" | "sign-in" => {
+                status.has_session = false;
+                status.account_authenticated = false;
+                status.pending = 2;
+                if state == "offline" {
+                    status.automatic_phase = "offline";
+                    status.error = Some("Could not contact the account service. Local changes are retained.".into());
+                } else {
+                    status.automatic_phase = if state == "sign-in" { "sign_in_required" } else { "signed_out" };
+                    if state == "signed-out" {
+                        status.phase = "signed_out".into();
+                    }
+                    status.can_sync = false;
+                }
+            }
             "stale" | "unavailable" => self.refresh_failed = true,
             "settings" => self.settings_open = true,
             "signing-in" => {
@@ -126,6 +143,13 @@ impl SyncDocument {
                     can_copy: true,
                     catalog: None,
                 }];
+            }
+            "notices" => {
+                let notice = |id: &str, text: &str| lunport_service::desktop_core::sync_ui::SyncNotice { id: id.repeat(32), text: text.into() };
+                status.notices = vec![
+                    notice("1", "Host “web-1” was deleted on another device, but you had changed it on this one, so it was kept."),
+                    notice("2", "Two devices each have a Host named “web-2”. The one saved later, on this device, is now “web-2-2”."),
+                ];
             }
             "devices" => {
                 self.settings_open = true;

@@ -152,6 +152,8 @@ pub(crate) fn app_error(name: &'static str, error: &crate::error::AppError) {
         AppError::Parse { .. } => "parse".into(),
         AppError::Conflict(_) => "conflict".into(),
         AppError::Other(_) => "operation_failed".into(),
+        AppError::Unreachable(_) => "unreachable".into(),
+        AppError::Unavailable(_) => "unavailable".into(),
     };
     event(name, Some(&code));
 }

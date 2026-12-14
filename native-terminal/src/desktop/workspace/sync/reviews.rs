@@ -23,6 +23,24 @@ pub(super) struct Reviews {
 /// The catalog's title, as the web interface names it in a conflict.
 const CATALOG_TITLE: &str = "Tunnels, routes, databases and collections";
 
+/// Said above the settings of a host or Group that both devices changed differently.
+const MERGE_NOTE: &str = "Both devices changed these settings. Every other change from both devices is kept, whichever version you choose.";
+
+/// Whether the row is a host or Group both devices hold, whose versions merge setting by setting: only the listed ones are chosen.
+fn merges(row: &Conflict) -> bool {
+    matches!(row.kind.as_str(), "host" | "group") && !row.local_deleted && !row.remote_deleted
+}
+
+/// What confirming a version does to the record.
+fn effect(merges: bool, local: bool) -> &'static str {
+    match (merges, local) {
+        (true, true) => "This device’s values will be used for the settings listed. Every other change from both devices stays.",
+        (true, false) => "The synced values will be used for the settings listed. Every other change from both devices stays.",
+        (false, true) => "Your current device’s version will replace the synced version for this record.",
+        (false, false) => "The reviewed synced version will replace this device’s current record.",
+    }
+}
+
 fn display(value: Option<&Value>) -> String {
     match value {
         None | Some(Value::Null) => "—".into(),
@@ -57,6 +75,7 @@ fn label(field: &str) -> String {
         "tags" => "Tags",
         "notes" => "Notes",
         "fingerprint" => "Fingerprint",
+        "server_key" => "Server key",
         "type" => "Key type",
         "keepalive_secs" => "Keepalive interval",
         "keepalive_max_missed" => "Missed keepalives",
@@ -72,9 +91,12 @@ fn entries(value: Option<&Value>) -> Map<String, Value> {
         return Map::new();
     };
     let mut rest = object.clone();
-    for field in ["schema", "host_key", "imported"] {
+    // The approved server key is compared by the fingerprint a person can check.
+    let server_key = rest.remove("host_key").and_then(|key| key.get("fingerprint").cloned());
+    for field in ["schema", "imported"] {
         rest.remove(field);
     }
+    rest.extend(server_key.map(|fingerprint| ("server_key".to_owned(), fingerprint)));
     if let Some(Value::Object(defaults)) = rest.remove("defaults") {
         for (field, item) in defaults {
             match (field.as_str(), item) {
@@ -205,7 +227,8 @@ fn difference(row: &Conflict, cx: &App) -> Div {
             cx,
         );
     }
-    comparison("Setting", rows, cx)
+    let table = comparison("Setting", rows, cx);
+    if merges(row) { div().flex().flex_col().gap(rems(0.5)).child(text(MERGE_NOTE, false, cx)).child(table) } else { table }
 }
 
 impl SyncDocument {
@@ -287,7 +310,7 @@ impl SyncDocument {
                 (ConflictChoice::CopyRemote, "Keep both hosts…", row.can_copy),
             ],
         };
-        let catalog = row.catalog.is_some();
+        let (catalog, merges) = (row.catalog.is_some(), merges(row));
         let mut buttons = div().flex().flex_wrap().gap(rems(0.5));
         for (number, (choice, label, permitted)) in choices.into_iter().enumerate() {
             if !permitted {
@@ -320,11 +343,7 @@ impl SyncDocument {
                                 "Use this version?",
                                 format!(
                                     "{name}\n\n{} Previous versions are kept in an encrypted local recovery snapshot on this device.",
-                                    if matches!(choice, ConflictChoice::Local) {
-                                        "Your current device’s version will replace the synced version for this record."
-                                    } else {
-                                        "The reviewed synced version will replace this device’s current record."
-                                    }
+                                    effect(merges, matches!(choice, ConflictChoice::Local))
                                 ),
                             )
                         };
@@ -525,5 +544,51 @@ impl SyncDocument {
                     }
                 })),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn changed(kind: &str) -> Conflict {
+        Conflict {
+            id: "1".repeat(64),
+            token: "2".repeat(64),
+            kind: kind.into(),
+            name: "web-1".into(),
+            database: false,
+            local: Some(json!({"port":22})),
+            remote: Some(json!({"port":2222})),
+            local_deleted: false,
+            remote_deleted: false,
+            remote_revision: "3".into(),
+            can_resolve: true,
+            can_remote: true,
+            can_copy: false,
+            catalog: None,
+        }
+    }
+
+    #[test]
+    fn a_host_both_devices_changed_says_that_only_the_listed_settings_are_chosen() {
+        for kind in ["host", "group"] {
+            assert!(merges(&changed(kind)));
+            assert!(!merges(&Conflict { remote_deleted: true, ..changed(kind) }));
+        }
+        // A key or a password is one value: choosing a version replaces all of it.
+        assert!(!merges(&changed("password")) && !merges(&changed("key")));
+        assert!(effect(true, true).contains("Every other change from both devices stays."));
+        assert!(effect(false, true).contains("will replace the synced version"));
+    }
+
+    #[test]
+    fn two_server_keys_are_told_apart_by_their_fingerprints() {
+        let version = |fingerprint: &str| entries(Some(&json!({"alias":"web-1","host_key":{"fingerprint":fingerprint,"public_key":"AAAA","pinned_at_ms":1}})));
+        assert_eq!(version("SHA256:one").get("server_key"), Some(&json!("SHA256:one")));
+        assert_ne!(version("SHA256:one"), version("SHA256:two"));
+        assert_eq!(entries(Some(&json!({"alias":"web-1","host_key":null}))).len(), 1);
+        assert_eq!(label("server_key"), "Server key");
     }
 }

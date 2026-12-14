@@ -151,7 +151,7 @@ impl Context {
             .as_ref()
             .ok_or_else(|| failure("central owner is missing"))?;
         owner.validate()?;
-        if !owner.control.cutover || !owner.can_upload() {
+        if !owner.control.cutover || !owner.can_queue() {
             return Err(failure(
                 "unlock this device and finish its account operation before adding a key",
             ));
@@ -242,7 +242,7 @@ impl Context {
         check_invocation(state, Some(&self.scope))?;
         let owner = state.local.central.as_ref().unwrap();
         let chain = owner.control.verified_chain()?;
-        if !owner.can_upload()
+        if !owner.can_queue()
             || owner.control.auth_epoch != self.auth_epoch
             || chain.current().head() != self.head
             || owner
@@ -276,7 +276,7 @@ impl Context {
         let latest = record_runtime::active_state(&core)?;
         if invocation(latest).as_ref() != Some(&self.scope)
             || latest.local.central.as_ref().is_none_or(|owner| {
-                !owner.can_upload()
+                !owner.can_queue()
                     || owner.control.auth_epoch != self.auth_epoch
                     || owner
                         .control

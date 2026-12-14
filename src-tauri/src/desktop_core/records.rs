@@ -62,6 +62,8 @@ pub struct EditableHost {
     pub ready: bool,
     /// What keeps the host from connecting, in the web interface's words: "Ready" when nothing does.
     pub readiness: &'static str,
+    /// Why its saved route cannot be followed and which record to change, when that is what keeps it from connecting.
+    pub problem: Option<String>,
     generation: u64,
     invocation: Option<Invocation>,
     pub(super) revision: RecordRevision,
@@ -136,6 +138,7 @@ pub struct DatabaseSummary {
 
 #[derive(Clone, Debug)]
 pub struct LibrarySnapshot {
+    /// Whether the library is read-only here until this device's access to its account is restored.
     pub account_locked: bool,
     /// Whether the library is managed by an account's central server.
     pub central: bool,
@@ -244,6 +247,12 @@ impl DesktopCore {
                     .into_iter()
                     .map(|route| (route.host_id.clone(), route))
                     .collect();
+            let mut problems: std::collections::HashMap<_, _> = records
+                .hosts
+                .iter()
+                .filter(|row| row.readiness == repo::HostReadiness::NeedsReview && row.group_error.is_none())
+                .filter_map(|row| Some((row.host.id.clone(), repo::route_problem(&records, &row.host.id)?)))
+                .collect();
             let hosts = records
                 .hosts
                 .into_iter()
@@ -254,6 +263,7 @@ impl DesktopCore {
                         details: HostDetails::of(&payload),
                         inherited,
                         route: routes.remove(&row.host.id),
+                        problem: problems.remove(&row.host.id),
                         id: row.host.id,
                         ready: row.group_error.is_none()
                             && row.readiness == repo::HostReadiness::Ready,
@@ -341,7 +351,7 @@ impl DesktopCore {
                 })
                 .collect();
             Ok(LibrarySnapshot {
-                account_locked: Self::account_locked(env)?,
+                account_locked: crate::sync::central::controller::read_only(env)?,
                 central: state
                     .local
                     .central

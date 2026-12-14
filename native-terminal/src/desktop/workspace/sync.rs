@@ -769,59 +769,109 @@ fn revoke_notice(message: &str, account: bool) -> &'static str {
     }
 }
 
-/// The one-line summary of sync, in the web interface's words.
-fn summary(s: &Status) -> String {
-    let fixed = |text: &str| text.to_owned();
+/// The one-line summary of sync and what the status bar offers with it, in the web interface's words.
+pub(crate) fn summary(s: &Status) -> (String, &'static str) {
+    let fixed = |text: &str, action| (text.to_owned(), action);
     if s.login_pending {
-        fixed("Waiting for browser sign-in…")
+        fixed("Waiting for browser sign-in…", "Open sync")
     } else if !s.available || !s.configured {
-        fixed("Local library · Sync is optional")
+        fixed("Local library · Sync is optional", "Set up sync")
     } else if s.connecting {
-        fixed("Unlocking and connecting this device…")
+        fixed("Unlocking and connecting this device…", "Open sync")
     } else if s.phase == "revoked" {
-        fixed("This device’s access was revoked")
+        fixed("This device’s access was revoked", "Review device access")
     } else if s.replacement_pending {
-        fixed("Device replacement needs attention")
+        fixed("Device replacement needs attention", "Review recovery")
     } else if s.needs_recovery {
-        fixed("Reconnect this device to unlock sync")
+        fixed("Reconnect this device to unlock sync", "Review recovery")
     } else if s.needs_reconciliation {
-        fixed("Restored history needs review")
-    } else if !s.has_session || s.phase == "signed_out" {
-        fixed("Sign in to resume sync")
+        fixed("Restored history needs review", "Review history")
+    } else if matches!(s.automatic_phase, "signed_out" | "sign_in_required")
+        || (s.phase == "rekey" && !s.has_session)
+    {
+        match s.pending {
+            0 => fixed("Sign in to resume sync", "Sign in"),
+            waiting => (format!("Sign in to sync {}", changes(waiting)), "Sign in"),
+        }
+    } else if s.automatic_phase == "offline" {
+        match s.pending {
+            0 => fixed("Offline · Changes are saved on this device", "Sync now"),
+            waiting => (format!("Offline · {} waiting to sync", changes(waiting)), "Sync now"),
+        }
     } else if s.phase == "rekey" {
-        fixed("Finishing encryption key rotation…")
+        fixed("Finishing encryption key rotation…", "Review sync")
     } else if s.phase == "setup" || s.phase == "backup_required" {
-        fixed("Create your sync password")
+        fixed("Create your sync password", "Set password")
     } else if s.phase == "awaiting_approval" {
-        fixed("Unlock your library to sync")
+        fixed("Unlock your library to sync", "Unlock")
     } else if s.conflicts > 0 {
-        format!(
-            "{} sync {} review",
-            s.conflicts,
-            if s.conflicts == 1 { "conflict needs" } else { "conflicts need" }
+        (
+            format!(
+                "{} sync {} review",
+                s.conflicts,
+                if s.conflicts == 1 { "conflict needs" } else { "conflicts need" }
+            ),
+            "Review conflicts",
         )
     } else if s.cooldown_seconds > 0 {
-        fixed("Sync paused by server · Changes saved locally")
+        fixed("Sync paused by server · Changes saved locally", "View waiting time")
     } else if s.error.is_some() {
-        fixed("Sync interrupted · Changes saved locally")
+        fixed("Sync interrupted · Changes saved locally", "Review sync")
+    } else if !s.notices.is_empty() {
+        let count = s.notices.len();
+        (format!("{count} sync {} to read", if count == 1 { "note" } else { "notes" }), "Read")
     } else if s.syncing || s.phase == "enrolled" {
-        fixed("Syncing encrypted library…")
+        fixed("Syncing encrypted library…", "Open sync")
     } else if s.pending > 0 {
-        format!("{} changes saved, waiting to sync", s.pending)
+        (format!("{} changes saved, waiting to sync", s.pending), "Sync now")
     } else if s.automatic_sync {
-        fixed("Automatic encrypted sync")
+        fixed("Automatic encrypted sync", "Sync now")
     } else {
-        fixed("Encrypted library connected")
+        fixed("Encrypted library connected", "Sync now")
     }
+}
+
+fn changes(count: usize) -> String {
+    format!("{count} {}", if count == 1 { "change" } else { "changes" })
+}
+
+/// How the page offers to sign in again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SignIn {
+    /// Nothing else lets this library sync.
+    Needed,
+    /// The next round needs none, as far as is known.
+    Aside,
+}
+
+fn sign_in_offer(s: &Status) -> Option<SignIn> {
+    // Between two rounds such a library holds no session, and the next round takes care of that by itself.
+    let unattended = matches!(s.automatic_phase, "ready" | "syncing" | "offline");
+    if matches!(s.automatic_phase, "signed_out" | "sign_in_required")
+        || (!s.account_authenticated && (attention(s) || (!s.has_session && !unattended)))
+    {
+        Some(SignIn::Needed)
+    } else {
+        (s.automatic_phase == "offline" && !s.has_session).then_some(SignIn::Aside)
+    }
+}
+
+/// Whether the page offers to run a round now. `failed` is whether the page's own last action went wrong.
+fn round_offer(s: &Status, failed: bool) -> bool {
+    let interrupted = failed || s.error.is_some();
+    !attention(s)
+        && (matches!(s.automatic_phase, "ready" | "offline")
+            || (interrupted && (s.has_session || s.automatic_phase == "syncing")))
 }
 
 /// What the page says of each step of automatic sync. `configured` is whether this library belongs to an account, which a
 /// signed-out library still does.
 fn phase_text(phase: &str, configured: bool) -> &'static str {
     match phase {
-        "signed_out" if configured => "This library is read-only on this device while you are signed out. Sign in again to edit it and resume automatic sync.",
+        "signed_out" if configured => "Automatic sync is off on this device. You can keep editing: changes are saved here and sync after you sign in again. Synced SSH and database passwords can’t be used here until then.",
         "signed_out" => "Use your own server to sync hosts, Groups, tunnels, saved SSH passwords and all managed SSH keys.",
-        "sign_in_required" => "Sign in again to resume automatic sync.",
+        "sign_in_required" => "Sign in again to resume automatic sync. You can keep editing: changes are saved on this device until then.",
+        "offline" => "The sync server can’t be reached. You can keep editing: changes are saved on this device and sync by themselves once it can be reached again.",
         "password_setup" => "Set your sync unlock password once to protect your encrypted library.",
         "password_recovery" => "Reconnect this device with your sync password. Your existing local library is retained.",
         "password_unlock" => "Enter the sync unlock password you set on your first device.",
@@ -970,11 +1020,13 @@ impl SyncDocument {
             "Unlock your library"
         } else if phase == "ready" {
             "Automatic sync"
+        } else if phase == "offline" {
+            "Offline"
         } else {
             "Sync across your devices"
         };
         let line = if s.login_pending || attention || phase == "ready" {
-            summary(s)
+            summary(s).0
         } else {
             phase_text(phase, s.configured).to_owned()
         };
@@ -1049,11 +1101,15 @@ impl SyncDocument {
         if attention {
             card = card.child(self.attention_box(s, recovering, cx));
         }
+        if !s.notices.is_empty() {
+            card = card.child(self.notices_box(s, cx));
+        }
         card = self.review_controls(card, s, cx);
-        if phase == "ready" && s.conflicts == 0 {
+        let waits = matches!(phase, "offline" | "signed_out" | "sign_in_required") && s.pending > 0;
+        if (phase == "ready" || waits) && s.conflicts == 0 {
             card = card.child(text(
                 if s.pending > 0 {
-                    format!("{} changes waiting to sync.", s.pending)
+                    format!("{} waiting to sync.", changes(s.pending))
                 } else {
                     "Hosts, Groups, tunnels, saved SSH passwords and managed SSH keys sync across your devices.".into()
                 },
@@ -1087,7 +1143,8 @@ impl SyncDocument {
                         .flex_col()
                         .items_start()
                         .gap(rems(0.5))
-                        .child(sync_problem(&problem))
+                        // Being offline is said above, with what it means.
+                        .when(phase != "offline", |area| area.child(sync_problem(&problem)))
                         .child(disclosure("sync-details", "Technical details", open, 0.75, move |_, cx| {
                             let _ = view.update(cx, |view, cx| {
                                 view.details_open = !view.details_open;
@@ -1118,6 +1175,25 @@ impl SyncDocument {
     }
 
     /// What the device needs before it can sync again, with the export of what it keeps.
+    /// What syncing settled by itself, until the person puts it away.
+    fn notices_box(&self, s: &Status, cx: &mut Context<Self>) -> gpui::Div {
+        let ids: Vec<_> = s.notices.iter().map(|notice| notice.id.clone()).collect();
+        boxed(0.5, cx)
+            .gap(rems(0.75))
+            .child(subheading("Sync notes"))
+            .child(text("Changes made on your devices while they were apart overlapped. Here is the result.", true, cx))
+            .children(s.notices.iter().map(|notice| text(crate::ai_request::reveal(&notice.text), false, cx)))
+            .child(div().flex().child(
+                ui::small_button("dismiss-notices", None, "Dismiss").outline().on_click(cx.listener(move |view, _, _, cx| {
+                    if view.core.dismiss_sync_notices(&ids).is_err() {
+                        view.set_error("Could not put the notices away. Try again.", true);
+                    }
+                    view.refresh(cx);
+                    cx.notify();
+                })),
+            ))
+    }
+
     fn attention_box(&self, s: &Status, recovering: bool, cx: &mut Context<Self>) -> gpui::Div {
         let net = self.busy() || s.cooldown_seconds > 0;
         let words = if recovering {
@@ -1189,35 +1265,35 @@ impl SyncDocument {
             );
         }
         let phase = s.automatic_phase;
-        let attention = attention(s);
         let changed = self.server_changed(s, cx);
         let origin = self.origin(s, cx);
-        if (!s.has_session && !s.account_authenticated)
-            || (attention && !s.account_authenticated)
-            || phase == "signed_out"
-            || phase == "sign_in_required"
-        {
+        let offer = sign_in_offer(s);
+        let mut sign_in = offer.map(|offer| {
             let expected = s.clone();
             let configured = s.configured;
-            row = row.child(
-                ui::button(
-                    "sign-in",
-                    None,
-                    if configured { "Sign in again" } else { "Sign in and sync with Passkey" },
-                )
-                .primary()
-                .disabled(net || changed || origin.is_empty())
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    if configured {
-                        let service = view.origin(&expected, cx);
-                        view.request_login(expected.clone(), service, None, window, cx);
-                    } else {
-                        view.sign_in(expected.clone(), LoginMethod::Passkey, window, cx);
-                    }
-                })),
+            let button = ui::button(
+                "sign-in",
+                None,
+                if configured { "Sign in again" } else { "Sign in and sync with Passkey" },
             );
+            match offer {
+                SignIn::Needed => button.primary(),
+                SignIn::Aside => button.outline(),
+            }
+            .disabled(net || changed || origin.is_empty())
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if configured {
+                    let service = view.origin(&expected, cx);
+                    view.request_login(expected.clone(), service, None, window, cx);
+                } else {
+                    view.sign_in(expected.clone(), LoginMethod::Passkey, window, cx);
+                }
+            }))
+        });
+        if offer == Some(SignIn::Needed) {
+            row = row.children(sign_in.take());
         }
-        if s.has_session && !attention && (phase == "ready" || self.error.is_some() || s.error.is_some()) {
+        if round_offer(s, self.error.is_some()) {
             let expected = s.clone();
             let clean = phase == "ready" && self.error.is_none() && s.error.is_none();
             row = row.child(
@@ -1229,6 +1305,7 @@ impl SyncDocument {
                     })),
             );
         }
+        row = row.children(sign_in);
         if s.has_session && !s.automatic_sync {
             let expected = s.clone();
             row = row.child(
@@ -1248,7 +1325,7 @@ impl SyncDocument {
                     })),
             );
         }
-        if s.configured {
+        if s.configured && s.phase != "signed_out" {
             let expected = s.clone();
             row = row.child(
                 ui::button("sign-out", None, "Sign out")
@@ -1258,7 +1335,7 @@ impl SyncDocument {
                         let expected = expected.clone();
                         view.confirm(
                             "Sign out of this library?",
-                            "Automatic sync will stop on this device, and this library becomes read-only here until you sign in again. Its local library and encrypted edits are retained.",
+                            "Automatic sync will stop on this device. You can keep editing this library here: changes are saved on this device and sync after you sign in again. Synced SSH and database passwords can’t be used here until then.",
                             "Sign out",
                             window,
                             cx,
@@ -1385,13 +1462,139 @@ mod tests {
         assert_eq!(password_block("long-enough-password", "long-enough-password"), None);
     }
 
+    /// A library in account sync, as this device sees it between two rounds: the sign-in kept in memory has lapsed.
+    fn between_rounds() -> Status {
+        Status {
+            observation: "1".into(),
+            available: true,
+            configured: true,
+            phase: "active".into(),
+            automatic_phase: "ready",
+            service: Some("https://sync.example.com".into()),
+            account_id: Some("a".repeat(64)),
+            device_id: Some("b".repeat(32)),
+            has_session: false,
+            account_authenticated: false,
+            needs_recovery: false,
+            reconnect_available: false,
+            replacement_pending: false,
+            needs_reconciliation: false,
+            can_sync: true,
+            login_pending: false,
+            root_fingerprint: None,
+            membership_head: None,
+            authorization_epoch: None,
+            pending: 0,
+            conflicts: 0,
+            notices: vec![],
+            error: None,
+            cooldown_seconds: 0,
+            cooldown_until_ms: None,
+            syncing: false,
+            connecting: false,
+            automatic_sync: true,
+        }
+    }
+    fn offline(pending: usize) -> Status {
+        Status {
+            automatic_phase: "offline",
+            error: Some("Could not contact the account service. Local changes are retained.".into()),
+            pending,
+            ..between_rounds()
+        }
+    }
+    fn signed_out(pending: usize) -> Status {
+        Status {
+            phase: "signed_out".into(),
+            automatic_phase: "signed_out",
+            can_sync: false,
+            pending,
+            ..between_rounds()
+        }
+    }
+
     #[test]
-    fn a_library_signed_out_of_its_account_says_it_is_read_only_until_the_next_sign_in() {
+    fn only_a_library_that_needs_a_sign_in_asks_for_one() {
+        let line = |s: &Status| summary(s).0;
+        assert_eq!(summary(&between_rounds()), ("Automatic encrypted sync".into(), "Sync now"));
+        assert_eq!(line(&Status { pending: 2, ..between_rounds() }), "2 changes saved, waiting to sync");
+        assert_eq!(summary(&offline(0)), ("Offline · Changes are saved on this device".into(), "Sync now"));
+        assert_eq!(line(&offline(1)), "Offline · 1 change waiting to sync");
+        assert_eq!(line(&offline(2)), "Offline · 2 changes waiting to sync");
+        for (pending, expected) in [(0, "Sign in to resume sync"), (1, "Sign in to sync 1 change"), (3, "Sign in to sync 3 changes")] {
+            assert_eq!(summary(&signed_out(pending)), (expected.into(), "Sign in"));
+            let ended = Status { automatic_phase: "sign_in_required", can_sync: false, pending, ..between_rounds() };
+            assert_eq!(summary(&ended), (expected.into(), "Sign in"));
+        }
+        // What only this device can settle still comes first.
+        assert_eq!(line(&Status { phase: "revoked".into(), ..offline(2) }), "This device’s access was revoked");
+    }
+
+    #[test]
+    fn what_syncing_settled_waits_in_the_status_bar_behind_what_needs_the_person() {
+        let notice = |id: &str| lunport_service::desktop_core::sync_ui::SyncNotice { id: id.into(), text: "Host “web-1” was kept.".into() };
+        let settled = |count: usize| Status { notices: (0..count).map(|n| notice(&n.to_string())).collect(), ..between_rounds() };
+        assert_eq!(summary(&settled(1)), ("1 sync note to read".into(), "Read"));
+        assert_eq!(summary(&settled(2)).0, "2 sync notes to read");
+        assert_eq!(summary(&Status { conflicts: 1, ..settled(2) }).1, "Review conflicts");
+        assert_eq!(summary(&Status { automatic_phase: "offline", ..settled(2) }).1, "Sync now");
+    }
+
+    #[test]
+    fn the_page_offers_a_sign_in_where_one_helps_and_a_retry_where_a_round_can_run() {
+        let error = || Some("synthetic problem".to_owned());
+        let cases = [
+            ("between rounds", between_rounds(), None, true),
+            ("offline", offline(2), Some(SignIn::Aside), true),
+            ("offline, signed in", Status { has_session: true, account_authenticated: true, ..offline(2) }, None, true),
+            ("signed out", signed_out(2), Some(SignIn::Needed), false),
+            (
+                "sign-in ended",
+                Status { automatic_phase: "sign_in_required", error: error(), ..between_rounds() },
+                Some(SignIn::Needed),
+                false,
+            ),
+            (
+                "first sync",
+                Status { phase: "enrolled".into(), automatic_phase: "syncing", ..between_rounds() },
+                None,
+                false,
+            ),
+            (
+                "first sync interrupted",
+                Status { phase: "enrolled".into(), automatic_phase: "syncing", error: error(), ..between_rounds() },
+                None,
+                true,
+            ),
+            (
+                "revoked",
+                Status { phase: "revoked".into(), automatic_phase: "needs_attention", ..between_rounds() },
+                Some(SignIn::Needed),
+                false,
+            ),
+            (
+                "no account",
+                Status { configured: false, ..signed_out(0) },
+                Some(SignIn::Needed),
+                false,
+            ),
+        ];
+        for (case, status, sign_in, retry) in cases {
+            assert_eq!(sign_in_offer(&status), sign_in, "{case}");
+            assert_eq!(round_offer(&status, false), retry, "{case}");
+        }
+    }
+
+    #[test]
+    fn a_library_without_a_sign_in_says_that_editing_goes_on() {
         let never = phase_text("signed_out", false);
-        let signed_out = phase_text("signed_out", true);
         assert!(never.starts_with("Use your own server to sync"));
-        assert_ne!(signed_out, never);
-        assert!(signed_out.contains("read-only"));
-        assert!(signed_out.contains("Sign in again"));
+        for phase in ["signed_out", "sign_in_required", "offline"] {
+            let words = phase_text(phase, true);
+            assert!(words.contains("keep editing"), "{phase}: {words}");
+            assert!(!words.contains("read-only"), "{phase}: {words}");
+            assert_eq!(words.contains("ign in again"), phase != "offline", "{phase}: {words}");
+        }
+        assert!(phase_text("signed_out", true).contains("Synced SSH and database passwords can’t be used here"));
     }
 }

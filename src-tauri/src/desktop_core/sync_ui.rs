@@ -16,6 +16,7 @@ pub use central::{
     conflicts::{Choice as ConflictChoice, View as Conflict},
     controller::Status,
     devices::Registry as MembershipDevices,
+    notices::Shown as SyncNotice,
     migration_flow::Preparation as MigrationReview,
 };
 
@@ -132,6 +133,13 @@ impl DesktopCore {
         controller::linked(&self.env(self.credentials.as_ref()))
     }
 
+    /// Puts away the notices with these ids (`Status::notices`): the person has read them.
+    pub fn dismiss_sync_notices(&self, ids: &[String]) -> Result<(), String> {
+        self.with_env(|env| central::notices::dismiss(env, ids)).map_err(|e| e.to_string())?;
+        crate::sync::env::SyncEvents::status(self);
+        Ok(())
+    }
+
     /// Cancels the browser sign-in waiting for this library, whichever page started it, as the web interface's Cancel sign-in
     /// does.
     pub fn cancel_sign_in(&self) -> Result<(), String> {
@@ -169,7 +177,7 @@ impl DesktopCore {
             .map_err(|_| "Sync action stopped unexpectedly.".to_string())?
     }
 
-    fn sync_action(&self, expected: &Status, action: SyncAction) -> Result<SyncResult, String> {
+    pub(super) fn sync_action(&self, expected: &Status, action: SyncAction) -> Result<SyncResult, String> {
         self.with_env(|env| {
             controller::require_enabled()?;
             let current = controller::status(env)?;
@@ -291,7 +299,11 @@ fn perform(env: &SyncEnv, status: &Status, action: SyncAction) -> Result<SyncRes
             automatic::start(env)?;
             Ok(SyncResult::Notice("Enabled automatic encrypted sync."))
         }
-        SyncAction::SyncNow if status.has_session => {
+        // A round signs in again by itself when it can, so it does not take a session.
+        SyncAction::SyncNow
+            if status.has_session
+                || matches!(status.automatic_phase, "offline" | "ready" | "syncing") =>
+        {
             automatic::step(env)?;
             Ok(SyncResult::Notice("Sync round finished."))
         }

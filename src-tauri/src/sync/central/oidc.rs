@@ -79,16 +79,19 @@ impl BoundedHttp {
         Ok(http)
     }
 }
+/// A request that never left this device fails with `NotConnected`; every other failure may have reached the service.
 impl SyncHttpClient for BoundedHttp {
     type Error = std::io::Error;
     fn call(
         &self,
         request: openidconnect::HttpRequest,
     ) -> Result<openidconnect::HttpResponse, Self::Error> {
-        let failure = || std::io::Error::other("Identity provider request failed.");
-        let url = reqwest::Url::parse(&request.uri().to_string()).map_err(|_| failure())?;
+        const FAILED: &str = "Identity provider request failed.";
+        let failure = || std::io::Error::other(FAILED);
+        let unsent = || std::io::Error::new(std::io::ErrorKind::NotConnected, FAILED);
+        let url = reqwest::Url::parse(&request.uri().to_string()).map_err(|_| unsent())?;
         if !endpoint(&url) {
-            return Err(failure());
+            return Err(unsent());
         }
         let mut request = self
             .0
@@ -99,11 +102,13 @@ impl SyncHttpClient for BoundedHttp {
             request = request.timeout(
                 budget
                     .reserve()
-                    .map_err(|_| failure())?
+                    .map_err(|_| unsent())?
                     .min(Duration::from_secs(20)),
             );
         }
-        let response = request.send().map_err(|_| failure())?;
+        let response = request
+            .send()
+            .map_err(|error| if error.is_connect() { unsent() } else { failure() })?;
         if response
             .content_length()
             .is_some_and(|size| size > MAX_OIDC_RESPONSE as u64)
@@ -582,6 +587,54 @@ mod tests {
             )
             .unwrap();
         assert_eq!(response.status(), 302);
+    }
+    /// A request that cannot have left this device reads `NotConnected`: whatever it carried is still unused.
+    #[test]
+    fn a_request_that_never_left_this_device_is_told_apart_from_one_without_a_reply() {
+        use std::io::{ErrorKind, Read as _, Write as _};
+        let post = |url: String| {
+            openidconnect::http::Request::builder()
+                .method("POST")
+                .uri(url)
+                .body(b"refresh_token=synthetic".to_vec())
+                .unwrap()
+        };
+        // Listens once, reads what arrives, writes `reply` and closes.
+        let once = |reply: &'static str| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let served = std::thread::spawn(move || {
+                let (mut connection, _) = listener.accept().unwrap();
+                let mut received = [0u8; 1024];
+                assert!(connection.read(&mut received).unwrap() > 0);
+                connection.write_all(reply.as_bytes()).unwrap();
+            });
+            (address, served)
+        };
+        // The proxy this computer may be set to use would answer for the local addresses below.
+        let client = || reqwest::blocking::Client::builder().no_proxy();
+        let http = BoundedHttp(client().build().unwrap(), None);
+        for reply in ["", "HTTP/1.1 200 OK\r\ncontent-length: 64\r\n\r\n{"] {
+            let (address, served) = once(reply);
+            let lost = http.call(post(format!("http://{address}/token"))).unwrap_err();
+            served.join().unwrap();
+            assert_eq!(lost.kind(), ErrorKind::Other, "received and answered with {reply:?}");
+
+            let refused = http.call(post(format!("http://{address}/token"))).unwrap_err();
+            assert_eq!(refused.kind(), ErrorKind::NotConnected, "nothing listens there now");
+        }
+
+        let (address, served) = once("HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\r\n");
+        let proxy = reqwest::Proxy::all(format!("http://{address}")).unwrap();
+        let proxied = BoundedHttp(client().proxy(proxy).build().unwrap(), None);
+        let unreached = proxied.call(post("https://id.test/token".into())).unwrap_err();
+        served.join().unwrap();
+        assert_eq!(unreached.kind(), ErrorKind::NotConnected, "the proxy could not reach the service");
+
+        let spent = super::super::request_budget::Budget::limited(0, Duration::from_secs(30));
+        let http = BoundedHttp(client().build().unwrap(), Some(spent));
+        let unsent = http.call(post(format!("http://{address}/token"))).unwrap_err();
+        assert_eq!(unsent.kind(), ErrorKind::NotConnected, "the round had no request left");
     }
     #[test]
     fn verified_exchange_checks_issuer_audience_nonce_signature_expiry_and_access_hash() {

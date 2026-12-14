@@ -231,7 +231,10 @@ impl RecordDirectory {
             HostQuery::Alias(alias) => repo::find_by_alias(&state, alias),
         }
         .map_err(repository_error)?;
-        let route = repo::resolve_host_chain(&state, &host.host.id).map_err(repository_error)?;
+        let route = repo::resolve_host_chain(&state, &host.host.id).map_err(|error| {
+            let problem = repo::snapshot(&state).ok().and_then(|library| repo::route_problem(&library, &host.host.id));
+            problem.map_or_else(|| repository_error(error), DirectoryError::Unsupported)
+        })?;
         let mut hops = Vec::with_capacity(route.len());
         let mut os_user = None;
         let last = route.len().saturating_sub(1);

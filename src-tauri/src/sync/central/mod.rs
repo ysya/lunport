@@ -64,7 +64,11 @@ mod projection_capture;
 pub(super) use projection_capture::public_candidate as capture_public;
 mod catalog_merge;
 mod catalog_conflict;
+mod public_merge;
+mod record_conflict;
+mod relations;
 mod unsent;
+pub mod notices;
 mod projection_delta;
 pub(super) use projection_delta::Delta as LibraryDelta;
 mod unlock_envelope;
@@ -114,7 +118,7 @@ pub mod wire;
 pub mod workspace;
 
 #[cfg(test)]
-mod device_tests;
+pub(crate) mod device_tests;
 
 #[cfg(test)]
 pub(super) use projection_state::tests::material_fixture as material_fixture_for_test;

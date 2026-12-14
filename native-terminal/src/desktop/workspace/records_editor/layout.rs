@@ -77,6 +77,9 @@ impl RecordsEditor {
         };
         let mut body = body
             .children(copied)
+            .children(saved.and_then(|host| host.problem.as_deref()).map(|problem| {
+                div().flex_none().text_size(rems(0.875)).text_color(cx.theme().danger).child(crate::ai_request::reveal(problem))
+            }))
             .children(self.route_status(cx))
             .children(self.route_notice(cx))
             .child(connection.child(reach))

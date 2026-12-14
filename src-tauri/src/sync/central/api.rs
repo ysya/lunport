@@ -56,7 +56,11 @@ impl Reply {
             429 => "The account service requested a cooldown. Local changes are retained.",
             _ => "The account service is unavailable. Local changes are retained.",
         };
-        Err(AppError::Other(message.into()))
+        Err(if self.status == 429 || self.status >= 500 {
+            AppError::Unavailable(message.into())
+        } else {
+            AppError::Other(message.into())
+        })
     }
 }
 #[derive(Deserialize)]
@@ -329,7 +333,7 @@ impl Api {
         cap: usize,
     ) -> Result<Reply, AppError> {
         let failure = || {
-            AppError::Other(
+            AppError::Unreachable(
                 "Could not contact the account service. Local changes are retained.".into(),
             )
         };
@@ -383,7 +387,10 @@ impl Api {
                     .into(),
             ));
         }
-        let body=Zeroizing::new(crate::sync::relay::read_capped(response,cap).map_err(|_|AppError::Other("The account response was incomplete or exceeded its size limit. Local data has been retained.".into()))?);
+        let body = Zeroizing::new(crate::sync::relay::read_capped(response, cap).map_err(|error| match error {
+            crate::sync::relay::RelayError::Unreachable(_) => failure(),
+            _ => AppError::Other("The account response was incomplete or exceeded its size limit. Local data has been retained.".into()),
+        })?);
         Ok(Reply {
             status,
             retry_after,
@@ -1052,6 +1059,40 @@ mod tests {
         let reply = api.account(&one).unwrap();
         assert_eq!(reply.status, 403);
         assert!(!reply.success().unwrap_err().to_string().contains("echoed"));
+    }
+    #[test]
+    fn a_service_that_does_not_answer_or_is_out_of_order_may_come_back_and_a_refusal_does_not() {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        // The proxy this computer may be set to use would answer for the local address.
+        let api = Api {
+            origin: format!("http://{}", listener.local_addr().unwrap()),
+            http: Client::builder().no_proxy().build().unwrap(),
+            budget: None,
+        };
+        let service = std::thread::spawn(move || {
+            for reply in ["", "HTTP/1.1 200 OK\r\ncontent-length: 64\r\n\r\n{"] {
+                let (mut connection, _) = listener.accept().unwrap();
+                let mut received = [0u8; 1024];
+                assert!(connection.read(&mut received).unwrap() > 0);
+                connection.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+        for case in ["no reply", "half a reply"] {
+            let error = api.info().err().unwrap();
+            assert!(matches!(error, AppError::Unreachable(_)), "{case}: {error:?}");
+        }
+        service.join().unwrap();
+        let error = api.info().err().unwrap();
+        assert!(matches!(error, AppError::Unreachable(_)), "no service: {error:?}");
+
+        let failure = |status| Reply::for_test(status, &serde_json::json!({})).success().unwrap_err();
+        for status in [429, 500, 502, 503, 530] {
+            assert!(matches!(failure(status), AppError::Unavailable(_)), "{status}");
+        }
+        for status in [400, 401, 403, 404, 409, 413, 423] {
+            assert!(!failure(status).may_pass(), "{status}");
+        }
     }
     #[test]
     fn legacy_source_credentials_cannot_be_dispatched_to_any_api_origin() {

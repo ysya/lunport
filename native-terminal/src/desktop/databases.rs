@@ -85,7 +85,7 @@ pub(crate) fn delete_database_question(name: &str, synced: bool, cloud_sql: bool
 #[cfg(feature = "owned-core")]
 pub(crate) fn change_block(editable: bool, blocked: bool, port_active: bool) -> Option<&'static str> {
     if !editable {
-        Some("Reconnect the sync account to edit this library.")
+        Some("Restore this device’s access in Sync to edit this library.")
     } else if blocked {
         Some("Sync needs a review before this database can be changed.")
     } else if port_active {
@@ -113,7 +113,7 @@ mod tests {
         // A library that cannot be changed here says so first: stopping the port would not help.
         assert_eq!(
             change_block(false, true, true),
-            Some("Reconnect the sync account to edit this library.")
+            Some("Restore this device’s access in Sync to edit this library.")
         );
     }
 

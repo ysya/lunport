@@ -7,6 +7,8 @@ use crate::sync::{
 pub(in crate::sync::central) struct Report {
     pub published: bool,
     pub keys: usize,
+    /// The publication holds edits of this device's own, which put its changes right beside the ones it read: they are still to be sent.
+    pub repaired: bool,
 }
 fn plan(env: &SyncEnv) -> Result<(Context, LibraryDelta), AppError> {
     let _life = env.runtime.lifecycle.lock().unwrap();
@@ -70,6 +72,7 @@ pub(in crate::sync::central) fn once(env: &SyncEnv) -> Result<Report, AppError> 
         return Ok(Report {
             published: false,
             keys: 0,
+            repaired: false,
         });
     }
     let staged = if let Some(pending) = pending.first() {
@@ -79,10 +82,12 @@ pub(in crate::sync::central) fn once(env: &SyncEnv) -> Result<Report, AppError> 
     };
     context.verify(&safe, &record_runtime::snapshot(&safe)?.0)?;
     let result = central_stage::publish(&safe, staged.operation(), context.keys())?;
+    super::super::notices::add(&safe, delta.settled());
     env.events.status();
     Ok(Report {
         published: true,
         keys: result.key_count,
+        repaired: delta.repaired(),
     })
 }
 #[cfg(all(test, any(unix, windows)))]

@@ -37,7 +37,7 @@ mod sql_console;
 #[cfg(feature = "owned-core")]
 mod tunnels;
 #[cfg(feature = "owned-core")]
-mod sync;
+pub(crate) mod sync;
 
 #[cfg(feature = "owned-core")]
 pub(crate) use group_editor::GroupEditor;

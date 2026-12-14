@@ -407,6 +407,46 @@ fn jump_snapshot_inherits_only_first_route_and_enforces_five_total_jumps() {
     ));
 }
 #[test]
+fn a_route_that_cannot_be_followed_says_whose_jump_host_to_change() {
+    const THIRD: &str = "0000000000000003";
+    const GONE: &str = "00000000000000ff";
+    const TEAM: &str = "00000000000000b1";
+    let put = |s: &mut SyncStateV3, id: &str, alias: &str, jump: &[&str]| {
+        let p = HostPayload { jump: jump.iter().map(|id| (*id).to_owned()).collect(), ..payload(alias) };
+        s.local.hosts.insert(record_key(RecordKind::Host, id), cached(id, p, 1));
+    };
+    let problem = |s: &SyncStateV3, id: &str| route_problem(&snapshot(s).unwrap(), id);
+    let mut s = state();
+    put(&mut s, ID, "web", &[]);
+    put(&mut s, OTHER, "bastion", &[ID]);
+    assert_eq!(problem(&s, OTHER), None);
+    put(&mut s, ID, "web", &[OTHER]);
+    put(&mut s, OTHER, "bastion", &[GONE]);
+    assert_eq!(
+        problem(&s, OTHER).unwrap(),
+        "The jump host of “bastion” is not in the library: it was deleted, or never saved here. Edit “bastion” and choose another jump host, or remove it."
+    );
+    assert_eq!(problem(&s, ID).unwrap(), format!("“web” connects through “bastion”. {}", problem(&s, OTHER).unwrap()), "the host to change is the one whose jump host is gone");
+    put(&mut s, OTHER, "bastion", &[ID]);
+    assert_eq!(problem(&s, ID).unwrap(), "The jump hosts of “web” lead back to a host that is already on the route. Change the jump hosts of one of them.");
+    put(&mut s, OTHER, "bastion", &[]);
+    put(&mut s, ID, "web", &[OTHER, OTHER]);
+    assert_eq!(problem(&s, ID).unwrap(), "“web” connects through “bastion” more than once. Remove it from one place.");
+
+    let mut group = GroupPayload { schema: 1, name: "team".into(), parent_id: None, defaults: Default::default() };
+    group.defaults.jump = Some(vec![THIRD.into()]);
+    put(&mut s, THIRD, "gate", &[]);
+    let mut s = crate::sync::record_groups::create_group(&s, TEAM, HostScope::Local, group, true, 5).unwrap();
+    let grouped = HostPayload { schema: GROUPED_HOST_SCHEMA, group_id: Some(TEAM.into()), inherit: vec![InheritedField::Jump], ..payload("web") };
+    s.local.hosts.insert(record_key(RecordKind::Host, ID), cached(ID, grouped, 1));
+    assert_eq!(problem(&s, ID), None);
+    s.local.hosts.remove(&record_key(RecordKind::Host, THIRD));
+    assert_eq!(
+        problem(&s, ID).unwrap(),
+        "The jump host that Group “team” sets for “web” is not in the library: it was deleted, or never saved here. Edit Group “team” and choose another jump host, or remove it."
+    );
+}
+#[test]
 fn missing_cycles_and_repeated_jump_routes_are_rejected_without_mutating_input() {
     let s = with_host();
     let mut p = payload("db");

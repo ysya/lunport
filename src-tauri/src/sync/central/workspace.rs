@@ -548,14 +548,22 @@ impl Workspace {
         }
         self.control.require_key_recipients()
     }
+    /// Whether this device may send its queue to the account.
     pub fn can_upload(&self) -> bool {
+        self.control.cloud_writes_allowed() && self.writes_ready()
+    }
+    /// Whether this device may add encrypted changes to its queue. Signed out it still may: they go up after the next sign-in, as
+    /// changes made offline do.
+    pub fn can_queue(&self) -> bool {
+        self.control.local_writes_allowed() && self.writes_ready()
+    }
+    fn writes_ready(&self) -> bool {
         self.replacement.is_none()
             && !self
                 .replacement_archives
                 .iter()
                 .any(|archive| archive.needs_reconciliation)
             && !self.recovery.as_ref().is_some_and(|r| r.requires_cleanup())
-            && self.control.cloud_writes_allowed()
             && self.rotation.is_none()
             && (self.observed_epochs.is_empty() || self.observed_epochs.len() == self.epochs.len())
             && self.replica.as_ref().is_some_and(|r| {
@@ -695,6 +703,29 @@ pub(crate) mod tests {
         first.verify_transition(&next).unwrap();
         assert!(!next.can_upload());
         assert_eq!(first.replica, next.replica);
+    }
+    #[test]
+    fn a_signed_out_library_queues_changes_it_cannot_upload_until_its_device_is_denied() {
+        use super::super::client_state::Phase;
+        let mut library = enrolled();
+        assert!(!library.can_queue(), "a library that has not cut over has no queue");
+        library.control.cutover = true;
+        let head = library.control.highwater.as_ref().unwrap().head.clone();
+        library.control = library
+            .control
+            .approve_library("d".repeat(64), &head)
+            .unwrap();
+        assert!(library.can_queue() && library.can_upload());
+        let mut rekey = library.clone();
+        rekey.control.phase = Phase::Rekey;
+        assert!(!rekey.can_queue() && !rekey.can_upload());
+
+        library.control.phase = Phase::SignedOut;
+        assert!(library.can_queue() && !library.can_upload());
+        let own = library.control.device.id.clone();
+        library.control = library.control.remember_denials([own.as_str()]).unwrap();
+        assert_eq!(library.control.phase, Phase::SignedOut);
+        assert!(!library.can_queue() && !library.can_upload());
     }
     #[test]
     fn a_cloud_access_barrier_at_the_same_signed_head_cannot_resume_old_key_writes() {
