@@ -20,6 +20,9 @@ pub struct Polling {
     pub failures: u32,
     pub requests: usize,
     pub(super) dispatch_cursor: Option<String>,
+    /// The encryption key another device is making, as its rotation and how much of it the service holds, and since when it has stood
+    /// there.
+    pub(super) key_under_way: Option<((String, String), u64)>,
 }
 #[derive(Default)]
 pub struct Report {
@@ -192,6 +195,13 @@ fn stage(env: &SyncEnv, report: &mut Report) -> Result<(), AppError> {
             if super::migration_flow::background(env, report)? {
                 return Ok(());
             }
+        }
+        // A library in use gets another key once a device was removed. Nothing else of it moves until this device has the key too.
+        if owner.control.phase == Phase::Rekey && state.local.central_projection.is_some() {
+            let unfinished = super::rotation_runtime::advance(env, report)?;
+            let phase = record_runtime::snapshot(env)?.0.local.central.map(|owner| owner.control.phase);
+            report.more = unfinished || phase != Some(Phase::Rekey);
+            return Ok(());
         }
         return super::active_cycle::run(env, report);
     }

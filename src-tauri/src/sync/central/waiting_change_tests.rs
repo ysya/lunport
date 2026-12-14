@@ -7,22 +7,22 @@ use crate::sync::{
     records_v3::SyncStateV3,
 };
 
-const H1: &str = "00000000000000a1";
-const H2: &str = "00000000000000a2";
+pub(super) const H1: &str = "00000000000000a1";
+pub(super) const H2: &str = "00000000000000a2";
 
-fn state(d: &TestDevice) -> SyncStateV3 {
+pub(super) fn state(d: &TestDevice) -> SyncStateV3 {
     record_runtime::snapshot(&d.env()).unwrap().0
 }
-fn edit(d: &TestDevice, change: impl Fn(&SyncStateV3, u64) -> Result<SyncStateV3, repo::RepositoryError>) {
+pub(super) fn edit(d: &TestDevice, change: impl Fn(&SyncStateV3, u64) -> Result<SyncStateV3, repo::RepositoryError>) {
     d.clock.advance(1000);
     crate::sync::record_commands::edit_records(&d.env(), |s, now| change(s, now).map_err(|e| crate::error::AppError::Other(e.to_string()))).unwrap();
 }
-fn add_host(d: &TestDevice, id: &str, alias: &str) {
+pub(super) fn add_host(d: &TestDevice, id: &str, alias: &str) {
     let host: HostPayload =
         serde_json::from_value(json!({"schema":2,"alias":alias,"hostname":format!("{alias}.invalid"),"user":"fixture","port":22,"auth":"password"})).unwrap();
     edit(d, |s, now| repo::create_host(s, id, HostScope::Local, host.clone(), now));
 }
-fn note(d: &TestDevice, id: &str, notes: &str) {
+pub(super) fn note(d: &TestDevice, id: &str, notes: &str) {
     edit(d, |s, now| {
         let host = repo::get_host(s, id)?;
         let mut payload = host.host.payload.clone();
@@ -31,7 +31,7 @@ fn note(d: &TestDevice, id: &str, notes: &str) {
     });
 }
 /// As the app deletes a host: its route goes with it.
-fn remove_host(d: &TestDevice, id: &str) {
+pub(super) fn remove_host(d: &TestDevice, id: &str) {
     d.clock.advance(1000);
     crate::sync::record_commands::edit_records(&d.env(), |s, now| {
         crate::sync::record_commands::delete_host_with_route(s, id, &repo::get_host(s, id).unwrap().revision, now)
@@ -39,15 +39,15 @@ fn remove_host(d: &TestDevice, id: &str) {
     .unwrap();
 }
 /// Saves `value` as the password of host `id`, or removes the one it has.
-fn set_password(d: &TestDevice, id: &str, value: Option<&str>) {
+pub(super) fn set_password(d: &TestDevice, id: &str, value: Option<&str>) {
     let (s, generation) = record_runtime::snapshot(&d.env()).unwrap();
     let invocation = central_local::invocation(&s).map(|i| i.with_generation(generation));
     passwords::change(&d.env(), id, &repo::get_host(&s, id).unwrap().revision, generation, invocation.as_ref(), value).unwrap();
 }
-fn password(d: &TestDevice, id: &str) -> Option<String> {
+pub(super) fn password(d: &TestDevice, id: &str) -> Option<String> {
     passwords::read(&d.env(), id).unwrap().map(|value| value.to_string())
 }
-fn add_key(d: &TestDevice, name: &str) -> (String, String) {
+pub(super) fn add_key(d: &TestDevice, name: &str) -> (String, String) {
     let text = crate::vault::generate::generate(crate::vault::generate::KeyAlgorithm::Ed25519, "frank@laptop", None).unwrap().to_string();
     let (s, generation) = record_runtime::snapshot(&d.env()).unwrap();
     let invocation = central_local::invocation(&s).map(|i| i.with_generation(generation));
@@ -55,12 +55,12 @@ fn add_key(d: &TestDevice, name: &str) -> (String, String) {
     let key = crate::sync::record_keys::import_local_scoped(&d.env(), name, private, crate::vault::store::EntryOrigin::Imported, invocation.as_ref()).unwrap();
     (key.public.fingerprint, text)
 }
-fn private_key(d: &TestDevice, fingerprint: &str) -> Option<String> {
+pub(super) fn private_key(d: &TestDevice, fingerprint: &str) -> Option<String> {
     let key = state(d).local.keys.into_values().find(|key| key.public.fingerprint == fingerprint)?;
     let vault = crate::vault::store::read_vault(&crate::vault::store::vault_path(&d.env().state_path), &d.keychain).unwrap();
     vault.get(&key.vault_id).unwrap().map(|entry| entry.private_key.clone())
 }
-fn remove_key(d: &TestDevice, fingerprint: &str) {
+pub(super) fn remove_key(d: &TestDevice, fingerprint: &str) {
     let (s, generation) = record_runtime::snapshot(&d.env()).unwrap();
     let invocation = central_local::invocation(&s).map(|i| i.with_generation(generation));
     let snapshot = repo::snapshot(&s).unwrap();
@@ -69,7 +69,7 @@ fn remove_key(d: &TestDevice, fingerprint: &str) {
     crate::sync::record_keys::delete_scoped(&d.env(), &id, &public, &reviewed, true, generation, invocation.as_ref()).unwrap();
 }
 /// Nothing waits on any of `devices` and nothing asks for a choice.
-fn at_rest(devices: &[&TestDevice]) {
+pub(super) fn at_rest(devices: &[&TestDevice]) {
     for d in devices {
         let status = controller::status(&d.env()).unwrap();
         assert_eq!((status.pending, status.conflicts, status.can_sync), (0, 0, true), "{:?}", status.error);
