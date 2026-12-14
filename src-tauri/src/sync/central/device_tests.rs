@@ -65,8 +65,15 @@ struct Account {
     race: Vec<super::rekey::Version>,
     /// Errors the next pushes are refused with (409), writing nothing.
     refuse_pushes: Vec<&'static str>,
+    /// The next push is written, and its reply lost.
+    lose_push_reply_once: bool,
+    /// The next push is not written.
+    reject_push_once: bool,
+    /// The next change of the membership is refused.
+    refuse_control_once: bool,
     devices: BTreeMap<String, Device>,
-    sessions: BTreeMap<String, String>,
+    /// The device of each session, and the authorization epoch it signed in at.
+    sessions: BTreeMap<String, (String, u64)>,
     requests: BTreeMap<String, Enrollment>,
     confirmations: BTreeMap<String, super::pairing::PairingConfirmation>,
 }
@@ -87,8 +94,24 @@ impl Account {
     fn device(&self, r: &mockito::Request) -> String {
         let header = r.header("authorization")[0].to_str().unwrap();
         let id = header.split('.').nth(2).unwrap();
-        self.sessions[id].clone()
+        self.sessions[id].0.clone()
     }
+    /// As the relay: a change of who may use the account ends every session from before it.
+    fn ended(&self, r: &mockito::Request) -> bool {
+        let header = r.header("authorization")[0].to_str().unwrap();
+        self.sessions[header.split('.').nth(2).unwrap()].1 != self.epoch
+    }
+}
+/// As the relay: a change of the membership names exactly these fields, follows the latest one, and only an approval carries a
+/// confirmation.
+fn accepts_control(s: &Account, r: &mockito::Request) -> bool {
+    let body: Value = serde_json::from_slice(r.body().unwrap()).unwrap();
+    let node: SignedMembership = serde_json::from_value(body["node"].clone()).unwrap();
+    let fields: Vec<_> = body.as_object().unwrap().keys().map(String::as_str).collect();
+    !s.refuse_control_once
+        && fields == ["confirmation", "node", "wraps"]
+        && body["confirmation"].is_null() == node.body.enrollment.is_none()
+        && s.chain().unwrap().current().apply(&node).is_ok()
 }
 struct Service {
     server: mockito::ServerGuard,
@@ -122,12 +145,13 @@ impl Service {
         let authorization = Arc::clone(&state);
         server.mock("POST","/v1/session").with_status_code_from_request(move |r| {let body:Value=serde_json::from_slice(r.body().unwrap()).unwrap();if authorization.lock().unwrap().denied.iter().any(|id|Some(id.as_str())==body["device"]["id"].as_str()){403}else{200}}).with_header("content-type","application/json").with_body_from_request(move|r|{
             let body:Value=serde_json::from_slice(r.body().unwrap()).unwrap();let device:Device=serde_json::from_value(body["device"].clone()).unwrap();
-            let mut s=account.lock().unwrap();if s.denied.contains(&device.id){return b"{}".to_vec();}s.devices.insert(device.id.clone(),device.clone());s.sessions.insert(body["session_id"].as_str().unwrap().into(),device.id.clone());
+            let mut s=account.lock().unwrap();if s.denied.contains(&device.id){return b"{}".to_vec();}s.devices.insert(device.id.clone(),device.clone());let epoch=s.epoch;s.sessions.insert(body["session_id"].as_str().unwrap().into(),(device.id.clone(),epoch));
             let active=s.chain().is_some_and(|c|c.current().devices().contains_key(&device.id));
             json!({"account_id":"a".repeat(64),"account_locator":profile.locator,"device_state":if active {"active"}else{"pending"},"auth_epoch":s.epoch,"expires_at_ms":s.session_expires_at_ms.unwrap_or(1700000300000u64)}).to_string().into_bytes()
         }).create();
         let account = Arc::clone(&state);
-        server.mock("GET","/v1/account").with_header("content-type","application/json").with_body_from_request(move|r|{
+        let authorization = Arc::clone(&state);
+        server.mock("GET","/v1/account").with_status_code_from_request(move |r| if authorization.lock().unwrap().ended(r) {401} else {200}).with_header("content-type","application/json").with_body_from_request(move|r|{
             let s=account.lock().unwrap();let own=s.device(r);let chain=s.chain();let active=chain.as_ref().is_some_and(|c|c.current().devices().contains_key(&own));
             let devices:Vec<Value>=s.devices.values().map(|d|json!({"device":d,"name":"Synthetic device","state":if chain.as_ref().is_some_and(|c|c.current().devices().contains_key(&d.id)){"active"}else{"pending"},"request":s.requests.get(&d.id)})).collect();
             // Production omits private account metadata until the device is approved.
@@ -179,8 +203,11 @@ impl Service {
         let response = Arc::clone(&state);
         server
             .mock("POST", "/v1/membership")
-            .with_status_code_from_request(move |_| {
-                if std::mem::take(&mut response.lock().unwrap().lose_control_response_once) {
+            .with_status_code_from_request(move |r| {
+                let mut s = response.lock().unwrap();
+                if !accepts_control(&s, r) {
+                    400
+                } else if std::mem::take(&mut s.lose_control_response_once) {
                     503
                 } else {
                     200
@@ -188,8 +215,12 @@ impl Service {
             })
             .with_body_from_request(move |r| {
                 let body: Value = serde_json::from_slice(r.body().unwrap()).unwrap();
-                let node: SignedMembership = serde_json::from_value(body["node"].clone()).unwrap();
                 let mut s = account.lock().unwrap();
+                if !accepts_control(&s, r) {
+                    s.refuse_control_once = false;
+                    return b"{}".to_vec();
+                }
+                let node: SignedMembership = serde_json::from_value(body["node"].clone()).unwrap();
                 let previous = s.chain().unwrap();
                 let next = previous.current().apply(&node).unwrap();
                 if let Some(request) = &node.body.enrollment {
@@ -244,8 +275,9 @@ impl Service {
         let account = Arc::clone(&state);
         let authorization = Arc::clone(&state);
         server.mock("GET", mockito::Matcher::Regex("^/v1/vaults/[0-9a-f]{64}/records$".into()))
-            .match_query(mockito::Matcher::Any).with_status_code_from_request(move |_| {
-                if std::mem::take(&mut authorization.lock().unwrap().reject_pull_once) {403} else {200}
+            .match_query(mockito::Matcher::Any).with_status_code_from_request(move |r| {
+                let mut s = authorization.lock().unwrap();
+                if std::mem::take(&mut s.reject_pull_once) {403} else if s.ended(r) {401} else {200}
             }).with_header("content-type", "application/json")
             .with_body_from_request(move |r| {
                 let since: u64 = r.path_and_query().split_once("?since=").unwrap().1.parse().unwrap();
@@ -646,20 +678,35 @@ fn install_fresh_library_routes(server: &mut mockito::ServerGuard, state: &Arc<M
             })
             .create();
     }
-    // As the relay: a batch with a record signed for another membership is refused whole.
-    let stale = |s: &Account, incoming: &[crypto::RecordEnvelope]| {
-        let chain = s.chain().unwrap();
-        incoming.iter().any(|envelope| envelope.header.membership_head != chain.current().head())
+    // As the relay: a batch with a record signed for another membership or sealed with another key is refused whole, and so is every
+    // batch while the key has to change.
+    let refused = |s: &Account, r: &mockito::Request, incoming: &[crypto::RecordEnvelope]| {
+        let (head, key) = (s.chain().unwrap().current().head().to_string(), s.key_epoch.to_string());
+        if s.ended(r) {
+            401
+        } else if s.reject_push_once {
+            500
+        } else if s.rekey_pending {
+            423
+        } else if incoming.iter().any(|envelope| envelope.header.membership_head != head || envelope.header.key_epoch != key) {
+            403
+        } else {
+            200
+        }
     };
     let account = Arc::clone(state);
     let refuse = Arc::clone(state);
     server.mock("POST",mockito::Matcher::Regex("^/v1/vaults/[0-9a-f]{64}/records$".into())).with_status_code_from_request(move |r| {
         let body: Value = serde_json::from_slice(r.body().unwrap()).unwrap();
-        if stale(&refuse.lock().unwrap(), &serde_json::from_value::<Vec<_>>(body["records"].clone()).unwrap()) { 403 } else { 200 }
+        let mut s = refuse.lock().unwrap();
+        match refused(&s, r, &serde_json::from_value::<Vec<_>>(body["records"].clone()).unwrap()) {
+            200 if std::mem::take(&mut s.lose_push_reply_once) => 503,
+            status => status,
+        }
     }).with_body_from_request(move |r| {
         let body:Value=serde_json::from_slice(r.body().unwrap()).unwrap();let mut s=account.lock().unwrap();let chain=s.chain().unwrap();let mut receipts=vec![];
         let incoming:Vec<crypto::RecordEnvelope>=serde_json::from_value(body["records"].clone()).unwrap();
-        if stale(&s, &incoming) { return b"{}".to_vec(); }
+        if refused(&s, r, &incoming) != 200 { s.reject_push_once = false; return b"{}".to_vec(); }
         for envelope in incoming { envelope.verify(&chain.current().devices()[&envelope.header.author].signing).unwrap();let row=append_automatic_row(&mut s.history,envelope);
             receipts.push(json!({"operation_id":row.envelope.header.operation_id,"record_id":row.envelope.header.record_id,"revision":row.revision,"sequence":row.sequence,"digest":row.digest,"history_hash":row.history_hash})); }
         json!({"receipts":receipts,"sequence":s.history.len().to_string(),"history_hash":s.history.last().map_or(super::rotation::ZERO,|r|r.history_hash.as_str())}).to_string().into_bytes()

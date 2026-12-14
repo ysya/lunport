@@ -15,12 +15,17 @@ use crate::{
 };
 use std::{path::Path, sync::Arc, time::Duration};
 fn fresh(session: &Session, state: &SyncStateV3) -> Result<(), AppError> {
+    if !state.local.central.as_ref().ok_or_else(invalid)?.can_upload() {
+        return Err(invalid());
+    }
+    signed_in(session, state)
+}
+fn signed_in(session: &Session, state: &SyncStateV3) -> Result<(), AppError> {
     let owner = state.local.central.as_ref().ok_or_else(invalid)?;
     let device = session.device.as_ref().ok_or_else(invalid)?;
     let identity = session.identity.as_ref().ok_or_else(invalid)?;
     let profile = owner.control.profile.profile()?;
     if !owner.control.cutover
-        || !owner.can_upload()
         || session.profile != owner.control.profile
         || session.tokens.issuer != session.profile.issuer
         || session.tokens.subject != session.profile.subject
@@ -43,10 +48,12 @@ fn fresh(session: &Session, state: &SyncStateV3) -> Result<(), AppError> {
     Ok(())
 }
 /// Constructed only from actual protected selection and a pure validated candidate below.
-/// It cannot change ledger, material pointers or public Records cache.
+/// It cannot change ledger, material pointers or public Records cache. `Key` alone carries the ledger over to the library's new
+/// encryption key, with what it says unchanged.
 enum Kind {
     Cipher,
     Revalidate,
+    Key,
 }
 pub(crate) struct Publication {
     before: SyncStateV3,
@@ -88,10 +95,14 @@ impl Publication {
         }
         let mut expected = before.clone();
         expected.local.central = candidate.local.central.clone();
+        if matches!(self.kind, Kind::Key) {
+            expected.local.central_projection = candidate.local.central_projection.clone();
+        }
         if &expected != candidate {
             return Err(invalid());
         }
         match self.kind {
+            Kind::Key => super::epoch_carry::verify(before, candidate)?,
             Kind::Cipher => {
                 if before.local.central.as_ref().map(|o| &o.control)
                     != candidate.local.central.as_ref().map(|o| &o.control)
@@ -113,7 +124,11 @@ impl Publication {
                 }
             }
         }
-        fresh(&self.session, before)?;
+        if matches!(self.kind, Kind::Key) {
+            signed_in(&self.session, before)?;
+        } else {
+            fresh(&self.session, before)?;
+        }
         super::workspace::verify_publication(
             before.local.central.as_ref(),
             candidate.local.central.as_ref(),
@@ -124,6 +139,24 @@ impl Publication {
     pub(crate) fn verify_vault(&self, _: &Path) -> Result<(), AppError> {
         Ok(())
     }
+}
+/// Publishes this device's library under its new encryption key: what `carry` makes of the state whose workspace is `before`. The
+/// rotation holds the lifecycle.
+pub(super) fn change_key(
+    env: &SyncEnv,
+    before: &super::workspace::Workspace,
+    carry: impl FnOnce(&SyncStateV3) -> Result<SyncStateV3, AppError>,
+) -> Result<(), AppError> {
+    let _vault = env.runtime.vault.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _publication = env.runtime.format_publication.lock().unwrap();
+    let (state, generation) = record_runtime::snapshot(env)?;
+    if state.local.central.as_ref() != Some(before) {
+        return Err(crate::sync::runtime::superseded());
+    }
+    let candidate = carry(&state)?;
+    let session = super::controller::context(env)?;
+    record_runtime::publish_dispatch(env, &Publication { before: state, candidate, generation, session, kind: Kind::Key })?;
+    Ok(())
 }
 pub(super) struct Batch {
     pub operation: Option<Operation>,

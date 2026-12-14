@@ -84,6 +84,14 @@ pub fn linked(env: &SyncEnv) -> bool {
     }
 }
 
+/// What a device says once the account does not let it in any more, as after it was removed.
+pub(super) const ACCESS_REFUSED: &str =
+    "This device's cloud authorization was refused. Account access is retained for device management and recovery; local trust and data are unchanged.";
+/// Whether the account refused this device the last time it signed in.
+pub(super) fn refused(env: &SyncEnv) -> bool {
+    env.runtime.core.lock().unwrap().central_session.as_ref().is_some_and(|session| session.device_access_denied)
+}
+
 pub fn status(env: &SyncEnv) -> Result<Status, AppError> {
     let login_pending = env.runtime.central_login.lock().unwrap().is_some();
     // Status must not wait on a history read holding the unlock worker for network I/O.
@@ -627,7 +635,7 @@ fn establish_locked(
     {
         let mut core = env.runtime.core.lock().unwrap();
         core.central_user_action = if session.device_access_denied {
-            Some("This device's cloud authorization was refused. Account access is retained for device management and recovery; local trust and data are unchanged.".into())
+            Some(ACCESS_REFUSED.into())
         } else {
             None
         };

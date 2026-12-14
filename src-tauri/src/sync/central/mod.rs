@@ -65,6 +65,7 @@ pub(super) use projection_capture::public_candidate as capture_public;
 mod catalog_merge;
 mod catalog_conflict;
 mod unsent;
+mod epoch_carry;
 mod projection_delta;
 pub(super) use projection_delta::Delta as LibraryDelta;
 mod unlock_envelope;
