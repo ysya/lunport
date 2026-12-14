@@ -107,12 +107,18 @@ pub(crate) fn mono(cx: &App) -> SharedString {
 /// `share` of `top` over `base`, as CSS `color-mix` blends two colours.
 pub(crate) fn mix(top: Hsla, base: Hsla, share: f32) -> Hsla {
     let (top, base) = (gpui::Rgba::from(top), gpui::Rgba::from(base));
-    let blend = |a: f32, b: f32| a * share + b * (1. - share);
+    // Each colour counts by how opaque it is, so mixing with a clear colour fades the other and does not darken it.
+    let (over, under) = (top.a * share, base.a * (1. - share));
+    let a = over + under;
+    if a <= 0. {
+        return gpui::transparent_black();
+    }
+    let blend = |top: f32, base: f32| (top * over + base * under) / a;
     gpui::Rgba {
         r: blend(top.r, base.r),
         g: blend(top.g, base.g),
         b: blend(top.b, base.b),
-        a: blend(top.a, base.a),
+        a,
     }
     .into()
 }
@@ -493,6 +499,11 @@ mod tests {
         assert!((tenth.r - 0.1).abs() < 0.01 && (tenth.a - 1.).abs() < 0.01);
         let faded = gpui::Rgba::from(mix(white, gpui::transparent_black(), 0.65));
         assert!((faded.a - 0.65).abs() < 0.01);
+        // A share of a colour over nothing is that colour, only fainter: the clear black under it adds no black.
+        assert!((faded.r - 1.).abs() < 0.01 && (faded.g - 1.).abs() < 0.01 && (faded.b - 1.).abs() < 0.01);
+        let half = gpui::Rgba::from(mix(white, black.opacity(0.5), 0.5));
+        assert!((half.a - 0.75).abs() < 0.01 && (half.r - 2. / 3.).abs() < 0.01);
+        assert_eq!(gpui::Rgba::from(mix(gpui::transparent_black(), gpui::transparent_white(), 0.5)).a, 0.);
     }
 
     fn rust_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
