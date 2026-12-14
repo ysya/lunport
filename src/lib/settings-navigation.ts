@@ -30,7 +30,7 @@ const SEARCH_ENTRIES: SearchEntry[] = [
   { category: "general", title: "Startup & window", detail: "Menu bar, tray icon, close behavior and launch at login", section: "Startup & window" },
   { category: "general", title: "Quick connect", detail: "Global keyboard hotkey shortcut", section: "Quick connect" },
   { category: "general", title: "Language", detail: "Interface language: English", section: "Language" },
-  { category: "appearance", title: "Color theme", detail: "Lunport, Nord, Dracula, Catppuccin, Tokyo Night, Solarized; palette colors; system, light or dark mode", section: "Color theme" },
+  { category: "appearance", title: "Color theme", detail: "Lunport, Nord, Dracula, Catppuccin, Tokyo Night, Solarized, One Dark Pro, GitHub, Gruvbox, Rosé Pine, Everforest, Kanagawa; palette colors; system, light or dark mode", section: "Color theme" },
   { category: "appearance", title: "Display", detail: "Text and font size; reduced motion; host tags", section: "Display" },
   { category: "connection", title: "Terminal", detail: "Default terminal and new tab connections", section: "Terminal" },
   { category: "connection", title: "In-app terminal", detail: "SSH sessions, terminal font text size, blink cursor, search, keyboard shortcuts and colors", section: "In-app terminal" },
@@ -51,13 +51,16 @@ const SEARCH_ENTRIES: SearchEntry[] = [
   { category: "advanced", title: "Workspace capabilities", detail: "Built-in SSH engine, local data and AI access boundaries", section: "Workspace capabilities" },
 ];
 
+/** Lower case and without accents, so "rose pine" finds Rosé Pine. */
+const plain = (text: string) => text.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
+
 export function searchSettings(query: string) {
-  const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const tokens = plain(query).trim().split(/\s+/).filter(Boolean);
   if (!tokens.length) return [];
   const destinations = settingsDestinations();
   return SEARCH_ENTRIES.filter((entry) => {
     const destination = destinations.find((item) => item.id === entry.category);
-    const text = `${destination?.label} ${entry.title} ${entry.detail}`.toLowerCase();
+    const text = plain(`${destination?.label} ${entry.title} ${entry.detail}`);
     return tokens.every((token) => text.includes(token));
   }).map((entry) => ({ ...entry, categoryLabel: destinations.find((item) => item.id === entry.category)!.label, target: entry.section ? settingsSectionId(entry.section) : null }));
 }

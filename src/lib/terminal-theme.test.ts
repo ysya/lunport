@@ -11,12 +11,20 @@ describe("terminal appearance", () => {
       catppuccin: 0xd20f39,
       "tokyo-night": 0xf52a65,
       solarized: 0xdc322f,
+      "one-dark-pro": 0xe45649,
+      github: 0xcf222e,
+      gruvbox: 0xcc241d,
+      "rose-pine": 0xb4637a,
+      everforest: 0xf85552,
+      kanagawa: 0xc84053,
     } as const;
+    expect(Object.keys(reds)).toEqual(COLOR_THEMES.map((theme) => theme.id));
     for (const [theme, red] of Object.entries(reds)) {
       expect(terminalColors(theme, "light").palette[1]).toBe(red);
     }
     expect(terminalColors("dracula", "light").palette[4]).toBe(0x644ac9);
     expect(terminalColors("catppuccin", "light").palette[7]).toBe(0xacb0be);
+    expect(terminalColors("one-dark-pro", "dark").palette[4]).toBe(0x4aa5f0);
   });
   it("uses each app theme's light and dark colors with a complete 24-bit ANSI palette", () => {
     for (const theme of COLOR_THEMES) for (const mode of ["light", "dark"] as const) {

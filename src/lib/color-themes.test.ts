@@ -22,6 +22,10 @@ describe("app color themes", () => {
           expect(contrast(palette[text], palette[surface]), `${text} on ${surface}`).toBeGreaterThanOrEqual(4.5);
         }
       }
+      for (const row of ["--accent", "--sidebar-accent"] as const) {
+        expect(contrast(palette["--foreground"], palette[row]), `--foreground on ${row}`).toBeGreaterThanOrEqual(4.5);
+        expect(contrast(palette["--muted-foreground"], palette[row]), `--muted-foreground on ${row}`).toBeGreaterThanOrEqual(3.9);
+      }
       expect(contrast(palette["--primary-foreground"], palette["--primary"])).toBeGreaterThanOrEqual(4.5);
       expect(contrast(palette["--warning-foreground"], palette["--warning"])).toBeGreaterThanOrEqual(4.5);
     });

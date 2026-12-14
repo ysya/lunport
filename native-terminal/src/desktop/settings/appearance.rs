@@ -197,7 +197,7 @@ mod tests {
     fn native_surfaces_and_terminal_use_the_same_preset_in_both_modes() {
         use lunport_terminal_replay::colors::presets;
         let all = presets().collect::<Vec<_>>();
-        assert_eq!(all.len(), 6);
+        assert_eq!(all.len(), 12);
         for (_, theme) in all {
             for dark in [false, true] {
                 let app = palette(theme, dark);
@@ -209,6 +209,7 @@ mod tests {
             }
         }
         assert_eq!(palette(preset(Some("nord")), false).background, 0xeceff4);
+        assert_eq!(palette(preset(Some("one-dark-pro")), true).background, 0x282c34);
         assert_eq!(
             palette(preset(Some("solarized")), true).background,
             0x002b36

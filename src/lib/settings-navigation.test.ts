@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { COLOR_THEMES } from "./color-themes";
 import { searchSettings, settingsDestinations } from "./settings-navigation";
 
 describe("settings navigation", () => {
@@ -13,7 +14,8 @@ describe("settings navigation", () => {
     for (const query of ["retention", "tailscale", "drift", "lint", "ssh_config"]) expect(searchSettings(query)).toEqual([]);
   });
   it("finds real preference sections using all query words and supports blank search", () => {
-    expect(searchSettings("catppuccin")[0].target).toBe("settings-color-theme");
+    for (const theme of COLOR_THEMES) expect(searchSettings(theme.name)[0]?.target, theme.name).toBe("settings-color-theme");
+    expect(searchSettings("rose pine")[0]?.target).toBe("settings-color-theme");
     expect(searchSettings(" FONT  size ")[0].target).toBe("settings-display");
     expect(searchSettings("export JSON")[0].target).toBe("settings-preferences-transfer");
     expect(searchSettings("Auto-log")[0].category).toBe("ai");
