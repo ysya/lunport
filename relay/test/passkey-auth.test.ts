@@ -327,6 +327,66 @@ describe("built-in Passkey authentication on actual workerd", () => {
       (await store.refresh(origin, next.refresh_token, now + 40_000)).status,
     ).toBe(401);
   });
+  it("renews again for a client that never received the renewed pair, until that pair is used", async () => {
+    const { store, tokens } = await enroll(),
+      now = Date.now() + 20_000;
+    const renew = async (value: string, at: number) =>
+      await store.refresh(origin, value, at);
+    const lost = (await renew(tokens.refresh_token, now)).body as any;
+    // The reply was lost, so the client presents the token it still has, as often as that happens.
+    const alsoLost = (await renew(tokens.refresh_token, now + 90_000)).body as any;
+    const again = await renew(tokens.refresh_token, now + 180_000);
+    expect(again.status).toBe(200);
+    const received = again.body as any;
+    expect(
+      await store.identity(origin, alsoLost.access_token, now + 180_000),
+    ).toBeNull();
+    // Using either token of the pair proves that the client has it.
+    expect(
+      await store.identity(origin, received.access_token, now + 180_000),
+    ).not.toBeNull();
+    const next = await renew(received.refresh_token, now + 270_000);
+    expect(next.status).toBe(200);
+    const last = await renew((next.body as any).refresh_token, now + 360_000);
+    expect(last.status).toBe(200);
+    expect((await renew(received.refresh_token, now + 450_000)).status).toBe(401);
+    expect(
+      (await renew((last.body as any).refresh_token, now + 540_000)).status,
+    ).toBe(401);
+    expect(lost.refresh_token).not.toBe(alsoLost.refresh_token);
+  });
+  it("ends the sign-in when a renewed pair that was taken for lost turns up after all", async () => {
+    const { store, tokens } = await enroll(),
+      now = Date.now() + 20_000;
+    const first = (await store.refresh(origin, tokens.refresh_token, now))
+      .body as any;
+    const second = (
+      await store.refresh(origin, tokens.refresh_token, now + 20_000)
+    ).body as any;
+    expect(
+      (await store.refresh(origin, first.refresh_token, now + 40_000)).status,
+    ).toBe(401);
+    expect(
+      await store.identity(origin, second.access_token, now + 40_000),
+    ).toBeNull();
+    expect(
+      (await store.refresh(origin, second.refresh_token, now + 60_000)).status,
+    ).toBe(401);
+  });
+  it("asks a client that renews too soon to wait instead of refusing its sign-in", async () => {
+    const { store, tokens } = await enroll(),
+      now = Date.now() + 20_000;
+    const next = (await store.refresh(origin, tokens.refresh_token, now))
+      .body as any;
+    for (const held of [tokens.refresh_token, next.refresh_token])
+      expect((await store.refresh(origin, held, now + 5_000)).status).toBe(429);
+    expect(
+      await store.identity(origin, next.access_token, now + 5_000),
+    ).not.toBeNull();
+    expect(
+      (await store.refresh(origin, next.refresh_token, now + 20_000)).status,
+    ).toBe(200);
+  });
   it("binds flow capabilities and exact loopback redirect and checks PKCE before consumption", async () => {
     expect(configuration("http://passkey.test")).toBeNull();
     expect(configuration("https://127.0.0.1")).toBeNull();
