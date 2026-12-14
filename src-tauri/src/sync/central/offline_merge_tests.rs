@@ -849,8 +849,12 @@ fn any_changes_made_apart_end_in_one_usable_library() {
         }
         let mut made = 0;
         let (mut passwords, mut keys) = (Passwords::default(), Keys::default());
+        let pass = |devices: &[Box<TestDevice>], minutes| {
+            super::device_removal::later(&service, &devices.iter().map(|d| &**d).collect::<Vec<_>>(), minutes);
+        };
         for time in 0..number("LUNPORT_MERGE_TIMES", 3) {
             let name = format!("seed {seed}, time {time}");
+            pass(&devices, 0);
             let leaves = (devices.len() > 3 && random.below(2) == 0).then(|| devices.remove(random.below(devices.len())));
             for (at, d) in devices.iter().enumerate() {
                 for _ in 0..random.below(5) {
@@ -888,6 +892,8 @@ fn any_changes_made_apart_end_in_one_usable_library() {
                 if away == Some(at) && turn < 40 {
                     continue;
                 }
+                // Every look at a test clock moves it on, and a session is granted for five minutes from the time all of them show.
+                pass(&devices, 0);
                 let d = &devices[at];
                 round(d);
                 if turn < edits {
@@ -898,7 +904,7 @@ fn any_changes_made_apart_end_in_one_usable_library() {
                 }
                 // A choice needs the key, so it waits for the new one.
                 if state(d).local.central.unwrap().control.phase == crate::sync::central::client_state::Phase::Rekey {
-                    super::device_removal::later(&service, &devices.iter().map(|d| &**d).collect::<Vec<_>>(), 6);
+                    pass(&devices, 6);
                     continue;
                 }
                 for found in conflicts::review(&d.env()).unwrap().into_iter().filter(|found| found.can_resolve).take(1) {
