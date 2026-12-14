@@ -1,5 +1,21 @@
 # Changelog
 
+## [2.7.0](https://github.com/ysya/lunport/compare/v2.6.0...v2.7.0) (2026-12-14)
+
+
+### Features
+
+* **appearance:** add six color themes ([#51](https://github.com/ysya/lunport/issues/51)) ([d5203d1](https://github.com/ysya/lunport/commit/d5203d1cba778ee64093f8821851042fbf41e610))
+* **sync:** edit the library offline and merge what devices changed apart ([#48](https://github.com/ysya/lunport/issues/48)) ([39916fd](https://github.com/ysya/lunport/commit/39916fd403742c43101d7df801c1c616ea91c988))
+
+
+### Bug Fixes
+
+* **desktop:** keep the color of translucent backgrounds and borders ([#52](https://github.com/ysya/lunport/issues/52)) ([efe5736](https://github.com/ysya/lunport/commit/efe5736a8d89bb2f52e170731c76cad70ff2ed3b))
+* **relay:** keep a sign-in whose renewed tokens never arrived ([#46](https://github.com/ysya/lunport/issues/46)) ([09ebfe4](https://github.com/ysya/lunport/commit/09ebfe4e692386166276c36358b9d222a228a024))
+* **sync:** keep new hosts' passwords and send every waiting change ([#47](https://github.com/ysya/lunport/issues/47)) ([e24c85a](https://github.com/ysya/lunport/commit/e24c85abae6d71a83629733fbfdd1cdc1394e9ab))
+* **sync:** keep the other devices syncing after one is removed ([#49](https://github.com/ysya/lunport/issues/49)) ([772cbcf](https://github.com/ysya/lunport/commit/772cbcf2748024e45a5edd2054081b5e0ef3b255))
+
 ## [2.6.0](https://github.com/ysya/lunport/compare/v2.4.0...v2.6.0) (2026-12-13)
 
 
