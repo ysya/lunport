@@ -1,5 +1,5 @@
 //! Removing a device from a library in use: the others change the encryption key, carry what they hold over to it, and go on.
-use super::waiting_change::{add_host, add_key, at_rest, note, password, private_key, remove_host, remove_key, set_password, state, H1, H2};
+use super::waiting_change::{add_host, add_key, at_rest, edit, note, password, private_key, remove_host, remove_key, set_password, state, H1, H2};
 use super::*;
 use crate::sync::{
     central::conflicts::{self, Choice},
@@ -12,7 +12,7 @@ fn id(d: &TestDevice) -> String {
     state(d).local.central.unwrap().control.device.id
 }
 /// `by` removes `target` from the account, as the device list does.
-fn remove(by: &TestDevice, target: &TestDevice) {
+pub(super) fn remove(by: &TestDevice, target: &TestDevice) {
     let target = id(target);
     let registry = devices::registry(&by.env()).unwrap();
     let known = registry.devices.iter().find(|known| known.id == target).unwrap();
@@ -118,8 +118,10 @@ fn a_device_that_was_removed_says_that_it_was_refused() {
         for _ in 0..2 {
             let _ = automatic::step(&gone.env());
             gone.env().runtime.core.lock().unwrap().central_poll.retry_at = None;
-            let error = controller::status(&gone.env()).unwrap().error.unwrap();
+            let status = controller::status(&gone.env()).unwrap();
+            let error = status.error.unwrap();
             assert!(error.starts_with("This device's cloud authorization was refused."), "{error}");
+            assert!(!status.can_sync && status.needs_recovery);
         }
     });
 }
@@ -222,6 +224,49 @@ fn a_device_that_was_signed_out_during_a_removal_catches_up() {
         meet(&[out, two]);
         assert_eq!(notes(two, H1), "rack 4");
     });
+}
+
+#[test]
+fn what_was_saved_while_signed_out_outlives_a_removal() {
+    three_devices(|service, out, two, gone| {
+        controller::sign_out(&out.env()).unwrap();
+        add_host(out, H2, "two");
+        set_password(out, H1, Some("the first password"));
+        set_password(out, H2, Some(SSH_PASSWORD));
+        let (fingerprint, text) = add_key(out, "work");
+        remove(two, gone);
+        meet(&[two]);
+        set_password(out, H1, Some("the second password"));
+        service.login(out);
+        meet(&[out, two]);
+        for d in [out, two] {
+            assert_eq!(password(d, H1).as_deref(), Some("the second password"));
+            assert_eq!(password(d, H2).as_deref(), Some(SSH_PASSWORD));
+            assert_eq!(private_key(d, &fingerprint).as_ref(), Some(&text));
+        }
+    });
+}
+
+#[test]
+fn changes_two_devices_made_to_one_host_merge_over_a_key_change() {
+    let user = |d: &TestDevice, name: &str| {
+        edit(d, |s, now| {
+            let host = repo::get_host(s, H1)?;
+            repo::update_host(s, H1, &host.revision, HostPayload { user: name.into(), ..host.host.payload.clone() }, now)
+        })
+    };
+    for other_first in [false, true] {
+        three_devices(|_, one, two, gone| {
+            note(one, H1, "rack 4");
+            user(two, "ops");
+            remove(two, gone);
+            meet(&if other_first { [one, two] } else { [two, one] });
+            for d in [one, two] {
+                assert_eq!(notes(d, H1), "rack 4");
+                assert_eq!(repo::get_host(&state(d), H1).unwrap().host.payload.user, "ops");
+            }
+        });
+    }
 }
 
 #[test]

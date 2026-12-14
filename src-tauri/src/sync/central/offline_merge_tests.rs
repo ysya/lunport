@@ -666,11 +666,13 @@ fn remove_key(d: &TestDevice, fingerprint: &str) {
 }
 const ED25519: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIF5M9xdffT0p33BD1LiLFTiEvrjv4IZMFADC81ex4ndf";
 
-/// This device holds no edit it has not captured yet.
+/// This device holds no edit it has not captured yet. A round that gets it another key captures nothing.
 fn quiet(d: &TestDevice) -> bool {
-    let before = sequence(d);
+    let at = || (sequence(d), state(d).local.central.unwrap().replica.unwrap().checkpoint.epoch);
+    let before = at();
     round(d);
-    controller::status(&d.env()).unwrap().pending == 0 && sequence(d) == before
+    let status = controller::status(&d.env()).unwrap();
+    (status.pending, status.can_sync) == (0, true) && at() == before
 }
 
 /// A small generator with a fixed sequence, so a failing run repeats.
@@ -830,8 +832,8 @@ impl Keys {
     }
 }
 
-/// Three devices edit at random while apart and meet again in a random order, over and over on one library, and two more join while
-/// changes wait. What they cannot settle themselves is chosen at random. `LUNPORT_MERGE_SEED` and `LUNPORT_MERGE_TIMES` run another or a longer sequence.
+/// Three devices edit at random while apart and meet again in a random order, over and over on one library. More join while changes
+/// wait, and now and then one is removed, after which the others change the key and go on editing. What they cannot settle themselves is chosen at random. `LUNPORT_MERGE_SEED` and `LUNPORT_MERGE_TIMES` run another or a longer sequence.
 #[test]
 fn any_changes_made_apart_end_in_one_usable_library() {
     let number = |name: &str, default| std::env::var(name).ok().and_then(|value| value.parse().ok()).unwrap_or(default);
@@ -847,6 +849,7 @@ fn any_changes_made_apart_end_in_one_usable_library() {
         let (mut passwords, mut keys) = (Passwords::default(), Keys::default());
         for time in 0..number("LUNPORT_MERGE_TIMES", 3) {
             let name = format!("seed {seed}, time {time}");
+            let leaves = (devices.len() > 3 && random.below(2) == 0).then(|| devices.remove(random.below(devices.len())));
             for (at, d) in devices.iter().enumerate() {
                 for _ in 0..random.below(5) {
                     let before = servers(d);
@@ -862,10 +865,28 @@ fn any_changes_made_apart_end_in_one_usable_library() {
                 join(&service, &later);
                 devices.push(later);
             }
+            let mut edits = 0;
+            if let Some(gone) = leaves {
+                let by = &devices[random.below(devices.len())];
+                // A device that joined just now ended every session; a round signs in again.
+                round(by);
+                super::device_removal::remove(by, &gone);
+                edits = random.below(5);
+            }
             for turn in 0.. {
                 assert!(turn < 100, "{name}: the devices never agree");
                 let d = &devices[random.below(devices.len())];
                 round(d);
+                if turn < edits {
+                    let before = servers(d);
+                    edit_at_random(d, &mut random, &mut made);
+                    let after = servers(d);
+                    passwords.removed.extend(before.into_keys().filter(|id| !after.contains_key(id)));
+                }
+                // A choice needs the key, so it waits for the new one.
+                if state(d).local.central.unwrap().control.phase == crate::sync::central::client_state::Phase::Rekey {
+                    continue;
+                }
                 for found in conflicts::review(&d.env()).unwrap().into_iter().filter(|found| found.can_resolve).take(1) {
                     let choice = if found.can_remote && random.below(2) == 0 { Choice::Remote } else { Choice::Local };
                     conflicts::resolve(&d.env(), &found.id, &found.token, choice, None).unwrap_or_else(|e| panic!("{name}: {} {}: {e}", found.kind, found.name));

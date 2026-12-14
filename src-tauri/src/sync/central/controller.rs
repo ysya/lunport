@@ -199,6 +199,7 @@ pub fn status(env: &SyncEnv) -> Result<Status, AppError> {
         needs_reconciliation,
         // The next round signs in by itself. The upload check verifies every record, so it runs only when its answer can matter.
         can_sync: library
+            && !needs_recovery
             && (has_session || access != Access::SignIn)
             && ws.is_some_and(Workspace::can_upload),
         pending: ws
