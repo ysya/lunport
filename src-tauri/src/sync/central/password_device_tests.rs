@@ -561,3 +561,6 @@ fn a_password_that_arrives_before_the_catalog_naming_its_database_is_kept() {
         assert_eq!(password_removed(&first, DB), Some(false), "no removal was written");
     });
 }
+
+#[path = "waiting_change_tests.rs"]
+mod waiting_change;

@@ -289,9 +289,15 @@ fn read_inner(
         for basis in ledger.bases.values() {
             reader.base(&basis.wire)?;
         }
+        // Another device's deletion of a key takes its receipt and leaves this device's pointer. The library has no version of it to bind.
+        let deleted = |id: &str| {
+            let key = crate::sync::record::record_key(crate::sync::record::RecordKind::KeySlot, id);
+            state.account.as_ref().and_then(|account| account.records.get(&key)).is_some_and(|row| row.record.deleted)
+        };
+        let keys: Vec<_> = state.local.keys.iter().filter(|(id, _)| !deleted(id)).collect();
         // A local pointer may outlive its OS vault entry. Only an existing exact signed receipt
         // can bind it to a retained container; fingerprints alone never select a private version.
-        for (id, local) in &state.local.keys {
+        for &(id, local) in &keys {
             let matched = reader.rows.rows().iter().any(|(_, data)| {
                 let Data::Key(private) = data else {
                     return false;
@@ -312,7 +318,7 @@ fn read_inner(
             }
         }
         let mut storage = ledger.storage.clone();
-        for id in state.local.keys.keys() {
+        for &(id, _) in &keys {
             storage.insert(
                 id.clone(),
                 ledger.key_storage(id).ok_or_else(invalid)?.clone(),
