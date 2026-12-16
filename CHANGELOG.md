@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.8.0](https://github.com/ysya/lunport/compare/v2.7.0...v2.8.0) (2026-12-16)
+
+
+### Features
+
+* **hosts:** drag hosts into groups and prevent dropdown crashes ([#53](https://github.com/ysya/lunport/issues/53)) ([d9cce67](https://github.com/ysya/lunport/commit/d9cce67b1883a746b35710d0166b14b60a0a8c7e))
+
 ## [2.7.0](https://github.com/ysya/lunport/compare/v2.6.0...v2.7.0) (2026-12-14)
 
 
