@@ -75,11 +75,16 @@ pub(crate) fn init(core: Arc<DesktopCore>, cx: &mut App) {
             name: lunport_service::identity::current().product_name.into(),
             items: vec![
                 gpui::MenuItem::action("Connections", connections::ShowConnections),
+                gpui::MenuItem::action("Workspace", connections::ShowWorkspace),
                 gpui::MenuItem::action("Settings…", settings::OpenSettings),
                 gpui::MenuItem::separator(),
                 gpui::MenuItem::action("Quit", QuitDesktop),
             ],
         }]);
+        cx.set_dock_menu(vec![
+            gpui::MenuItem::action("Connections", connections::ShowConnections),
+            gpui::MenuItem::action("Workspace", connections::ShowWorkspace),
+        ]);
     }
     let (send, events) = async_channel::unbounded();
     let menus = send.clone();

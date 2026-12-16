@@ -97,7 +97,7 @@ pub(super) struct Entry {
 }
 
 const ENTRIES: &[Entry] = &[
-    Entry { category: Category::General, title: "Startup & window", detail: "Menu bar, tray icon, close behavior and launch at login" },
+    Entry { category: Category::General, title: "Startup & window", detail: "Menu bar, tray icon, close Workspace when the last tab closes and launch at login" },
     Entry { category: Category::General, title: "Quick connect", detail: "Global keyboard hotkey shortcut" },
     Entry { category: Category::General, title: "Language", detail: "Interface language: English" },
     Entry { category: Category::Appearance, title: "Color theme", detail: "Lunport, Nord, Dracula, Catppuccin, Tokyo Night, Solarized, One Dark Pro, GitHub, Gruvbox, Rosé Pine, Everforest, Kanagawa; palette colors; system, light or dark mode" },

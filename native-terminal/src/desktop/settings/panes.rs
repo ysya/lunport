@@ -568,6 +568,17 @@ pub(super) fn general(cx: &mut App) -> Div {
             cx,
         ),
         frame::row(
+            "Close Workspace when the last tab closes",
+            Some("When off, the empty Workspace stays open.".into()),
+            preference_switch(
+                "set-close-workspace-on-last-tab",
+                super::close_workspace_on_last_tab(cx),
+                |v, on| v.close_workspace_on_last_tab = Some(on),
+                cx,
+            ),
+            cx,
+        ),
+        frame::row(
             "Launch at login",
             Some(if allowed {
                 "Reflects your system startup settings.".into()

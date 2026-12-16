@@ -78,7 +78,7 @@ impl Global for Windows {}
 
 actions!(
     native_connections,
-    [ShowConnections, CloseConnections, ReloadLibrary, DismissEditor]
+    [ShowConnections, ShowWorkspace, CloseConnections, ReloadLibrary, DismissEditor]
 );
 
 pub(crate) fn init(source: Source, cx: &mut App) {
@@ -124,6 +124,15 @@ pub(crate) fn init(source: Source, cx: &mut App) {
         KeyBinding::new("escape", DismissEditor, Some("Connections")),
     ]);
     cx.on_action(|_: &ShowConnections, cx| open(None, cx));
+    cx.on_action(|_: &ShowWorkspace, cx| {
+        // A menu action can arrive while the target window is dispatching it.
+        cx.defer(|cx| {
+            let display = active_display(cx);
+            if let Err(error) = show_workspace(Open::Workspace, display, cx) {
+                eprintln!("{error}");
+            }
+        });
+    });
     cx.on_action(|_: &QuickConnect, cx| quick_connect(None, cx));
     cx.on_window_closed(|cx| sync_focus(cx)).detach();
 }
@@ -306,9 +315,7 @@ fn present(display: Option<DisplayId>, token: Option<String>, cx: &mut App) {
             }
         }
         let display = display.or_else(|| active_display(cx));
-        let bounds =
-            WindowBounds::Windowed(Bounds::centered(display, size(px(1100.), px(720.)), cx));
-        if let Some(handle) = new_launcher(display, bounds, None, cx) {
+        if let Some(handle) = new_default_launcher(display, cx) {
             #[cfg(target_os = "linux")]
             if let Some(token) = token {
                 let _ = handle.update(cx, |_, w, cx| {
@@ -322,6 +329,11 @@ fn present(display: Option<DisplayId>, token: Option<String>, cx: &mut App) {
             let _ = show_workspace(Open::Workspace, display, cx);
         }
     });
+}
+
+pub(crate) fn new_default_launcher(display: Option<DisplayId>, cx: &mut App) -> Option<AnyWindowHandle> {
+    let bounds = WindowBounds::Windowed(Bounds::centered(display, size(px(1100.), px(720.)), cx));
+    new_launcher(display, bounds, None, cx)
 }
 
 fn new_launcher(

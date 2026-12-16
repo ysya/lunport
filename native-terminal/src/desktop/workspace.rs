@@ -874,6 +874,9 @@ impl Workspace {
     }
 
     fn close(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tab(id).is_none() {
+            return;
+        }
         // A remote tmux session can end while the user is typing in another tab.
         let previous_active = self.layout.active;
         let closed_terminal_focused = self.terminal_focused(id, window, cx);
@@ -901,6 +904,26 @@ impl Workspace {
         #[cfg(feature = "owned-core")]
         if let Some(owner) = owner {
             self.layout.select(owner);
+        }
+        #[cfg(feature = "owned-core")]
+        if self.tabs.is_empty() && crate::settings::close_workspace_on_last_tab(cx) {
+            cx.defer_in(window, |this, window, cx| {
+                if !this.tabs.is_empty() || !this.pending_connections.is_empty() || this.confirming {
+                    return;
+                }
+                if crate::system::background(window, cx) {
+                    return;
+                }
+                // Create the replacement first. Losing the last window can stop the platform event loop.
+                if crate::system::last_window(window, cx)
+                    && crate::connections::new_default_launcher(window.display(cx).map(|d| d.id()), cx).is_none()
+                {
+                    this.notice = Some("Could not open Connections. Workspace stayed open.".into());
+                    cx.notify();
+                    return;
+                }
+                window.remove_window();
+            });
         }
         if self.layout.active != previous_active || closed_terminal_focused {
             self.focus_tab(self.layout.active, window, cx);
