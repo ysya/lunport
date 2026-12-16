@@ -413,6 +413,6 @@ impl Render for TunnelDocument {
             .form
             .as_ref()
             .map(|form| self.editor(form, window, cx).into_any_element());
-        page.children(editor)
+        div().size_full().child(page).children(editor)
     }
 }

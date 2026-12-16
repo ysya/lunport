@@ -999,12 +999,11 @@ impl Render for CloudDocument {
             None => None,
         };
         let running = self.running_dialog(window, cx);
-        ui::page("cloud-panel")
+        let page = ui::page("cloud-panel")
             .gap(rems(1.5))
             .child(ui::page_header("Google Cloud", None, Some(description.into()), actions, cx))
             .child(tabs.flex_none())
-            .child(panel.flex_none())
-            .children(overlay)
-            .children(running)
+            .child(panel.flex_none());
+        div().size_full().child(page).children(overlay).children(running)
     }
 }

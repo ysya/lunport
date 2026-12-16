@@ -879,14 +879,16 @@ impl LibraryFiles {
                 .into_any_element(),
         ];
         let view = cx.weak_entity();
-        ui::layer(
+        // This layer escapes a scrolling parent. Keep menus and text inputs outside it.
+        gpui::deferred(ui::layer(
             "transfer-layer",
             window,
             move |_, cx| {
                 let _ = view.update(cx, |v, cx| v.close_transfer(false, cx));
             },
             ui::dialog("transfer-dialog", 42., parts, cx).relative(),
-        )
+        ))
+        .with_priority(1)
         .into_any_element()
     }
 }

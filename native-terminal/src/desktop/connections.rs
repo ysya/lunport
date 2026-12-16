@@ -505,6 +505,9 @@ pub(crate) fn preview(document: &str, cx: &mut App) {
                 cx,
             );
         }
+        "hosts-move" => return when_read(|view, window, cx| {
+            view.open_organize(vec![HOST.into()], hosts::Kind::Move, window, cx);
+        }, cx),
         "hosts-group" => return cx.defer(library(|view| view.scope = Scope::Group(GROUP.into()))),
         "hosts-selecting" => {
             return cx.defer(library(|view| {
@@ -605,7 +608,7 @@ pub(crate) fn preview(document: &str, cx: &mut App) {
     let action = match document {
         name if name.starts_with("workspace") => Open::Workspace,
         _ => {
-            eprintln!("Preview documents: ai-migration-toast, details, collapsed, hosts-group, hosts-selecting, hosts-attention, hosts-attention-route, hosts-recent, hosts-recent-empty; host, host-end, host-iap, host-iap-options, host-duplicate, new-host, new-iap-host, new-key, group, new-group; keys…, key-…, databases, databases-empty, databases-earlier, database, database-server, database-unsupported, database-grant, database-server-grant, database-create-tunnel, ports, new-database…, database-edit…, activity…, tunnels, new-tunnel, cloud…, sync…, import…, settings-…, ask-…, workspace-….");
+            eprintln!("Preview documents: ai-migration-toast, details, collapsed, hosts-group, hosts-move, hosts-selecting, hosts-attention, hosts-attention-route, hosts-recent, hosts-recent-empty; host, host-end, host-iap, host-iap-options, host-duplicate, new-host, new-iap-host, new-key, group, new-group; keys…, key-…, databases, databases-empty, databases-earlier, database, database-server, database-unsupported, database-grant, database-server-grant, database-create-tunnel, ports, new-database…, database-edit…, activity…, tunnels, new-tunnel, cloud…, sync…, import…, settings-…, ask-…, workspace-….");
             return;
         }
     };
