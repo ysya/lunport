@@ -30,6 +30,60 @@ pub(crate) fn run(window: &mut Window, cx: &mut App, next: fn(&mut Window, &mut 
             cx.background_executor().timer(Duration::from_millis(12)).await;
         };
         let enter = gpui::Keystroke::parse("enter").unwrap();
+        // Open the actual dropdown and paint it before selecting a destination.
+        let select = launcher.update(cx, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                let entries = v.entries.as_mut().unwrap();
+                entries.editable = true;
+                for (id, name, parent, path) in [
+                    ("dev", "Dev", None, "Dev"),
+                    ("dev-web", "Web", Some("dev"), "Dev / Web"),
+                    ("prod", "Prod", None, "Prod"),
+                    ("prod-web", "Web", Some("prod"), "Prod / Web"),
+                ] {
+                    entries.groups.push(GroupRow {
+                        id: id.into(), name: name.into(), parent: parent.map(str::to_owned), path: path.into(), hosts: 0,
+                    });
+                }
+                v.open_organize(vec!["web-1".into()], hosts::Kind::Move, window, cx);
+                let hosts::Change::Move(select) = &v.organize.as_ref().unwrap().change else { unreachable!() };
+                select.clone()
+            })
+        }).unwrap();
+        // Filtering leaves a different row at the same index. The destination follows the ID.
+        for key in ["enter", "p", "r", "o", "d", "down", "enter"] {
+            launcher.update(cx, |_, window, cx| {
+                window.draw(cx).clear();
+                window.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx);
+            }).unwrap();
+        }
+        // Cancelling a second search keeps both the confirmed label and its destination.
+        for key in ["enter", "backspace", "backspace", "backspace", "backspace", "d", "e", "v", "escape"] {
+            launcher.update(cx, |_, window, cx| {
+                window.draw(cx).clear();
+                window.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx);
+            }).unwrap();
+        }
+        launcher.update(cx, |_, window, cx| {
+            use gpui_component::select::SelectItem;
+            assert_eq!(select.read(cx).selected_item().unwrap().title().as_ref(), "Prod / Web");
+            assert_eq!(select.read(cx).selected_value().unwrap().id.as_deref(), Some("prod-web"));
+            window.draw(cx).clear();
+            window.dispatch_keystroke(gpui::Keystroke::parse("escape").unwrap(), cx);
+            assert!(view.read(cx).organize.is_none());
+            view.update(cx, |v, cx| {
+                v.open_organize(vec!["web-1".into()], hosts::Kind::MoveTo(Some("dev-web".into())), window, cx);
+                let hosts::Change::Move(select) = &v.organize.as_ref().unwrap().change else { unreachable!() };
+                assert_eq!(select.read(cx).selected_value().unwrap().id.as_deref(), Some("dev-web"));
+                v.close_organize(cx);
+            });
+        }).unwrap();
+        view.update(cx, |v, cx| {
+            let entries = v.entries.as_mut().unwrap();
+            entries.groups.clear();
+            entries.editable = false;
+            cx.notify();
+        }).unwrap();
         launcher.update(cx, |_, window, cx| {
             assert_eq!(window.display(cx).map(|d| d.id()), display);
             view.update(cx, |v, cx| {

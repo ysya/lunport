@@ -144,9 +144,9 @@ impl RecordsEditor {
         let creating = matches!(&edit, Edit::NewHost(_));
         let group = group_id.map(|group_id| {
             use lunport_service::desktop_core::groups::HostScope;
-            let mut options = vec![("No Group".to_owned(), None)];
+            let mut options = vec![("Ungrouped".to_owned(), None)];
             let mut selected = None;
-            for group in &snapshot.groups.entries {
+            for (_, group) in snapshot.groups.ordered() {
                 let writable = || {
                     let unique = snapshot.groups.entries.iter()
                         .filter(|entry| entry.group.id == group.group.id)
@@ -164,7 +164,7 @@ impl RecordsEditor {
                     _ => "Shared",
                 };
                 options.push((
-                    format!("{} · {scope}", group.group.payload.name),
+                    format!("{} · {scope}", super::group_editor::path(&snapshot.groups, &group.group.id)),
                     Some(group.clone()),
                 ));
             }
@@ -251,29 +251,20 @@ impl RecordsEditor {
         let ssh = SshActions::new();
         let password = PasswordEditor::new(&edit, core.clone(), cx);
         let mut details = DetailFields::new(&edit, snapshot, window, cx);
-        let group_selection = if creating {
-            if let Some(fields) = &mut details {
-                let selected = group.as_ref()
-                    .and_then(|field| field.read(cx).selected_value());
-                fields.select_creation_group(selected.and_then(Option::as_ref));
-            }
-            group.as_ref().map(|field| {
-                cx.subscribe_in(
-                    field,
-                    window,
-                    |this, _, event: &SelectEvent<Vec<Choice<Option<GroupView>>>>, _, cx| {
-                        let SelectEvent::Confirm(selected) = event;
-                        let selected = selected.as_ref().and_then(Option::as_ref);
-                        if let Some(details) = &mut this.details {
-                            details.select_creation_group(selected);
-                        }
-                        cx.notify();
-                    },
-                )
+        if creating && let Some(fields) = &mut details {
+            let selected = group.as_ref().and_then(|field| field.read(cx).selected_value());
+            fields.select_creation_group(selected.and_then(Option::as_ref));
+        }
+        // A saved host offers a separate move action. Only a new host previews inherited defaults.
+        let group_selection = group.as_ref().map(|field| {
+            cx.subscribe(field, move |this, _, event: &SelectEvent<Vec<Choice<Option<GroupView>>>>, cx| {
+                if creating && let Some(details) = &mut this.details {
+                    let SelectEvent::Confirm(selected) = event;
+                    details.select_creation_group(selected.as_ref().and_then(Option::as_ref));
+                }
+                cx.notify();
             })
-        } else {
-            None
-        };
+        });
         let route = ConnectVia::new(&edit);
         let mut editor = Self {
             route,
@@ -513,7 +504,7 @@ impl RecordsEditor {
             Edit::NewHost(_) => {
                 let group = self.group.as_ref()
                     .and_then(|field| field.read(cx).selected_value())
-                    .ok_or("Choose an available Group or No Group.")?;
+                    .ok_or("Choose an available group or Ungrouped.")?;
                 let destination = match group {
                     Some(group) => Some(Box::new(
                         self.details.as_ref()

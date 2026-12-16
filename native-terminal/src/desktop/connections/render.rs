@@ -787,6 +787,9 @@ impl Render for Connections {
             .relative()
             .key_context("Connections")
             .on_action(cx.listener(|this, _: &DismissEditor, window, cx| {
+                if this.organize.is_some() {
+                    return this.close_organize(cx);
+                }
                 if let Some(transfer) = &this.transfer {
                     return pages::dismiss_saved_workspaces(&transfer.page, cx);
                 }
@@ -819,10 +822,14 @@ impl Render for Connections {
                     .min_w_0()
                     .h_full()
                     .flex()
-                    .flex_col()
-                    .child(self.title_bar(owned, cx))
-                    .child(content.child(page).children(compact_browse))
-                    .child(self.status_bar(entries, owned, cx)),
+                    // Paint the page last so its window-sized forms cover both bars.
+                    .flex_col_reverse()
+                    .child(self.status_bar(entries, owned, cx))
+                    .child(
+                        div().flex_1().min_h_0().flex().flex_col()
+                            .child(self.title_bar(owned, cx))
+                            .child(content.child(page).children(compact_browse)),
+                    ),
             )
             .children(drawer)
             .children(group)

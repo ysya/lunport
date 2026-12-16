@@ -243,16 +243,14 @@ where
 
     fn confirm(&mut self, _: bool, window: &mut Window, cx: &mut Context<ListState<Self>>) {
         let selected_index = self.selected_index;
-        let selected_value = selected_index
-            .and_then(|ix| self.delegate.item(ix))
-            .map(|item| item.value().clone());
+        let selected_item = selected_index.and_then(|ix| self.delegate.item(ix)).cloned();
         let state = self.state.clone();
 
         cx.defer_in(window, move |_, window, cx| {
             _ = state.update(cx, |this, cx| {
-                cx.emit(SelectEvent::Confirm(selected_value.clone()));
                 this.final_selected_index = selected_index;
-                this.selected_value = selected_value;
+                this.selected_item = selected_item;
+                cx.emit(SelectEvent::Confirm(this.selected_value().cloned()));
                 this.open = false;
                 this.focus(window, cx);
             });
@@ -348,7 +346,7 @@ pub struct SelectState<D: SelectDelegate + 'static> {
     /// Store the bounds of the input
     bounds: Bounds<Pixels>,
     open: bool,
-    selected_value: Option<<D::Item as SelectItem>::Value>,
+    selected_item: Option<D::Item>,
     final_selected_index: Option<IndexPath>,
     _subscriptions: Vec<Subscription>,
 }
@@ -572,7 +570,7 @@ where
             options: SelectOptions::default(),
             searchable: false,
             list,
-            selected_value: None,
+            selected_item: None,
             open: false,
             bounds: Bounds::default(),
             empty: None,
@@ -640,7 +638,12 @@ where
 
     /// Get the selected value of the select.
     pub fn selected_value(&self) -> Option<&<D::Item as SelectItem>::Value> {
-        self.selected_value.as_ref()
+        self.selected_item.as_ref().map(SelectItem::value)
+    }
+
+    /// The confirmed item, independent of any search in progress.
+    pub fn selected_item(&self) -> Option<&D::Item> {
+        self.selected_item.as_ref()
     }
 
     /// Focus the select input.
@@ -649,10 +652,10 @@ where
     }
 
     fn update_selected_value(&mut self, _: &Window, cx: &App) {
-        self.selected_value = self
+        self.selected_item = self
             .selected_index(cx)
             .and_then(|ix| self.list.read(cx).delegate().delegate.item(ix))
-            .map(|item| item.value().clone());
+            .cloned();
     }
 
     fn on_blur(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -743,29 +746,22 @@ where
                 this.text_color(cx.theme().muted_foreground)
             });
 
-        let Some(selected_index) = &self.selected_index(cx) else {
+        // A cancelled search can leave a different item at the original row.
+        let item = if self.searchable && !self.open {
+            self.selected_item()
+        } else {
+            self.selected_index(cx)
+                .and_then(|ix| self.list.read(cx).delegate().delegate.item(ix))
+        };
+        let Some(item) = item else {
             return default_title;
         };
-
-        let Some(title) = self
-            .list
-            .read(cx)
-            .delegate()
-            .delegate
-            .item(*selected_index)
-            .map(|item| {
-                if let Some(el) = item.display_title() {
-                    el
-                } else {
-                    if let Some(prefix) = self.options.title_prefix.as_ref() {
-                        format!("{}{}", prefix, item.title()).into_any_element()
-                    } else {
-                        item.title().into_any_element()
-                    }
-                }
-            })
-        else {
-            return default_title;
+        let title = if let Some(el) = item.display_title() {
+            el
+        } else if let Some(prefix) = self.options.title_prefix.as_ref() {
+            format!("{}{}", prefix, item.title()).into_any_element()
+        } else {
+            item.title().into_any_element()
         };
 
         div()

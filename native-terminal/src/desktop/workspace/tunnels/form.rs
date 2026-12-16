@@ -14,7 +14,7 @@ pub(super) struct Form {
     baseline: TunnelRule,
     name: Entity<InputState>,
     host: Choices<String>,
-    kind: Choices<ForwardKind>,
+    pub(super) kind: Choices<ForwardKind>,
     bind: Entity<InputState>,
     port: Entity<InputState>,
     destination: Entity<InputState>,

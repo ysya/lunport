@@ -427,7 +427,8 @@ pub(crate) fn search_field(state: &gpui::Entity<gpui_component::input::InputStat
         .prefix(icon("search").text_color(cx.theme().muted_foreground))
 }
 
-/// A layer over the whole window, wherever in the window the view that shows it is drawn.
+/// A window-sized layer. Place it after the scrolling page, outside any clipping container.
+/// Select menus and input context menus defer their own draws, so the layer must paint normally.
 /// A press on the dimmed part calls `dismiss`.
 pub(crate) fn layer(
     id: impl Into<ElementId>,
@@ -446,23 +447,20 @@ pub(crate) fn layer_with_scrim(
     content: impl IntoElement,
 ) -> impl IntoElement {
     let size = window.viewport_size();
-    gpui::deferred(
-        gpui::anchored()
-            .position(gpui::point(px(0.), px(0.)))
-            .snap_to_window()
-            .child(
-                div()
-                    .id(id)
-                    .occlude()
-                    .relative()
-                    .w(size.width)
-                    .h(size.height)
-                    .bg(gpui::hsla(0., 0., 0., opacity))
-                    .on_click(move |_, window, cx| dismiss(window, cx))
-                    .child(content),
-            ),
-    )
-    .with_priority(1)
+    gpui::anchored()
+        .position(gpui::point(px(0.), px(0.)))
+        .snap_to_window()
+        .child(
+            div()
+                .id(id)
+                .occlude()
+                .relative()
+                .w(size.width)
+                .h(size.height)
+                .bg(gpui::hsla(0., 0., 0., opacity))
+                .on_click(move |_, window, cx| dismiss(window, cx))
+                .child(content),
+        )
 }
 
 /// A dialog in the middle of a [`layer`]: `width` rems wide at most, as tall as its parts up to the window's height. Its parts

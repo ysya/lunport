@@ -1760,7 +1760,8 @@ impl AiAccess {
                 ),
             cx,
         );
-        ui::layer(
+        // This layer escapes a scrolling parent. Keep menus and text inputs outside it.
+        gpui::deferred(ui::layer(
             "ai-risk-layer",
             window,
             move |_, cx| {
@@ -1784,7 +1785,8 @@ impl AiAccess {
                 ],
                 cx,
             ),
-        )
+        ))
+        .with_priority(1)
         .into_any_element()
     }
 

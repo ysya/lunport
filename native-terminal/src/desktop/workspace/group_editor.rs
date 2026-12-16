@@ -115,7 +115,7 @@ fn ancestors<'a>(groups: &'a Groups, mut id: Option<&'a str>) -> Vec<&'a GroupVi
 }
 
 /// A Group's name after the names of the Groups it is in.
-fn path(groups: &Groups, id: &str) -> String {
+pub(super) fn path(groups: &Groups, id: &str) -> String {
     let mut names: Vec<&str> = ancestors(groups, Some(id))
         .iter()
         .map(|g| g.group.payload.name.as_str())

@@ -8,7 +8,7 @@ use gpui_component::{
     ActiveTheme, Disableable, IndexPath, Selectable, Sizable,
     button::{Button, ButtonVariants},
     menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
-    select::{Select, SelectState},
+    select::{SearchableVec, Select, SelectItem, SelectState},
 };
 use lunport_service::desktop_core::{ConnectionCheck, EditableHost, HostAuthentication, HostCheckTarget};
 
@@ -18,21 +18,38 @@ const CARD: &str = "host-card";
 const CARD_MIN: f32 = 18.;
 const CARD_GAP: f32 = 0.6;
 /// The width of a dialog that asks one thing.
-const DIALOG_WIDTH: f32 = 24.;
+const DIALOG_WIDTH: f32 = 30.;
+
+/// Filtered rows have different indices. Keep the destination ID with the displayed path.
+#[derive(Clone)]
+pub(super) struct Destination {
+    pub(super) id: Option<String>,
+    path: SharedString,
+}
+
+impl SelectItem for Destination {
+    type Value = Self;
+
+    fn title(&self) -> SharedString {
+        self.path.clone()
+    }
+
+    fn value(&self) -> &Self {
+        self
+    }
+}
 
 /// What a dialog over the Hosts page does to the hosts it was opened on.
 pub(super) enum Change {
-    Move(Entity<SelectState<Vec<SharedString>>>),
+    Move(Entity<SelectState<SearchableVec<Destination>>>),
     Tag(Entity<InputState>),
     Delete,
 }
 
 /// The dialog that moves, tags or deletes hosts.
 pub(super) struct Organize {
-    change: Change,
+    pub(super) change: Change,
     ids: Vec<String>,
-    /// The Groups the move dialog offers after Ungrouped, in its order.
-    groups: Vec<String>,
     busy: bool,
 }
 
@@ -228,7 +245,7 @@ impl Connections {
         if self.groups_open {
             let searching = !find.is_empty();
             let shown: Vec<&GroupRow> = if searching {
-                entries.groups.iter().filter(|group| found(&group.name)).collect()
+                entries.groups.iter().filter(|group| found(&group.path)).collect()
             } else {
                 entries.groups.iter().filter(|group| group.parent.is_none()).collect()
             };
@@ -245,6 +262,7 @@ impl Connections {
                         cx,
                     )
                     .pl(rems(1.1))
+                    .when(entries.editable, |row| self.host_drop_target(row, None, cx))
                     .on_click(cx.listener(|this, _, window, cx| this.browse(Scope::Ungrouped, window, cx))),
                 );
             } else if shown.is_empty() {
@@ -469,6 +487,7 @@ impl Connections {
                 );
             }
             if editable {
+                row = self.host_drop_target(row, Some(group.id.clone()), cx);
                 let id = group.id.clone();
                 row = row.child(
                     div()
@@ -482,7 +501,7 @@ impl Connections {
                         .group(ui::HOVER)
                         .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Edit group").build(window, cx))
                         .on_click(cx.listener(move |this, _, window, cx| this.launch(Open::EditGroup(id.clone()), window, cx)))
-                        .child(ui::hover_tint(Some(primary), || ui::icon("ellipsis").size(rems(1.)))),
+                        .child(ui::hover_tint(Some(primary), || ui::icon("pencil").size(rems(0.875)))),
                 );
             }
             if reorder {
@@ -518,11 +537,34 @@ impl Connections {
         column
     }
 
+    /// A drop only preselects a destination. The user reviews it before any host changes.
+    fn host_drop_target(
+        &self,
+        row: gpui::Stateful<Div>,
+        target: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        row.drag_over::<HostDrag>(|style, _, _, cx| style.bg(ui::selected(cx)).border_1().border_color(cx.theme().primary))
+            .on_drop(cx.listener(move |this, drag: &HostDrag, window, cx| {
+                let ids = if this.selecting && this.checked.contains(&drag.id) {
+                    this.checked.iter().cloned().collect()
+                } else {
+                    vec![drag.id.clone()]
+                };
+                this.open_organize(ids, Kind::MoveTo(target.clone()), window, cx);
+            }))
+    }
+
     /// Shows the hosts of a collection, a Group or a tag, as a press in the browse column does.
     fn browse(&mut self, scope: Scope, window: &mut Window, cx: &mut Context<Self>) {
         if self.compact_browse_open {
             self.close_browse(window, cx);
         }
+        if let Scope::Group(id) = &scope {
+            self.groups_open = true;
+            self.expanded.insert(id.clone());
+        }
+        self.hosts_scroll.set_offset(gpui::point(px(0.), px(0.)));
         self.scope = scope;
         self.selected = None;
         self.inspected = None;
@@ -636,11 +678,25 @@ impl Connections {
         );
         let path = if host.path.is_empty() { "Ungrouped".to_owned() } else { host.path.clone() };
         let mut actions = div()
-            .w(rems(if chosen && !selecting && editable { 4. } else { 2.25 }))
+            .w(rems(if chosen && !selecting && editable { 5.75 } else { 2.25 }))
             .flex_none()
             .flex()
             .items_center()
             .justify_center();
+        if chosen && !selecting && editable {
+            let id = host.id.clone();
+            actions = actions.child(
+                Button::new(ElementId::NamedInteger("host-move".into(), index as u64))
+                    .ghost()
+                    .size(rems(1.75))
+                    .icon(ui::icon("folder-input").size(rems(0.875)))
+                    .tooltip("Move to group…")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.open_organize(vec![id.clone()], Kind::Move, window, cx);
+                    })),
+            );
+        }
         if chosen && !selecting {
             let id = host.id.clone();
             actions = actions.child(
@@ -700,6 +756,10 @@ impl Connections {
             .map(|(_, anchor)| anchor.clone());
         let surface = div()
             .id(ElementId::NamedInteger("host".into(), index as u64))
+            .when(editable && (!selecting || chosen), |card| {
+                let drag = HostDrag { id: host.id.clone(), name: host.name.clone() };
+                card.on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
+            })
             .anchor_scroll(anchor)
             .group(CARD)
             .relative()
@@ -989,6 +1049,25 @@ impl Connections {
                 )
                 .into_any_element()
         };
+        let subgroups = if let Scope::Group(parent) = &self.scope {
+            let children = entries.groups.iter().filter(|g| g.parent.as_ref() == Some(parent));
+            let mut row = div().flex().flex_wrap().gap(rems(0.5)).mb(rems(1.));
+            let mut any = false;
+            for group in children {
+                any = true;
+                let id = group.id.clone();
+                let key = SharedString::from(format!("subgroup-{id}"));
+                row = row.child(
+                    ui::small_button(key, Some("folder"), format!("{} · {}", group.name, group.hosts))
+                        .outline()
+                        .max_w_full()
+                        .on_click(cx.listener(move |this, _, window, cx| this.browse(Scope::Group(id.clone()), window, cx))),
+                );
+            }
+            any.then_some(row)
+        } else {
+            None
+        };
         let selection = self.selecting.then(|| self.selection_bar(visible, cx));
         // A move, tag or delete that was refused is said above the hosts, whether it came from a card's menu or from the
         // selection's actions.
@@ -1024,6 +1103,7 @@ impl Connections {
                     .px(rems(ui::PAGE_INSET))
                     .pb(rems(2.))
                     .children(refused)
+                    .children(subgroups)
                     .children(selection)
                     .child(body),
             )
@@ -1043,7 +1123,7 @@ impl Connections {
                 Scope::NeedsAttention => ("All hosts are ready", "There are no connection settings or keys to review."),
                 Scope::Group(_) => (
                     "No hosts directly in this group",
-                    "Subgroups are in Browse. Add a host directly to this group.",
+                    "Add a host here or move one from All hosts.",
                 ),
                 _ => ("No hosts here yet", "Add a server or bring your connections from an SSH config."),
             }
@@ -1182,19 +1262,27 @@ impl Connections {
         let Some(entries) = self.entries.as_ref().filter(|rows| rows.editable && !ids.is_empty()) else {
             return;
         };
-        let groups: Vec<String> = entries.groups.iter().map(|group| group.id.clone()).collect();
         let change = match kind {
-            Kind::Move => {
-                let mut names: Vec<SharedString> = vec!["Ungrouped".into()];
-                names.extend(entries.groups.iter().map(|group| SharedString::from(group.name.clone())));
-                // One host starts from the Group it is in.
-                let current = (ids.len() == 1)
-                    .then(|| entries.hosts.iter().find(|host| host.id == ids[0]))
-                    .flatten()
-                    .and_then(|host| host.group.as_ref())
-                    .and_then(|group| groups.iter().position(|id| id == group))
-                    .map_or(0, |index| index + 1);
-                Change::Move(cx.new(|cx| SelectState::new(names, Some(IndexPath::new(current)), window, cx)))
+            Kind::Move | Kind::MoveTo(_) => {
+                let mut choices = vec![Destination { id: None, path: "Ungrouped".into() }];
+                choices.extend(entries.groups.iter().map(|group| Destination {
+                    id: Some(group.id.clone()),
+                    path: group.path.clone().into(),
+                }));
+                let target = match kind {
+                    Kind::MoveTo(id) => Some(id),
+                    _ if ids.len() == 1 => entries.hosts.iter().find(|h| h.id == ids[0]).map(|h| h.group.clone()),
+                    _ => None,
+                };
+                let selected = target.and_then(|id| choices.iter().position(|item| item.id == id)).map(IndexPath::new);
+                let select = cx.new(|cx| {
+                    SelectState::new(SearchableVec::new(choices), selected, window, cx).searchable(true)
+                });
+                window.focus(&select.focus_handle(cx));
+                cx.subscribe(&select, |_, _, _: &gpui_component::select::SelectEvent<SearchableVec<Destination>>, cx| {
+                    cx.notify();
+                }).detach();
+                Change::Move(select)
             }
             Kind::Tag => {
                 let input = cx.new(|cx| InputState::new(window, cx));
@@ -1205,11 +1293,11 @@ impl Connections {
             Kind::Delete => Change::Delete,
         };
         self.organize_error = None;
-        self.organize = Some(Organize { change, ids, groups, busy: false });
+        self.organize = Some(Organize { change, ids, busy: false });
         cx.notify();
     }
 
-    fn close_organize(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn close_organize(&mut self, cx: &mut Context<Self>) {
         if self.organize.as_ref().is_some_and(|dialog| !dialog.busy) {
             self.organize = None;
             cx.notify();
@@ -1236,13 +1324,10 @@ impl Connections {
             Delete,
         }
         let plan = match &dialog.change {
-            Change::Move(select) => Plan::Move(
-                select
-                    .read(cx)
-                    .selected_index(cx)
-                    .and_then(|index| index.row.checked_sub(1))
-                    .and_then(|index| dialog.groups.get(index).cloned()),
-            ),
+            Change::Move(select) => {
+                let Some(destination) = select.read(cx).selected_value() else { return };
+                Plan::Move(destination.id.clone())
+            }
             Change::Tag(input) => {
                 let tag = input.read(cx).value().trim().to_owned();
                 if tag.is_empty() {
@@ -1256,7 +1341,7 @@ impl Connections {
         let ids = dialog.ids.clone();
         let several = ids.len() > 1;
         let work = cx.background_executor().spawn(async move {
-            let mut done = Vec::new();
+            let mut changed = 0;
             for id in &ids {
                 let host = snapshot
                     .hosts
@@ -1265,6 +1350,9 @@ impl Connections {
                     .ok_or("The selected hosts changed or are unavailable. Refresh and review the selection.")?;
                 let result = match &plan {
                     Plan::Move(group) => {
+                        if &host.group_id == group {
+                            continue;
+                        }
                         let target = match group {
                             Some(id) => Some(
                                 snapshot
@@ -1291,14 +1379,14 @@ impl Connections {
                 if let Err(error) = result {
                     let refusal = super::organize_refusal(&error);
                     return Err::<Vec<String>, String>(if several {
-                        format!("{} changed, then {} could not be. {refusal}", done.len(), host.draft.alias)
+                        format!("{} changed, then {} could not be. {refusal}", changed, host.draft.alias)
                     } else {
                         refusal
                     });
                 }
-                done.push(id.clone());
+                changed += 1;
             }
-            Ok(done)
+            Ok(ids)
         });
         cx.spawn(async move |view, cx| {
             let result = work.await;
@@ -1308,6 +1396,9 @@ impl Connections {
                 match result {
                     Ok(done) => {
                         this.checked.retain(|id| !done.contains(id));
+                        if this.checked.is_empty() {
+                            this.selecting = false;
+                        }
                     }
                     Err(error) => this.organize_error = Some(error),
                 }
@@ -1322,31 +1413,30 @@ impl Connections {
     pub(super) fn organize_dialog(&self, window: &Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let dialog = self.organize.as_ref()?;
         let theme = cx.theme();
-        let names: Vec<&str> = self
-            .entries
-            .iter()
-            .flat_map(|rows| rows.hosts.iter())
-            .filter(|host| dialog.ids.contains(&host.id))
-            .map(|host| host.name.as_str())
-            .collect();
+        let hosts = self.entries.as_ref().map_or(&[][..], |rows| rows.hosts.as_slice());
+        let host = hosts.iter().find(|host| host.id == dialog.ids[0]);
+        let name = host.map_or("", |host| host.name.as_str());
         let several = dialog.ids.len() > 1;
         let (title, action) = match (&dialog.change, several) {
-            (Change::Move(_), true) => ("Move selected hosts to a Group", "Apply"),
-            (Change::Move(_), false) => ("Move host to a Group", "Apply"),
+            (Change::Move(_), true) => ("Move selected hosts", "Move hosts"),
+            (Change::Move(_), false) => ("Move host", "Move host"),
             (Change::Tag(_), true) => ("Add a tag to selected hosts", "Apply"),
             (Change::Tag(_), false) => ("Add a tag", "Apply"),
             (Change::Delete, _) => ("Delete host?", "Delete host"),
         };
+        let moving = matches!(dialog.change, Change::Move(_));
         let description: AnyElement = if several {
             div()
-                .child(format!(
-                    "Apply to {} hosts. Changes apply one host at a time. If a host changed elsewhere, the operation stops so you \
-                     can review it. Grouping keeps current connection settings as host overrides.",
-                    dialog.ids.len()
-                ))
+                .child(format!("{} hosts selected. Changes stop at the first error.", dialog.ids.len()))
+                .into_any_element()
+        } else if moving {
+            let from = host.map_or("Unavailable", |h| if h.path.is_empty() { "Ungrouped" } else { &h.path });
+            div()
+                .child(div().truncate().font_weight(FontWeight::BOLD).text_color(theme.foreground)
+                    .child(name.to_owned()))
+                .child(div().truncate().child(format!("From {from}")))
                 .into_any_element()
         } else {
-            let name = names.first().copied().unwrap_or_default();
             // Deleting asks what the host's editor asks, in the same words.
             let text = if matches!(dialog.change, Change::Delete) {
                 let synced = self
@@ -1357,13 +1447,13 @@ impl Connections {
                     .is_some_and(|host| host.shared);
                 super::delete_host_question(name, synced).1
             } else {
-                format!("{name} — changes apply to this saved host. Grouping keeps current connection settings as host overrides.")
+                format!("{name} — add a tag to this saved host.")
             };
             div()
                 .child(
                     gpui::StyledText::new(text).with_highlights(
                         [(
-                            0..names.first().map_or(0, |name| name.len()),
+                            0..name.len(),
                             gpui::HighlightStyle {
                                 font_weight: Some(FontWeight::BOLD),
                                 color: Some(theme.foreground),
@@ -1381,20 +1471,31 @@ impl Connections {
                     .flex_col()
                     .gap(rems(0.5))
                     .text_size(rems(0.875))
-                    .child("Group")
-                    .child(ui::field_size(Select::new(select).disabled(dialog.busy)))
+                    .child("Destination")
+                    .child(ui::field_size(
+                        Select::new(select)
+                            .placeholder("Choose a group…")
+                            .search_placeholder("Search group paths…")
+                            .disabled(dialog.busy),
+                    ))
+                    .child(ui::hint("Current connection settings are kept as host overrides.", cx))
                     .into_any_element(),
             ),
             Change::Tag(input) => Some(ui::field_size(Input::new(input).disabled(dialog.busy)).into_any_element()),
             Change::Delete => None,
         };
-        let empty_tag = matches!(&dialog.change, Change::Tag(input) if input.read(cx).value().trim().is_empty());
+        let incomplete = match &dialog.change {
+            Change::Move(select) => select.read(cx).selected_value().is_none_or(|destination| {
+                !hosts.iter().any(|host| dialog.ids.contains(&host.id) && host.group != destination.id)
+            }),
+            Change::Tag(input) => input.read(cx).value().trim().is_empty(),
+            Change::Delete => false,
+        };
         let busy = dialog.busy;
         let apply = ui::button("organize-apply", None, if busy { "Applying…" } else { action })
-            .disabled(busy || empty_tag)
+            .disabled(busy || incomplete)
             .on_click(cx.listener(|this, _, _, cx| this.apply_organize(cx)));
         let apply = if matches!(dialog.change, Change::Delete) { apply.danger() } else { apply.primary() };
-        let view = cx.entity().downgrade();
         let card = plain_dialog(
             "organize-dialog",
             title,
@@ -1410,6 +1511,7 @@ impl Connections {
                 .child(apply),
             cx,
         );
+        let view = cx.weak_entity();
         Some(ui::layer(
             "organize-layer",
             window,
@@ -1422,9 +1524,9 @@ impl Connections {
 }
 
 /// What a dialog over the Hosts page is opened for.
-#[derive(Clone, Copy)]
 pub(super) enum Kind {
     Move,
+    MoveTo(Option<String>),
     Tag,
     Delete,
 }
@@ -1509,6 +1611,18 @@ fn launch(view: &WeakEntity<Connections>, open: Open, window: &mut Window, cx: &
     let _ = view.update(cx, |this, cx| this.launch(open, window, cx));
 }
 
+#[derive(Clone)]
+struct HostDrag {
+    id: String,
+    name: String,
+}
+
+impl Render for HostDrag {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        drag_label("server", &self.name, cx)
+    }
+}
+
 /// A Group being dragged in the browse column, with the Groups it may be placed among.
 #[derive(Clone)]
 struct GroupDrag {
@@ -1519,23 +1633,27 @@ struct GroupDrag {
 
 impl Render for GroupDrag {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        div()
-            .px(rems(0.6))
-            .py(rems(0.35))
-            .flex()
-            .items_center()
-            .gap(rems(0.4))
-            .rounded(rems(0.4))
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.popover)
-            .shadow_md()
-            .text_size(rems(0.8))
-            .font_weight(FontWeight::BOLD)
-            .child(ui::icon("folder").size(rems(1.)).text_color(theme.primary))
-            .child(self.name.clone())
+        drag_label("folder", &self.name, cx)
     }
+}
+
+fn drag_label(icon: &str, name: &str, cx: &App) -> Div {
+    let theme = cx.theme();
+    div()
+        .px(rems(0.6))
+        .py(rems(0.35))
+        .flex()
+        .items_center()
+        .gap(rems(0.4))
+        .rounded(rems(0.4))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.popover)
+        .shadow_md()
+        .text_size(rems(0.8))
+        .font_weight(FontWeight::BOLD)
+        .child(ui::icon(icon).size(rems(1.)).text_color(theme.primary))
+        .child(name.to_owned())
 }
 
 impl Connections {

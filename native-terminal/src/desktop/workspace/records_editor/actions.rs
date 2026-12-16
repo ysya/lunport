@@ -133,15 +133,15 @@ impl RecordsEditor {
             return;
         };
         let (title, detail, button) = match &action {
-            HostAction::Move(target) => (
+            HostAction::Move(_) => (
                 "Move this saved host?",
                 format!(
                     "Move {} to {} and retain its current effective connection settings. Unsaved edits in this tab will be discarded.",
                     host.draft.alias,
-                    target
-                        .as_ref()
-                        .map(|g| g.group.payload.name.as_str())
-                        .unwrap_or("No Group")
+                    self.group.as_ref()
+                        .and_then(|group| group.read(cx).selected_item())
+                        .map(SelectItem::title)
+                        .unwrap_or_else(|| "Ungrouped".into())
                 ),
                 "Move host",
             ),
