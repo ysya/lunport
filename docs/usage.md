@@ -6,6 +6,12 @@ Lunport is your SSH workspace for hosts, keys and Groups. Download the current S
 
 Lunport opens **Connections**, where you browse saved hosts and databases. Opening a connection brings up **Workspace** for live SSH, tmux and database sessions. Use the **Workspace** and **Connections** toolbar buttons to switch between the two windows. You can move Connections to another display or close it while your work stays open. **Quick connect** in the Workspace searches saved hosts, supported databases and open sessions.
 
+On macOS, right-click Lunport in the Dock and choose **Connections** or **Workspace** to bring that window forward or reopen it.
+
+**Settings** opens in its own window on the same display as Connections or Workspace. Use the system close button or **⌘W / Ctrl+W** to return to the window you opened it from. Workspace sessions stay open, and Connections keeps its selection and scroll position. Click **Search settings…** to search preferences.
+
+Workspace stays open after you close its last tab by default. To close the window too, turn on **Settings → General → Startup & window → Close Workspace when the last tab closes**. If this would quit Lunport, Connections opens instead. The existing option to keep Lunport running in the background still applies.
+
 A new installation needs no SSH config or existing data directory. The first save creates the local library. In **Connections**, add a host with its hostname, username and port, or use **Import** to review entries from OpenSSH files. Import copies the selected data and preserves the sources.
 
 In **Hosts**, use **Browse** to narrow the list by Group, tag, **Recent** or **Needs attention**. On a narrow window, the **Browse** button opens the same filters. Search within the current list and press Enter to connect to the selected matching host, or the first visible match; a host that is not ready opens in its editor instead. An empty list opens nothing. To search across the library and open sessions, use **Quick connect**.
@@ -19,8 +25,6 @@ Select a host card and open its connection details to see the saved route, authe
 Choose **Files** in a host’s connection details, or **Open files** in the SSH tab’s **Terminal options**. Both open the Files tab for that host and reuse it if it is already open. Lunport uses the saved SSH route and authentication to browse remote folders through SFTP. Choose **Upload…** or drop one local file into the Files tab to copy it with SCP to the current remote folder. If a regular file with that name already exists, Lunport asks before replacing it. Select **Download…** beside a remote file to choose a local destination. Downloads never replace an existing local file. The progress area shows transferred bytes and lets you cancel; a canceled upload can leave a partial remote file.
 
 The Files tab transfers one regular file at a time. Links and other special files are shown but cannot be downloaded from this tab. The remote server must support SFTP for browsing and its SCP program for transfers. The single-file limit is under **Settings → Connections → File transfers**; it also applies to transfers started from Files. This human-initiated tab uses normal connection prompts and does not need AI access to be enabled.
-
-**Settings** opens in its own window on the same display as Connections or Workspace. Use the system close button or **⌘W / Ctrl+W** to return to the window you opened it from. Workspace sessions stay open, and Connections keeps its selection and scroll position. Click **Search settings…** to search preferences.
 
 In **Hosts**, the Browse pane keeps All hosts, Recent, Needs attention, nested Groups, Ungrouped, and Tags in one place. Search the Browse pane to find a Group or Tag, or search the selected Host list separately. Selecting a Group expands it and shows its direct hosts. Open a subgroup above the host cards or choose **New subgroup** to add one. The breadcrumb shows the full Group path and lets you return to any ancestor. Host cards in cross-group lists show their full Group path. On a narrow window, use **Browse** to open the collection pane.
 

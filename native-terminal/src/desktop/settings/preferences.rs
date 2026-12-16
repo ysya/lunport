@@ -25,6 +25,7 @@ pub(super) struct Values {
     pub show_host_tags: Option<bool>,
     pub tray_visible: Option<bool>,
     pub close_to_tray: Option<bool>,
+    pub close_workspace_on_last_tab: Option<bool>,
     pub global_hotkey: Option<bool>,
     pub new_tab_connect: Option<bool>,
     #[serde(
@@ -276,6 +277,7 @@ pub(super) fn transfer_json(cx: &App) -> Result<String, String> {
         "terminalCursorBlink": v.terminal_cursor_blink.unwrap_or(true), "colorTheme": v.color_theme.as_deref().unwrap_or("lunport"),
         "motion": v.motion.as_deref().unwrap_or("system"), "showHostTags": v.show_host_tags.unwrap_or(true),
         "trayVisible": v.tray_visible.unwrap_or(true), "closeToTray": v.close_to_tray.unwrap_or(false),
+        "closeWorkspaceOnLastTab": super::close_workspace_on_last_tab(cx),
         "globalHotkey": v.global_hotkey.unwrap_or(false), "newTabConnect": v.new_tab_connect.unwrap_or(false),
         "terminalId": v.terminal_id.clone().unwrap_or_else(|| Some("lunport".into())),
         "autoCheckUpdates": v.auto_check_updates.unwrap_or(true), "updateChannel": v.update_channel.unwrap_or_default(),
@@ -299,6 +301,19 @@ pub(crate) fn external_terminal(cx: &App) -> Option<(Option<String>, bool)> {
 #[cfg(all(test, feature = "owned-core"))]
 mod tests {
     use super::*;
+    #[test]
+    fn closing_workspace_with_the_last_tab_is_opt_in_and_survives_saving_and_transfer() {
+        let mut doc = Document::parse(r#"{"version":1,"imported":true,"values":{}}"#).unwrap();
+        assert_eq!(doc.values.close_workspace_on_last_tab, None);
+        for on in [true, false] {
+            doc.values.close_workspace_on_last_tab = Some(on);
+            let saved = serde_json::to_string(&doc).unwrap();
+            assert_eq!(Document::parse(&saved).unwrap().values.close_workspace_on_last_tab, Some(on));
+            let export = serde_json::json!({"version": 1, "state": {"closeWorkspaceOnLastTab": on}});
+            assert_eq!(read_transfer(&export.to_string()).unwrap().close_workspace_on_last_tab, Some(on));
+        }
+    }
+
     #[test]
     fn the_automatic_reconnect_choice_is_unset_until_made_and_survives_saving_and_transfer() {
         let untouched = Document::parse(&serde_json::to_string(&Document::default()).unwrap());

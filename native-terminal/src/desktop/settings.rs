@@ -147,6 +147,15 @@ pub(crate) fn set_toolkit_motion(reduced: bool, cx: &mut App) {
     appearance::toolkit_motion(reduced, cx);
 }
 
+#[cfg(feature = "owned-core")]
+pub(crate) fn close_workspace_on_last_tab(cx: &App) -> bool {
+    cx.global::<Settings>()
+        .document
+        .values
+        .close_workspace_on_last_tab
+        .unwrap_or(false)
+}
+
 pub(crate) fn confirm_terminal_close(cx: &App) -> bool {
     cx.global::<Settings>()
         .document
@@ -1104,6 +1113,13 @@ pub(crate) fn smoke_ai_access(
     cx: &mut App,
 ) -> gpui::AnyView {
     tools::smoke_ai_access(core, window, cx)
+}
+
+#[cfg(feature = "owned-core")]
+pub(crate) fn smoke_close_workspace(on: bool, cx: &mut App) {
+    preferences::change(cx, |values| values.close_workspace_on_last_tab = Some(on)).unwrap();
+    let exported = preferences::transfer_json(cx).unwrap();
+    assert_eq!(preferences::read_transfer(&exported).unwrap().close_workspace_on_last_tab, Some(on));
 }
 
 /// Exercise the same shortcuts and controls as a desktop user in the synthetic workspace.

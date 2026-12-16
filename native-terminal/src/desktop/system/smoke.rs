@@ -69,9 +69,28 @@ pub(crate) fn run(mode: &std::ffi::OsStr, cx: &mut App) {
             if test_hotkey {
                 println!("Waiting for the global quick-connect shortcut.");
             } else {
+                #[cfg(not(target_os = "macos"))]
                 route_event(Event::Menu("connections".into()), cx);
             }
         }).unwrap();
+        #[cfg(target_os = "macos")]
+        {
+            // Exercise the AppKit delegate outside a GPUI update, as the Dock does.
+            choose_dock_item(1);
+            cx.update(|cx| {
+                assert_eq!(cx.windows().len(), 2);
+                assert!(cx.global::<System>().hidden.iter().any(|h| h.handle == handle));
+            }).unwrap();
+            choose_dock_item(1);
+            choose_dock_item(0);
+            cx.update(|cx| {
+                assert_eq!(cx.windows().len(), 2);
+                assert!(!cx.global::<System>().hidden.iter().any(|h| h.handle == handle));
+                handle.update(cx, |_, w, cx| assert!(background(w, cx))).unwrap();
+                route_event(Event::Menu("connections".into()), cx);
+            }).unwrap();
+            println!("Opened Workspace from the Dock, reused it and restored Connections.");
+        }
         let deadline = Instant::now() + Duration::from_secs(if wayland { 45 } else { 20 });
         if test_hotkey {
             loop {
@@ -134,6 +153,20 @@ fn windows_visible(window: &Window) -> bool {
     };
     unsafe {
         windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(native.hwnd.get() as _) != 0
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn choose_dock_item(index: isize) {
+    use objc2::{class, msg_send, runtime::AnyObject};
+    unsafe {
+        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        let delegate: *mut AnyObject = msg_send![app, delegate];
+        let menu: *mut AnyObject = msg_send![delegate, applicationDockMenu: app];
+        assert!(!menu.is_null());
+        let count: isize = msg_send![menu, numberOfItems];
+        assert_eq!(count, 2);
+        let _: () = msg_send![menu, performActionForItemAtIndex: index];
     }
 }
 
