@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.9.0](https://github.com/ysya/lunport/compare/v2.8.0...v2.9.0) (2026-12-16)
+
+
+### Features
+
+* **desktop:** switch windows from the macOS Dock and optionally close Workspace with the last tab ([#55](https://github.com/ysya/lunport/issues/55)) ([a708db3](https://github.com/ysya/lunport/commit/a708db3329add9c270cb3cb5b185447efe48c9d8))
+
 ## [2.8.0](https://github.com/ysya/lunport/compare/v2.7.0...v2.8.0) (2026-12-16)
 
 
