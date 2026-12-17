@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.11.0](https://github.com/ysya/lunport/compare/v2.10.0...v2.11.0) (2026-12-17)
+
+
+### Features
+
+* **desktop:** add four interface languages, clarify Google accounts and improve SQL browsing ([#59](https://github.com/ysya/lunport/issues/59)) ([fcbf9b6](https://github.com/ysya/lunport/commit/fcbf9b678a4058c6b6ab0916102ea268983f73f3))
+
 ## [2.10.0](https://github.com/ysya/lunport/compare/v2.9.0...v2.10.0) (2026-12-17)
 
 
