@@ -1,5 +1,6 @@
 //! The AI activity page: every AI request the profile recorded, newest first, narrowed by its client, host, action and what became
 //! of it, read again while the page is open.
+use crate::i18n::{message, tr};
 use super::Settings;
 use crate::ui;
 use gpui::{
@@ -68,26 +69,26 @@ const ACTIONS: [(Action, &str); 7] = [
 /// The outcomes that record a completed change, and what the page calls each.
 fn done(outcome: &str) -> Option<&'static str> {
     Some(match outcome {
-        "scp_uploaded" => "Uploaded",
-        "scp_downloaded" => "Downloaded",
-        "host_created" => "Host created",
-        "host_updated" => "Host updated",
-        "host_key_verified" => "Fingerprint verified",
-        "transport_set" => "Route saved",
-        "transport_removed" => "Route removed",
-        "tunnel_created" => "Tunnel created",
-        "tunnel_updated" => "Tunnel updated",
-        "tunnel_deleted" => "Tunnel deleted",
-        "tunnel_started" => "Tunnel started",
-        "tunnel_stopped" => "Tunnel stopped",
-        "database_created" => "Database created",
-        "database_updated" => "Database updated",
-        "database_deleted" => "Database deleted",
-        "database_started" => "Database started",
-        "database_stopped" => "Database stopped",
-        "database_queried" => "Query completed",
-        "database_executed" => "Write completed",
-        "tmux_succeeded" => "Succeeded",
+        "scp_uploaded" => tr("Uploaded"),
+        "scp_downloaded" => tr("Downloaded"),
+        "host_created" => tr("Host created"),
+        "host_updated" => tr("Host updated"),
+        "host_key_verified" => tr("Fingerprint verified"),
+        "transport_set" => tr("Route saved"),
+        "transport_removed" => tr("Route removed"),
+        "tunnel_created" => tr("Tunnel created"),
+        "tunnel_updated" => tr("Tunnel updated"),
+        "tunnel_deleted" => tr("Tunnel deleted"),
+        "tunnel_started" => tr("Tunnel started"),
+        "tunnel_stopped" => tr("Tunnel stopped"),
+        "database_created" => tr("Database created"),
+        "database_updated" => tr("Database updated"),
+        "database_deleted" => tr("Database deleted"),
+        "database_started" => tr("Database started"),
+        "database_stopped" => tr("Database stopped"),
+        "database_queried" => tr("Query completed"),
+        "database_executed" => tr("Write completed"),
+        "tmux_succeeded" => tr("Succeeded"),
         _ => return None,
     })
 }
@@ -95,8 +96,8 @@ fn done(outcome: &str) -> Option<&'static str> {
 /// A tunnel or a database still connecting when its start answered, and the page that shows how it went.
 fn starting(outcome: &str) -> Option<&'static str> {
     match outcome {
-        "tunnel_starting" => Some("Tunnels"),
-        "database_starting" => Some("Databases"),
+        "tunnel_starting" => Some(tr("Tunnels")),
+        "database_starting" => Some(tr("Databases")),
         _ => None,
     }
 }
@@ -114,47 +115,47 @@ fn ending(entry: &McpAuditEntry) -> ((Kind, String), String) {
     match entry.ended.as_deref() {
         Some("canceled") => {
             return failed(
-                "Canceled while running",
-                "Ran, then the request was canceled.".into(),
+                tr("Canceled while running"),
+                tr("Ran, then the request was canceled.").into(),
             );
         }
         Some("timed_out") => {
             return failed(
-                "Timed out",
-                "Ran until its time limit and was stopped.".into(),
+                tr("Timed out"),
+                tr("Ran until its time limit and was stopped.").into(),
             );
         }
         Some("truncated") => {
             return failed(
-                "Output limit reached",
-                "Ran until the output limit and was stopped.".into(),
+                tr("Output limit reached"),
+                tr("Ran until the output limit and was stopped.").into(),
             );
         }
         Some("disconnected") => {
             return failed(
-                "Connection lost",
-                "Ran, then the connection was lost.".into(),
+                tr("Connection lost"),
+                tr("Ran, then the connection was lost.").into(),
             );
         }
         _ => {}
     }
     if entry.ended.as_deref() == Some("signaled") || entry.signal.is_some() {
         let sentence = match &entry.signal {
-            Some(signal) => format!("Ran and was stopped by signal {}.", shown(signal)),
-            None => "Ran and was stopped by a signal.".into(),
+            Some(signal) => message("Ran and was stopped by signal {0}.", &[&shown(signal)]),
+            None => tr("Ran and was stopped by a signal.").into(),
         };
-        return failed("Stopped by signal", sentence);
+        return failed(tr("Stopped by signal"), sentence);
     }
     match (entry.ended.as_deref(), entry.exit_code) {
         (_, Some(code)) if code != 0 => (
-            (Kind::Failed, format!("Failed · exit {code}")),
-            format!("Ran and exited with code {code}."),
+            (Kind::Failed, message("Failed · exit {0}", &[&code])),
+            message("Ran and exited with code {0}.", &[&code]),
         ),
         (Some("exited"), Some(0)) => (
-            (Kind::Succeeded, "Succeeded".into()),
-            "Ran and exited with code 0.".into(),
+            (Kind::Succeeded, tr("Succeeded").into()),
+            tr("Ran and exited with code 0.").into(),
         ),
-        _ => ((Kind::Unknown, "Result unavailable".into()), NO_EXIT.into()),
+        _ => ((Kind::Unknown, tr("Result unavailable").into()), tr(NO_EXIT).into()),
     }
 }
 
@@ -162,36 +163,36 @@ fn ending(entry: &McpAuditEntry) -> ((Kind, String), String) {
 pub(super) fn result(entry: &McpAuditEntry) -> (Kind, String) {
     let fixed = |kind, label: &str| (kind, label.to_owned());
     if matches!(entry.outcome.as_str(), "database_write_uncertain" | "tmux_write_uncertain") {
-        return fixed(Kind::Unknown, "Write outcome uncertain");
+        return fixed(Kind::Unknown, tr("Write outcome uncertain"));
     }
     if let Some(stop) = &entry.stop {
         return match stop.kind {
-            McpStopKind::Refused => fixed(Kind::NotRun, "Refused by you"),
-            McpStopKind::NoAnswer => fixed(Kind::NotRun, "No answer"),
-            McpStopKind::Canceled => fixed(Kind::NotRun, "Canceled"),
-            McpStopKind::NotAllowed => fixed(Kind::NotRun, "Not allowed"),
-            McpStopKind::Error => fixed(Kind::Error, "Error"),
+            McpStopKind::Refused => fixed(Kind::NotRun, tr("Refused by you")),
+            McpStopKind::NoAnswer => fixed(Kind::NotRun, tr("No answer")),
+            McpStopKind::Canceled => fixed(Kind::NotRun, tr("Canceled")),
+            McpStopKind::NotAllowed => fixed(Kind::NotRun, tr("Not allowed")),
+            McpStopKind::Error => fixed(Kind::Error, tr("Error")),
         };
     }
     if starting(&entry.outcome).is_some() {
-        return fixed(Kind::Unknown, "Still connecting");
+        return fixed(Kind::Unknown, tr("Still connecting"));
     }
     if let Some(label) = done(&entry.outcome) {
         return fixed(Kind::Succeeded, label);
     }
     if entry.outcome.contains("_not_") {
-        return fixed(Kind::NotRun, "Not completed");
+        return fixed(Kind::NotRun, tr("Not completed"));
     }
     if ran_command(entry) {
         return ending(entry).0;
     }
     match entry.outcome.as_str() {
-        "canceled" => fixed(Kind::NotRun, "Canceled"),
-        "denied" => fixed(Kind::NotRun, "Denied"),
-        "timed_out" => fixed(Kind::NotRun, "Timed out"),
-        "error" => fixed(Kind::Error, "Error"),
-        "failed" => fixed(Kind::Failed, "Failed"),
-        _ => fixed(Kind::Unknown, "Result unavailable"),
+        "canceled" => fixed(Kind::NotRun, tr("Canceled")),
+        "denied" => fixed(Kind::NotRun, tr("Denied")),
+        "timed_out" => fixed(Kind::NotRun, tr("Timed out")),
+        "error" => fixed(Kind::Error, tr("Error")),
+        "failed" => fixed(Kind::Failed, tr("Failed")),
+        _ => fixed(Kind::Unknown, tr("Result unavailable")),
     }
 }
 
@@ -228,29 +229,29 @@ type Columns = [&'static str; 3];
 fn host_titles(outcome: &str) -> Option<Columns> {
     Some(match outcome {
         "host_created" | "host_creation_not_completed" => [
-            "Created host ",
-            "Proposed a new host ",
-            "Could not create host ",
+            tr("Created host "),
+            tr("Proposed a new host "),
+            tr("Could not create host "),
         ],
         "host_updated" | "host_update_not_completed" => [
-            "Updated host ",
-            "Proposed changes to host ",
-            "Could not update host ",
+            tr("Updated host "),
+            tr("Proposed changes to host "),
+            tr("Could not update host "),
         ],
         "transport_set" | "transport_not_set" => [
-            "Saved the route of ",
-            "Proposed a route for ",
-            "Could not save the route of ",
+            tr("Saved the route of "),
+            tr("Proposed a route for "),
+            tr("Could not save the route of "),
         ],
         "transport_removed" | "transport_not_removed" => [
-            "Removed the route of ",
-            "Proposed removing the route of ",
-            "Could not remove the route of ",
+            tr("Removed the route of "),
+            tr("Proposed removing the route of "),
+            tr("Could not remove the route of "),
         ],
         "host_key_verified" | "host_key_not_verified" => [
-            "Verified the server key of ",
-            "Asked to verify the server key of ",
-            "Could not verify the server key of ",
+            tr("Verified the server key of "),
+            tr("Asked to verify the server key of "),
+            tr("Could not verify the server key of "),
         ],
         _ => return None,
     })
@@ -262,22 +263,22 @@ fn named_verbs(outcome: &str) -> Option<Columns> {
         .strip_prefix("tunnel_")
         .or_else(|| outcome.strip_prefix("database_"))?;
     Some(match action {
-        "created" | "not_created" => ["Created", "Proposed", "Could not create"],
-        "updated" | "not_updated" => ["Updated", "Proposed changes to", "Could not update"],
-        "deleted" | "not_deleted" => ["Deleted", "Proposed deleting", "Could not delete"],
-        "started" | "not_started" => ["Started", "Asked to start", "Could not start"],
-        "starting" => ["Starting", "Asked to start", "Could not start"],
-        "stopped" => ["Stopped", "Stopped", "Stopped"],
+        "created" | "not_created" => [tr("Created"), tr("Proposed"), tr("Could not create")],
+        "updated" | "not_updated" => [tr("Updated"), tr("Proposed changes to"), tr("Could not update")],
+        "deleted" | "not_deleted" => [tr("Deleted"), tr("Proposed deleting"), tr("Could not delete")],
+        "started" | "not_started" => [tr("Started"), tr("Asked to start"), tr("Could not start")],
+        "starting" => [tr("Starting"), tr("Asked to start"), tr("Could not start")],
+        "stopped" => [tr("Stopped"), tr("Stopped"), tr("Stopped")],
         "queried" | "not_queried" if outcome.starts_with("database_") => {
-            ["Queried", "Asked to query", "Could not query"]
+            [tr("Queried"), tr("Asked to query"), tr("Could not query")]
         }
         "executed" | "not_executed" if outcome.starts_with("database_") => {
-            ["Wrote to", "Asked to write to", "Could not write to"]
+            [tr("Wrote to"), tr("Asked to write to"), tr("Could not write to")]
         }
         "write_uncertain" if outcome.starts_with("database_") => [
-            "Write outcome uncertain for",
-            "Write outcome uncertain for",
-            "Write outcome uncertain for",
+            tr("Write outcome uncertain for"),
+            tr("Write outcome uncertain for"),
+            tr("Write outcome uncertain for"),
         ],
         _ => return None,
     })
@@ -294,46 +295,46 @@ pub(super) fn title(entry: &McpAuditEntry, kind: Kind) -> (String, String) {
     let host = shown(&entry.alias);
     if action(entry) == Action::Tmux {
         let word = if entry.outcome == "tmux_write_uncertain" {
-            "tmux write outcome uncertain on "
+            tr("tmux write outcome uncertain on ")
         } else {
-            ["Completed a tmux operation on ", "Asked to use tmux on ", "Could not complete a tmux operation on "][column]
+            [tr("Completed a tmux operation on "), tr("Asked to use tmux on "), tr("Could not complete a tmux operation on ")][column]
         };
         return (word.to_owned(), host);
     }
     if let Some(verbs) = named_verbs(&entry.outcome) {
         if action(entry) == Action::Database {
             let named = match &entry.database {
-                Some(name) => format!("{} database {}", verbs[column], shown(name)),
-                None => format!("{} database", verbs[column]),
+                Some(name) => message("{0} database {1}", &[&verbs[column], &shown(name)]),
+                None => message("{0} database", &[&verbs[column]]),
             };
             return match entry.host_id {
-                Some(_) => (format!("{named} through "), host),
+                Some(_) => (message("{0} through ", &[&named]), host),
                 None => (named, String::new()),
             };
         }
         return match &entry.tunnel {
             Some(tunnel) => (
-                format!("{} tunnel {} through ", verbs[column], shown(tunnel)),
+                message("{0} tunnel {1} through ", &[&verbs[column], &shown(tunnel)]),
                 host,
             ),
-            None => (format!("{} tunnel ", verbs[column]), host),
+            None => (message("{0} tunnel ", &[&verbs[column]]), host),
         };
     }
     let words = match entry.outcome.as_str() {
         "scp_uploaded" | "scp_not_uploaded" => [
-            "Uploaded a file to ",
-            "Asked to upload a file to ",
-            "Could not upload a file to ",
+            tr("Uploaded a file to "),
+            tr("Asked to upload a file to "),
+            tr("Could not upload a file to "),
         ],
         "scp_downloaded" | "scp_not_downloaded" => [
-            "Downloaded a file from ",
-            "Asked to download a file from ",
-            "Could not download a file from ",
+            tr("Downloaded a file from "),
+            tr("Asked to download a file from "),
+            tr("Could not download a file from "),
         ],
         outcome => host_titles(outcome).unwrap_or([
-            "Ran a command on ",
-            "Asked to run a command on ",
-            "Could not run a command on ",
+            tr("Ran a command on "),
+            tr("Asked to run a command on "),
+            tr("Could not run a command on "),
         ]),
     };
     (words[column].to_owned(), host)
@@ -342,77 +343,75 @@ pub(super) fn title(entry: &McpAuditEntry, kind: Kind) -> (String, String) {
 /// How the request was reviewed, for its row; an entry from before reviews were recorded shows its mode.
 fn review_label(entry: &McpAuditEntry) -> Option<&'static str> {
     match entry.review {
-        Some(McpReview::Approved) => Some("Approved by you"),
-        Some(McpReview::Refused) => Some("Refused by you"),
-        Some(McpReview::NoAnswer) => Some("No answer"),
-        Some(McpReview::AutoLog) => Some("Auto-log"),
+        Some(McpReview::Approved) => Some(tr("Approved by you")),
+        Some(McpReview::Refused) => Some(tr("Refused by you")),
+        Some(McpReview::NoAnswer) => Some(tr("No answer")),
+        Some(McpReview::AutoLog) => Some(tr("Auto-log")),
         Some(McpReview::NotAsked) => None,
         None if entry.stop.is_some() => None,
-        None if entry.mode == ApprovalMode::AutoLog => Some("Auto-log mode"),
-        None => Some("Ask mode"),
+        None if entry.mode == ApprovalMode::AutoLog => Some(tr("Auto-log mode")),
+        None => Some(tr("Ask mode")),
     }
 }
 
 fn review_sentence(entry: &McpAuditEntry) -> &'static str {
     match entry.review {
-        Some(McpReview::Approved) => "You approved it in Lunport’s window.",
-        Some(McpReview::Refused) => "You refused it in Lunport’s window.",
-        Some(McpReview::NoAnswer) => "Lunport’s window got no answer.",
+        Some(McpReview::Approved) => tr("You approved it in Lunport’s window."),
+        Some(McpReview::Refused) => tr("You refused it in Lunport’s window."),
+        Some(McpReview::NoAnswer) => tr("Lunport’s window got no answer."),
         Some(McpReview::AutoLog) => match action(entry) {
-            Action::Tunnel => "Auto-log: started without per-tunnel review.",
+            Action::Tunnel => tr("Auto-log: started without per-tunnel review."),
             _ if matches!(
                 entry.outcome.as_str(),
                 "database_queried" | "database_not_queried"
             ) =>
             {
-                "Auto-log: queried without per-query review."
+                tr("Auto-log: queried without per-query review.")
             }
-            Action::Database => "Auto-log: started without per-database review.",
-            Action::Transfer => "Auto-log: transferred without per-transfer review.",
-            Action::Tmux => "Auto-log: read tmux without per-operation review.",
-            _ => "Auto-log: ran without per-command review.",
+            Action::Database => tr("Auto-log: started without per-database review."),
+            Action::Transfer => tr("Auto-log: transferred without per-transfer review."),
+            Action::Tmux => tr("Auto-log: read tmux without per-operation review."),
+            _ => tr("Auto-log: ran without per-command review."),
         },
-        Some(McpReview::NotAsked) => "This action has no approval step.",
-        None if entry.stop.is_some() => "It stopped before its review.",
-        None if entry.mode == ApprovalMode::AutoLog => "Recorded in Auto-log mode.",
-        None => "Recorded in Ask mode.",
+        Some(McpReview::NotAsked) => tr("This action has no approval step."),
+        None if entry.stop.is_some() => tr("It stopped before its review."),
+        None if entry.mode == ApprovalMode::AutoLog => tr("Recorded in Auto-log mode."),
+        None => tr("Recorded in Ask mode."),
     }
 }
 
 /// What happened, in a sentence: how a command that ran ended, or what stopped the request and in which of Lunport's windows.
 fn result_sentence(entry: &McpAuditEntry, kind: Kind, label: &str) -> String {
     if entry.outcome == "tmux_write_uncertain" {
-        return "The write may have completed. Check tmux before acting again. Lunport did not retry it.".into();
+        return tr("The write may have completed. Check tmux before acting again. Lunport did not retry it.").into();
     }
     if entry.outcome == "database_write_uncertain" {
-        return "The write may have completed. Check the database before retrying. Lunport did not retry it.".into();
+        return tr("The write may have completed. Check the database before retrying. Lunport did not retry it.").into();
     }
     if let Some(stop) = &entry.stop {
         if stop.kind == McpStopKind::NotAllowed {
-            return "This host is not allowed for AI access.".into();
+            return tr("This host is not allowed for AI access.").into();
         }
         let window = stop.window.map(|window| match window {
-            McpWindow::Approval => "the approval window",
-            McpWindow::ServerKey => "the server key window",
-            McpWindow::Credentials => "the credentials window",
-            McpWindow::Sudo => "the sudo authorization window",
-            McpWindow::Grant => "the Request a grant window",
+            McpWindow::Approval => tr("the approval window"),
+            McpWindow::ServerKey => tr("the server key window"),
+            McpWindow::Credentials => tr("the credentials window"),
+            McpWindow::Sudo => tr("the sudo authorization window"),
+            McpWindow::Grant => tr("the Request a grant window"),
         });
         return match window {
-            Some(window) => format!("{label} in {window}."),
+            Some(window) => message("{0} in {1}.", &[&label, &window]),
             None => format!("{label}."),
         };
     }
     if let Some(page) = starting(&entry.outcome) {
-        return format!(
-            "Still connecting when Lunport answered; the {page} page shows how it went."
-        );
+        return message("Still connecting when Lunport answered; the {0} page shows how it went.", &[&page]);
     }
     if ran_command(entry) {
         return ending(entry).1;
     }
     if kind == Kind::Unknown {
-        return NO_EXIT.into();
+        return tr(NO_EXIT).into();
     }
     format!("{label}.")
 }
@@ -425,15 +424,15 @@ fn duration(entry: &McpAuditEntry) -> Option<String> {
     }
     let ms = completed - at;
     Some(if ms < 100 {
-        "took under 0.1 s".into()
+        tr("took under 0.1 s").into()
     } else if ms < 10_000 {
-        format!("took {:.1} s", ms as f64 / 1000.)
+        message("took {0} s", &[&format!("{:.1}", ms as f64 / 1000.)])
     } else {
         let seconds = (ms as f64 / 1000.).round() as u64;
         if seconds < 60 {
-            format!("took {seconds} s")
+            message("took {0} s", &[&seconds])
         } else {
-            format!("took {} min {} s", seconds / 60, seconds % 60)
+            message("took {0} min {1} s", &[&(seconds / 60), &(seconds % 60)])
         }
     })
 }
@@ -447,7 +446,7 @@ fn observed_client(entry: &McpAuditEntry) -> String {
         .map(|name| shown(name))
         .collect();
     if observed.is_empty() {
-        "An unidentified AI client".into()
+        tr("An unidentified AI client").into()
     } else {
         observed.join(" → ")
     }
@@ -540,12 +539,12 @@ fn matches(entry: &McpAuditEntry, search: &str, filters: &Filters, ignore_kind: 
 
 /// One of a filter's choices: what it reads, and the value it chooses (`None`: all).
 #[derive(Clone)]
-struct Choice<T>(SharedString, Option<T>);
+struct Choice<T>(super::super::ChoiceLabel, Option<T>);
 
 impl<T: Clone + 'static> SelectItem for Choice<T> {
     type Value = Option<T>;
     fn title(&self) -> SharedString {
-        self.0.clone()
+        self.0.display()
     }
     fn value(&self) -> &Option<T> {
         &self.1
@@ -581,7 +580,7 @@ pub(super) struct Activity {
 
 fn picker<T: Clone + 'static>(
     all: &'static str,
-    options: impl IntoIterator<Item = (String, T)>,
+    options: impl IntoIterator<Item = (&'static str, T)>,
     window: &mut Window,
     cx: &mut Context<Activity>,
 ) -> Picker<T> {
@@ -598,7 +597,7 @@ fn picker<T: Clone + 'static>(
 impl Activity {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx
-            .new(|cx| InputState::new(window, cx).placeholder("Search actions, hosts or clients…"));
+            .new(|cx| crate::i18n::input("Search actions, hosts or clients…", window, cx));
         let clients = picker("All clients", [], window, cx);
         let hosts = picker("All hosts", [], window, cx);
         let actions = picker(
@@ -606,7 +605,7 @@ impl Activity {
             ACTIONS
                 .iter()
                 .enumerate()
-                .map(|(index, (_, label))| ((*label).to_owned(), index)),
+                .map(|(index, (_, label))| (*label, index)),
             window,
             cx,
         );
@@ -823,7 +822,7 @@ impl Activity {
         for (index, (kind, label)) in CHIPS.into_iter().enumerate() {
             let chosen = self.filters.kind == kind;
             row = row.child(
-                chip(index, label, counts[index], chosen, cx).on_click(cx.listener(
+                chip(index, tr(label), counts[index], chosen, cx).on_click(cx.listener(
                     move |this, _, _, cx| {
                         this.filters.kind = kind;
                         this.shown = PAGE;
@@ -1005,7 +1004,7 @@ impl Activity {
                 .into_any_element()
         };
         let when = |ms: u64| {
-            recorded_time(ms, now).map_or_else(|| "Time unavailable".to_owned(), |time| time.full)
+            recorded_time(ms, now).map_or_else(|| tr("Time unavailable").to_owned(), |time| time.full)
         };
         let mut grid = div().flex().flex_col().gap(rems(0.375));
         if !entry.command.is_empty() {
@@ -1014,11 +1013,11 @@ impl Activity {
                 if sql {
                     "SQL"
                 } else if transfer {
-                    "Transfer paths"
+                    tr("Transfer paths")
                 } else if tmux {
-                    "tmux operation"
+                    tr("tmux operation")
                 } else {
-                    "Command"
+                    tr("Command")
                 },
                 div()
                     .font_family(mono.clone())
@@ -1027,50 +1026,50 @@ impl Activity {
             ));
         }
         grid = grid
-            .child(row("Result", text(result_sentence(entry, kind, label))))
-            .child(row("Review", text(review_sentence(entry).to_owned())));
+            .child(row(tr("Result"), text(result_sentence(entry, kind, label))))
+            .child(row(tr("Review"), text(review_sentence(entry).to_owned())));
         if sql {
             if let Some(rows) = entry.rows_returned {
-                grid = grid.child(row("Rows returned", text(rows.to_string())));
+                grid = grid.child(row(tr("Rows returned"), text(rows.to_string())));
             }
             if let Some(rows) = entry.rows_affected {
-                grid = grid.child(row("Rows affected", text(rows.to_string())));
+                grid = grid.child(row(tr("Rows affected"), text(rows.to_string())));
             }
         }
         if entry.at_ms > 0 {
-            grid = grid.child(row("Requested", text(when(entry.at_ms))));
+            grid = grid.child(row(tr("Requested"), text(when(entry.at_ms))));
         }
         grid = grid
-            .child(row("Completed", text(when(entry.completed_at_ms))))
-            .child(row("Request ID", code(shown(&entry.id))));
+            .child(row(tr("Completed"), text(when(entry.completed_at_ms))))
+            .child(row(tr("Request ID"), code(shown(&entry.id))));
         if names_host(entry) {
             grid = grid.child(row(
-                "Host ID",
+                tr("Host ID"),
                 match &entry.host_id {
                     Some(id) => code(shown(id)),
-                    None => text("Not recorded".into()),
+                    None => text(tr("Not recorded").into()),
                 },
             ));
         }
         if command {
             grid = grid
                 .child(row(
-                    "Termination",
-                    text(entry.ended.as_deref().map_or("Not recorded".into(), shown)),
+                    tr("Termination"),
+                    text(entry.ended.as_deref().map_or(tr("Not recorded").into(), shown)),
                 ))
                 .child(row(
-                    "Exit code",
+                    tr("Exit code"),
                     text(
                         entry
                             .exit_code
-                            .map_or("Not reported".into(), |code| code.to_string()),
+                            .map_or(tr("Not reported").into(), |code| code.to_string()),
                     ),
                 ));
             if let Some(signal) = &entry.signal {
-                grid = grid.child(row("Signal", text(shown(signal))));
+                grid = grid.child(row(tr("Signal"), text(shown(signal))));
             }
         }
-        grid = grid.child(row("Recorded outcome", text(shown(&entry.outcome))));
+        grid = grid.child(row(tr("Recorded outcome"), text(shown(&entry.outcome))));
         let mut details = div()
             .flex()
             .flex_col()
@@ -1088,14 +1087,14 @@ impl Activity {
             let show = ui::small_button(
                 ElementId::Name(format!("activity-host-{key}").into()),
                 Some("server"),
-                "Show host",
+                tr("Show host"),
             )
             .outline();
             buttons = buttons.child(match self.library_host(entry) {
                 Some(id) => show
                     .on_click(move |_, _, cx| crate::connections::show_host_in_library(id.clone(), cx))
                     .into_any_element(),
-                None => show.disabled(true).tooltip(HOST_GONE).into_any_element(),
+                None => show.disabled(true).tooltip(tr(HOST_GONE)).into_any_element(),
             });
         }
         if !entry.command.is_empty() {
@@ -1107,14 +1106,14 @@ impl Activity {
                         ElementId::Name(format!("activity-copy-{key}").into()),
                         Some(if copied { "check" } else { "copy" }),
                         match (copied, sql, transfer, tmux) {
-                            (true, true, _, _) => "SQL copied",
-                            (true, _, true, _) => "Transfer paths copied",
-                            (true, _, _, true) => "Operation copied",
-                            (true, _, _, _) => "Command copied",
-                            (_, true, _, _) => "Copy SQL",
-                            (_, _, true, _) => "Copy transfer paths",
-                            (_, _, _, true) => "Copy operation",
-                            _ => "Copy command",
+                            (true, true, _, _) => tr("SQL copied"),
+                            (true, _, true, _) => tr("Transfer paths copied"),
+                            (true, _, _, true) => tr("Operation copied"),
+                            (true, _, _, _) => tr("Command copied"),
+                            (_, true, _, _) => tr("Copy SQL"),
+                            (_, _, true, _) => tr("Copy transfer paths"),
+                            (_, _, _, true) => tr("Copy operation"),
+                            _ => tr("Copy command"),
                         },
                     )
                     .outline()
@@ -1160,7 +1159,7 @@ fn attribution(entry: &McpAuditEntry, cx: &Context<Activity>) -> Div {
     .collect::<Vec<_>>()
     .join(" · ");
     let requester = if entry.requested_by.is_empty() {
-        "Unknown".to_owned()
+        tr("Unknown").to_owned()
     } else {
         entry
             .requested_by
@@ -1179,15 +1178,12 @@ fn attribution(entry: &McpAuditEntry, cx: &Context<Activity>) -> Div {
         .flex_col()
         .gap(rems(0.25))
         .text_color(cx.theme().muted_foreground)
-        .child(format!("Observed requester: {requester}{id}"))
-        .child(format!(
-            "Self-reported client: {}",
-            if client.is_empty() {
+        .child(message("Observed requester: {0}{1}", &[&requester, &id]))
+        .child(message("Self-reported client: {0}", &[&(if client.is_empty() {
                 "Unknown"
             } else {
                 &client
-            }
-        ))
+            })]))
 }
 
 /// An entry's host in its title, which shows that host's details in the library window: underlined in the primary colour under
@@ -1340,27 +1336,24 @@ impl Render for Activity {
         let muted = theme.muted_foreground;
         let loaded = self.revision.is_some();
         let mut page = ui::page("ai-activity").child(ui::page_header(
-            "AI activity",
+            tr("AI activity"),
             loaded.then_some(self.entries.len()),
-            Some("What AI clients did through Lunport, newest first. Output and authentication answers are never recorded.".into()),
+            Some(tr("What AI clients did through Lunport, newest first. Output and authentication answers are never recorded.").into()),
             None,
             cx,
         ));
         if let Some(error) = &self.audit_error {
             page = page.child(ui::alert(
-                format!(
-                    "Audit persistence error: {}. Completed commands are not retried.",
-                    shown(error)
-                ),
+                message("Audit persistence error: {0}. Completed commands are not retried.", &[&shown(error)]),
                 None,
                 cx,
             ));
         }
         if let Some(error) = &self.load_error {
             page = page.child(ui::alert(
-                format!("AI activity could not be loaded. {}", shown(error)),
+                message("AI activity could not be loaded. {0}", &[&shown(error)]),
                 Some(
-                    ui::small_button("activity-retry", None, "Retry")
+                    ui::small_button("activity-retry", None, tr("Retry"))
                         .ghost()
                         .on_click(cx.listener(|this, _, _, cx| this.reload(cx)))
                         .into_any_element(),
@@ -1376,7 +1369,7 @@ impl Render for Activity {
                         .text_center()
                         .text_size(rems(0.875))
                         .text_color(muted)
-                        .child("Loading AI activity…"),
+                        .child(tr("Loading AI activity…")),
                 );
             }
             return page;
@@ -1384,9 +1377,9 @@ impl Render for Activity {
         if self.entries.is_empty() {
             return page.child(empty_box(
                 "bot",
-                "No AI activity yet",
-                "Commands, file transfers, tunnels, databases, host and route changes and server key checks that AI clients ask Lunport for appear here with their results.",
-                ui::button("activity-set-up", None, "Set up AI access")
+                tr("No AI activity yet"),
+                tr("Commands, file transfers, tunnels, databases, host and route changes and server key checks that AI clients ask Lunport for appear here with their results."),
+                ui::button("activity-set-up", None, tr("Set up AI access"))
                     .outline()
                     .on_click(|_, _, cx| crate::settings::open_ai_access(cx))
                     .into_any_element(),
@@ -1432,9 +1425,9 @@ impl Render for Activity {
         if visible.is_empty() {
             page = page.child(empty_box(
                 "search",
-                "No activity matches these filters",
-                "Try another client, host or result.",
-                ui::button("activity-clear", None, "Clear filters")
+                tr("No activity matches these filters"),
+                tr("Try another client, host or result."),
+                ui::button("activity-clear", None, tr("Clear filters"))
                     .outline()
                     .on_click(cx.listener(|this, _, window, cx| this.clear_filters(window, cx)))
                     .into_any_element(),
@@ -1449,7 +1442,7 @@ impl Render for Activity {
             let mut groups: Vec<(String, Vec<AnyElement>)> = vec![];
             for (key, entry) in visible.iter().take(self.shown) {
                 let day = recorded_time(entry_time(entry), now).map_or_else(
-                    || "Time unavailable".to_owned(),
+                    || tr("Time unavailable").to_owned(),
                     |time: RecordedTime| time.day,
                 );
                 let card = self.entry(key.clone(), entry, now, cx);
@@ -1478,7 +1471,7 @@ impl Render for Activity {
             if visible.len() > self.shown {
                 list = list.child(
                     div().flex().justify_center().child(
-                        ui::button("activity-more", None, "Show 100 more")
+                        ui::button("activity-more", None, tr("Show 100 more"))
                             .outline()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.shown += PAGE;
@@ -1494,7 +1487,7 @@ impl Render for Activity {
                 .text_center()
                 .text_size(rems(0.75))
                 .text_color(muted)
-                .child("Lunport keeps the latest 1,000 AI entries on this computer."),
+                .child(tr("Lunport keeps the latest 1,000 AI entries on this computer.")),
         )
     }
 }

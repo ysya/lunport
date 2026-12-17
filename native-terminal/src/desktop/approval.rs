@@ -1,6 +1,7 @@
 //! A request belongs to one terminal and disappears when that terminal resolves or closes it. Each is laid out as the web
 //! interface's decision windows are: a header with the question's symbol and title, its context in a column that scrolls, the
 //! answer under it and the buttons at the bottom, which stay in view however small the window or panel is.
+use crate::i18n::{message, tr};
 use crate::ai_request::reveal;
 use crate::ui;
 use gpui::{
@@ -150,7 +151,7 @@ impl ApprovalView {
             Err(_) if question => {
                 self.abandoned = true;
                 self.error = Some(
-                    "Could not submit this question. Input was cleared; start a fresh connection request.".into(),
+                    tr("Could not submit this question. Input was cleared; start a fresh connection request.").into(),
                 );
             }
             Err(e) => self.error = Some(e),
@@ -299,29 +300,26 @@ enum AgreeingIn {
 
 /// Who asked, when an AI client's request opened the window: the client as the owner observed it.
 fn asked_by(ai: &AiAsker) -> String {
-    format!(
-        "Asked by {}, an AI client using Lunport AI access.",
-        reveal(&ai.client)
-    )
+    message("Asked by {0}, an AI client using Lunport AI access.", &[&reveal(&ai.client)])
 }
 
 /// What goes ahead without per-operation review once the person agrees in this window, in Auto-log. Nothing does in Ask mode or
 /// after a verification.
 fn unreviewed_note(ai: &AiAsker, window: AgreeingIn) -> Option<String> {
     let once = match window {
-        AgreeingIn::HostKey => "once you trust this key",
-        AgreeingIn::Grant => "once the grant is active",
-        AgreeingIn::Question => "once you answer",
+        AgreeingIn::HostKey => tr("once you trust this key"),
+        AgreeingIn::Grant => tr("once the grant is active"),
+        AgreeingIn::Question => tr("once you answer"),
     };
     Some(match ai.unreviewed? {
-        Unreviewed::Tunnel => format!("Auto-log is on: {once}, the tunnel the AI client asked for starts right away, without review."),
-        Unreviewed::Database => format!("Auto-log is on: {once}, the database the AI client asked for starts right away, without review."),
-        Unreviewed::DatabaseQuery => format!("Auto-log is on: {once}, the AI client's read-only database query runs without per-query review."),
-        Unreviewed::Transfer => format!("Auto-log is on: {once}, the AI client’s file transfer starts right away, without review."),
+        Unreviewed::Tunnel => message("Auto-log is on: {0}, the tunnel the AI client asked for starts right away, without review.", &[&once]),
+        Unreviewed::Database => message("Auto-log is on: {0}, the database the AI client asked for starts right away, without review.", &[&once]),
+        Unreviewed::DatabaseQuery => message("Auto-log is on: {0}, the AI client's read-only database query runs without per-query review.", &[&once]),
+        Unreviewed::Transfer => message("Auto-log is on: {0}, the AI client’s file transfer starts right away, without review.", &[&once]),
         Unreviewed::Command if window == AgreeingIn::Grant => {
-            "Auto-log is on: while the grant lasts, the AI client’s commands run without per-command review.".into()
+            tr("Auto-log is on: while the grant lasts, the AI client’s commands run without per-command review.").into()
         }
-        Unreviewed::Command => format!("Auto-log is on: {once}, the AI client’s command runs right away, without per-command review."),
+        Unreviewed::Command => message("Auto-log is on: {0}, the AI client’s command runs right away, without per-command review.", &[&once]),
     })
 }
 
@@ -331,7 +329,7 @@ fn pinned_on(ms: u64) -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64);
     let Some(time) = lunport_service::desktop_core::activity::recorded_time(ms, now) else {
-        return "an unknown date".into();
+        return tr("an unknown date").into();
     };
     // `full` reads "Nov 15, 2023 6:13:00 AM GMT+1": the date, then the time without its seconds.
     let words: Vec<&str> = time.full.split(' ').collect();
@@ -346,25 +344,22 @@ fn pinned_on(ms: u64) -> String {
 
 fn host_key_title(r: &HostKeyRequest) -> &'static str {
     if r.changed.is_some() {
-        "Server identity changed"
+        tr("Server identity changed")
     } else {
-        "Verify server identity"
+        tr("Verify server identity")
     }
 }
 
 fn host_key_body(r: &HostKeyRequest) -> String {
     if r.changed.is_some() {
-        return "This key differs from the saved identity. The connection may be intercepted. Refuse unless you have verified why the server's key changed.".into();
+        return tr("This key differs from the saved identity. The connection may be intercepted. Refuse unless you have verified why the server's key changed.").into();
     }
     // The library already has this very key (another device saved it, or this one before its approval lapsed): each device still
     // decides.
     if let Some(saved) = &r.saved {
-        return format!(
-            "This key matches the one saved in your library on {}. Each device confirms a server key once before using it.",
-            pinned_on(saved.pinned_at_ms)
-        );
+        return message("This key matches the one saved in your library on {0}. Each device confirms a server key once before using it.", &[&pinned_on(saved.pinned_at_ms)]);
     }
-    "This server is new to Lunport. Compare its fingerprint with a trusted source before connecting.".into()
+    tr("This server is new to Lunport. Compare its fingerprint with a trusted source before connecting.").into()
 }
 
 fn host_key_endpoint(r: &HostKeyRequest) -> String {
@@ -378,22 +373,22 @@ fn host_key_endpoint(r: &HostKeyRequest) -> String {
 
 fn auth_title(r: &AuthRequest) -> &'static str {
     if r.grant.is_some() {
-        "Request a grant"
+        tr("Request a grant")
     } else if r.kind == "sudo" {
-        "Sudo authorization"
+        tr("Sudo authorization")
     } else if r.database.is_some() {
-        "Database sign-in"
+        tr("Database sign-in")
     } else {
-        "SSH authentication"
+        tr("SSH authentication")
     }
 }
 
 fn answer_label(kind: &str) -> &'static str {
     match kind {
-        "sudo" => "Sudo password",
-        "password" => "Password",
-        "passphrase" => "Key passphrase",
-        _ => "Authentication answer",
+        "sudo" => tr("Sudo password"),
+        "password" => tr("Password"),
+        "passphrase" => tr("Key passphrase"),
+        _ => tr("Authentication answer"),
     }
 }
 
@@ -651,7 +646,7 @@ impl ApprovalView {
                         .flex()
                         .flex_col()
                         .gap(rems(0.25))
-                        .child(small("Server", muted))
+                        .child(small(tr("Server"), muted))
                         .child(exact(server, foreground, cx)),
                 )
                 .child(
@@ -661,7 +656,7 @@ impl ApprovalView {
                         .flex_col()
                         .items_end()
                         .gap(rems(0.25))
-                        .child(small("Key type", muted))
+                        .child(small(tr("Key type"), muted))
                         .child(exact(reveal(&r.algorithm), foreground, cx)),
                 )
                 .into_any_element(),
@@ -672,7 +667,7 @@ impl ApprovalView {
             .small()
             .size(rems(1.5))
             .icon(ui::icon(if self.copied { "check" } else { "copy" }).size(rems(0.75)))
-            .tooltip("Copy server fingerprint")
+            .tooltip(tr("Copy server fingerprint"))
             .on_click(cx.listener(move |this, _, _, cx| this.copy(fingerprint.clone(), cx)));
         let theme = cx.theme();
         body.push(
@@ -700,9 +695,9 @@ impl ApprovalView {
                                 .text_size(rems(0.75))
                                 .font_weight(FontWeight::MEDIUM)
                                 .child(if changed {
-                                    "Presented fingerprint"
+                                    tr("Presented fingerprint")
                                 } else {
-                                    "SHA-256 fingerprint"
+                                    tr("SHA-256 fingerprint")
                                 }),
                         )
                         .child(copy),
@@ -718,7 +713,7 @@ impl ApprovalView {
                     .flex_col()
                     .gap(rems(0.25))
                     .child(
-                        small(format!("Saved fingerprint · {}", pinned_on(old.pinned_at_ms)), muted)
+                        small(message("Saved fingerprint · {0}", &[&pinned_on(old.pinned_at_ms)]), muted)
                             .font_weight(FontWeight::MEDIUM),
                     )
                     .child(exact(reveal(&old.fingerprint), muted, cx))
@@ -728,9 +723,9 @@ impl ApprovalView {
             body.push(relaxed(host_key_body(r), muted).flex_none().into_any_element());
         }
         let (refuse, trust) = if changed {
-            ("Refuse", "Accept new key")
+            (tr("Refuse"), tr("Accept new key"))
         } else {
-            ("Cancel", "Trust this key")
+            (tr("Cancel"), tr("Trust this key"))
         };
         let trust = ui::small_button("answer-prompt", None, trust)
             .disabled(!self.armed || self.sent)
@@ -867,7 +862,7 @@ impl ApprovalView {
                     .child(div().font_weight(FontWeight::MEDIUM).child(reveal(&hop.alias)))
                     .child(exact(hop_line(&hop.user, &hop.hostname, hop.port), muted, cx))
             } else {
-                context.child("Server context: Unknown")
+                context.child(tr("Server context: Unknown"))
             };
             body.push(context.into_any_element());
             // The server controls its prompt, while the verified destination above is supplied by the owner.
@@ -875,9 +870,9 @@ impl ApprovalView {
                 div()
                     .flex_none()
                     .child(div().mb(rems(0.25)).text_color(muted).child(if r.kind == "sudo" {
-                        "Sudo request".to_owned()
+                        tr("Sudo request").to_owned()
                     } else {
-                        format!("Server prompt · {}", reveal(&r.kind))
+                        message("Server prompt · {0}", &[&reveal(&r.kind)])
                     }))
                     .child(reveal(&r.text))
                     .into_any_element(),
@@ -904,7 +899,7 @@ impl ApprovalView {
                             ui::icon(if details { "chevron-down" } else { "chevron-right" })
                                 .size(rems(0.75)),
                         )
-                        .child("Connection details"),
+                        .child(tr("Connection details")),
                 )
                 .when(details, |section| {
                     section.child(
@@ -913,10 +908,10 @@ impl ApprovalView {
                             .flex()
                             .flex_col()
                             .gap(rems(0.25))
-                            .child(exact(format!("Request: {}", reveal(&r.request_id)), muted, cx))
-                            .child(exact(format!("Question: {}", reveal(&r.id)), muted, cx))
+                            .child(exact(message("Request: {0}", &[&reveal(&r.request_id)]), muted, cx))
+                            .child(exact(message("Question: {0}", &[&reveal(&r.id)]), muted, cx))
                             .children(r.hop.as_ref().map(|hop| {
-                                exact(format!("Host ID: {}", reveal(&hop.host_id)), muted, cx)
+                                exact(message("Host ID: {0}", &[&reveal(&hop.host_id)]), muted, cx)
                             })),
                     )
                 })
@@ -925,18 +920,18 @@ impl ApprovalView {
 
         // What the person answers with, under the context, or what became of the question.
         let over = if expired {
-            Some(small("This question expired. Previous input was cleared. Start a fresh connection request to retry.", danger))
+            Some(small(tr("This question expired. Previous input was cleared. Start a fresh connection request to retry."), danger))
         } else if self.sent {
             Some(small(
                 if grant.is_some() {
-                    "Request sent. Lunport is requesting the grant…"
+                    tr("Request sent. Lunport is requesting the grant…")
                 } else {
-                    "Answer cleared. Waiting for the server…"
+                    tr("Answer cleared. Waiting for the server…")
                 },
                 muted,
             ))
         } else if self.abandoned {
-            Some(small("This answer was abandoned. Previous input was cleared. Start a fresh connection request to retry.", danger))
+            Some(small(tr("This answer was abandoned. Previous input was cleared. Start a fresh connection request to retry."), danger))
         } else {
             None
         };
@@ -951,7 +946,7 @@ impl ApprovalView {
             ready = whole_minutes(&length).is_some_and(|n| (1..=max).contains(&n))
                 && justification_acceptable(&justification);
             let suggested = grant.suggested.as_ref();
-            let suggested_by = r.ai.as_ref().map(|ai| format!("Suggested by {}", reveal(&ai.client)));
+            let suggested_by = r.ai.as_ref().map(|ai| message("Suggested by {0}", &[&reveal(&ai.client)]));
             let justification_suggested = suggested_by.is_some()
                 && suggested.and_then(|s| s.justification.as_deref()) == Some(justification.as_str());
             let minutes_suggested = suggested_by.is_some()
@@ -966,7 +961,7 @@ impl ApprovalView {
                         .flex()
                         .flex_col()
                         .gap(rems(0.25))
-                        .child(label("Justification"))
+                        .child(label(tr("Justification")))
                         .child(justification_field(input, cx))
                         .when(justification_suggested, |field| {
                             field.child(small(suggested_by.clone().unwrap_or_default(), muted))
@@ -986,7 +981,7 @@ impl ApprovalView {
                                         });
                                         cx.notify();
                                     }))
-                                    .child("Use my last justification"),
+                                    .child(tr("Use my last justification")),
                             )
                         }),
                 )
@@ -995,26 +990,26 @@ impl ApprovalView {
                         .flex()
                         .flex_col()
                         .gap(rems(0.25))
-                        .child(label("Duration (minutes)"))
+                        .child(label(tr("Duration (minutes)")))
                         .child(Input::new(minutes).w(rems(7.)).h(rems(2.)).text_size(rems(FIELD_TEXT)))
                         .when(minutes_suggested, |field| {
                             field.child(small(suggested_by.clone().unwrap_or_default(), muted))
                         })
                         .when(suggested.is_some_and(|s| s.capped_from.is_some()), |field| {
                             field.child(small(
-                                format!("Capped at {max} minutes, the entitlement’s maximum."),
+                                message("Capped at {0} minutes, the entitlement’s maximum.", &[&max]),
                                 muted,
                             ))
                         })
                         .when(grant.max_minutes.is_none(), |field| {
                             field.child(small(
-                                format!("The entitlement’s maximum is unknown; Lunport allows up to {max} minutes."),
+                                message("The entitlement’s maximum is unknown; Lunport allows up to {0} minutes.", &[&max]),
                                 muted,
                             ))
                         }),
                 )
                 .child(small(
-                    "Requested as you through Privileged Access Manager, for at most what the entitlement allows. The justification is kept for next time.",
+                    tr("Requested as you through Privileged Access Manager, for at most what the entitlement allows. The justification is kept for next time."),
                     muted,
                 ));
         } else if let Some(input) = &self.input {
@@ -1038,7 +1033,7 @@ impl ApprovalView {
                     .size(rems(2.))
                     .flex_none()
                     .icon(ui::icon(if shown { "eye-off" } else { "eye" }).size(rems(1.)))
-                    .tooltip(if shown { "Hide answer" } else { "Show answer" })
+                    .tooltip(if shown { tr("Hide answer") } else { tr("Show answer") })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.shown = !this.shown;
                         let masked = !this.shown;
@@ -1047,9 +1042,9 @@ impl ApprovalView {
                     }))
             });
             let hint = if r.database.is_some() {
-                Some("Lunport keeps this password until it quits. To save it, edit the database.")
+                Some(tr("Lunport keeps this password until it quits. To save it, edit the database."))
             } else if r.kind == "password" {
-                Some("Used for this connection only. Save a password for this device in the host’s settings.")
+                Some(tr("Used for this connection only. Save a password for this device in the host’s settings."))
             } else {
                 None
             };
@@ -1059,7 +1054,7 @@ impl ApprovalView {
                 .children(hint.map(|hint| small(hint, muted)))
                 .when(r.kind == "sudo", |response| {
                     response.child(small(
-                        "Used for this sudo command only. Lunport does not save or share it with the AI client.",
+                        tr("Used for this sudo command only. Lunport does not save or share it with the AI client."),
                         muted,
                     ))
                 });
@@ -1068,11 +1063,11 @@ impl ApprovalView {
             response.child(small(error, danger))
         });
         let submit = if self.sent {
-            if grant.is_some() { "Requesting…" } else { "Sending…" }
+            if grant.is_some() { tr("Requesting…") } else { tr("Sending…") }
         } else if grant.is_some() {
-            "Request"
+            tr("Request")
         } else {
-            "Submit"
+            tr("Submit")
         };
         Decision {
             icon: if grant.is_some() { "shield-check" } else { "key-round" },
@@ -1083,7 +1078,7 @@ impl ApprovalView {
             body,
             response: Some(response.into_any_element()),
             actions: vec![
-                ui::button("cancel-prompt", None, "Cancel")
+                ui::button("cancel-prompt", None, tr("Cancel"))
                     .outline()
                     .disabled(self.sent)
                     .on_click(cx.listener(|this, _, _, cx| this.submit(false, cx)))
@@ -1142,7 +1137,7 @@ fn open(
 ) -> Result<gpui::AnyWindowHandle, String> {
     let title = match &prompt {
         Prompt::HostKey(_) => "Lunport",
-        Prompt::Authentication(_) => "Lunport — Authentication",
+        Prompt::Authentication(_) => tr("Lunport — Authentication"),
     };
     let answer = std::rc::Rc::new(answer);
     let dismiss = answer.clone();

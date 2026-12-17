@@ -1,3 +1,4 @@
+use crate::i18n::{message, tr};
 #[cfg(feature = "owned-core")]
 mod choices;
 #[cfg(feature = "owned-core")]
@@ -482,7 +483,7 @@ impl Workspace {
         {
             return true;
         }
-        self.notice = Some("Close a terminal before opening another (maximum 8).".into());
+        self.notice = Some(tr("Close a terminal before opening another (maximum 8).").into());
         cx.notify();
         false
     }
@@ -589,7 +590,7 @@ impl Workspace {
                     if result.is_ok() {
                         this.remember_connection(&opened, cx);
                     }
-                    this.notice = Some(result.err().unwrap_or_else(|| "Opened the external terminal.".into()));
+                    this.notice = Some(result.err().unwrap_or_else(|| tr("Opened the external terminal.").into()));
                     cx.notify();
                 });
             }).detach();
@@ -727,7 +728,7 @@ impl Workspace {
                     this.receive(
                         id,
                         attempt,
-                        Event::Ended("Terminal transport closed.".into()),
+                        Event::Ended(tr("Terminal transport closed.").into()),
                         cx,
                     )
                 });
@@ -738,7 +739,7 @@ impl Workspace {
             attempt,
             view: terminal,
             port,
-            status: "Connecting…".into(),
+            status: tr("Connecting…").into(),
             health: Default::default(),
             ended: false,
             failed: false,
@@ -784,10 +785,10 @@ impl Workspace {
                     crate::terminal::question::ask(
                         *prompt,
                         move |p, value| {
-                            let port = port.upgrade().ok_or("Terminal closed")?;
+                            let port = port.upgrade().ok_or(tr("Terminal closed"))?;
                             let session = port.session.borrow();
                             let Some(ShellLink::Broker(session)) = session.as_ref() else {
-                                return Err("Terminal closed".into());
+                                return Err(tr("Terminal closed").into());
                             };
                             session.answer_prompt(p, value)
                         },
@@ -799,11 +800,11 @@ impl Workspace {
                 shell.port.ready.set(true);
                 let (cols, rows) = shell.port.dimensions.get();
                 shell.port.resize(cols, rows);
-                shell.status = "Connected".into();
+                shell.status = tr("Connected").into();
                 shell.recovery.opened(std::time::Instant::now());
             }
             Event::TmuxSessions(_) => {
-                shell.status = "Unexpected tmux session list for an SSH shell.".into()
+                shell.status = tr("Unexpected tmux session list for an SSH shell.").into()
             }
             Event::Status(warning) if shell.port.ready.get() => shell.health.warn(warning, std::time::Instant::now()),
             Event::Status(status) => shell.status = status,
@@ -918,7 +919,7 @@ impl Workspace {
                 if crate::system::last_window(window, cx)
                     && crate::connections::new_default_launcher(window.display(cx).map(|d| d.id()), cx).is_none()
                 {
-                    this.notice = Some("Could not open Connections. Workspace stayed open.".into());
+                    this.notice = Some(tr("Could not open Connections. Workspace stayed open.").into());
                     cx.notify();
                     return;
                 }
@@ -954,7 +955,7 @@ impl Workspace {
 
         #[cfg(feature = "owned-core")]
         if self.tabs.iter().any(|tab| tab.content.busy(cx)) {
-            self.notice = Some("Wait for the file transfer to finish before closing this window.".into());
+            self.notice = Some(tr("Wait for the file transfer to finish before closing this window.").into());
             cx.notify();
             return false;
         }
@@ -997,7 +998,7 @@ impl Workspace {
         }
         if self.tabs.iter().any(|tab| tab.content.busy(cx)) {
             crate::system::reveal(window, cx);
-            self.notice = Some("Wait for the file transfer to finish before quitting.".into());
+            self.notice = Some(tr("Wait for the file transfer to finish before quitting.").into());
             cx.notify();
             return None;
         }
@@ -1013,20 +1014,20 @@ impl Workspace {
         let (message, detail, answers): (String, Option<String>, [&str; 2]) = match id.and_then(|id| self.tab(id)) {
             Some(tab) if tmux(tab).is_some() => (
                 match tmux(tab).flatten() {
-                    Some(session) => format!("Detach from {session}?"),
-                    None => "Detach from tmux?".into(),
+                    Some(session) => message("Detach from {0}?", &[&session]),
+                    None => tr("Detach from tmux?").into(),
                 },
-                Some("The remote tmux configuration may end this session when its last client detaches.".into()),
-                ["Cancel", "Detach"],
+                Some(tr("The remote tmux configuration may end this session when its last client detaches.").into()),
+                [tr("Cancel"), tr("Detach")],
             ),
             #[cfg(feature = "owned-core")]
             Some(Tab {
                 content: Content::Console(_),
                 ..
             }) => (
-                "Close SQL console?".into(),
-                Some("The SQL in its editor and its results will be discarded. A statement that is still running stops.".into()),
-                ["Cancel", "Close console"],
+                tr("Close SQL console?").into(),
+                Some(tr("The SQL in its editor and its results will be discarded. A statement that is still running stops.").into()),
+                [tr("Cancel"), tr("Close console")],
             ),
             Some(_) => {
                 // Asked only for a terminal whose session runs while the setting is on, which is when the question exists.
@@ -1074,16 +1075,16 @@ impl Workspace {
 /// tmux server ends its session with its last client.
 fn window_close_question(terminals: bool, consoles: bool, remote_may_end: bool) -> Option<crate::quit::Question> {
     let (title, answers) = if terminals {
-        ("Disconnect all terminals and close this window?", ["Cancel", "Disconnect"])
+        (tr("Disconnect all terminals and close this window?"), [tr("Cancel"), tr("Disconnect")])
     } else if consoles {
-        ("Close all SQL consoles and close this window?", ["Cancel", "Close"])
+        (tr("Close all SQL consoles and close this window?"), [tr("Cancel"), tr("Close")])
     } else {
         return None;
     };
     let detail: Vec<&str> = [
         (terminals && remote_may_end)
-            .then_some("The remote tmux server is configured to end the session when its last client detaches."),
-        consoles.then_some("SQL in the console editors and their results will be discarded."),
+            .then_some(tr("The remote tmux server is configured to end the session when its last client detaches.")),
+        consoles.then_some(tr("SQL in the console editors and their results will be discarded.")),
     ]
     .into_iter()
     .flatten()
@@ -1124,25 +1125,25 @@ fn shell_end_question(way: ShellEnd, live: bool, confirm: bool) -> Option<crate:
     }
     let (title, detail, answer) = match way {
         ShellEnd::Close => (
-            "Close terminal?",
-            "This ends this SSH session. Running commands may stop. Reconnecting opens a new shell.",
-            "Close terminal",
+            tr("Close terminal?"),
+            tr("This ends this SSH session. Running commands may stop. Reconnecting opens a new shell."),
+            tr("Close terminal"),
         ),
         ShellEnd::Disconnect => (
-            "Disconnect session?",
-            "This ends this SSH session. Running commands may stop. The tab keeps its output, and Reconnect opens a new shell.",
-            "Disconnect",
+            tr("Disconnect session?"),
+            tr("This ends this SSH session. Running commands may stop. The tab keeps its output, and Reconnect opens a new shell."),
+            tr("Disconnect"),
         ),
         ShellEnd::Reconnect => (
-            "Reconnect terminal?",
-            "This ends the current SSH session and opens a new shell. Running commands may stop. Previous output stays in this tab.",
-            "Reconnect",
+            tr("Reconnect terminal?"),
+            tr("This ends the current SSH session and opens a new shell. Running commands may stop. Previous output stays in this tab."),
+            tr("Reconnect"),
         ),
     };
     Some(crate::quit::Question {
         title,
         detail: Some(detail.into()),
-        answers: ["Cancel", answer],
+        answers: [tr("Cancel"), answer],
     })
 }
 

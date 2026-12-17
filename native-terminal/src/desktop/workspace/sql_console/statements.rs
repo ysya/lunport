@@ -1,4 +1,5 @@
 //! PostgreSQL statement boundaries in UTF-8 byte offsets of the editor document.
+use crate::i18n::tr;
 use std::ops::Range;
 
 const MAX_BATCH: usize = 50;
@@ -122,7 +123,7 @@ pub(super) fn to_run(
     all: bool,
 ) -> Result<Vec<Range<usize>>, &'static str> {
     const NONE: &str = "Place the cursor in a statement.";
-    let selected = text.get(selection.clone()).ok_or(NONE)?;
+    let selected = text.get(selection.clone()).ok_or(tr(NONE))?;
     let found: Vec<_> = if all {
         split(text, 0).take(MAX_BATCH + 1).collect()
     } else if !selection.is_empty() {
@@ -147,7 +148,7 @@ pub(super) fn to_run(
                 break;
             }
             return if text[cursor..range.end].contains('\n') {
-                Err(NONE)
+                Err(tr(NONE))
             } else {
                 Ok(vec![range])
             };
@@ -158,8 +159,8 @@ pub(super) fn to_run(
             .collect()
     };
     match found.len() {
-        0 => Err(NONE),
-        n if n > MAX_BATCH => Err("Run all runs at most 50 statements. Select fewer and run them."),
+        0 => Err(tr(NONE)),
+        n if n > MAX_BATCH => Err(tr("Run all runs at most 50 statements. Select fewer and run them.")),
         _ => Ok(found),
     }
 }

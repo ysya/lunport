@@ -49,6 +49,8 @@ impl Fixture {
                         "SELECT 3;" => "3",
                         "SELECT 2" => "2",
                         #[cfg(debug_assertions)]
+                        super::preview::MANY_ORDERS => return Ok(super::preview::many_rows()),
+                        #[cfg(debug_assertions)]
                         statement if statement == lunport_service::desktop_core::sql::table_preview_sql("public", "orders") => {
                             return Ok(super::preview::rows());
                         }
@@ -212,6 +214,118 @@ async fn complete(
     .unwrap();
 }
 
+#[cfg(debug_assertions)]
+async fn browse_rows(document: &Entity<SqlConsole>, run_all: &str, cx: &mut AsyncWindowContext) {
+    let script = format!("{}\nSELECT 3;", super::preview::MANY_ORDERS);
+    cx.update(|window, cx| {
+        let editor = document.read(cx).editor.clone();
+        editor.update(cx, |input, cx| {
+            input.set_value(script.clone(), window, cx);
+            input.focus(window, cx);
+        });
+    }).unwrap();
+    press(run_all, cx).await;
+    until(|cx| document.read(cx).phase == Phase::Ready, cx).await;
+    next_frame(cx).await;
+    for key in ["f6", "space", "down", "down", "up"] {
+        press(key, cx).await;
+    }
+    cx.update(|window, cx| {
+        let view = document.read(cx);
+        assert!(view.grid_focus.is_focused(window));
+        let grid = view.grid().unwrap();
+        assert_eq!(grid.selected_row, Some(1));
+        assert!(grid.details);
+        assert!(grid.rows_scroll.is_scrollable());
+    }).unwrap();
+    for key in ["right", "end"] {
+        press(key, cx).await;
+    }
+    let position = |grid: &Grid| (grid.columns_scroll.offset().x, grid.rows_scroll.0.borrow().base_handle.offset().y);
+    let saved = document.read_with(cx, |view, _| {
+        let grid = view.grid().unwrap();
+        assert_eq!((grid.offset, grid.selected_row), (9800, Some(199)));
+        assert_eq!(grid.rows[199][0].as_deref(), Some("10000"));
+        assert!(grid.details);
+        let (x, y) = position(grid);
+        assert!(y < gpui::px(0.));
+        if grid.columns_scroll.max_offset().width > gpui::px(0.) {
+            assert!(x < gpui::px(0.));
+        }
+        (x, y)
+    }).unwrap();
+    for index in [1, 0] {
+        document.update(cx, |view, cx| {
+            view.selected = index;
+            cx.notify();
+        }).unwrap();
+        next_frame(cx).await;
+        document.read_with(cx, |view, _| {
+            let grid = view.grid().unwrap();
+            assert_eq!(position(grid), if index == 0 { saved } else { Default::default() });
+            assert_eq!(grid.details, index == 0);
+        }).unwrap();
+    }
+    press("pageup", cx).await;
+    document.read_with(cx, |view, _| {
+        assert!(view.grid().unwrap().selected_row.unwrap() < 198);
+    }).unwrap();
+    press("pagedown", cx).await;
+    cx.update(|window, cx| {
+        document.update(cx, |view, cx| {
+            assert_eq!(view.grid().unwrap().selected_row, Some(199));
+            view.go_to_row(199, window, cx);
+        });
+    }).unwrap();
+    next_frame(cx).await;
+    press("down", cx).await;
+    document.read_with(cx, |view, _| {
+        let grid = view.grid().unwrap();
+        assert_eq!((grid.offset, grid.selected_row), (200, Some(0)));
+        assert_eq!(grid.rows[0][0].as_deref(), Some("201"));
+        assert!(grid.details);
+    }).unwrap();
+    press("up", cx).await;
+    document.read_with(cx, |view, _| {
+        let grid = view.grid().unwrap();
+        assert_eq!((grid.offset, grid.selected_row), (0, Some(199)));
+        assert!(grid.details);
+    }).unwrap();
+    for key in ["home", "escape"] {
+        press(key, cx).await;
+    }
+    document.read_with(cx, |view, _| {
+        let grid = view.grid().unwrap();
+        assert_eq!(grid.selected_row, Some(0));
+        assert!(!grid.details);
+        assert_eq!(grid.rows_scroll.0.borrow().base_handle.offset().y, gpui::px(0.));
+    }).unwrap();
+    press("space", cx).await;
+    cx.update(|window, cx| {
+        let view = document.read(cx);
+        assert!(view.grid().unwrap().details);
+        view.field_filter.read(cx).focus_handle(cx).focus(window);
+    }).unwrap();
+    next_frame(cx).await;
+    press("space", cx).await;
+    cx.update(|window, cx| {
+        let view = document.read(cx);
+        assert_eq!(view.field_filter.read(cx).value(), " ");
+        assert!(view.grid().unwrap().details);
+        view.grid_focus.focus(window);
+    }).unwrap();
+    next_frame(cx).await;
+    press("space", cx).await;
+    press("f6", cx).await;
+    cx.update(|window, cx| {
+        let view = document.read(cx);
+        assert!(!view.grid().unwrap().details);
+        assert!(view.editor.read(cx).focus_handle(cx).is_focused(window));
+        assert_eq!(view.editor.read(cx).value(), script);
+    }).unwrap();
+    println!("Verified keyboard navigation across 10,000 result rows, details, and independent filter and editor focus.");
+}
+
 pub(in super::super) fn smoke(workspace: WeakEntity<Workspace>, window: &mut Window, cx: &mut App) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
@@ -310,6 +424,8 @@ async fn exercise(
     })
     .unwrap();
     expect_run(run, document, &[("SELECT 20;", "20")], cx).await;
+    #[cfg(debug_assertions)]
+    browse_rows(document, all, cx).await;
 
     cx.update(|window, cx| {
         editor.update(cx, |input, cx| {

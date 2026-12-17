@@ -1,4 +1,5 @@
 //! Ending a tmux window or the attached session once the person confirms it.
+use crate::i18n::{message, tr};
 use super::{Snapshot, TmuxView, pane_actions::PaneTarget};
 use gpui::{App, Context, EventEmitter, PromptLevel, Window};
 
@@ -32,20 +33,14 @@ impl Target {
     fn confirmation(&self) -> (&'static str, String, &'static str) {
         match self {
             Self::Window { name, .. } => (
-                "Terminate tmux window?",
-                format!(
-                    "This closes “{}” in every linked session and stops its processes. Any session left without windows also ends.",
-                    name.escape_debug()
-                ),
-                "Terminate window",
+                tr("Terminate tmux window?"),
+                message("This closes “{0}” in every linked session and stops its processes. Any session left without windows also ends.", &[&name.escape_debug()]),
+                tr("Terminate window"),
             ),
             Self::Session { name } => (
-                "Terminate tmux session?",
-                format!(
-                    "This ends “{}” on the host and stops processes in windows it does not share with other sessions.",
-                    name.escape_debug()
-                ),
-                "Terminate session",
+                tr("Terminate tmux session?"),
+                message("This ends “{0}” on the host and stops processes in windows it does not share with other sessions.", &[&name.escape_debug()]),
+                tr("Terminate session"),
             ),
         }
     }
@@ -103,7 +98,7 @@ impl TmuxView {
             PromptLevel::Warning,
             question,
             Some(&detail),
-            &["Cancel", agree],
+            &[tr("Cancel"), agree],
             cx,
         );
         self.ending = true;
@@ -119,7 +114,7 @@ impl TmuxView {
                         this.end(target, window, cx);
                     } else {
                         if agreed {
-                            this.status = "The tmux window closed while confirmation was open.".into();
+                            this.status = tr("The tmux window closed while confirmation was open.").into();
                         }
                         this.focus(window, cx);
                     }
@@ -169,9 +164,9 @@ impl TmuxView {
         let detail = pane_confirmation(&target.pane_id, state.dead, state.pane_count == 1);
         let answer = window.prompt(
             PromptLevel::Warning,
-            "Close tmux pane?",
+            tr("Close tmux pane?"),
             Some(&detail),
-            &["Cancel", "Close pane"],
+            &[tr("Cancel"), tr("Close pane")],
             cx,
         );
         self.ending = true;
@@ -193,7 +188,7 @@ impl TmuxView {
                     this.close_pane(&target, window, cx);
                 } else {
                     if agreed && !this.ended {
-                        this.status = "The tmux pane changed while confirmation was open.".into();
+                        this.status = tr("The tmux pane changed while confirmation was open.").into();
                     }
                     this.focus(window, cx);
                 }
@@ -228,12 +223,12 @@ impl TmuxView {
 }
 
 fn pane_confirmation(id: &str, dead: bool, last: bool) -> String {
-    let mut detail = format!("This closes pane {id}.");
+    let mut detail = message("This closes pane {0}.", &[&id]);
     if !dead {
-        detail.push_str(" Its running process stops.");
+        detail.push_str(tr(" Its running process stops."));
     }
     if last {
-        detail.push_str(" This is the last pane in its window. The window also closes, and any session left without windows ends.");
+        detail.push_str(tr(" This is the last pane in its window. The window also closes, and any session left without windows ends."));
     }
     detail
 }

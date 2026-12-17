@@ -1,4 +1,5 @@
 //! Apply launcher requests only after this window has read the current catalog.
+use crate::i18n::{message, tr};
 use super::{Library, Workspace};
 use crate::connections::Open;
 use gpui::{Context, Window};
@@ -24,7 +25,7 @@ impl Workspace {
                 self.pending_connections.push_back(Open::ConnectReadyHost(id));
                 self.refresh(cx);
             } else {
-                self.notice = Some("Wait for the workspace to finish loading.".into());
+                self.notice = Some(tr("Wait for the workspace to finish loading.").into());
                 cx.notify();
             }
             return;
@@ -33,7 +34,7 @@ impl Workspace {
             if self.pending_connections.len() < 32 {
                 self.pending_connections.push_back(action);
             } else {
-                self.notice = Some("Wait for the workspace to finish loading.".into());
+                self.notice = Some(tr("Wait for the workspace to finish loading.").into());
                 cx.notify();
             }
             return;
@@ -49,15 +50,12 @@ impl Workspace {
                 match host {
                     Some(host) if host.ready => self.open_shell(&id, window, cx),
                     Some(host) => {
-                        self.notice = Some(format!(
-                            "{} · {}. Open this host's connection details in Connections.",
-                            host.draft.alias, host.readiness,
-                        ));
+                        self.notice = Some(message("{0} · {1}. Open this host's connection details in Connections.", &[&host.draft.alias, &tr(&host.readiness)]));
                         cx.notify();
                     }
                     None => {
                         self.notice = Some(
-                            "The new host could not be loaded. Check the host in Connections.".into(),
+                            tr("The new host could not be loaded. Check the host in Connections.").into(),
                         );
                         cx.notify();
                     }
@@ -80,7 +78,7 @@ impl Workspace {
 
     fn unavailable(&mut self, cx: &mut Context<Self>) {
         self.notice =
-            Some("This item is unavailable. Refresh Connections or unlock the library.".into());
+            Some(tr("This item is unavailable. Refresh Connections or unlock the library.").into());
         cx.notify();
     }
 

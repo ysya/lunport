@@ -1,6 +1,7 @@
 //! The window that asks whether a terminal outside Lunport may open the session it asked for. Any program of the person's account can
 //! run `lunport connect`, so the answer is given here and never in the terminal that asks. It is laid out as the other decision
 //! windows are.
+use crate::i18n::tr;
 use crate::ai_request::reveal;
 use crate::approval::{Decision, decision_layout, exact, relaxed, small};
 use crate::ui;
@@ -63,15 +64,15 @@ impl Render for ConnectView {
         };
         let mut body = vec![
             relaxed(
-                "A terminal outside Lunport asks to open a session on this host. Allow it only if you ran lunport connect yourself.",
+                tr("A terminal outside Lunport asks to open a session on this host. Allow it only if you ran lunport connect yourself."),
                 muted,
             )
             .flex_none()
             .into_any_element(),
-            field("Host", endpoint(request), cx).flex_none().into_any_element(),
+            field(tr("Host"), endpoint(request), cx).flex_none().into_any_element(),
         ];
         if let Some(route) = route(request) {
-            body.push(field("Through", route, cx).flex_none().into_any_element());
+            body.push(field(tr("Through"), route, cx).flex_none().into_any_element());
         }
         let note = note(request);
         body.push(
@@ -86,7 +87,7 @@ impl Render for ConnectView {
                 .flex()
                 .flex_col()
                 .gap(rems(0.25))
-                .child(div().text_size(rems(0.75)).font_weight(FontWeight::MEDIUM).child("Asked by"))
+                .child(div().text_size(rems(0.75)).font_weight(FontWeight::MEDIUM).child(tr("Asked by")))
                 .child(exact(who_asks(&request.requested_by), foreground, cx).line_height(gpui::relative(1.625)))
                 .children(note.map(|note| relaxed(note, muted)))
                 .into_any_element(),
@@ -97,19 +98,19 @@ impl Render for ConnectView {
                 .on_click(cx.listener(move |this, _, _, cx| this.submit(answer, cx)))
         };
         let mut actions = vec![
-            ui::small_button("deny-connect", None, "Deny")
+            ui::small_button("deny-connect", None, tr("Deny"))
                 .outline()
                 .disabled(self.sent)
                 .on_click(cx.listener(|this, _, _, cx| this.submit(ConnectAnswer::Deny, cx)))
                 .into_any_element(),
         ];
         if self.request.can_remember {
-            actions.push(allow("allow-terminal", "Allow for this terminal", ConnectAnswer::Terminal, self, cx).outline().into_any_element());
+            actions.push(allow("allow-terminal", tr("Allow for this terminal"), ConnectAnswer::Terminal, self, cx).outline().into_any_element());
         }
-        actions.push(allow("allow-once", "Allow once", ConnectAnswer::Once, self, cx).primary().into_any_element());
+        actions.push(allow("allow-once", tr("Allow once"), ConnectAnswer::Once, self, cx).primary().into_any_element());
         let parts = Decision {
             icon: "square-terminal",
-            title: "Allow this terminal to connect?",
+            title: tr("Allow this terminal to connect?"),
             description: Some(reveal(&self.request.alias)),
             meta: None,
             danger: false,
@@ -124,9 +125,9 @@ impl Render for ConnectView {
 /// What is said under who asks, when the question cannot be remembered for the terminal.
 fn note(request: &ConnectRequest) -> Option<&'static str> {
     if request.requested_by.is_empty() {
-        Some("Lunport could not read which program runs the command.")
+        Some(tr("Lunport could not read which program runs the command."))
     } else if !request.can_remember {
-        Some("The command was not typed straight into a terminal's shell, so it can only be allowed once.")
+        Some(tr("The command was not typed straight into a terminal's shell, so it can only be allowed once."))
     } else {
         None
     }
@@ -153,11 +154,11 @@ fn open(
         gpui::WindowOptions {
             window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
             window_min_size: Some(gpui::size(gpui::px(400.), gpui::px(300.))),
-            titlebar: Some(gpui::TitlebarOptions { title: Some(TITLE.into()), ..Default::default() }),
+            titlebar: Some(gpui::TitlebarOptions { title: Some(tr(TITLE).into()), ..Default::default() }),
             ..crate::window_options()
         },
         move |window, cx| {
-            window.set_window_title(TITLE);
+            window.set_window_title(tr(TITLE));
             crate::settings::watch_window(window);
             window.on_window_should_close(cx, move |_, _| {
                 let _ = dismiss(ConnectAnswer::Deny);
@@ -222,7 +223,7 @@ pub(crate) fn preview(state: &str, cx: &mut App) {
 /// The programs the command came through, the outermost first, as one line.
 fn who_asks(requested_by: &[String]) -> String {
     if requested_by.is_empty() {
-        return "Unknown program".into();
+        return tr("Unknown program").into();
     }
     requested_by.iter().map(|name| reveal(name)).collect::<Vec<_>>().join(" › ")
 }

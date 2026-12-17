@@ -1,5 +1,6 @@
 //! The editor of a host, laid out as the web interface lays its editors out: a header, sections that scroll, and the action
 //! bar. It fills the drawer of the library window that holds it.
+use crate::i18n::{message, tr};
 use super::choices::{Choice, Choices, choices};
 use crate::ui;
 use gpui::{
@@ -144,7 +145,7 @@ impl RecordsEditor {
         let creating = matches!(&edit, Edit::NewHost(_));
         let group = group_id.map(|group_id| {
             use lunport_service::desktop_core::groups::HostScope;
-            let mut options = vec![("Ungrouped".to_owned(), None)];
+            let mut options = vec![(tr("Ungrouped").to_owned(), None)];
             let mut selected = None;
             for (_, group) in snapshot.groups.ordered() {
                 let writable = || {
@@ -160,8 +161,8 @@ impl RecordsEditor {
                     selected = Some(group.clone());
                 }
                 let scope = match group.group.scope {
-                    HostScope::Local => "On this device",
-                    _ => "Shared",
+                    HostScope::Local => tr("On this device"),
+                    _ => tr("Shared"),
                 };
                 options.push((
                     format!("{} · {scope}", super::group_editor::path(&snapshot.groups, &group.group.id)),
@@ -192,21 +193,21 @@ impl RecordsEditor {
                         .as_ref()
                         .and_then(|id| keys.iter().find(|k| &k.id == id))
                         .map_or(host.auth_label.as_str(), |k| k.name.as_str());
-                    format!("Keep current ({label})")
+                    message("Keep current ({0})", &[&label])
                 }
-                _ => "Keyboard-interactive".into(),
+                _ => tr("Keyboard-interactive").into(),
             };
             let mut choices = vec![KeyChoice {
                 label: current.into(),
                 auth: HostAuthentication::Keep,
             }];
             choices.push(KeyChoice {
-                label: "Password".into(),
+                label: tr("Password").into(),
                 auth: HostAuthentication::Password,
             });
             if matches!(edit, Edit::Host(_) | Edit::Duplicate(_)) {
                 choices.push(KeyChoice {
-                    label: "Keyboard-interactive".into(),
+                    label: tr("Keyboard-interactive").into(),
                     auth: HostAuthentication::Interactive,
                 });
             }
@@ -239,7 +240,7 @@ impl RecordsEditor {
                 ),
                 user: hinted(
                     original.map_or("", |h| h.user.as_str()),
-                    "OS username",
+                    tr("OS username"),
                     window,
                     cx,
                 ),
@@ -412,7 +413,7 @@ impl RecordsEditor {
                         }
                         this.password.retry = Some(target);
                         this.error =
-                            Some("Host saved. Retry or discard the password change.".into());
+                            Some(tr("Host saved. Retry or discard the password change.").into());
                     }
                     Err(error) => this.error = Some(error),
                 }
@@ -504,12 +505,12 @@ impl RecordsEditor {
             Edit::NewHost(_) => {
                 let group = self.group.as_ref()
                     .and_then(|field| field.read(cx).selected_value())
-                    .ok_or("Choose an available group or Ungrouped.")?;
+                    .ok_or(tr("Choose an available group or Ungrouped."))?;
                 let destination = match group {
                     Some(group) => Some(Box::new(
                         self.details.as_ref()
                             .and_then(|fields| fields.creation_destination(group))
-                            .ok_or("The destination Group is unavailable. Reopen the editor.")?
+                            .ok_or(tr("The destination Group is unavailable. Reopen the editor."))?
                             .clone(),
                     )),
                     None => None,

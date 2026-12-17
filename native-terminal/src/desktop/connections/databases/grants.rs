@@ -1,5 +1,6 @@
 //! The Access grants of a database's details, as the web interface's: the database's own Privileged Access Manager grant and the
 //! grant of the host it is reached through, each on a line of its own with Request grant beside it when one can be requested.
+use crate::i18n::{message, tr};
 use super::DatabasesPage;
 use crate::{ui, workspace::shown};
 use gpui::{Context, Div, FontWeight, Hsla, Task, div, prelude::*, rems};
@@ -65,15 +66,15 @@ fn busy(status: &PamStatusView, now: u64) -> bool {
 
 fn state_line(status: &PamStatusView, now: u64) -> String {
     if expired(status, now) {
-        return "Expired".into();
+        return tr("Expired").into();
     }
     match status.state.as_str() {
         "active" => status
             .active_until_ms
-            .map_or_else(|| "Active".into(), |until| format!("Active until {}", clock_time(until))),
-        "activating" => "Activating…".into(),
-        "approval_awaited" => "Awaiting approval".into(),
-        _ => "No active grant".into(),
+            .map_or_else(|| tr("Active").into(), |until| message("Active until {0}", &[&clock_time(until)])),
+        "activating" => tr("Activating…").into(),
+        "approval_awaited" => tr("Awaiting approval").into(),
+        _ => tr("No active grant").into(),
     }
 }
 
@@ -83,7 +84,7 @@ fn grant_line(status: &PamStatusView, now: u64) -> String {
         return status
             .message
             .clone()
-            .unwrap_or_else(|| "The grant could not be checked.".into());
+            .unwrap_or_else(|| tr("The grant could not be checked.").into());
     }
     let line = state_line(status, now);
     match &status.entitlement {
@@ -99,7 +100,7 @@ fn database_line(status: &PamStatusView, pam: &PamCheck, now: u64) -> Line {
     let text = if busy(status, now) || status.state == "error" {
         grant_line(status, now)
     } else {
-        format!("Needs a grant: {}", pam.entitlements.join(", "))
+        message("Needs a grant: {0}", &[&pam.entitlements.join(", ")])
     };
     if held(status, now) {
         let left = (status.state == "active")
@@ -108,10 +109,10 @@ fn database_line(status: &PamStatusView, pam: &PamCheck, now: u64) -> Line {
             .map(|until| until.saturating_sub(now));
         if let Some(left) = left.filter(|left| *left <= ENDING_SOON_MS) {
             return Line {
-                text: format!("Grant ends in {} min", left.div_ceil(60_000)),
+                text: message("Grant ends in {0} min", &[&left.div_ceil(60_000)]),
                 tone: Tone::Warning,
                 request: false,
-                note: Some("You can request a new grant when this one ends."),
+                note: Some(tr("You can request a new grant when this one ends.")),
             };
         }
         return Line { text, tone: Tone::Held, request: false, note: None };
@@ -251,7 +252,7 @@ impl DatabasesPage {
                     .text_size(rems(0.75))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.muted_foreground)
-                    .child("Access grants"),
+                    .child(tr("Access grants")),
             );
         if let Some(pam) = &needs.own {
             section = section.child(self.line("database-request-grant", "", read.own.as_ref(), pam, false, tones, cx));
@@ -281,7 +282,7 @@ impl DatabasesPage {
         let text = match (&line, read) {
             (Some(line), _) => line.text.clone(),
             (None, Some(Err(error))) => shown(error),
-            (None, _) => "Checking the grant…".into(),
+            (None, _) => tr("Checking the grant…").into(),
         };
         let color = match line.as_ref().map(|line| line.tone) {
             Some(Tone::Held) => held,
@@ -308,7 +309,7 @@ impl DatabasesPage {
                                 gpui_component::button::Button::new(id)
                                     .xsmall()
                                     .outline()
-                                    .label("Request grant")
+                                    .label(tr("Request grant"))
                                     .disabled(self.busy)
                                     .on_click(cx.listener(move |page, _, _, cx| page.request_grant(route, cx))),
                             ),

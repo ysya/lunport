@@ -1,3 +1,4 @@
+use crate::i18n::tr;
 use super::*;
 use gpui::{Entity, Focusable, Subscription};
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -17,7 +18,7 @@ pub(super) struct Search {
 impl TerminalView {
     pub fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.search.is_none() {
-            let field = cx.new(|cx| InputState::new(window, cx).placeholder("Find in terminal"));
+            let field = cx.new(|cx| crate::i18n::input("Find in terminal", window, cx));
             let subscription = cx.subscribe(&field, |view, field, event: &InputEvent, cx| {
                 match event {
                     InputEvent::Change => {
@@ -129,7 +130,7 @@ impl TerminalView {
         let colors = crate::settings::palette(cx);
         let (index, count) = self.search_status()?;
         let label = if count == 0 {
-            "0 matches".to_string()
+            tr("0 matches").to_string()
         } else {
             format!("{index} / {count}")
         };
@@ -156,7 +157,7 @@ impl TerminalView {
             }))
             .child(div().w(px(140.)).min_w_0().child(Input::new(&search.field)))
             .child(div().text_xs().child(label));
-        for (label, previous) in [("Previous", true), ("Next", false)] {
+        for (label, previous) in [(tr("Previous"), true), (tr("Next"), false)] {
             controls = controls.child(
                 div()
                     .id(label)
@@ -180,7 +181,7 @@ impl TerminalView {
                     .cursor_pointer()
                     .px_1()
                     .hover(|d| d.bg(rgb(colors.hover)))
-                    .child("Close")
+                    .child(tr("Close"))
                     .on_click(cx.listener(|view, _, window, cx| view.close_search(window, cx))),
             ),
         )

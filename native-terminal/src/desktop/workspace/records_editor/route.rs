@@ -1,5 +1,6 @@
 //! The host editor's Connect via, as the web interface draws it: how the host is reached, at its address or through a Google Cloud
 //! IAP route saved with it. The route is saved with the host, in the same write, against the route the draft began from.
+use crate::i18n::{message, tr};
 use super::super::cloud::{IapFields, blank_route};
 use super::*;
 use gpui::{ElementId, FontWeight, Subscription, Task, px};
@@ -291,7 +292,7 @@ impl RecordsEditor {
                                 Edit::Host(Box::new(host.clone())), &snapshot, window, cx);
                             this.focus_handle(cx).focus(window);
                         } else {
-                            this.error = Some("This host changed or became unavailable.".into());
+                            this.error = Some(tr("This host changed or became unavailable.").into());
                         }
                     }
                     Err(error) => this.error = Some(crate::ai_request::reveal(&error)),
@@ -409,7 +410,7 @@ impl RecordsEditor {
             return;
         }
         if previewing() {
-            self.error = Some("The preview does not run gcloud or call Google.".into());
+            self.error = Some(tr("The preview does not run gcloud or call Google.").into());
             cx.notify();
             return;
         }
@@ -459,21 +460,18 @@ impl RecordsEditor {
             }
         };
         let Some(name) = profile.username else {
-            self.error = Some(format!(
-                "OS Login has no POSIX account for {} in this project; the project may not have OS Login enabled.",
-                profile.account
-            ));
+            self.error = Some(message("OS Login has no POSIX account for {0} in this project; the project may not have OS Login enabled.", &[&profile.account]));
             return;
         };
         self.fields
             .user
             .update(cx, |input, cx| input.set_value(name.clone(), window, cx));
         let unregistered = if profile.key_registered == Some(false) {
-            " This key is not registered with OS Login yet; it is registered at the first connection."
+            tr(" This key is not registered with OS Login yet; it is registered at the first connection.")
         } else {
             ""
         };
-        self.route.note = Some((key, format!("OS Login username: {name}.{unregistered}")));
+        self.route.note = Some((key, message("OS Login username: {0}.{1}", &[&name, &unregistered])));
     }
 
     /// Use OS Login username under the Username field while the route uses OS Login, with what its last use learned. Off while
@@ -497,7 +495,7 @@ impl RecordsEditor {
             .id("use-os-login-username")
             .text_size(rems(0.75))
             .text_color(color)
-            .child("Use OS Login username")
+            .child(tr("Use OS Login username"))
             .when(!off, |press| {
                 press
                     .cursor_pointer()
@@ -505,7 +503,7 @@ impl RecordsEditor {
                     .on_click(cx.listener(|this, _, window, cx| this.use_os_login_username(window, cx)))
             });
         let note = if inherited {
-            Some("This host takes its username from its Group; change it there, or stop inheriting it in the host editor.".to_owned())
+            Some(tr("This host takes its username from its Group; change it there, or stop inheriting it in the host editor.").to_owned())
         } else {
             let now = self.note_key(cx);
             self.route
@@ -537,7 +535,7 @@ impl RecordsEditor {
                 .child(text)
         };
         if self.route.begun.is_some() && !self.route.writable() {
-            return Some(line(SYNC_PAUSED.into(), theme.danger));
+            return Some(line(tr(SYNC_PAUSED).into(), theme.danger));
         }
         if let Some(error) = &self.route.failed {
             return Some(line(crate::ai_request::reveal(error), theme.danger));
@@ -561,11 +559,11 @@ impl RecordsEditor {
                 .border_color(cx.theme().border)
                 .rounded(rems(0.375))
                 .text_size(rems(0.875))
-                .child("This host changed or became unavailable. Your draft and saved revision are retained.")
+                .child(tr("This host changed or became unavailable. Your draft and saved revision are retained."))
                 .child(Button::new("reload-host-route")
                     .outline()
                     .small()
-                    .label("Reload saved settings")
+                    .label(tr("Reload saved settings"))
                     .disabled(self.saving || self.route.unavailable())
                     .on_click(cx.listener(|this, _, window, cx| this.reload_route(window, cx))))
         })
@@ -595,7 +593,7 @@ impl RecordsEditor {
         let locked = self.saving || !self.route.writable();
         let iap = self.route.iap;
         let description = if !iap {
-            "The hostname or IP address this host is dialed at."
+            tr("The hostname or IP address this host is dialed at.")
         } else {
             let unchanged = matches!(self.route.change(self.expected_route(), cx), Ok(None));
             let begun = self.route.begun.as_ref();
@@ -604,7 +602,7 @@ impl RecordsEditor {
             } else {
                 begun.is_some_and(|begun| begun.central)
             };
-            if synced { SYNCED } else { LOCAL }
+            if synced { tr(SYNCED) } else { tr(LOCAL) }
         };
         // The choice, drawn as a row of buttons on the muted ground, the chosen one raised, as the web interface draws a radio group.
         let choice = |index: u64, label: &'static str, symbol: Option<&'static str>, on: bool, cx: &mut Context<Self>| {
@@ -646,8 +644,8 @@ impl RecordsEditor {
             .p(px(3.))
             .rounded(rems(0.5))
             .bg(muted)
-            .child(choice(0, "Address", None, !iap, cx))
-            .child(choice(1, "Google Cloud IAP", Some("cloud"), iap, cx));
+            .child(choice(0, tr("Address"), None, !iap, cx))
+            .child(choice(1, tr("Google Cloud IAP"), Some("cloud"), iap, cx));
         let block = div()
             .flex_none()
             .flex()
@@ -665,7 +663,7 @@ impl RecordsEditor {
                     .gap(rems(0.5))
                     .child(
                         div()
-                            .child(ui::field_label("Connect via"))
+                            .child(ui::field_label(tr("Connect via")))
                             .child(ui::hint(description, cx)),
                     )
                     .child(choices),

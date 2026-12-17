@@ -1,5 +1,6 @@
 //! The Keys page's dialogs as the web interface lays them out: the one that generates or imports a key, and those that rename and
 //! delete one. The dialog that deploys a key's public half is in `deploy`.
+use crate::i18n::tr;
 use super::*;
 use gpui::{PathPromptOptions, PromptLevel};
 use gpui_component::{button::ButtonCustomVariant, checkbox::Checkbox};
@@ -97,7 +98,7 @@ pub(super) fn close_button(
         .top(rems(0.5))
         .right(rems(0.5))
         .child(
-            ui::icon_button(id, "close", "Close")
+            ui::icon_button(id, "close", tr("Close"))
                 .disabled(busy)
                 .on_click(cx.listener(|this, _, window, cx| this.close_key_dialog(window, cx))),
         )
@@ -201,7 +202,7 @@ impl Connections {
         // The editors' question, with what a key draft holds.
         let question = Question {
             detail: Some(
-                "Your unsaved key name, file selection and private key input will be cleared. The source file stays in place."
+                tr("Your unsaved key name, file selection and private key input will be cleared. The source file stays in place.")
                     .into(),
             ),
             ..Question::discard()
@@ -230,7 +231,7 @@ impl Connections {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Choose an OpenSSH private key".into()),
+            prompt: Some(tr("Choose an OpenSSH private key").into()),
         });
         cx.spawn_in(window, async move |view, cx| {
             let path = match chosen.await {
@@ -260,7 +261,7 @@ impl Connections {
                         }
                         Ok(None) => {}
                         Err(()) => add.error = Some(
-                            "Could not open the file picker. Try again or paste the private key."
+                            tr("Could not open the file picker. Try again or paste the private key.")
                                 .into(),
                         ),
                     }
@@ -287,7 +288,7 @@ impl Connections {
         };
         let Some((core, snapshot)) = self.key_library(cx) else {
             self.set_add_error(
-                Some("Refresh this account before adding a key.".to_owned()),
+                Some(tr("Refresh this account before adding a key.").to_owned()),
                 cx,
             );
             return;
@@ -315,9 +316,9 @@ impl Connections {
                         Some(action_error(
                             &error,
                             if generate {
-                                "Could not generate the key. Retry when the workspace is available."
+                                tr("Could not generate the key. Retry when the workspace is available.")
                             } else {
-                                "Could not import the key. Choose a readable OpenSSH private key (up to 1 MiB) and retry. Public keys, PuTTY and PEM formats are not supported."
+                                tr("Could not import the key. Choose a readable OpenSSH private key (up to 1 MiB) and retry. Public keys, PuTTY and PEM formats are not supported.")
                             },
                         )),
                         cx,
@@ -370,7 +371,7 @@ impl Connections {
         if self.keys.busy || !valid_name(&name) || name == rename.original {
             return;
         }
-        let failed = "Could not rename this key. It may have changed on another device. Refresh the workspace and try again.";
+        let failed = tr("Could not rename this key. It may have changed on another device. Refresh the workspace and try again.");
         let (Some((core, _)), Some(key)) = (self.key_library(cx), self.key_summary(&rename.id))
         else {
             self.set_rename_error(failed, cx);
@@ -443,7 +444,7 @@ impl Connections {
             self.set_delete_error(
                 action_error(
                     "",
-                    "The key action could not be completed. Refresh the workspace and retry.",
+                    tr("The key action could not be completed. Refresh the workspace and retry."),
                 ),
                 cx,
             );
@@ -468,7 +469,7 @@ impl Connections {
                         view.refresh(cx);
                     }
                     Err(error) => view.set_delete_error(
-                        action_error(&error, "The key action could not be completed. Refresh the workspace and retry."),
+                        action_error(&error, tr("The key action could not be completed. Refresh the workspace and retry.")),
                         cx,
                     ),
                 }
@@ -531,14 +532,14 @@ impl Connections {
         let busy = self.keys.busy;
         let muted = cx.theme().muted_foreground;
         let mut body = ui::dialog_body("key-add-body").child(ui::field(
-            "Key name",
+            tr("Key name"),
             ui::field_size(Input::new(&add.name)).disabled(busy),
         ));
         if !add.generate {
             let view = cx.weak_entity();
             let tabs = ui::tabs_with_disabled(
                 "key-source",
-                &["From a file", "Paste key"],
+                &[tr("From a file"), tr("Paste key")],
                 usize::from(add.paste),
                 busy,
                 move |index, _, cx| {
@@ -549,7 +550,7 @@ impl Connections {
             // Pasted text is drawn only while its tab is chosen.
             let content = if add.paste {
                 div().pt(rems(0.5)).child(ui::field(
-                    "Private key",
+                    tr("Private key"),
                     Input::new(&add.private)
                         .min_h(rems(10.))
                         .max_h(rems(16.))
@@ -570,7 +571,7 @@ impl Connections {
                         ui::button(
                             "choose-key-file",
                             Some("folder-open"),
-                            if chosen.is_some() { "Choose another file…" } else { "Choose a file…" },
+                            if chosen.is_some() { tr("Choose another file…") } else { tr("Choose a file…") },
                         )
                         .outline()
                         .disabled(busy)
@@ -581,7 +582,7 @@ impl Connections {
                             .font_family(ui::mono(cx))
                             .text_size(rems(0.75))
                             .text_color(muted)
-                            .child(chosen.unwrap_or_else(|| "No file selected.".into())),
+                            .child(chosen.unwrap_or_else(|| tr("No file selected.").into())),
                     )
             };
             body = body.child(
@@ -592,7 +593,7 @@ impl Connections {
                     .child(tabs)
                     .child(content)
                     .child(ui::hint(
-                        "OpenSSH private keys, up to 1 MiB. Public keys (.pub), PuTTY and PEM formats are not supported.",
+                        tr("OpenSSH private keys, up to 1 MiB. Public keys (.pub), PuTTY and PEM formats are not supported."),
                         cx,
                     )),
             );
@@ -605,7 +606,7 @@ impl Connections {
         let footer = ui::dialog_footer(
             div()
                 .child(
-                    ui::button("cancel-key", None, "Cancel")
+                    ui::button("cancel-key", None, tr("Cancel"))
                         .outline()
                         .disabled(busy)
                         .on_click(
@@ -617,11 +618,11 @@ impl Connections {
                         "submit-key",
                         None,
                         if busy {
-                            "Working…"
+                            tr("Working…")
                         } else if add.generate {
-                            "Generate"
+                            tr("Generate")
                         } else {
-                            "Import key"
+                            tr("Import key")
                         },
                     )
                     .primary()
@@ -632,13 +633,13 @@ impl Connections {
         );
         vec![
             ui::dialog_header(
-                if add.generate { "Generate Ed25519 key" } else { "Import private key" },
+                if add.generate { tr("Generate Ed25519 key") } else { tr("Import private key") },
                 Some(
                     match (self.key_library_mode().central, add.generate) {
-                        (true, false) => "Copy a private key into your encrypted account vault. The source key stays in place.",
-                        (true, true) => "Create an Ed25519 key in your encrypted account vault.",
-                        (false, false) => "Copy a private key into this device’s vault. The source key stays in place.",
-                        (false, true) => "Create an Ed25519 key in this device’s vault. Signing in and unlocking includes all managed keys automatically.",
+                        (true, false) => tr("Copy a private key into your encrypted account vault. The source key stays in place."),
+                        (true, true) => tr("Create an Ed25519 key in your encrypted account vault."),
+                        (false, false) => tr("Copy a private key into this device’s vault. The source key stays in place."),
+                        (false, true) => tr("Create an Ed25519 key in this device’s vault. Signing in and unlocking includes all managed keys automatically."),
                     }
                     .into(),
                 ),
@@ -654,9 +655,9 @@ impl Connections {
     fn rename_dialog(&self, rename: &RenameKey, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let busy = self.keys.busy;
         let mut body = ui::dialog_body("key-rename-body")
-            .child(ui::field("Key name", ui::field_size(Input::new(&rename.name)).disabled(busy)))
+            .child(ui::field(tr("Key name"), ui::field_size(Input::new(&rename.name)).disabled(busy)))
             .child(ui::hint(
-                "Start with a letter or number. Use up to 64 letters, numbers, dots, dashes or underscores; names cannot end in .pub.",
+                tr("Start with a letter or number. Use up to 64 letters, numbers, dots, dashes or underscores; names cannot end in .pub."),
                 cx,
             ));
         if let Some(error) = &rename.error {
@@ -666,7 +667,7 @@ impl Connections {
         let footer = ui::dialog_footer(
             div()
                 .child(
-                    ui::button("cancel-rename-key", None, "Cancel")
+                    ui::button("cancel-rename-key", None, tr("Cancel"))
                         .outline()
                         .disabled(busy)
                         .on_click(
@@ -677,7 +678,7 @@ impl Connections {
                     ui::button(
                         "save-key-name",
                         None,
-                        if busy { "Saving…" } else { "Save name" },
+                        if busy { tr("Saving…") } else { tr("Save name") },
                     )
                     .primary()
                     .disabled(busy || !valid_name(&name) || name == rename.original)
@@ -687,8 +688,8 @@ impl Connections {
         );
         vec![
             ui::dialog_header(
-                "Rename key",
-                Some("Hosts keep using this key. Synced key names also update on your other devices.".into()),
+                tr("Rename key"),
+                Some(tr("Hosts keep using this key. Synced key names also update on your other devices.").into()),
                 cx,
             )
             .into_any_element(),
@@ -709,12 +710,12 @@ impl Connections {
                 .child(content)
         };
         let mut body = ui::dialog_body("key-delete-body").child(text(
-            "Hosts and Groups are kept. Those using this key will need a different key before connecting.".into(),
+            tr("Hosts and Groups are kept. Those using this key will need a different key before connecting.").into(),
         ));
         if !delete.hosts.is_empty() {
             body = body.child(
                 div()
-                    .child(text("Hosts currently using this key:".into()))
+                    .child(text(tr("Hosts currently using this key:").into()))
                     .children(delete.hosts.iter().map(|host| text(reveal(host).into()))),
             );
         }
@@ -738,7 +739,7 @@ impl Connections {
                     .on_click(toggle)
                     .child(Checkbox::new("force-key-deletion-box").checked(force).disabled(busy).mt(rems(0.15)))
                     .child(
-                        text("Force deletion even if hosts or Groups use this key, including other libraries.".into())
+                        text(tr("Force deletion even if hosts or Groups use this key, including other libraries.").into())
                             .flex_1()
                             .min_w_0(),
                     ),
@@ -748,7 +749,7 @@ impl Connections {
                     .text_size(rems(0.75))
                     .line_height(relative(1.33))
                     .text_color(muted)
-                    .child("Imported source files, retained encrypted history and backups are kept. This does not remove the public key from your servers."),
+                    .child(tr("Imported source files, retained encrypted history and backups are kept. This does not remove the public key from your servers.")),
             );
         if let Some(error) = &delete.error {
             body = body.child(task_error(error.clone(), cx));
@@ -762,7 +763,7 @@ impl Connections {
         let footer = ui::dialog_footer(
             div()
                 .child(
-                    ui::button("cancel-delete-key", None, "Cancel")
+                    ui::button("cancel-delete-key", None, tr("Cancel"))
                         .outline()
                         .disabled(busy)
                         .on_click(
@@ -774,11 +775,11 @@ impl Connections {
                         "confirm-delete-key",
                         None,
                         if busy {
-                            "Deleting…"
+                            tr("Deleting…")
                         } else if force {
-                            "Force delete key"
+                            tr("Force delete key")
                         } else {
-                            "Delete key"
+                            tr("Delete key")
                         },
                     )
                     .custom(destructive)
@@ -789,11 +790,11 @@ impl Connections {
         );
         vec![
             ui::dialog_header(
-                "Delete key",
+                tr("Delete key"),
                 Some(
-                    format!(
-                        "Remove “{}” from your library. With encrypted library sync enabled, this deletion also syncs to your approved devices.",
-                        reveal(&delete.name)
+                    crate::i18n::message(
+                        "Remove “{0}” from your library. With encrypted library sync enabled, this deletion also syncs to your approved devices.",
+                        &[&reveal(&delete.name)],
                     )
                     .into(),
                 ),

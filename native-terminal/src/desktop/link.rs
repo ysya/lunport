@@ -1,5 +1,6 @@
 //! What the status bar says of a terminal that is open: how fast its server answers, that it does not answer, or a warning about what
 //! was typed.
+use crate::i18n::{message, tr};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -31,12 +32,12 @@ impl Link {
 
     pub(crate) fn label(self) -> String {
         match (self.silent_secs, self.round_trip_ms) {
-            (0, None) => "Connected".into(),
-            (0, Some(0)) => "Connected · <1 ms".into(),
-            (0, Some(round_trip)) => format!("Connected · {round_trip} ms"),
-            (seconds @ 1..60, _) => format!("Not responding for {seconds} s"),
-            (seconds, _) if seconds % 60 == 0 => format!("Not responding for {} min", seconds / 60),
-            (seconds, _) => format!("Not responding for {} min {} s", seconds / 60, seconds % 60),
+            (0, None) => tr("Connected").into(),
+            (0, Some(0)) => tr("Connected · <1 ms").into(),
+            (0, Some(round_trip)) => message("Connected · {0} ms", &[&round_trip]),
+            (seconds @ 1..60, _) => message("Not responding for {0} s", &[&seconds]),
+            (seconds, _) if seconds % 60 == 0 => message("Not responding for {0} min", &[&(seconds / 60)]),
+            (seconds, _) => message("Not responding for {0} min {1} s", &[&(seconds / 60), &(seconds % 60)]),
         }
     }
 }

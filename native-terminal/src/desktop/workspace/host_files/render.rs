@@ -1,3 +1,4 @@
+use crate::i18n::{message, tr};
 use super::*;
 use crate::ui;
 use gpui::{ExternalPaths, FontWeight, rems};
@@ -103,12 +104,12 @@ impl HostFiles {
                             .h(rems(1.75))
                             .px(rems(0.625))
                             .icon(ui::icon("rotate-cw").size(rems(1.)))
-                            .tooltip("Refresh files")
+                            .tooltip(tr("Refresh files"))
                             .disabled(occupied)
                             .on_click(cx.listener(|view, _, _, cx| view.refresh(false, cx))),
                     )
                     .child(
-                        small("upload-file", Some("arrow-up-from-line"), "Upload…")
+                        small("upload-file", Some("arrow-up-from-line"), tr("Upload…"))
                             .primary()
                             .disabled(occupied || self.folder.is_none())
                             .on_click(cx.listener(|view, _, window, cx| view.pick_upload(window, cx))),
@@ -167,21 +168,21 @@ impl HostFiles {
             EntryKind::File => {
                 if let Some(limit) = self.limit_mib.filter(|limit| exceeds_limit(entry.size, *limit)) {
                     return row.child(name)
-                        .child(note(format!("{} · Over {limit} MiB", size_label(entry.size))))
-                        .child(small(("file-limit", index), None, "Change limit…").outline()
+                        .child(note(message("{0} · Over {1} MiB", &[&size_label(entry.size), &limit])))
+                        .child(small(("file-limit", index), None, tr("Change limit…")).outline()
                             .disabled(self.occupied())
                             .on_click(|_, _, cx| crate::settings::open_transfer_limit(cx)));
                 }
                 let file = entry.clone();
                 row.child(name).child(note(size_label(entry.size))).child(
-                    small(("download-file", index), Some("arrow-down-to-line"), "Download…")
+                    small(("download-file", index), Some("arrow-down-to-line"), tr("Download…"))
                         .outline()
                         .disabled(self.occupied())
                         .on_click(cx.listener(move |view, _, _, cx| view.download(&file, cx))),
                 )
             }
-            EntryKind::Link => row.child(name).child(note("Link · Only regular files can be downloaded".into())),
-            EntryKind::Other => row.child(name).child(note("Only regular files can be downloaded".into())),
+            EntryKind::Link => row.child(name).child(note(tr("Link · Only regular files can be downloaded").into())),
+            EntryKind::Other => row.child(name).child(note(tr("Only regular files can be downloaded").into())),
         }
     }
 
@@ -189,8 +190,8 @@ impl HostFiles {
         let theme = cx.theme().clone();
         let TransferProgress { bytes, total } = active.progress;
         let verb = match active.direction {
-            TransferDirection::Upload => "Uploading",
-            TransferDirection::Download => "Downloading",
+            TransferDirection::Upload => tr("Uploading"),
+            TransferDirection::Download => tr("Downloading"),
         };
         let moved = match total {
             Some(total) => format!("{} / {}", size_label(bytes), size_label(total)),
@@ -212,7 +213,7 @@ impl HostFiles {
                     .gap(rems(0.5))
                     .child(div().min_w_0().truncate().child(format!("{verb} {}", active.name)))
                     .child(
-                        small("cancel-transfer", Some("close"), "Cancel")
+                        small("cancel-transfer", Some("close"), tr("Cancel"))
                             .outline()
                             .on_click(cx.listener(|view, _, _, _| view.cancel_transfer())),
                     ),
@@ -233,7 +234,7 @@ impl HostFiles {
                     .mt(rems(0.5))
                     .text_size(rems(0.75))
                     .text_color(theme.muted_foreground)
-                    .child("Finish or cancel the transfer before closing this tab."),
+                    .child(tr("Finish or cancel the transfer before closing this tab.")),
             )
     }
 }
@@ -263,10 +264,10 @@ impl Render for HostFiles {
                 view.dropped(paths.paths(), window, cx)
             }));
         if self.loading {
-            listing = listing.child(muted("Loading remote folder…"));
+            listing = listing.child(muted(tr("Loading remote folder…")));
         } else if let Some(folder) = &self.folder {
             if folder.entries.is_empty() {
-                listing = listing.child(muted("This folder is empty. Drag a file here or choose Upload."));
+                listing = listing.child(muted(tr("This folder is empty. Drag a file here or choose Upload.")));
             }
             for (index, entry) in folder.entries.iter().enumerate() {
                 let last = index + 1 == folder.entries.len();
@@ -274,10 +275,8 @@ impl Render for HostFiles {
             }
         }
         let limit = match self.limit_mib {
-            Some(limit) => format!(
-                "Single files only, up to {limit} MiB. Downloads never replace an existing local file."
-            ),
-            None => "Single files only. Downloads never replace an existing local file.".into(),
+            Some(limit) => message("Single files only, up to {0} MiB. Downloads never replace an existing local file.", &[&limit]),
+            None => tr("Single files only. Downloads never replace an existing local file.").into(),
         };
         let mut body = div()
             .flex()
@@ -312,7 +311,7 @@ impl Render for HostFiles {
                 .child(error.clone());
             if self.folder.is_none() {
                 alert = alert.child(
-                    small("home-folder", None, "Back to home folder")
+                    small("home-folder", None, tr("Back to home folder"))
                         .outline()
                         .disabled(self.occupied())
                         .on_click(cx.listener(|view, _, _, cx| view.refresh(true, cx))),
@@ -337,7 +336,7 @@ impl Render for HostFiles {
                         .h(rems(1.75))
                         .px(rems(0.625))
                         .disabled(self.active.is_some())
-                        .child(div().text_size(rems(0.8)).child("Change transfer limit"))
+                        .child(div().text_size(rems(0.8)).child(tr("Change transfer limit")))
                         .on_click(|_, _, cx| crate::settings::open_transfer_limit(cx)),
                 ),
         );
@@ -365,14 +364,14 @@ impl Render for HostFiles {
                                 div()
                                     .text_size(rems(1.15))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child(format!("Files on {}", self.alias)),
+                                    .child(message("Files on {0}", &[&self.alias])),
                             )
                             .child(
                                 div()
                                     .text_size(rems(0.8))
                                     .text_color(theme.muted_foreground)
                                     .child(
-                                        "Browse the server, then upload a local file or download one file. Drag a file here to upload it.",
+                                        tr("Browse the server, then upload a local file or download one file. Drag a file here to upload it."),
                                     ),
                             ),
                     )

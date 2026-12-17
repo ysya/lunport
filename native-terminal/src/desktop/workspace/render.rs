@@ -1,3 +1,4 @@
+use crate::i18n::tr;
 use super::*;
 
 /// A text button of the saved-connections list, which only a build without the library window draws.
@@ -56,7 +57,7 @@ impl Workspace {
                 .py_2()
                 .child(text)
         };
-        list = list.child(heading("SSH hosts"));
+        list = list.child(heading(tr("SSH hosts")));
         for host in self.library.hosts() {
             let shell_id = host.id.clone();
             let tmux_id = host.id.clone();
@@ -97,10 +98,10 @@ impl Workspace {
                 div()
                     .px_2()
                     .text_color(rgb(colors.muted))
-                    .child("No saved hosts"),
+                    .child(tr("No saved hosts")),
             );
         }
-        list = list.child(heading("Databases"));
+        list = list.child(heading(tr("Databases")));
         for db in self.library.databases() {
             let record_id = db.id.clone();
             list = list.child(button(
@@ -116,7 +117,7 @@ impl Workspace {
                 div()
                     .px_2()
                     .text_color(rgb(colors.muted))
-                    .child("No saved databases"),
+                    .child(tr("No saved databases")),
             );
         }
         if let Library::Unavailable(error) = &self.library {
@@ -144,14 +145,14 @@ impl Workspace {
                     .h_10()
                     .border_b_1()
                     .border_color(rgb(colors.border))
-                    .child("Connections")
+                    .child(tr("Connections"))
                     .child(button(
                         colors,
                         "refresh",
                         if matches!(self.library, Library::Loading) {
-                            "Loading…"
+                            tr("Loading…")
                         } else {
-                            "Refresh"
+                            tr("Refresh")
                         },
                         false,
                         cx.listener(|this, _, _, cx| this.refresh(cx)),
@@ -200,7 +201,7 @@ impl Workspace {
                             .flex_none()
                             .text_color(theme.primary),
                     )
-                    .child("Workspace"),
+                    .child(tr("Workspace")),
             );
         #[cfg(feature = "owned-core")]
         {
@@ -238,7 +239,7 @@ impl Workspace {
                                 .size(gpui::rems(0.875))
                                 .child(crate::ui::icon("search").size(gpui::rems(0.875))),
                         )
-                        .child(div().flex_1().min_w_0().truncate().child("Quick connect"))
+                        .child(div().flex_1().min_w_0().truncate().child(tr("Quick connect")))
                         .child(div().flex_none().text_size(gpui::rems(0.75)).child(shortcut))
                         .on_click(cx.listener(|this, _, window, cx| this.open_palette(window, cx))),
                 )
@@ -257,7 +258,7 @@ impl Workspace {
                                 .line_height(gpui::relative(1.))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .child(crate::ui::icon("library").size(gpui::rems(0.875)))
-                                .child("Connections")
+                                .child(tr("Connections"))
                                 .child(crate::ui::icon("arrow-up-right").size(gpui::rems(0.875))),
                         )
                         .on_click(|_, window, cx| {
@@ -270,7 +271,7 @@ impl Workspace {
                         .small()
                         .size(gpui::rems(1.75))
                         .icon(crate::ui::icon("settings").size(gpui::rems(1.)))
-                        .tooltip("Settings")
+                        .tooltip(tr("Settings"))
                         .on_click(|_, _, cx| crate::settings::open(cx)),
                 );
         }
@@ -301,20 +302,20 @@ impl Workspace {
                         div()
                             .text_size(gpui::rems(1.125))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("No open sessions"),
+                            .child(tr("No open sessions")),
                     )
                     .child(
                         div()
                             .text_size(gpui::rems(0.875))
                             .text_color(theme.muted_foreground)
-                            .child("Open a saved host or database to start working."),
+                            .child(tr("Open a saved host or database to start working.")),
                     ),
             );
         #[cfg(feature = "owned-core")]
         {
             use gpui_component::button::ButtonVariants;
             empty = empty.child(
-                crate::ui::button("open-quick-connect", Some("search"), "Quick connect")
+                crate::ui::button("open-quick-connect", Some("search"), tr("Quick connect"))
                     .primary()
                     .on_click(cx.listener(|this, _, window, cx| this.open_palette(window, cx))),
             );
@@ -385,11 +386,11 @@ impl Workspace {
                 } else {
                     panel = panel.child(div().p_4().child(
                         if matches!(self.library, Library::Loading) {
-                            "Refreshing the library…"
+                            tr("Refreshing the library…")
                         } else if matches!(self.library, Library::Unavailable(_)) {
-                            "Database details are unavailable until the library is refreshed."
+                            tr("Database details are unavailable until the library is refreshed.")
                         } else {
-                            "This database is no longer in the library."
+                            tr("This database is no longer in the library.")
                         },
                     ));
                 }

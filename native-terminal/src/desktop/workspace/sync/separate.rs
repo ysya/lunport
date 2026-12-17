@@ -1,4 +1,5 @@
 //! A confirmed server or account change is applied after a full desktop restart.
+use crate::i18n::{message, tr};
 use super::*;
 use lunport_service::desktop_core::workspace_change::WorkspaceReview;
 
@@ -26,9 +27,9 @@ impl SyncDocument {
                     .flex_col()
                     .items_start()
                     .gap(rems(0.5))
-                    .child(text("To register a new account on this server, open an empty local library. Lunport restarts and open terminal sessions close.", true, cx))
+                    .child(text(tr("To register a new account on this server, open an empty local library. Lunport restarts and open terminal sessions close."), true, cx))
                     .child(
-                        ui::button("separate-account", None, "Use a separate account…")
+                        ui::button("separate-account", None, tr("Use a separate account…"))
                             .outline()
                             .disabled(busy)
                             .on_click(cx.listener(move |view, _, window, cx| {
@@ -46,15 +47,15 @@ impl SyncDocument {
                     .flex_col()
                     .items_start()
                     .gap(rems(0.5))
-                    .child(text("Changing servers restarts Lunport and opens an empty local library. Open terminal sessions will close.", true, cx))
+                    .child(text(tr("Changing servers restarts Lunport and opens an empty local library. Open terminal sessions will close."), true, cx))
                     .child(
-                        ui::button("change-server", None, "Change server…")
+                        ui::button("change-server", None, tr("Change server…"))
                             .primary()
                             .disabled(busy || login || origin.is_empty())
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 let origin = view.new_origin(cx).unwrap_or_default();
                                 if expected.service.as_ref() == Some(&origin) {
-                                    view.set_error("Enter a different server origin.", true);
+                                    view.set_error(tr("Enter a different server origin."), true);
                                     cx.notify();
                                 } else {
                                     view.review_workspace(expected.clone(), origin, window, cx);
@@ -88,17 +89,11 @@ impl SyncDocument {
                 v.working = false;
                 match result {
                     Ok(review) => {
-                        let detail = format!(
-                            "Lunport will restart and close open terminal sessions. The current library stays saved on this device, including its account and key files. The new library starts empty and does not reuse its credentials.\n\nServer: {}\nRetained: {} hosts · {} Groups · {} key references\n\nAfter restarting, sign in to the intended account. You can export host and Group settings from Saved workspaces and import them after review.",
-                            review.service(),
-                            review.hosts,
-                            review.groups,
-                            review.keys
-                        );
+                        let detail = message("Lunport will restart and close open terminal sessions. The current library stays saved on this device, including its account and key files. The new library starts empty and does not reuse its credentials.\n\nServer: {0}\nRetained: {1} hosts · {2} Groups · {3} key references\n\nAfter restarting, sign in to the intended account. You can export host and Group settings from Saved workspaces and import them after review.", &[&review.service(), &review.hosts, &review.groups, &review.keys]);
                         v.confirm(
-                            "Open a separate local library?",
+                            tr("Open a separate local library?"),
                             &detail,
-                            "Open separate library and restart",
+                            tr("Open separate library and restart"),
                             window,
                             cx,
                             move |v, cx| v.change_workspace(review, cx),
@@ -116,7 +111,7 @@ impl SyncDocument {
     fn change_workspace(&mut self, review: WorkspaceReview, cx: &mut Context<Self>) {
         if crate::connections::workspace_is_saving(cx) {
             self.set_error(
-                "Wait for active queries and workspace saves to finish before restarting.",
+                tr("Wait for active queries and workspace saves to finish before restarting."),
                 true,
             );
             cx.notify();

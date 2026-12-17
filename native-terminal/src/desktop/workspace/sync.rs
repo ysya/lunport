@@ -1,4 +1,5 @@
 //! Foreground account management, laid out as the web interface's Sync page. Opening the page reads only local status.
+use crate::i18n::{message, tr};
 mod account;
 mod devices;
 pub(super) mod layout;
@@ -523,7 +524,7 @@ impl SyncDocument {
                         oidc,
                     }) if still_current => {
                         if !passkey && !oidc {
-                            view.set_error("No supported sign-in method is available.", true);
+                            view.set_error(tr("No supported sign-in method is available."), true);
                         }
                         // The sign-in that waited for the methods goes on when the server offers its method.
                         if let Some((window, method)) = waiting
@@ -556,10 +557,10 @@ impl SyncDocument {
                     }
                     // A list that cannot be read says so in its own place, in the web interface's words, and the page goes on.
                     Err(_) if kind == Kind::Accounts => {
-                        view.account_error = Some("Could not verify account device access. Sign in again or refresh the device list.".into());
+                        view.account_error = Some(tr("Could not verify account device access. Sign in again or refresh the device list.").into());
                     }
                     Err(_) if kind == Kind::Members => {
-                        view.member_error = Some("Could not verify the current device list. Refresh your account and try again.".into());
+                        view.member_error = Some(tr("Could not verify the current device list. Refresh your account and try again.").into());
                     }
                     Err(_) if kind == Kind::Conflicts => {
                         view.reviews.conflicts.clear();
@@ -617,7 +618,7 @@ impl SyncDocument {
             PromptLevel::Warning,
             title,
             Some(detail),
-            &["Cancel", accept],
+            &[tr("Cancel"), accept],
             cx,
         );
         cx.spawn(async move |view, cx| {
@@ -660,14 +661,11 @@ impl SyncDocument {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let detail = format!(
-            "Open {} in your system browser and enable encrypted sync for this library, including saved passwords and managed SSH private keys, across approved devices?",
-            service.escape_debug()
-        );
+        let detail = message("Open {0} in your system browser and enable encrypted sync for this library, including saved passwords and managed SSH private keys, across approved devices?", &[&service.escape_debug()]);
         self.confirm(
-            "Sign in and sync this library?",
+            tr("Sign in and sync this library?"),
             &detail,
-            "Sign in and sync",
+            tr("Sign in and sync"),
             window,
             cx,
             move |view, cx| {
@@ -686,13 +684,13 @@ impl SyncDocument {
         };
         let password = input.read(cx).value();
         let error = if password.is_empty() || password.len() > 1024 {
-            Some("Enter a sync password of at most 1024 bytes.")
+            Some(tr("Enter a sync password of at most 1024 bytes."))
         } else if status.automatic_phase == "password_setup" && password.chars().count() < 12 {
-            Some("Use at least 12 characters for your sync unlock password.")
+            Some(tr("Use at least 12 characters for your sync unlock password."))
         } else if status.automatic_phase == "password_setup"
             && password != confirmation.read(cx).value()
         {
-            Some("The passwords do not match.")
+            Some(tr("The passwords do not match."))
         } else {
             None
         };
@@ -758,14 +756,14 @@ impl Kind {
 fn revoke_notice(message: &str, account: bool) -> &'static str {
     if message.starts_with("Revocation is pending") {
         if account {
-            "Revocation is pending. Retry to finish blocking cloud access."
+            tr("Revocation is pending. Retry to finish blocking cloud access.")
         } else {
-            "Revocation is pending. Keep this device signed in and retry to finish blocking cloud access."
+            tr("Revocation is pending. Keep this device signed in and retry to finish blocking cloud access.")
         }
     } else if message.contains("rotation") {
-        "Cloud access revoked. Encryption key rotation is still pending."
+        tr("Cloud access revoked. Encryption key rotation is still pending.")
     } else {
-        "Cloud access revoked."
+        tr("Cloud access revoked.")
     }
 }
 
@@ -773,66 +771,62 @@ fn revoke_notice(message: &str, account: bool) -> &'static str {
 pub(crate) fn summary(s: &Status) -> (String, &'static str) {
     let fixed = |text: &str, action| (text.to_owned(), action);
     if s.login_pending {
-        fixed("Waiting for browser sign-in…", "Open sync")
+        fixed(tr("Waiting for browser sign-in…"), tr("Open sync"))
     } else if !s.available || !s.configured {
-        fixed("Local library · Sync is optional", "Set up sync")
+        fixed(tr("Local library · Sync is optional"), "Set up sync")
     } else if s.connecting {
-        fixed("Unlocking and connecting this device…", "Open sync")
+        fixed(tr("Unlocking and connecting this device…"), tr("Open sync"))
     } else if s.phase == "revoked" {
-        fixed("This device’s access was revoked", "Review device access")
+        fixed(tr("This device’s access was revoked"), tr("Review device access"))
     } else if s.replacement_pending {
-        fixed("Device replacement needs attention", "Review recovery")
+        fixed(tr("Device replacement needs attention"), tr("Review recovery"))
     } else if s.needs_recovery {
-        fixed("Reconnect this device to unlock sync", "Review recovery")
+        fixed(tr("Reconnect this device to unlock sync"), tr("Review recovery"))
     } else if s.needs_reconciliation {
-        fixed("Restored history needs review", "Review history")
+        fixed(tr("Restored history needs review"), tr("Review history"))
     } else if matches!(s.automatic_phase, "signed_out" | "sign_in_required")
         || (s.phase == "rekey" && !s.has_session)
     {
         match s.pending {
-            0 => fixed("Sign in to resume sync", "Sign in"),
-            waiting => (format!("Sign in to sync {}", changes(waiting)), "Sign in"),
+            0 => fixed(tr("Sign in to resume sync"), tr("Sign in")),
+            waiting => (message("Sign in to sync {0}", &[&changes(waiting)]), tr("Sign in")),
         }
     } else if s.automatic_phase == "offline" {
         match s.pending {
-            0 => fixed("Offline · Changes are saved on this device", "Sync now"),
-            waiting => (format!("Offline · {} waiting to sync", changes(waiting)), "Sync now"),
+            0 => fixed(tr("Offline · Changes are saved on this device"), "Sync now"),
+            waiting => (message("Offline · {0} waiting to sync", &[&changes(waiting)]), "Sync now"),
         }
     } else if s.phase == "rekey" {
-        fixed("Finishing encryption key rotation…", "Review sync")
+        fixed(tr("Finishing encryption key rotation…"), tr("Review sync"))
     } else if s.phase == "setup" || s.phase == "backup_required" {
-        fixed("Create your sync password", "Set password")
+        fixed(tr("Create your sync password"), tr("Set password"))
     } else if s.phase == "awaiting_approval" {
-        fixed("Unlock your library to sync", "Unlock")
+        fixed(tr("Unlock your library to sync"), tr("Unlock"))
     } else if s.conflicts > 0 {
         (
-            format!(
-                "{} sync {} review",
-                s.conflicts,
-                if s.conflicts == 1 { "conflict needs" } else { "conflicts need" }
-            ),
-            "Review conflicts",
+            message(if s.conflicts == 1 { "{0} sync conflict needs review" } else { "{0} sync conflicts need review" }, &[&s.conflicts]),
+            tr("Review conflicts"),
         )
     } else if s.cooldown_seconds > 0 {
-        fixed("Sync paused by server · Changes saved locally", "View waiting time")
+        fixed(tr("Sync paused by server · Changes saved locally"), tr("View waiting time"))
     } else if s.error.is_some() {
-        fixed("Sync interrupted · Changes saved locally", "Review sync")
+        fixed(tr("Sync interrupted · Changes saved locally"), tr("Review sync"))
     } else if !s.notices.is_empty() {
         let count = s.notices.len();
-        (format!("{count} sync {} to read", if count == 1 { "note" } else { "notes" }), "Read")
+        (message(if count == 1 { "{0} sync note to read" } else { "{0} sync notes to read" }, &[&count]), tr("Read"))
     } else if s.syncing || s.phase == "enrolled" {
-        fixed("Syncing encrypted library…", "Open sync")
+        fixed(tr("Syncing encrypted library…"), tr("Open sync"))
     } else if s.pending > 0 {
-        (format!("{} changes saved, waiting to sync", s.pending), "Sync now")
+        (message("{0} changes saved, waiting to sync", &[&s.pending]), "Sync now")
     } else if s.automatic_sync {
-        fixed("Automatic encrypted sync", "Sync now")
+        fixed(tr("Automatic encrypted sync"), "Sync now")
     } else {
-        fixed("Encrypted library connected", "Sync now")
+        fixed(tr("Encrypted library connected"), "Sync now")
     }
 }
 
 fn changes(count: usize) -> String {
-    format!("{count} {}", if count == 1 { "change" } else { "changes" })
+    message(if count == 1 { "{0} change" } else { "{0} changes" }, &[&count])
 }
 
 /// How the page offers to sign in again.
@@ -868,17 +862,17 @@ fn round_offer(s: &Status, failed: bool) -> bool {
 /// signed-out library still does.
 fn phase_text(phase: &str, configured: bool) -> &'static str {
     match phase {
-        "signed_out" if configured => "Automatic sync is off on this device. You can keep editing: changes are saved here and sync after you sign in again. Synced SSH and database passwords can’t be used here until then.",
-        "signed_out" => "Use your own server to sync hosts, Groups, tunnels, saved SSH passwords and all managed SSH keys.",
-        "sign_in_required" => "Sign in again to resume automatic sync. You can keep editing: changes are saved on this device until then.",
-        "offline" => "The sync server can’t be reached. You can keep editing: changes are saved on this device and sync by themselves once it can be reached again.",
-        "password_setup" => "Set your sync unlock password once to protect your encrypted library.",
-        "password_recovery" => "Reconnect this device with your sync password. Your existing local library is retained.",
-        "password_unlock" => "Enter the sync unlock password you set on your first device.",
-        "connecting" => "Unlocking and connecting this device…",
-        "syncing" => "Preparing and syncing your encrypted library…",
-        "ready" => "Your encrypted library syncs automatically.",
-        _ => "Sync needs your attention.",
+        "signed_out" if configured => tr("Automatic sync is off on this device. You can keep editing: changes are saved here and sync after you sign in again. Synced SSH and database passwords can’t be used here until then."),
+        "signed_out" => tr("Use your own server to sync hosts, Groups, tunnels, saved SSH passwords and all managed SSH keys."),
+        "sign_in_required" => tr("Sign in again to resume automatic sync. You can keep editing: changes are saved on this device until then."),
+        "offline" => tr("The sync server can’t be reached. You can keep editing: changes are saved on this device and sync by themselves once it can be reached again."),
+        "password_setup" => tr("Set your sync unlock password once to protect your encrypted library."),
+        "password_recovery" => tr("Reconnect this device with your sync password. Your existing local library is retained."),
+        "password_unlock" => tr("Enter the sync unlock password you set on your first device."),
+        "connecting" => tr("Unlocking and connecting this device…"),
+        "syncing" => tr("Preparing and syncing your encrypted library…"),
+        "ready" => tr("Your encrypted library syncs automatically."),
+        _ => tr("Sync needs your attention."),
     }
 }
 
@@ -887,21 +881,21 @@ fn sync_problem(message: &str) -> &'static str {
     let value = message.to_lowercase();
     let has = |part: &str| value.contains(part);
     if has("synchronization capacity was reached") {
-        "The server’s sync capacity has been reached. Your local data has been retained."
+        tr("The server’s sync capacity has been reached. Your local data has been retained.")
     } else if has("cooldown") || has("429") {
-        "The server has paused requests. Your changes are saved locally; sync will resume after the waiting period."
+        tr("The server has paused requests. Your changes are saved locally; sync will resume after the waiting period.")
     } else if has("account changed") || has("different account") || has("account mismatch") {
-        "The account selection changed. Refresh the account or sign in with this library’s account. Use a separate library for a different account."
+        tr("The account selection changed. Refresh the account or sign in with this library’s account. Use a separate library for a different account.")
     } else if has("retained central content epoch") || has("saved key rotation or recovery needs") {
-        "Some retained encrypted history needs its original device credentials. Original files are retained. Export local host and Group settings before rebuilding that history."
+        tr("Some retained encrypted history needs its original device credentials. Original files are retained. Export local host and Group settings before rebuilding that history.")
     } else if has("password") && (has("incorrect") || has("invalid") || has("unlock")) {
-        "Could not unlock the library. Check the sync password created on your first device."
+        tr("Could not unlock the library. Check the sync password created on your first device.")
     } else if has("sign in") || has("sign-in") || has("unauthorized") || has("expired") {
-        "Sign in again to renew access. Local changes are retained."
+        tr("Sign in again to renew access. Local changes are retained.")
     } else if has("protocol") || has("unsupported") || has("incompatible") {
-        "The app could not verify the server’s sync data. Check that the app and server are up to date, then refresh the account."
+        tr("The app could not verify the server’s sync data. Check that the app and server are up to date, then refresh the account.")
     } else {
-        "Could not complete sync. Your local library is retained. Check the connection and server, then retry."
+        tr("Could not complete sync. Your local library is retained. Check the connection and server, then retry.")
     }
 }
 
@@ -928,9 +922,9 @@ fn subheading(label: impl Into<SharedString>) -> gpui::Div {
 impl Render for SyncDocument {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let header = ui::page_header(
-            "Sync",
+            tr("Sync"),
             None,
-            Some("Sync is optional. Manage hosts, keys, Groups and tunnel rules locally without an account. Sign in only when you want to connect your devices.".into()),
+            Some(tr("Sync is optional. Manage hosts, keys, Groups and tunnel rules locally without an account. Sign in only when you want to connect your devices.").into()),
             None,
             cx,
         );
@@ -940,13 +934,13 @@ impl Render for SyncDocument {
                 let notice = ui::notice(cx)
                     .gap(rems(0.75))
                     .child(if failed {
-                        "Could not load sync status. Your local library is still available."
+                        tr("Could not load sync status. Your local library is still available.")
                     } else {
-                        "Checking account and sync status…"
+                        tr("Checking account and sync status…")
                     })
                     .when(failed, |notice| {
                         notice.child(
-                            ui::button("sync-retry", None, "Retry loading sync status")
+                            ui::button("sync-retry", None, tr("Retry loading sync status"))
                                 .outline()
                                 .on_click(cx.listener(|view, _, _, cx| view.refresh(cx))),
                         )
@@ -954,7 +948,7 @@ impl Render for SyncDocument {
                 notice.w(rems(48.)).max_w_full().into_any_element()
             }
             Some(s) if !s.available => text(
-                "Central account sync is unavailable in this build. Your local library remains available without signing in.",
+                tr("Central account sync is unavailable in this build. Your local library remains available without signing in."),
                 true,
                 cx,
             )
@@ -969,9 +963,9 @@ impl Render for SyncDocument {
                 .max_w_full()
                 .items_start()
                 .gap(rems(0.5))
-                .child("Could not refresh sync status. Showing the last known status.")
+                .child(tr("Could not refresh sync status. Showing the last known status."))
                 .child(
-                    ui::button("sync-reload", None, "Retry loading sync status")
+                    ui::button("sync-reload", None, tr("Retry loading sync status"))
                         .outline()
                         .disabled(self.loading)
                         .on_click(cx.listener(|view, _, _, cx| view.refresh(cx))),
@@ -1013,17 +1007,17 @@ impl SyncDocument {
             "cloud"
         };
         let heading = if recovering {
-            if phase == "connecting" { "Reconnecting this device" } else { "Reconnect this device" }
+            if phase == "connecting" { tr("Reconnecting this device") } else { tr("Reconnect this device") }
         } else if setup {
-            "Create your sync password"
+            tr("Create your sync password")
         } else if unlock {
-            "Unlock your library"
+            tr("Unlock your library")
         } else if phase == "ready" {
-            "Automatic sync"
+            tr("Automatic sync")
         } else if phase == "offline" {
-            "Offline"
+            tr("Offline")
         } else {
-            "Sync across your devices"
+            tr("Sync across your devices")
         };
         let line = if s.login_pending || attention || phase == "ready" {
             summary(s).0
@@ -1082,7 +1076,7 @@ impl SyncDocument {
             .child(top);
         if !s.configured {
             card = card.child(ui::field(
-                "Account service",
+                tr("Account service"),
                 ui::field_size(Input::new(&self.service)).disabled(self.busy() || s.login_pending),
             ));
             let origin = self.origin(s, cx);
@@ -1091,12 +1085,12 @@ impl SyncDocument {
                 .as_ref()
                 .is_some_and(|(asked, failed)| *failed && *asked == origin)
             {
-                card = card.child(text("Could not read this server’s sign-in methods. Check the HTTPS address and server version, or retry sign-in.", true, cx));
+                card = card.child(text(tr("Could not read this server’s sign-in methods. Check the HTTPS address and server version, or retry sign-in."), true, cx));
             }
         }
         if let Some(account) = &s.account_id {
             let short: String = account.chars().take(12).collect();
-            card = card.child(small(format!("Account {short}… · This device"), cx));
+            card = card.child(small(message("Account {0}… · This device", &[&short]), cx));
         }
         if attention {
             card = card.child(self.attention_box(s, recovering, cx));
@@ -1109,26 +1103,23 @@ impl SyncDocument {
         if (phase == "ready" || waits) && s.conflicts == 0 {
             card = card.child(text(
                 if s.pending > 0 {
-                    format!("{} waiting to sync.", changes(s.pending))
+                    message("{0} waiting to sync.", &[&changes(s.pending)])
                 } else {
-                    "Hosts, Groups, tunnels, saved SSH passwords and managed SSH keys sync across your devices.".into()
+                    tr("Hosts, Groups, tunnels, saved SSH passwords and managed SSH keys sync across your devices.").into()
                 },
                 true,
                 cx,
             ));
         }
         if !s.configured {
-            card = card.child(text("Create an account in your browser using an email as its name and a Passkey. Email verification and email recovery are not used.", true, cx));
+            card = card.child(text(tr("Create an account in your browser using an email as its name and a Passkey. Email verification and email recovery are not used."), true, cx));
         }
         if s.service.is_none() {
-            card = card.child(text("Deploy your own sync server with Cloudflare Workers or Docker, then enter its HTTPS URL. Local mode works without an account.", true, cx));
+            card = card.child(text(tr("Deploy your own sync server with Cloudflare Workers or Docker, then enter its HTTPS URL. Local mode works without an account."), true, cx));
         }
         card = self.password_form(card, s, window, cx);
         if s.cooldown_seconds > 0 {
-            card = card.child(boxed(0.5, cx).text_size(rems(0.875)).child(format!(
-                "Server cooldown: retry in {} seconds. Local changes are retained; automatic sync will resume.",
-                s.cooldown_seconds
-            )));
+            card = card.child(boxed(0.5, cx).text_size(rems(0.875)).child(message("Server cooldown: retry in {0} seconds. Local changes are retained; automatic sync will resume.", &[&s.cooldown_seconds])));
         }
         let problem = self.error.clone().or_else(|| s.error.clone());
         if let Some(problem) = problem {
@@ -1145,7 +1136,7 @@ impl SyncDocument {
                         .gap(rems(0.5))
                         // Being offline is said above, with what it means.
                         .when(phase != "offline", |area| area.child(sync_problem(&problem)))
-                        .child(disclosure("sync-details", "Technical details", open, 0.75, move |_, cx| {
+                        .child(disclosure("sync-details", tr("Technical details"), open, 0.75, move |_, cx| {
                             let _ = view.update(cx, |view, cx| {
                                 view.details_open = !view.details_open;
                                 cx.notify();
@@ -1169,7 +1160,7 @@ impl SyncDocument {
         }
         card = card.child(self.actions(s, cx));
         if !s.has_session && !s.configured && self.browser.is_none() && !s.login_pending {
-            card = card.child(text("Signing in enables automatic sync for this library, saved SSH passwords and all managed SSH private keys.", true, cx));
+            card = card.child(text(tr("Signing in enables automatic sync for this library, saved SSH passwords and all managed SSH private keys."), true, cx));
         }
         card.child(self.settings(s, window, cx))
     }
@@ -1180,13 +1171,13 @@ impl SyncDocument {
         let ids: Vec<_> = s.notices.iter().map(|notice| notice.id.clone()).collect();
         boxed(0.5, cx)
             .gap(rems(0.75))
-            .child(subheading("Sync notes"))
-            .child(text("Changes made on your devices while they were apart overlapped. Here is the result.", true, cx))
+            .child(subheading(tr("Sync notes")))
+            .child(text(tr("Changes made on your devices while they were apart overlapped. Here is the result."), true, cx))
             .children(s.notices.iter().map(|notice| text(crate::ai_request::reveal(&notice.text), false, cx)))
             .child(div().flex().child(
-                ui::small_button("dismiss-notices", None, "Dismiss").outline().on_click(cx.listener(move |view, _, _, cx| {
+                ui::small_button("dismiss-notices", None, tr("Dismiss")).outline().on_click(cx.listener(move |view, _, _, cx| {
                     if view.core.dismiss_sync_notices(&ids).is_err() {
-                        view.set_error("Could not put the notices away. Try again.", true);
+                        view.set_error(tr("Could not put the notices away. Try again."), true);
                     }
                     view.refresh(cx);
                     cx.notify();
@@ -1198,20 +1189,20 @@ impl SyncDocument {
         let net = self.busy() || s.cooldown_seconds > 0;
         let words = if recovering {
             if s.automatic_phase == "connecting" {
-                "Verifying your encrypted library. Keep Lunport open; your local data and unsynced changes are retained."
+                tr("Verifying your encrypted library. Keep Lunport open; your local data and unsynced changes are retained.")
             } else {
-                "Enter your sync password to reconnect this library. Hosts, Groups, SSH keys and unsynced changes are retained."
+                tr("Enter your sync password to reconnect this library. Hosts, Groups, SSH keys and unsynced changes are retained.")
             }
         } else if s.phase == "revoked" {
-            "This device no longer has access to the encrypted library. Its saved local data has been retained."
+            tr("This device no longer has access to the encrypted library. Its saved local data has been retained.")
         } else if s.replacement_pending {
-            "An older device recovery is incomplete. Its original files and progress are retained. If its original credentials are unavailable, export host and Group settings before rebuilding the library."
+            tr("An older device recovery is incomplete. Its original files and progress are retained. If its original credentials are unavailable, export host and Group settings before rebuilding the library.")
         } else if s.needs_recovery {
-            "Lunport cannot use this device’s saved credentials. Your local data is retained. Sign in to the same account and enter your sync password to reconnect here. Hosts, Groups, SSH keys and unsynced changes stay in this library."
+            tr("Lunport cannot use this device’s saved credentials. Your local data is retained. Sign in to the same account and enter your sync password to reconnect here. Hosts, Groups, SSH keys and unsynced changes stay in this library.")
         } else if s.needs_reconciliation {
-            "Review the restored local history before merging it into the encrypted library."
+            tr("Review the restored local history before merging it into the encrypted library.")
         } else {
-            "A device access change requires encryption key rotation. Keep an authorized device online and refresh to finish."
+            tr("A device access change requires encryption key rotation. Keep an authorized device online and refresh to finish.")
         };
         let rekey = s.phase == "rekey";
         let expected = s.clone();
@@ -1221,7 +1212,7 @@ impl SyncDocument {
             .child(text(words, false, cx))
             .when(rekey, |area| {
                 area.child(
-                    ui::button("finish-rotation", None, "Refresh and finish rotation")
+                    ui::button("finish-rotation", None, tr("Refresh and finish rotation"))
                         .outline()
                         .disabled(net)
                         .on_click(cx.listener(move |view, _, _, cx| {
@@ -1230,7 +1221,7 @@ impl SyncDocument {
                 )
             })
             .child(
-                ui::button("export-retained", None, "Export retained host and Group settings…")
+                ui::button("export-retained", None, tr("Export retained host and Group settings…"))
                     .ghost()
                     .disabled(self.busy())
                     .on_click(cx.listener(|view, _, window, cx| view.open_transfer(window, cx))),
@@ -1246,7 +1237,7 @@ impl SyncDocument {
         if self.browser.is_some() || s.login_pending {
             let operation = self.browser.clone();
             return row.child(
-                ui::button("cancel-login", None, "Cancel sign-in")
+                ui::button("cancel-login", None, tr("Cancel sign-in"))
                     .outline()
                     .on_click(cx.listener(move |view, _, _, cx| {
                         let cancelled = match &operation {
@@ -1257,7 +1248,7 @@ impl SyncDocument {
                             None => view.core.cancel_sign_in(),
                         };
                         if cancelled.is_err() {
-                            view.set_error("Could not cancel sign-in.", true);
+                            view.set_error(tr("Could not cancel sign-in."), true);
                         }
                         view.refresh(cx);
                         cx.notify();
@@ -1274,7 +1265,7 @@ impl SyncDocument {
             let button = ui::button(
                 "sign-in",
                 None,
-                if configured { "Sign in again" } else { "Sign in and sync with Passkey" },
+                if configured { tr("Sign in again") } else { tr("Sign in and sync with Passkey") },
             );
             match offer {
                 SignIn::Needed => button.primary(),
@@ -1297,7 +1288,7 @@ impl SyncDocument {
             let expected = s.clone();
             let clean = phase == "ready" && self.error.is_none() && s.error.is_none();
             row = row.child(
-                ui::button("sync-now", None, if clean { "Sync now" } else { "Retry sync" })
+                ui::button("sync-now", None, if clean { tr("Sync now") } else { tr("Retry sync") })
                     .outline()
                     .disabled(net || s.syncing)
                     .on_click(cx.listener(move |view, _, _, cx| {
@@ -1309,15 +1300,15 @@ impl SyncDocument {
         if s.has_session && !s.automatic_sync {
             let expected = s.clone();
             row = row.child(
-                ui::button("enable-automatic", None, "Enable automatic sync…")
+                ui::button("enable-automatic", None, tr("Enable automatic sync…"))
                     .outline()
                     .disabled(net)
                     .on_click(cx.listener(move |view, _, window, cx| {
                         let expected = expected.clone();
                         view.confirm(
-                            "Enable automatic encrypted sync?",
-                            "Sync this library, including saved passwords and managed SSH private keys, to your approved devices.",
-                            "Enable sync",
+                            tr("Enable automatic encrypted sync?"),
+                            tr("Sync this library, including saved passwords and managed SSH private keys, to your approved devices."),
+                            tr("Enable sync"),
                             window,
                             cx,
                             move |view, cx| view.run(expected, SyncAction::EnableAutomatic, cx),
@@ -1328,15 +1319,15 @@ impl SyncDocument {
         if s.configured && s.phase != "signed_out" {
             let expected = s.clone();
             row = row.child(
-                ui::button("sign-out", None, "Sign out")
+                ui::button("sign-out", None, tr("Sign out"))
                     .outline()
                     .disabled(busy || s.login_pending)
                     .on_click(cx.listener(move |view, _, window, cx| {
                         let expected = expected.clone();
                         view.confirm(
-                            "Sign out of this library?",
-                            "Automatic sync will stop on this device. You can keep editing this library here: changes are saved on this device and sync after you sign in again. Synced SSH and database passwords can’t be used here until then.",
-                            "Sign out",
+                            tr("Sign out of this library?"),
+                            tr("Automatic sync will stop on this device. You can keep editing this library here: changes are saved on this device and sync after you sign in again. Synced SSH and database passwords can’t be used here until then."),
+                            tr("Sign out"),
                             window,
                             cx,
                             move |view, cx| view.run(expected, SyncAction::SignOut, cx),
@@ -1354,7 +1345,7 @@ impl SyncDocument {
         let expected = s.clone();
         let mut area = div().flex().flex_col().items_start().gap(rems(0.75)).child(disclosure(
             "sync-settings",
-            "Account and device settings",
+            tr("Account and device settings"),
             open,
             0.875,
             move |_, cx| {
@@ -1368,10 +1359,10 @@ impl SyncDocument {
         }
         area = self.server_settings(area, s, window, cx);
         if let Some(account) = &s.account_id {
-            area = area.child(small(format!("Account ID: {account}"), cx));
+            area = area.child(small(message("Account ID: {0}", &[&account]), cx));
         }
         if let Some(device) = &s.device_id {
-            area = area.child(small(format!("Device ID: {device}"), cx));
+            area = area.child(small(message("Device ID: {0}", &[&device]), cx));
         }
         area = self.separate_controls(area, s, cx);
         let net = self.busy() || s.cooldown_seconds > 0 || s.login_pending;
@@ -1383,7 +1374,7 @@ impl SyncDocument {
         if !s.configured && self.browser.is_none() && provider {
             let expected = s.clone();
             area = area.child(
-                ui::button("sign-in-provider", None, "Use external sign-in provider")
+                ui::button("sign-in-provider", None, tr("Use external sign-in provider"))
                     .outline()
                     .disabled(net || origin.is_empty())
                     .on_click(cx.listener(move |view, _, window, cx| {
@@ -1394,7 +1385,7 @@ impl SyncDocument {
         if s.has_session || s.account_authenticated {
             let expected = s.clone();
             area = area.child(
-                ui::button("refresh-account", None, "Refresh account")
+                ui::button("refresh-account", None, tr("Refresh account"))
                     .outline()
                     .disabled(net)
                     .on_click(cx.listener(move |view, _, _, cx| {
@@ -1404,7 +1395,7 @@ impl SyncDocument {
         }
         area = self.device_controls(area, s, net, cx);
         area.child(
-            ui::button("saved-workspaces", None, "Saved workspaces and exports…")
+            ui::button("saved-workspaces", None, tr("Saved workspaces and exports…"))
                 .outline()
                 .disabled(self.busy())
                 .on_click(cx.listener(|view, _, window, cx| view.open_transfer(window, cx))),
@@ -1430,11 +1421,11 @@ fn password_block(password: &str, confirmation: &str) -> Option<&'static str> {
     if password.is_empty() {
         None
     } else if password.chars().count() < 12 {
-        Some("Use at least 12 characters for your sync unlock password.")
+        Some(tr("Use at least 12 characters for your sync unlock password."))
     } else if confirmation.is_empty() {
-        Some("Enter the same password again to confirm it.")
+        Some(tr("Enter the same password again to confirm it."))
     } else if password != confirmation {
-        Some("The passwords do not match.")
+        Some(tr("The passwords do not match."))
     } else {
         None
     }

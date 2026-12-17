@@ -1,6 +1,8 @@
 //! This device's AI access, laid out as the web interface's AI access settings: whether local AI tools may use Lunport, the hosts,
 //! Groups and databases they may reach, how their requests are reviewed, how a tool is connected, and the latest AI activity.
+use crate::i18n::{message, tr};
 use super::Settings;
+use super::super::{Choice, Choices, choices};
 use super::activity::{entry_time, result, shown, title};
 use crate::ui;
 use gpui::{
@@ -8,11 +10,11 @@ use gpui::{
     SharedString, Subscription, Window, div, prelude::*, relative, rems,
 };
 use gpui_component::{
-    ActiveTheme, Disableable, IndexPath, Sizable,
+    ActiveTheme, Disableable, Sizable,
     button::ButtonVariants,
     checkbox::Checkbox,
     input::{Input, InputEvent, InputState},
-    select::{Select, SelectEvent, SelectState},
+    select::{Select, SelectEvent},
     switch::Switch,
 };
 use lunport_service::desktop_core::{
@@ -73,39 +75,39 @@ const READ_ONLY: &str = "Read queries run in read-only transactions. That stops 
 fn next_step(client: Option<SetupClient>) -> &'static str {
     match client {
         Some(SetupClient::Codex) => {
-            "Start a new chat in Codex to load Lunport. The desktop app, CLI and IDE extension share this setup."
+            tr("Start a new chat in Codex to load Lunport. The desktop app, CLI and IDE extension share this setup.")
         }
         Some(SetupClient::ClaudeCode) => {
-            "Start a new Claude Code session to load Lunport across your projects."
+            tr("Start a new Claude Code session to load Lunport across your projects.")
         }
-        Some(SetupClient::ClaudeDesktop) => "Quit and reopen Claude Desktop to load Lunport.",
+        Some(SetupClient::ClaudeDesktop) => tr("Quit and reopen Claude Desktop to load Lunport."),
         Some(SetupClient::Cursor) => {
-            "Review the installation in Cursor, then enable Lunport in your agent’s tools."
+            tr("Review the installation in Cursor, then enable Lunport in your agent’s tools.")
         }
         Some(SetupClient::Vscode) => {
-            "Review the installation in VS Code and confirm that you trust Lunport when asked."
+            tr("Review the installation in VS Code and confirm that you trust Lunport when asked.")
         }
-        None => "Choose a local MCP server in your agent and use the command and arguments below.",
+        None => tr("Choose a local MCP server in your agent and use the command and arguments below."),
     }
 }
 
 fn state_label(state: &str) -> &'static str {
     match state {
-        "configured" => "Configured",
-        "needs_repair" => "Needs repair",
-        "disabled" => "Disabled",
-        "unavailable" => "Manual setup",
-        "external" => "Open in app",
-        _ => "Not added",
+        "configured" => tr("Configured"),
+        "needs_repair" => tr("Needs repair"),
+        "disabled" => tr("Disabled"),
+        "unavailable" => tr("Manual setup"),
+        "external" => tr("Open in app"),
+        _ => tr("Not added"),
     }
 }
 
 fn add_label(state: &str, client: SetupClient) -> String {
     match state {
-        "configured" => "Configured".into(),
-        "disabled" => "Enable in this tool".into(),
-        "needs_repair" => "Repair setup".into(),
-        _ => format!("Add to {}", client.name()),
+        "configured" => tr("Configured").into(),
+        "disabled" => tr("Enable in this tool").into(),
+        "needs_repair" => tr("Repair setup").into(),
+        _ => message("Add to {0}", &[&client.name()]),
     }
 }
 
@@ -352,8 +354,8 @@ pub(super) struct AiAccess {
     access: usize,
     search: Entity<InputState>,
     database_search: Entity<InputState>,
-    formats: Entity<SelectState<Vec<&'static str>>>,
-    filters: Entity<SelectState<Vec<&'static str>>>,
+    formats: Choices<usize>,
+    filters: Choices<usize>,
     /// What was copied last, for its button to say so.
     copied: Option<&'static str>,
     /// What the move to the new program did to the AI tools' MCP settings, until the person dismisses it.
@@ -388,11 +390,11 @@ pub(crate) fn migration_card(
         .filter_map(|failed| failed.client.map(|client| (client, failed.reason.as_str())))
         .collect();
     let title = if !clients.is_empty() {
-        "Some AI tools still start the earlier program"
+        tr("Some AI tools still start the earlier program")
     } else if !unchecked.is_empty() {
-        "Lunport could not check your AI tools"
+        tr("Lunport could not check your AI tools")
     } else {
-        "Add Lunport to Cursor and VS Code again"
+        tr("Add Lunport to Cursor and VS Code again")
     };
     let line = |text: String| div().child(text);
     let mut card = div()
@@ -415,7 +417,7 @@ pub(crate) fn migration_card(
                 .top(rems(0.5))
                 .right(rems(0.5))
                 .child(
-                    ui::icon_button("ai-migration-dismiss", "close", "Dismiss")
+                    ui::icon_button("ai-migration-dismiss", "close", tr("Dismiss"))
                         .on_click(dismiss),
                 ),
         )
@@ -428,18 +430,14 @@ pub(crate) fn migration_card(
                 .child(title),
         );
     if !names.is_empty() {
-        card = card.child(line(format!(
-            "Lunport updated {} to start the new program. Restart {}: a session that is already running keeps the earlier program until it restarts.",
-            listed(&names),
-            if names.len() == 1 { "it" } else { "them" }
-        )));
+        card = card.child(line(message("Lunport updated {0} to start the new program. Restart {1}: a session that is already running keeps the earlier program until it restarts.", &[&listed(&names), &(if names.len() == 1 { "it" } else { "them" })])));
     }
     for reason in unchecked {
         card = card.child(line(shown(reason)));
     }
     if !clients.is_empty() {
         card = card
-            .child(line("Lunport could not update these:".into()))
+            .child(line(tr("Lunport could not update these:").into()))
             .child(div().pl(rems(1.)).flex().flex_col().gap(rems(0.25)).children(
                 clients.into_iter().map(|(client, reason)| {
                     div()
@@ -457,13 +455,13 @@ pub(crate) fn migration_card(
             ));
     }
     if !notice.failed.is_empty() {
-        card = card.child(line("Lunport checks them again the next time it starts.".into()));
+        card = card.child(line(tr("Lunport checks them again the next time it starts.").into()));
     }
-    card.child(line("Cursor and VS Code keep the setup they installed from a link, which still starts the earlier program. In Settings → AI access, choose Cursor or VS Code and add Lunport again.".into()))
-        .child(line("Export or copy MCP configurations you made earlier again, too.".into()))
+    card.child(line(tr("Cursor and VS Code keep the setup they installed from a link, which still starts the earlier program. In Settings → AI access, choose Cursor or VS Code and add Lunport again.").into()))
+        .child(line(tr("Export or copy MCP configurations you made earlier again, too.").into()))
         .when(open_settings, |card| {
             card.child(div().pt(rems(0.25)).child(
-                ui::small_button("migration-ai-access", None, "Open AI access")
+                ui::small_button("migration-ai-access", None, tr("Open AI access"))
                     .outline()
                     .on_click(|_, _, cx| crate::settings::open_ai_access(cx)),
             ))
@@ -476,7 +474,7 @@ fn listed(names: &[&str]) -> String {
     match names {
         [] => String::new(),
         [one] => (*one).to_owned(),
-        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+        [rest @ .., last] => message("{0} and {1}", &[&rest.join(", "), &last]),
     }
 }
 
@@ -520,19 +518,17 @@ impl AiAccess {
     /// The page before it has read anything.
     fn blank(core: Arc<DesktopCore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search Groups or member hosts…"));
+            cx.new(|cx| crate::i18n::input("Search Groups or member hosts…", window, cx));
         let database_search =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search databases…"));
-        let formats = cx.new(|cx| {
-            SelectState::new(
-                FORMATS.map(|(_, label)| label).to_vec(),
-                Some(IndexPath::new(0)),
-                window,
-                cx,
-            )
-        });
-        let filters =
-            cx.new(|cx| SelectState::new(ACCESS.to_vec(), Some(IndexPath::new(0)), window, cx));
+            cx.new(|cx| crate::i18n::input("Search databases…", window, cx));
+        let formats = choices(
+            FORMATS.into_iter().enumerate().map(|(i, (_, label))| (label.into(), None, i)),
+            &0, window, cx,
+        );
+        let filters = choices(
+            ACCESS.into_iter().enumerate().map(|(i, label)| (label.into(), None, i)),
+            &0, window, cx,
+        );
         let changed =
             |this: &mut Self, _: Entity<InputState>, event: &InputEvent, cx: &mut Context<Self>| {
                 if matches!(event, InputEvent::Change) {
@@ -545,25 +541,22 @@ impl AiAccess {
             cx.subscribe(&database_search, changed),
             cx.subscribe(
                 &formats,
-                |this, _, event: &SelectEvent<Vec<&'static str>>, cx| {
-                    let SelectEvent::Confirm(Some(label)) = event else {
+                |this, _, event: &SelectEvent<Vec<Choice<usize>>>, cx| {
+                    let SelectEvent::Confirm(Some(index)) = event else {
                         return;
                     };
-                    this.format = FORMATS
-                        .iter()
-                        .position(|(_, known)| known == label)
-                        .unwrap_or(0);
+                    this.format = *index;
                     this.copied = None;
                     cx.notify();
                 },
             ),
             cx.subscribe(
                 &filters,
-                |this, _, event: &SelectEvent<Vec<&'static str>>, cx| {
-                    let SelectEvent::Confirm(Some(label)) = event else {
+                |this, _, event: &SelectEvent<Vec<Choice<usize>>>, cx| {
+                    let SelectEvent::Confirm(Some(index)) = event else {
                         return;
                     };
-                    this.access = ACCESS.iter().position(|known| known == label).unwrap_or(0);
+                    this.access = *index;
                     cx.notify();
                 },
             ),
@@ -628,9 +621,9 @@ impl AiAccess {
     fn show(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
         self.view = view;
         let placeholder = if view == View::Groups {
-            "Search Groups or member hosts…"
+            tr("Search Groups or member hosts…")
         } else {
-            "Search hosts, destinations or Groups…"
+            tr("Search hosts, destinations or Groups…")
         };
         self.search.update(cx, |input, cx| {
             input.set_placeholder(placeholder, window, cx)
@@ -778,11 +771,11 @@ impl AiAccess {
         }
         let text = self.limit.read(cx).value().to_string();
         self.limit_note = Some(match transfer_limit(&text) {
-            None => ("Choose a transfer limit from 1 to 10240 MiB.".into(), true),
+            None => (tr("Choose a transfer limit from 1 to 10240 MiB.").into(), true),
             Some(limit) => match self.core.set_ai_transfer_limit(limit) {
                 Ok(()) => {
                     cx.refresh_windows();
-                    (format!("Transfer limit saved: {limit} MiB."), false)
+                    (message("Transfer limit saved: {0} MiB.", &[&limit]), false)
                 }
                 Err(error) => (error, true),
             },
@@ -813,24 +806,16 @@ impl AiAccess {
                 match added {
                     Ok(ClientAdded::OpenLink(link)) => {
                         cx.open_url(&link);
-                        this.notice = Some(format!(
-                            "Continue in {}. {}",
-                            client.name(),
-                            next_step(Some(client))
-                        ));
+                        this.notice = Some(message("Continue in {0}. {1}", &[&client.name(), &next_step(Some(client))]));
                     }
                     Ok(ClientAdded::Saved(result)) => {
                         let backup = result
                             .backup_path
                             .map(|path| {
-                                format!(" Original settings backed up to {}.", shown(&path))
+                                message(" Original settings backed up to {0}.", &[&shown(&path)])
                             })
                             .unwrap_or_default();
-                        this.notice = Some(format!(
-                            "{} setup saved. {}{backup}",
-                            client.name(),
-                            next_step(Some(client))
-                        ));
+                        this.notice = Some(message("{0} setup saved. {1}{2}", &[&client.name(), &next_step(Some(client)), &backup]));
                     }
                     Err(error) => this.error = Some(error),
                 }
@@ -877,9 +862,9 @@ impl AiAccess {
             .border_b_1()
             .border_color(border);
         for (tab, label) in [
-            (Tab::Resources, "Resources"),
-            (Tab::Approvals, "Approvals"),
-            (Tab::Clients, "Clients"),
+            (Tab::Resources, tr("Resources")),
+            (Tab::Approvals, tr("Approvals")),
+            (Tab::Clients, tr("Clients")),
         ] {
             let chosen = self.tab == tab;
             list = list.child(
@@ -912,14 +897,14 @@ impl AiAccess {
 
     fn resources(&self, cx: &mut Context<Self>) -> Div {
         let section = settings_section(
-            "Resource access",
-            if self.editing_rules() { "Saved rules apply when you enable AI access." }
-            else { "Manage the resources available to local AI tools." },
+            tr("Resource access"),
+            if self.editing_rules() { tr("Saved rules apply when you enable AI access.") }
+            else { tr("Manage the resources available to local AI tools.") },
             true,
             cx,
         );
         let Some(rows) = &self.rows else {
-            return section.child(hint("The connection library is unavailable.", cx));
+            return section.child(hint(tr("The connection library is unavailable."), cx));
         };
         let theme = cx.theme();
         let (muted, border) = (theme.muted_foreground, theme.border);
@@ -933,9 +918,9 @@ impl AiAccess {
             .border_color(border)
             .rounded(rems(0.7))
             .bg(card_ground);
-        let mut views = vec![(View::Groups, "folder", "Groups", Some(rows.groups.len()))];
-        views.push((View::Hosts, "server", "Hosts", Some(rows.hosts.len())));
-        views.push((View::Databases, "database", "Databases", None));
+        let mut views = vec![(View::Groups, "folder", tr("Groups"), Some(rows.groups.len()))];
+        views.push((View::Hosts, "server", tr("Hosts"), Some(rows.hosts.len())));
+        views.push((View::Databases, "database", tr("Databases"), None));
         let mut pills = div()
             .min_h(rems(2.))
             .p(gpui::px(3.))
@@ -1020,9 +1005,9 @@ impl AiAccess {
                             .text_size(rems(0.75))
                             .text_color(theme.muted_foreground)
                             .child(if view == View::Groups {
-                                "Group grants apply to current and future members, including synced hosts."
+                                tr("Group grants apply to current and future members, including synced hosts.")
                             } else {
-                                "Removing a direct grant keeps any access provided by a Group."
+                                tr("Removing a direct grant keeps any access provided by a Group.")
                             }),
                     )
             }
@@ -1076,11 +1061,11 @@ impl AiAccess {
                 .items_center()
                 .gap(rems(0.75))
                 .child(
-                    hint("No Groups yet. Allow individual hosts instead.", cx)
+                    hint(tr("No Groups yet. Allow individual hosts instead."), cx)
                         .text_size(rems(0.875)),
                 )
                 .child(
-                    ui::small_button("ai-choose-hosts", None, "Choose hosts")
+                    ui::small_button("ai-choose-hosts", None, tr("Choose hosts"))
                         .outline()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.view = View::Hosts;
@@ -1102,7 +1087,7 @@ impl AiAccess {
                     library
                         .groups
                         .get(id)
-                        .map_or_else(|| "a Group".to_owned(), |group| shown(&group.name))
+                        .map_or_else(|| tr("a Group").to_owned(), |group| shown(&group.name))
                 })
         };
         // Each host's Groups, its own and those above it.
@@ -1174,10 +1159,10 @@ impl AiAccess {
             shown_rows += 1;
             let count = members.len();
             let grant = match (group.allowed, &inherited) {
-                (true, Some(source)) => format!("Direct grant + via {source}"),
-                (true, None) => "Direct Group grant".to_owned(),
-                (false, Some(source)) => format!("Via {source}"),
-                (false, None) if partial => "Individual or subgroup grants".to_owned(),
+                (true, Some(source)) => message("Direct grant + via {0}", &[&source]),
+                (true, None) => tr("Direct Group grant").to_owned(),
+                (false, Some(source)) => message("Via {0}", &[&source]),
+                (false, None) if partial => tr("Individual or subgroup grants").to_owned(),
                 (false, None) => String::new(),
             };
             let synced = library
@@ -1191,21 +1176,21 @@ impl AiAccess {
                 ui::small_button(
                     ElementId::NamedInteger("ai-group-remove".into(), index as u64),
                     None,
-                    if editing { "Remove rule" } else { "Remove grant" },
+                    if editing { tr("Remove rule") } else { tr("Remove grant") },
                 )
                 .ghost()
             } else if inherited.is_some() {
                 ui::small_button(
                     ElementId::NamedInteger("ai-group-separately".into(), index as u64),
                     None,
-                    if editing { "Add direct rule" } else { "Allow separately" },
+                    if editing { tr("Add direct rule") } else { tr("Allow separately") },
                 )
                 .ghost()
             } else {
                 ui::small_button(
                     ElementId::NamedInteger("ai-group-allow".into(), index as u64),
                     None,
-                    if editing { "Add rule" } else { "Allow Group" },
+                    if editing { tr("Add rule") } else { tr("Allow Group") },
                 )
                 .outline()
             }
@@ -1213,13 +1198,13 @@ impl AiAccess {
             .on_click(cx.listener(move |this, _, window, cx| {
                 let (row, generation) = (row.clone(), generation.clone());
                 let done = if own && editing {
-                    format!("Removed the direct rule for {name}. AI access is off.")
+                    message("Removed the direct rule for {0}. AI access is off.", &[&name])
                 } else if own {
-                    format!("Removed the direct grant for {name}. Other grants still apply.")
+                    message("Removed the direct grant for {0}. Other grants still apply.", &[&name])
                 } else if editing {
-                    format!("Saved the rule for {name} and its subgroups. AI access is off.")
+                    message("Saved the rule for {0} and its subgroups. AI access is off.", &[&name])
                 } else {
-                    format!("Allowed {name}, including its subgroups.")
+                    message("Allowed {0}, including its subgroups.", &[&name])
                 };
                 this.grant(
                     move |core| core.set_ai_group_allowed(&row, &generation, !own),
@@ -1262,19 +1247,15 @@ impl AiAccess {
                                     .gap_x(rems(0.375))
                                     .text_size(rems(0.75))
                                     .text_color(muted)
-                                    .child(format!(
-                                        "{}{count} {}",
-                                        if partial && !unknown {
-                                            format!("{member_allowed} of ")
-                                        } else {
-                                            String::new()
-                                        },
-                                        if count == 1 { "host" } else { "hosts" }
-                                    ))
+                                    .child(if partial && !unknown {
+                                        message("{0} of {1} hosts", &[&member_allowed, &count])
+                                    } else {
+                                        crate::i18n::host_count(count)
+                                    })
                                     .child("·")
-                                    .child(if synced { "Synced" } else { "Local" })
+                                    .child(if synced { tr("Synced") } else { tr("Local") })
                                     .child("·")
-                                    .child("Includes subgroups and future members")
+                                    .child(tr("Includes subgroups and future members"))
                                     .when(!grant.is_empty(), |line| line.child("·").child(grant)),
                             ),
                     )
@@ -1290,7 +1271,7 @@ impl AiAccess {
             );
         }
         if shown_rows == 0 {
-            return empty_line("No Groups match this search and filter.", cx);
+            return empty_line(tr("No Groups match this search and filter."), cx);
         }
         list
     }
@@ -1298,7 +1279,7 @@ impl AiAccess {
     fn host_list(&self, rows: &AccessRows, cx: &mut Context<Self>) -> Div {
         let unknown = self.status.is_none();
         if rows.hosts.is_empty() {
-            return empty_line("No SSH hosts in this library.", cx);
+            return empty_line(tr("No SSH hosts in this library."), cx);
         }
         let needle = self.search.read(cx).value().trim().to_lowercase();
         let library = &self.library;
@@ -1322,7 +1303,7 @@ impl AiAccess {
                     library
                         .groups
                         .get(id)
-                        .map_or_else(|| "a Group".to_owned(), |group| shown(&group.name))
+                        .map_or_else(|| tr("a Group").to_owned(), |group| shown(&group.name))
                 });
             let group_path = place.group.as_deref().and_then(|id| {
                 library
@@ -1344,10 +1325,10 @@ impl AiAccess {
             }
             shown_rows += 1;
             let grant = match (host.allowed, &source) {
-                (true, Some(source)) => format!("Individual grant + via {source}"),
-                (true, None) => "Individual grant".to_owned(),
-                (false, Some(source)) => format!("Via {source}"),
-                (false, None) => group_path.clone().unwrap_or_else(|| "Ungrouped".into()),
+                (true, Some(source)) => message("Individual grant + via {0}", &[&source]),
+                (true, None) => tr("Individual grant").to_owned(),
+                (false, Some(source)) => message("Via {0}", &[&source]),
+                (false, None) => group_path.clone().unwrap_or_else(|| tr("Ungrouped").into()),
             };
             let (id, own, name) = (host.id.clone(), host.allowed, shown(&host.name));
             let editing = self.editing_rules();
@@ -1355,21 +1336,21 @@ impl AiAccess {
                 ui::small_button(
                     ElementId::NamedInteger("ai-host-remove".into(), index as u64),
                     None,
-                    if editing { "Remove rule" } else { "Remove direct grant" },
+                    if editing { tr("Remove rule") } else { tr("Remove direct grant") },
                 )
                 .ghost()
             } else if host.inherited {
                 ui::small_button(
                     ElementId::NamedInteger("ai-host-separately".into(), index as u64),
                     None,
-                    if editing { "Add direct rule" } else { "Allow separately" },
+                    if editing { tr("Add direct rule") } else { tr("Allow separately") },
                 )
                 .ghost()
             } else {
                 ui::small_button(
                     ElementId::NamedInteger("ai-host-allow".into(), index as u64),
                     None,
-                    if editing { "Add rule" } else { "Allow host" },
+                    if editing { tr("Add rule") } else { tr("Allow host") },
                 )
                 .outline()
             }
@@ -1377,13 +1358,13 @@ impl AiAccess {
             .on_click(cx.listener(move |this, _, window, cx| {
                 let id = id.clone();
                 let done = if own && editing {
-                    format!("Removed the direct rule for {name}. AI access is off.")
+                    message("Removed the direct rule for {0}. AI access is off.", &[&name])
                 } else if own {
-                    format!("Removed the individual grant for {name}. Other grants still apply.")
+                    message("Removed the individual grant for {0}. Other grants still apply.", &[&name])
                 } else if editing {
-                    format!("Saved the rule for {name}. AI access is off.")
+                    message("Saved the rule for {0}. AI access is off.", &[&name])
                 } else {
-                    format!("Allowed {name}.")
+                    message("Allowed {0}.", &[&name])
                 };
                 this.grant(
                     move |core| core.set_ai_host_allowed(&id, !own),
@@ -1443,7 +1424,7 @@ impl AiAccess {
             );
         }
         if shown_rows == 0 {
-            return empty_line("No hosts match this search and filter.", cx);
+            return empty_line(tr("No hosts match this search and filter."), cx);
         }
         list
     }
@@ -1488,7 +1469,7 @@ impl AiAccess {
                 .px(rems(1.))
                 .pt(rems(0.75))
                 .child(hint(
-                    "Direct SQL grants allow reads and requests for writes. Every write requires approval. Local port management follows the database route.",
+                    tr("Direct SQL grants allow reads and requests for writes. Every write requires approval. Local port management follows the database route."),
                     cx,
                 ))
                 .child(Input::new(&self.database_search).h(rems(2.)).text_size(rems(0.875))),
@@ -1501,9 +1482,9 @@ impl AiAccess {
                     .text_size(rems(0.875))
                     .text_color(muted)
                     .child(if needle.is_empty() {
-                        "No saved databases."
+                        tr("No saved databases.")
                     } else {
-                        "No databases match this search."
+                        tr("No databases match this search.")
                     }),
             );
         }
@@ -1514,7 +1495,7 @@ impl AiAccess {
             let sql = sql_status(status.map(|status| status.enabled), granted, route);
             // The route's line says what the grant still needs, as the database's details do.
             let route_line = match route {
-                RouteAccess::Refused if granted => format!("{} · Host access required", shown(&place.route)),
+                RouteAccess::Refused if granted => message("{0} · Host access required", &[&shown(&place.route)]),
                 _ => shown(&place.route),
             };
             let postgres = place.kind == "PostgreSQL";
@@ -1569,13 +1550,13 @@ impl AiAccess {
                                     .flex()
                                     .flex_col()
                                     .text_size(rems(0.75))
-                                    .child(div().text_color(muted).child("Direct SQL"))
+                                    .child(div().text_color(muted).child(tr("Direct SQL")))
                                     .child(div().font_weight(FontWeight::MEDIUM).child(sql)),
                             )
                             .when(!place.route.is_empty(), |column| column.child(small(route_line)))
-                            .when(postgres, |column| column.child(small(NO_PASSWORD.into())))
+                            .when(postgres, |column| column.child(small(tr(NO_PASSWORD).into())))
                             .when(postgres && granted, |column| {
-                                column.child(small(READ_ONLY.into()))
+                                column.child(small(tr(READ_ONLY).into()))
                             }),
                     )
                     .child(
@@ -1584,7 +1565,7 @@ impl AiAccess {
                             .items_center()
                             .gap(rems(0.5))
                             .text_size(rems(0.75))
-                            .child(if self.editing_rules() { "Saved SQL rule" } else { "Direct SQL grant" })
+                            .child(if self.editing_rules() { tr("Saved SQL rule") } else { tr("Direct SQL grant") })
                             .child(
                                 Switch::new(ElementId::NamedInteger(
                                     "ai-database".into(),
@@ -1640,7 +1621,7 @@ impl AiAccess {
                         .map(|text| div().text_size(rems(0.75)).text_color(muted).child(text)),
                 )
         };
-        let mut prompts = vec!["Lunport may ask for credentials, 2FA, server identity verification or a PAM grant in either mode.".to_owned()];
+        let mut prompts = vec![tr("Lunport may ask for credentials, 2FA, server identity verification or a PAM grant in either mode.").to_owned()];
         if let Some(notice) = status
             .map(|status| status.noninteractive_credentials_notice.clone())
             .filter(|notice| !notice.is_empty())
@@ -1648,8 +1629,8 @@ impl AiAccess {
             prompts.push(notice);
         }
         settings_section(
-            "AI operation approval",
-            "Choose how this device reviews requests from its AI tools. Switching mode cancels active requests.",
+            tr("AI operation approval"),
+            tr("Choose how this device reviews requests from its AI tools. Switching mode cancels active requests."),
             true,
             cx,
         )
@@ -1659,13 +1640,13 @@ impl AiAccess {
                 .flex_wrap()
                 .items_center()
                 .gap(rems(0.5))
-                .child(mode("ai-mode-ask", "Ask", !auto && !unknown).disabled(unknown || !auto).on_click(cx.listener(
+                .child(mode("ai-mode-ask", tr("Ask"), !auto && !unknown).disabled(unknown || !auto).on_click(cx.listener(
                     |this, _, window, cx| {
                         this.risk = None;
                         this.change(|core| core.set_ai_approval_mode(ApprovalMode::Ask, false), window, cx);
                     },
                 )))
-                .child(mode("ai-mode-auto", "Auto-log", auto).disabled(unknown || auto).on_click(cx.listener(
+                .child(mode("ai-mode-auto", tr("Auto-log"), auto).disabled(unknown || auto).on_click(cx.listener(
                     |this, _, _, cx| {
                         this.risk = Some(false);
                         cx.notify();
@@ -1682,16 +1663,16 @@ impl AiAccess {
                 .rounded(rems(0.5))
                 .bg(ground)
                 .child(term(
-                    "Follows the selected mode",
-                    vec!["Ask shows the command, paths or SQL before it runs. Auto-log runs ordinary SSH commands, transfers, direct SQL reads and tunnel or database starts without per-operation review.".into()],
+                    tr("Follows the selected mode"),
+                    vec![tr("Ask shows the command, paths or SQL before it runs. Auto-log runs ordinary SSH commands, transfers, direct SQL reads and tunnel or database starts without per-operation review.").into()],
                     true,
                 ))
                 .child(term(
-                    "Always asks",
-                    vec!["Direct SQL writes, dedicated sudo commands and changes to saved connection records require approval. Production SQL writes also request system authorization where available.".into()],
+                    tr("Always asks"),
+                    vec![tr("Direct SQL writes, dedicated sudo commands and changes to saved connection records require approval. Production SQL writes also request system authorization where available.").into()],
                     false,
                 ))
-                .child(term("Connection prompts", prompts, false)),
+                .child(term(tr("Connection prompts"), prompts, false)),
         )
     }
 
@@ -1708,7 +1689,7 @@ impl AiAccess {
                 Checkbox::new("ai-risk-understood")
                     .small()
                     .checked(acknowledged)
-                    .label("I understand that Auto-log can change or expose data without per-operation review.")
+                    .label(tr("I understand that Auto-log can change or expose data without per-operation review."))
                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
                         this.risk = Some(*checked);
                         cx.notify();
@@ -1718,7 +1699,7 @@ impl AiAccess {
         let footer = ui::dialog_footer(
             div()
                 .child(
-                    ui::button("ai-risk-cancel", None, "Cancel")
+                    ui::button("ai-risk-cancel", None, tr("Cancel"))
                         .outline()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.risk = None;
@@ -1726,7 +1707,7 @@ impl AiAccess {
                         })),
                 )
                 .child(
-                    ui::button("ai-risk-enable", None, "Enable Auto-log")
+                    ui::button("ai-risk-enable", None, tr("Enable Auto-log"))
                         .primary()
                         .disabled(!acknowledged)
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -1757,8 +1738,8 @@ impl AiAccess {
                 24.,
                 [
                     ui::dialog_header(
-                        "Allow AI operations without review?",
-                        Some("Auto-log lets local AI clients execute ordinary shell commands and transfer files on allowed hosts, including current and future Group members. It also lets them start tunnels or databases and run direct SQL reads on allowed databases without asking you first. The dedicated sudo tool still asks each time, but ordinary commands can also use sudo if the remote account permits it. Commands can delete files or change services, and transfers can replace remote files or copy files to this computer. The audit records public metadata, not command output or file contents; logging cannot undo an action.".into()),
+                        tr("Allow AI operations without review?"),
+                        Some(tr("Auto-log lets local AI clients execute ordinary shell commands and transfer files on allowed hosts, including current and future Group members. It also lets them start tunnels or databases and run direct SQL reads on allowed databases without asking you first. The dedicated sudo tool still asks each time, but ordinary commands can also use sudo if the remote account permits it. Commands can delete files or change services, and transfers can replace remote files or copy files to this computer. The audit records public metadata, not command output or file contents; logging cannot undo an action.").into()),
                         cx,
                     )
                     .into_any_element(),
@@ -1784,8 +1765,8 @@ impl AiAccess {
         let muted_ground = ui::mix(theme.muted, gpui::transparent_black(), 0.3);
         let accent = theme.accent;
         let mut section = settings_section(
-            "Connect an AI tool",
-            "Add Lunport to a local AI tool. Manage its shared policy in Resources and Approvals.",
+            tr("Connect an AI tool"),
+            tr("Add Lunport to a local AI tool. Manage its shared policy in Resources and Approvals."),
             true,
             cx,
         );
@@ -1801,7 +1782,7 @@ impl AiAccess {
                     .bg(muted_ground)
                     .text_size(rems(0.75))
                     .text_color(muted)
-                    .child("Development preview uses sandbox client settings. External app installation is disabled."),
+                    .child(tr("Development preview uses sandbox client settings. External app installation is disabled.")),
             );
         }
         let state_of = |client: Option<SetupClient>| {
@@ -1812,8 +1793,8 @@ impl AiAccess {
             let chosen = self.client == client;
             let state = state_of(client).map(|row| row.state.as_str());
             let detail = match (client, setup) {
-                (None, _) => "Any local AI client",
-                (_, None) => "Checking…",
+                (None, _) => tr("Any local AI client"),
+                (_, None) => tr("Checking…"),
                 (_, Some(_)) => state_label(state.unwrap_or("")),
             };
             let configured = state == Some("configured");
@@ -1852,7 +1833,7 @@ impl AiAccess {
                             .gap(rems(0.5))
                             .text_size(rems(0.875))
                             .font_weight(FontWeight::MEDIUM)
-                            .child(name)
+                            .child(tr(name))
                             .when(configured, |line| {
                                 line.child(ui::icon("check").size(rems(0.875)).text_color(success))
                             }),
@@ -1872,7 +1853,7 @@ impl AiAccess {
         let description = CLIENTS
             .iter()
             .find(|(client, _, _)| *client == self.client)
-            .map_or("", |(_, _, description)| description);
+            .map_or("", |(_, _, description)| tr(description));
         let mut body =
             div()
                 .mt(rems(0.75))
@@ -1924,7 +1905,7 @@ impl AiAccess {
                             "ai-client-add",
                             icon,
                             if self.busy {
-                                "Adding…".to_owned()
+                                tr("Adding…").to_owned()
                             } else {
                                 add_label(state, client)
                             },
@@ -1939,7 +1920,7 @@ impl AiAccess {
                         .on_click(cx.listener(|this, _, _, cx| this.add_client(cx))),
                     )
                     .child(
-                        ui::small_button("ai-client-refresh", Some("refresh-cw"), "Refresh status")
+                        ui::small_button("ai-client-refresh", Some("refresh-cw"), tr("Refresh status"))
                             .ghost()
                             .disabled(self.busy)
                             .on_click(cx.listener(|this, _, _, cx| this.inspect_clients(cx))),
@@ -1948,26 +1929,26 @@ impl AiAccess {
         }
         body = body
             .child(hint(
-                "Configured means the settings are saved. Open your AI tool to load Lunport; resource access and approvals are managed in their own tabs.",
+                tr("Configured means the settings are saved. Open your AI tool to load Lunport; resource access and approvals are managed in their own tabs."),
                 cx,
             ))
             .children(status.map(|status| {
                 hint(
                     if !status.enabled {
-                        "AI access is off. Turn it on when you’re ready to use connected tools.".to_owned()
+                        tr("AI access is off. Turn it on when you’re ready to use connected tools.").to_owned()
                     } else if !status.bridge_active {
-                        "The local AI service is unavailable.".to_owned()
+                        tr("The local AI service is unavailable.").to_owned()
                     } else if let Some(at) = status.last_client_at_ms {
                         let now = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .unwrap_or_default()
                             .as_millis() as u64;
                         recorded_time(at, now).map_or_else(
-                            || "An AI tool has used Lunport since it started.".to_owned(),
-                            |time| format!("Last AI tool activity {}", time.full),
+                            || tr("An AI tool has used Lunport since it started.").to_owned(),
+                            |time| message("Last AI tool activity {0}", &[&time.full]),
                         )
                     } else {
-                        "Ready for a local AI tool to connect.".to_owned()
+                        tr("Ready for a local AI tool to connect.").to_owned()
                     },
                     cx,
                 )
@@ -2001,7 +1982,7 @@ impl AiAccess {
                         })
                         .size(rems(0.875)),
                     )
-                    .child("Manual setup & other agents"),
+                    .child(tr("Manual setup & other agents")),
             );
         section.child(if self.manual {
             manual.child(self.manual_setup(chosen.and_then(|row| row.config_path.clone()), cx))
@@ -2051,9 +2032,9 @@ impl AiAccess {
             .flex()
             .flex_col()
             .gap(rems(0.75))
-            .child(hint("For agents that support local MCP (stdio) on this computer. No Lunport API key is needed.", cx))
+            .child(hint(tr("For agents that support local MCP (stdio) on this computer. No Lunport API key is needed."), cx))
             .child(hint(
-                "New server name: lunport. Setups from earlier versions are still recognized under their previous server name or program path; Repair setup moves them to this name and program.",
+                tr("New server name: lunport. Setups from earlier versions are still recognized under their previous server name or program path; Repair setup moves them to this name and program."),
                 cx,
             ))
             .child(
@@ -2072,13 +2053,13 @@ impl AiAccess {
                             .outline()
                             .size(rems(2.))
                             .icon(
-                                ui::icon(if copied("Configuration") { "check" } else { "copy" })
+                                ui::icon(if copied(tr("Configuration")) { "check" } else { "copy" })
                                     .size(rems(1.)),
                             )
-                            .tooltip("Copy MCP configuration")
+                            .tooltip(tr("Copy MCP configuration"))
                             .disabled(configuration.is_err())
                             .on_click(cx.listener(move |this, _, _, cx| match this.configuration(format) {
-                                Ok(text) => this.copy("Configuration", text, cx),
+                                Ok(text) => this.copy(tr("Configuration"), text, cx),
                                 Err(error) => {
                                     this.error = Some(error);
                                     cx.notify();
@@ -2106,16 +2087,16 @@ impl AiAccess {
                     .flex_col()
                     .gap(rems(0.25))
                     .text_size(rems(0.75))
-                    .child(div().text_color(muted).child("Command"))
+                    .child(div().text_color(muted).child(tr("Command")))
                     .child(
                         div()
                             .flex()
                             .items_start()
                             .gap(rems(0.5))
-                            .child(code_box(if executable.is_empty() { "Loading…".into() } else { shown(&executable) }))
-                            .child(copy_button("ai-copy-command", "Command path", executable.clone(), cx)),
+                            .child(code_box(if executable.is_empty() { tr("Loading…").into() } else { shown(&executable) }))
+                            .child(copy_button("ai-copy-command", tr("Command path"), executable.clone(), cx)),
                     )
-                    .child(div().text_color(muted).child("Arguments: --mcp")),
+                    .child(div().text_color(muted).child(tr("Arguments: --mcp"))),
             );
         if let Some(command) = self
             .client
@@ -2128,9 +2109,9 @@ impl AiAccess {
                     .gap(rems(0.25))
                     .child(hint(
                         if cfg!(windows) {
-                            "Optional terminal setup · PowerShell"
+                            tr("Optional terminal setup · PowerShell")
                         } else {
-                            "Optional terminal setup"
+                            tr("Optional terminal setup")
                         },
                         cx,
                     ))
@@ -2142,20 +2123,20 @@ impl AiAccess {
                             .child(code_box(shown(&command)))
                             .child(copy_button(
                                 "ai-copy-setup",
-                                "Setup command",
+                                tr("Setup command"),
                                 command.clone(),
                                 cx,
                             )),
                     ),
             );
         }
-        part.children(config_path.map(|path| hint(format!("Settings file: {}", shown(&path)), cx)))
+        part.children(config_path.map(|path| hint(message("Settings file: {0}", &[&shown(&path)]), cx)))
     }
 
     fn activity_summary(&self, status: Option<&McpStatus>, cx: &mut Context<Self>) -> Div {
         let latest = status.and_then(|status| status.recent.first());
         let line = match latest {
-            None => "No AI activity yet".to_owned(),
+            None => tr("No AI activity yet").to_owned(),
             Some(latest) => {
                 let (kind, label) = result(latest);
                 let (before, host) = title(latest, kind);
@@ -2165,14 +2146,14 @@ impl AiAccess {
                     .unwrap_or_default()
                     .as_millis() as u64;
                 match recorded_time(entry_time(latest), now) {
-                    None => format!("Last: {what}"),
+                    None => message("Last: {0}", &[&what]),
                     Some(time) => {
                         let day = if matches!(time.day.as_str(), "Today" | "Yesterday") {
                             time.day.to_lowercase()
                         } else {
                             time.day
                         };
-                        format!("Last: {day} {} · {what}", time.minutes)
+                        message("Last: {0} {1} · {2}", &[&day, &time.minutes, &what])
                     }
                 }
             }
@@ -2180,8 +2161,8 @@ impl AiAccess {
         let theme = cx.theme();
         let (muted, danger) = (theme.muted_foreground, theme.danger);
         settings_section(
-            "Activity",
-            "See the outcome of each recorded AI request.",
+            tr("Activity"),
+            tr("See the outcome of each recorded AI request."),
             false,
             cx,
         )
@@ -2193,10 +2174,7 @@ impl AiAccess {
                         .mb(rems(0.5))
                         .text_size(rems(0.75))
                         .text_color(danger)
-                        .child(format!(
-                            "Audit persistence error: {}. Completed commands are not retried.",
-                            shown(&error)
-                        ))
+                        .child(message("Audit persistence error: {0}. Completed commands are not retried.", &[&shown(&error)]))
                 }),
         )
         .child(
@@ -2230,7 +2208,7 @@ impl AiAccess {
                             ),
                     )
                     .child(
-                        ui::small_button("ai-open-activity", None, "Open AI activity")
+                        ui::small_button("ai-open-activity", None, tr("Open AI activity"))
                             .outline()
                             .on_click(|_, _, cx| {
                                 crate::connections::open_in_library(
@@ -2255,14 +2233,14 @@ impl AiAccess {
                 .child(text)
         });
         settings_section(
-            "File transfers",
-            "Set the largest single file you or an AI client can upload or download through Lunport SCP on this device.",
+            tr("File transfers"),
+            tr("Set the largest single file you or an AI client can upload or download through Lunport SCP on this device."),
             false,
             cx,
         )
         .child(settings_group(cx).child(super::frame::row(
-            "Single-file transfer limit",
-            Some("1–10,240 MiB. The default is 1,024 MiB; changing the limit cancels active AI transfers and applies to new Files transfers.".into()),
+            tr("Single-file transfer limit"),
+            Some(tr("1–10,240 MiB. The default is 1,024 MiB; changing the limit cancels active AI transfers and applies to new Files transfers.").into()),
             div()
                 .flex()
                 .items_center()
@@ -2274,7 +2252,7 @@ impl AiAccess {
                 )
                 .child(div().text_size(rems(0.875)).text_color(cx.theme().muted_foreground).child("MiB"))
                 .child(
-                    ui::small_button("ai-limit-save", None, "Save limit")
+                    ui::small_button("ai-limit-save", None, tr("Save limit"))
                         .outline()
                         .disabled(unknown)
                         .on_click(cx.listener(|this, _, window, cx| this.save_limit(window, cx))),
@@ -2354,10 +2332,10 @@ fn route_access(host: Option<&str>, hosts: &[ai::AccessRow]) -> RouteAccess {
 /// not known.
 pub(crate) fn access_block(on: Option<bool>, route: RouteAccess) -> Option<&'static str> {
     match (on, route) {
-        (None, _) => Some("Status unavailable"),
-        (Some(false), _) => Some("Paused"),
-        (Some(true), RouteAccess::Missing) => Some("Route unavailable"),
-        (Some(true), RouteAccess::Refused) => Some("Blocked by route"),
+        (None, _) => Some(tr("Status unavailable")),
+        (Some(false), _) => Some(tr("Paused")),
+        (Some(true), RouteAccess::Missing) => Some(tr("Route unavailable")),
+        (Some(true), RouteAccess::Refused) => Some(tr("Blocked by route")),
         (Some(true), RouteAccess::Open) => None,
     }
 }
@@ -2365,21 +2343,21 @@ pub(crate) fn access_block(on: Option<bool>, route: RouteAccess) -> Option<&'sta
 /// What a database's Direct SQL line says: `granted` is whether its own grant is on.
 pub(crate) fn sql_status(on: Option<bool>, granted: bool, route: RouteAccess) -> &'static str {
     match on {
-        None => "Status unavailable",
-        Some(_) if !granted => "Not granted",
-        Some(_) => access_block(on, route).unwrap_or("Allowed"),
+        None => tr("Status unavailable"),
+        Some(_) if !granted => tr("Not granted"),
+        Some(_) => access_block(on, route).unwrap_or(tr("Allowed")),
     }
 }
 
 /// Distinguish a saved rule from a live permission while AI access is off.
 fn access_label(on: Option<bool>, allowed: bool, partial: bool) -> &'static str {
     match on {
-        None => "Unavailable",
-        Some(false) if allowed || partial => "Rule saved",
-        Some(false) => "No rule",
-        Some(_) if allowed => "Allowed",
-        Some(true) if partial => "Partial",
-        Some(_) => "Not allowed",
+        None => tr("Unavailable"),
+        Some(false) if allowed || partial => tr("Rule saved"),
+        Some(false) => tr("No rule"),
+        Some(_) if allowed => tr("Allowed"),
+        Some(true) if partial => tr("Partial"),
+        Some(_) => tr("Not allowed"),
     }
 }
 
@@ -2469,8 +2447,8 @@ impl Render for AiAccess {
         let (warning, danger) = (theme.warning, theme.danger);
         let enabled = status.as_ref().is_some_and(|status| status.enabled);
         let mut access = settings_group(cx).child(super::frame::row(
-            "Enable AI access",
-            Some("Controls local MCP requests on this device. Turning it off cancels pending requests and keeps your saved rules.".into()),
+            tr("Enable AI access"),
+            Some(tr("Controls local MCP requests on this device. Turning it off cancels pending requests and keeps your saved rules.").into()),
             Switch::new("ai-enabled")
                 .checked(enabled)
                 .disabled(status.is_none())
@@ -2494,9 +2472,9 @@ impl Render for AiAccess {
                     .border_color(theme.border)
                     .text_size(rems(0.875))
                     .text_color(danger)
-                    .child("AI access status is unavailable.")
+                    .child(tr("AI access status is unavailable."))
                     .child(
-                        ui::small_button("ai-status-retry", None, "Retry")
+                        ui::small_button("ai-status-retry", None, tr("Retry"))
                             .outline()
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.error = None;
@@ -2514,20 +2492,23 @@ impl Render for AiAccess {
                     .text_size(rems(0.75))
                     .text_color(warning)
                     .child(
-                        "The local AI service is unavailable. Restart Lunport to connect tools.",
+                        tr("The local AI service is unavailable. Restart Lunport to connect tools."),
                     ),
             );
         }
         if let (Some(state), Some(rows)) = (&status, &self.rows) {
             let hosts = rows.hosts.iter().filter(|host| host.allowed || host.inherited).count();
             let databases = rows.databases.iter().filter(|db| db.allowed).count();
+            let grants = message(
+                if databases == 1 { "{0} database grant" } else { "{0} database grants" },
+                &[&databases],
+            );
             let summary = format!(
-                "{} · {hosts} {} · {databases} {}",
-                if !state.enabled { "AI access is off. Saved rules" }
-                else if !state.bridge_active { "AI service unavailable. Configured" }
-                else { "AI access is on. Configured" },
-                if hosts == 1 { "host" } else { "hosts" },
-                if databases == 1 { "database grant" } else { "database grants" },
+                "{} · {} · {grants}",
+                if !state.enabled { tr("AI access is off. Saved rules") }
+                else if !state.bridge_active { tr("AI service unavailable. Configured") }
+                else { tr("AI access is on. Configured") },
+                crate::i18n::host_count(hosts),
             );
             access = access.child(
                 div()

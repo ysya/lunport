@@ -1,3 +1,6 @@
+use crate::i18n::tr;
+#[cfg(feature = "owned-core")]
+use crate::i18n::message;
 use gpui::{div, prelude::*, rgb};
 use serde::Deserialize;
 
@@ -24,9 +27,9 @@ pub fn details(db: &Database, colors: crate::settings::Palette) -> impl gpui::In
         .p_4()
         .child(div().text_lg().child(db.name.clone()));
     for (label, value) in [
-        ("Type", &db.kind),
-        ("Target", &db.target),
-        ("Route", &db.route),
+        (tr("Type"), &db.kind),
+        (tr("Target"), &db.target),
+        (tr("Route"), &db.route),
     ] {
         panel = panel.child(
             div()
@@ -58,11 +61,11 @@ pub fn smoke_database() -> Database {
 #[cfg(feature = "owned-core")]
 pub(crate) fn forget_password_question(name: &str, synced: bool) -> (String, &'static str) {
     let detail = if synced {
-        "The saved password is removed from all your devices. Lunport asks for it the next time you connect."
+        tr("The saved password is removed from all your devices. Lunport asks for it the next time you connect.")
     } else {
-        "Lunport asks for it the next time you connect."
+        tr("Lunport asks for it the next time you connect.")
     };
-    (format!("Forget the password of {name}?"), detail)
+    (message("Forget the password of {0}?", &[&name]), detail)
 }
 
 /// What is asked before a saved database is deleted, from its details or from its editor: the question and what deleting
@@ -72,12 +75,12 @@ pub(crate) fn forget_password_question(name: &str, synced: bool) -> (String, &'s
 pub(crate) fn delete_database_question(name: &str, synced: bool, cloud_sql: bool) -> (String, &'static str) {
     let detail = match (synced, cloud_sql) {
         (true, true) => {
-            "This removes the saved database from your synced devices. A database already running on another device keeps running there until it is stopped."
+            tr("This removes the saved database from your synced devices. A database already running on another device keeps running there until it is stopped.")
         }
-        (true, false) => "This removes the saved database from your synced devices.",
-        (false, _) => "This removes the saved database.",
+        (true, false) => tr("This removes the saved database from your synced devices."),
+        (false, _) => tr("This removes the saved database."),
     };
-    (format!("Delete {name}?"), detail)
+    (message("Delete {0}?", &[&name]), detail)
 }
 
 /// Why a saved database cannot be edited or deleted now, for the line under its Edit and Delete buttons: the library is
@@ -85,11 +88,11 @@ pub(crate) fn delete_database_question(name: &str, synced: bool, cloud_sql: bool
 #[cfg(feature = "owned-core")]
 pub(crate) fn change_block(editable: bool, blocked: bool, port_active: bool) -> Option<&'static str> {
     if !editable {
-        Some("Restore this device’s access in Sync to edit this library.")
+        Some(tr("Restore this device’s access in Sync to edit this library."))
     } else if blocked {
-        Some("Sync needs a review before this database can be changed.")
+        Some(tr("Sync needs a review before this database can be changed."))
     } else if port_active {
-        Some("Stop this database’s local port before editing or deleting it.")
+        Some(tr("Stop this database’s local port before editing or deleting it."))
     } else {
         None
     }

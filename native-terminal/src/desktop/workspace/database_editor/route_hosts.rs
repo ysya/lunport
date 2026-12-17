@@ -1,4 +1,5 @@
 //! Suggested route hosts and a search over the library from either database editor.
+use crate::i18n::{message, tr};
 use super::*;
 
 #[derive(Clone)]
@@ -70,7 +71,7 @@ impl RouteHost {
 
     pub(super) fn shown_alias(&self) -> String {
         if sensitive_field(&self.alias) {
-            "Hidden host name".into()
+            tr("Hidden host name").into()
         } else {
             crate::ai_request::reveal(&self.alias)
         }
@@ -147,15 +148,12 @@ impl Form {
             .iter()
             .find(|host| Some(host.id.as_str()) == chosen);
         let status = match (chosen, selected) {
-            (Some(_), None) => ui::hint("Host unavailable", cx).text_color(warning),
+            (Some(_), None) => ui::hint(tr("Host unavailable"), cx).text_color(warning),
             (_, Some(host)) => ui::hint(
-                format!(
-                    "Selected host: {}",
-                    host.summary_with_group(&host.shown_alias())
-                ),
+                message("Selected host: {0}", &[&host.summary_with_group(&host.shown_alias())]),
                 cx,
             ),
-            (None, None) => ui::hint(NO_HOST, cx),
+            (None, None) => ui::hint(tr(NO_HOST), cx),
         };
         let project = match &self.target {
             Target::Cloud { project, .. } => Some(project.input.read(cx).value()),
@@ -170,15 +168,15 @@ impl Form {
         let words: Vec<_> = query.split_whitespace().collect();
         let searching = !words.is_empty();
         let groups = if searching {
-            vec![("Matching hosts", matching_hosts(&self.hosts, &words))]
+            vec![(tr("Matching hosts"), matching_hosts(&self.hosts, &words))]
         } else {
             vec![
-                ("Selected host", selected_other.into_iter().collect()),
+                (tr("Selected host"), selected_other.into_iter().collect()),
                 (
                     if project.is_some() {
-                        "Suggested for this project"
+                        tr("Suggested for this project")
                     } else {
-                        "Library hosts"
+                        tr("Library hosts")
                     },
                     suggested,
                 ),
@@ -198,11 +196,11 @@ impl Form {
                     .text_size(rems(0.875))
                     .text_color(muted)
                     .child(if searching {
-                        "No matching hosts."
+                        tr("No matching hosts.")
                     } else if self.hosts.is_empty() {
-                        "No hosts available."
+                        tr("No hosts available.")
                     } else {
-                        "Search to find other hosts."
+                        tr("Search to find other hosts.")
                     }),
             );
         }
@@ -220,7 +218,7 @@ impl Form {
                 let pick = host.id.clone();
                 let on = Some(pick.as_str()) == chosen;
                 let address = if sensitive_field(&host.address) {
-                    "Hidden saved value".into()
+                    tr("Hidden saved value").into()
                 } else {
                     crate::ai_request::reveal(&host.address)
                 };
@@ -287,13 +285,13 @@ impl Form {
             )
             .children((!searching && self.hosts.len() > count).then(|| {
                 ui::hint(
-                    "Search to find other hosts by name, address, or Group path.",
+                    tr("Search to find other hosts by name, address, or Group path."),
                     cx,
                 )
             }))
             .children(create_host.then(|| {
                 div().child(
-                    ui::small_button("database-new-iap-host", Some("plus"), "New IAP host")
+                    ui::small_button("database-new-iap-host", Some("plus"), tr("New IAP host"))
                         .outline()
                         .disabled(busy)
                         .on_click(

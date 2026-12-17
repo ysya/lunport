@@ -1,3 +1,4 @@
+use crate::i18n::{message, tr};
 use crate::{
     backend::{Event, Session, TmuxSession, validate_tmux_session_name},
     terminal::TerminalView,
@@ -51,7 +52,7 @@ impl Port {
         f: impl FnOnce(&mut Control) -> Result<Vec<u8>, String>,
     ) -> Result<(), String> {
         if self.awaiting_approval {
-            return Err("Authentication is pending".into());
+            return Err(tr("Authentication is pending").into());
         }
         let Some(session) = &self.session else {
             return Ok(());
@@ -128,7 +129,7 @@ impl TmuxView {
             #[cfg(feature = "owned-core")]
             approval: None,
             focus: cx.focus_handle(),
-            status: "Looking up remote tmux sessions…".into(),
+            status: tr("Looking up remote tmux sessions…").into(),
             health: Default::default(),
             sessions: None,
             name_input: None,
@@ -235,7 +236,7 @@ impl TmuxView {
                     }
                     let _ = view.update(cx, |this, cx| {
                         if !this.ended && port.as_ptr() == Rc::as_ptr(&this.port) {
-                            this.after_end("Remote tmux transport closed.".into(), true, cx);
+                            this.after_end(tr("Remote tmux transport closed.").into(), true, cx);
                         }
                     });
                 }));
@@ -334,7 +335,7 @@ impl TmuxView {
     fn stop_retrying(&mut self, cx: &mut Context<Self>) {
         self.retry = None;
         self.recovery.stop();
-        self.finish("Disconnected".into());
+        self.finish(tr("Disconnected").into());
         cx.notify();
     }
 
@@ -400,11 +401,11 @@ impl TmuxView {
                     crate::terminal::question::ask(
                         *prompt,
                         move |p, value| {
-                            let port = port.upgrade().ok_or("Terminal ended")?;
+                            let port = port.upgrade().ok_or(tr("Terminal ended"))?;
                             port.borrow()
                                 .session
                                 .as_ref()
-                                .ok_or("Terminal ended")?
+                                .ok_or(tr("Terminal ended"))?
                                 .answer_prompt(p, value)
                         },
                         cx,
@@ -415,7 +416,7 @@ impl TmuxView {
                 self.opened = true;
                 self.recovery.opened(Instant::now());
                 self.port.borrow_mut().control = Control::new();
-                self.status = "Loading tmux workspace…".into();
+                self.status = tr("Loading tmux workspace…").into();
             }
             Event::Link(link) => self.health.measured(link, Instant::now()),
             Event::Status(warning) if self.snapshot.is_some() => self.health.warn(warning, Instant::now()),
@@ -435,7 +436,7 @@ impl TmuxView {
     fn discover_sessions(&mut self, sessions: Vec<TmuxSession>, cx: &mut Context<Self>) {
         self.resume_unavailable = false;
         let mut unavailable = None;
-        self.status = if sessions.is_empty() { "No remote sessions." } else { "Choose a remote session." }.into();
+        self.status = if sessions.is_empty() { tr("No remote sessions.") } else { tr("Choose a remote session.") }.into();
         if let Some(target) = self.target.take() {
             if let Some(row) = sessions.iter().find(|row| same_session(&target, row)) {
                 let attached = self
@@ -443,13 +444,13 @@ impl TmuxView {
                     .borrow()
                     .session
                     .as_ref()
-                    .ok_or_else(|| "The tmux connection has ended.".to_owned())
+                    .ok_or_else(|| tr("The tmux connection has ended.").to_owned())
                     .and_then(|session| session.attach(row));
                 match attached {
                     Ok(()) => {
                         self.detach_warning = row.destroy_unattached;
                         self.target = Some(target);
-                        self.status = "Attaching to tmux…".into();
+                        self.status = tr("Attaching to tmux…").into();
                         return;
                     }
                     Err(error) => self.status = error,
@@ -568,7 +569,7 @@ impl TmuxView {
                         destroy_unattached: model.destroy_unattached,
                     };
                     if self.target.as_ref().is_some_and(|target| !same_session(target, &attached)) {
-                        self.after_end("The selected tmux session changed before it could be opened.".into(), false, cx);
+                        self.after_end(tr("The selected tmux session changed before it could be opened.").into(), false, cx);
                         break;
                     }
                     self.target = Some(attached);
@@ -611,7 +612,7 @@ impl TmuxView {
                     }
                 }
                 Update::SnapshotError(reason) => {
-                    self.after_end(format!("Unable to read the remote tmux layout: {reason}"), false, cx);
+                    self.after_end(message("Unable to read the remote tmux layout: {0}", &[&reason]), false, cx);
                     break;
                 }
                 Update::Error(reason) => {
@@ -620,7 +621,7 @@ impl TmuxView {
                     self.status = reason;
                 }
                 Update::CloseWorkspace => {
-                    self.finish("Disconnected".into());
+                    self.finish(tr("Disconnected").into());
                     cx.emit(WorkspaceClosed);
                     break;
                 }
@@ -889,7 +890,7 @@ impl TmuxView {
                 self.name_input = None;
                 self.name_error = None;
                 self.resume_unavailable = false;
-                self.status = "Attaching to tmux…".into();
+                self.status = tr("Attaching to tmux…").into();
             }
             Err(error) => self.status = error,
         }

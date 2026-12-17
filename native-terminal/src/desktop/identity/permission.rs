@@ -1,6 +1,7 @@
 //! The sheet that asks the person's permission for the saved credentials (passwords, keys) Lunport could not move from the earlier
 //! version by itself: macOS asks once for each before Lunport may move it. Laid out as the web interface's confirmation dialog: the
 //! question and why, what Later means, and Later or Continue in a bar under them.
+use crate::i18n::{message, tr};
 use crate::ui;
 use gpui::{
     AnyElement, AnyWindowHandle, App, Bounds, Context, Div, FontWeight, Global, SharedString, Task,
@@ -28,9 +29,9 @@ fn waiting(status: &MigrationStatus) -> Option<u32> {
 /// The sheet's question for `count` items.
 fn title(count: u32) -> String {
     if count == 1 {
-        "1 saved item needs your permission once".into()
+        tr("1 saved item needs your permission once").into()
     } else {
-        format!("{count} saved items need your permission once")
+        message("{0} saved items need your permission once", &[&count])
     }
 }
 
@@ -243,9 +244,7 @@ impl PermissionView {
                         // A run that stopped part way may still have moved some: the sheet counts what still waits, and says why it
                         // stopped.
                         Ok((_, _, Some(why))) => {
-                            this.error = Some(format!(
-                                "Lunport could not ask macOS about every saved item: {why}"
-                            ));
+                            this.error = Some(message("Lunport could not ask macOS about every saved item: {0}", &[&why]));
                             this.status = migration::identity_migration_status();
                         }
                         Err(error) => {
@@ -293,31 +292,31 @@ fn notice_words(status: &MigrationStatus, answered: Option<u32>) -> Option<Notic
         return None;
     }
     let count = status.credentials_need_permission;
-    let items = if count == 1 { "1 saved item needs".into() } else { format!("{count} saved items need") };
+    let items = if count == 1 { tr("1 saved item needs").into() } else { message("{0} saved items need", &[&count]) };
     let why = status.detail.as_deref().map(|detail| {
         let detail = detail.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '.' | '…'));
-        format!(" Why: {}.", crate::ai_request::reveal(detail))
+        message(" Why: {0}.", &[&crate::ai_request::reveal(detail)])
     }).unwrap_or_default();
     if status.failed_step == Some(Step::Credentials) {
         let allow = count > 0;
         let retry = status.credentials_retry_helps || !allow;
-        let reason = "Lunport has not finished moving your saved passwords and keys from the earlier version, so some may be unavailable. Nothing was deleted.";
+        let reason = tr("Lunport has not finished moving your saved passwords and keys from the earlier version, so some may be unavailable. Nothing was deleted.");
         let next = match (retry, allow) {
-            (true, true) => format!(" Retry moves what it can now, and {items} your permission: Allow… asks for it (choose “Always Allow” when macOS asks). Lunport restarts if what it uses has moved."),
-            (false, true) => format!(" {items} your permission: Allow… asks for it again (choose “Always Allow” when macOS asks), and Lunport restarts if what it uses has moved."),
-            _ => " Retry moves them, and Lunport restarts if what it uses has moved.".into(),
+            (true, true) => message(" Retry moves what it can now, and {0} your permission: Allow… asks for it (choose “Always Allow” when macOS asks). Lunport restarts if what it uses has moved.", &[&items]),
+            (false, true) => message(" {0} your permission: Allow… asks for it again (choose “Always Allow” when macOS asks), and Lunport restarts if what it uses has moved.", &[&items]),
+            _ => tr(" Retry moves them, and Lunport restarts if what it uses has moved.").into(),
         };
-        return Some(Notice { title: "Saved credentials have not moved yet".into(), description: format!("{reason}{why}{next}"), warning: true, allow, retry });
+        return Some(Notice { title: tr("Saved credentials have not moved yet").into(), description: format!("{reason}{why}{next}"), warning: true, allow, retry });
     }
     if count > 0 && !shows(count, answered_for(status, answered)) {
-        let title = if count == 1 { "1 saved item still needs your permission".into() } else { format!("{count} saved items still need your permission") };
-        return Some(Notice { title, description: PERMISSION_REMINDER.into(), warning: false, allow: true, retry: false });
+        let title = if count == 1 { tr("1 saved item still needs your permission").into() } else { message("{0} saved items still need your permission", &[&count]) };
+        return Some(Notice { title, description: tr(PERMISSION_REMINDER).into(), warning: false, allow: true, retry: false });
     }
     (status.credentials_left > 0).then(|| {
         let count = status.credentials_left;
-        let summary = if count == 1 { "1 saved credential stays".into() } else { format!("{count} saved credentials stay") };
-        Notice { title: format!("{summary} with the earlier version"),
-            description: format!("Lunport could not move them, and nothing holds back the rest. Nothing was deleted.{why}"),
+        let summary = if count == 1 { tr("1 saved credential stays").into() } else { message("{0} saved credentials stay", &[&count]) };
+        Notice { title: message("{0} with the earlier version", &[&summary]),
+            description: message("Lunport could not move them, and nothing holds back the rest. Nothing was deleted.{0}", &[&why]),
             warning: false, allow: false, retry: false }
     })
 }
@@ -325,6 +324,9 @@ fn notice_words(status: &MigrationStatus, answered: Option<u32>) -> Option<Notic
 const MACOS_ALLOW: &str = "“Always Allow”";
 
 fn permission_words(text: &str) -> Option<impl Iterator<Item = &str>> {
+    if crate::i18n::Language::current() != crate::i18n::Language::English {
+        return None;
+    }
     let start = text.find(MACOS_ALLOW)?;
     let after_quote = start + MACOS_ALLOW.len();
     let end = text[after_quote..].find(char::is_whitespace)
@@ -357,13 +359,13 @@ pub(super) fn notice(cx: &App) -> Option<AnyElement> {
     let theme = cx.theme();
     let mut actions = div().flex().flex_wrap().gap(rems(0.5));
     if notice.retry {
-        actions = actions.child(ui::small_button("identity-credentials-retry", None, if sheet.retrying { "Retrying…" } else { "Retry" })
+        actions = actions.child(ui::small_button("identity-credentials-retry", None, if sheet.retrying { tr("Retrying…") } else { tr("Retry") })
             .outline()
             .disabled(sheet.retrying)
             .on_click(|_, _, cx| retry_credentials(cx)));
     }
     if notice.allow {
-        actions = actions.child(ui::small_button("identity-credentials-allow", None, "Allow…")
+        actions = actions.child(ui::small_button("identity-credentials-allow", None, tr("Allow…"))
             .outline().disabled(sheet.retrying)
             .on_click(|_, _, cx| {
                 if let Some(core) = cx.global::<Sheet>().owner.clone() {
@@ -383,7 +385,7 @@ pub(super) fn notice(cx: &App) -> Option<AnyElement> {
             .child(permission_paragraph(&notice.description)
                 .text_size(rems(0.75)).line_height(relative(1.5)).text_color(theme.muted_foreground))
             .when(notice.allow || notice.retry, |part| part.child(actions)))
-        .child(ui::icon_button("identity-credentials-dismiss", "close", "Dismiss").on_click(|_, _, cx| {
+        .child(ui::icon_button("identity-credentials-dismiss", "close", tr("Dismiss")).on_click(|_, _, cx| {
             let sheet = cx.global_mut::<Sheet>();
             if sheet.error.take().is_none() { sheet.dismissed = true; }
             cx.refresh_windows();
@@ -404,7 +406,7 @@ fn retry_credentials(cx: &mut App) {
             sheet.retrying = false;
             match result {
                 Ok((status, _, _)) => sheet.update_status(status),
-                Err(error) => sheet.error = Some(("Could not move the saved credentials", error.to_string())),
+                Err(error) => sheet.error = Some((tr("Could not move the saved credentials"), error.to_string())),
             }
             cx.refresh_windows();
         });
@@ -424,7 +426,7 @@ fn restart_after_move(core: Arc<DesktopCore>, cx: &mut App) -> Task<()> {
                         let _ = cx.update(|cx| {
                             let sheet = cx.default_global::<Sheet>();
                             sheet.dismissed = false;
-                            sheet.error = Some(("Restart Lunport", error));
+                            sheet.error = Some((tr("Restart Lunport"), error));
                             cx.refresh_windows();
                         });
                     }
@@ -441,11 +443,11 @@ fn restart_after_move(core: Arc<DesktopCore>, cx: &mut App) -> Task<()> {
 pub(crate) fn restart(core: Arc<DesktopCore>, cx: &mut App) -> Task<Result<(), String>> {
     if crate::connections::workspace_is_saving(cx) {
         return Task::ready(Err(
-            "Wait for active queries and workspace saves to finish before restarting.".into(),
+            tr("Wait for active queries and workspace saves to finish before restarting.").into(),
         ));
     }
     if crate::updates::begin_workspace_change(cx).is_err() {
-        return Task::ready(Err("Finish the pending update before restarting.".into()));
+        return Task::ready(Err(tr("Finish the pending update before restarting.").into()));
     }
     let task = cx
         .background_executor()
@@ -499,13 +501,13 @@ impl Render for PermissionView {
                             .child(title(self.count())),
                     )
                     .child(
-                        permission_paragraph(DESCRIPTION)
+                        permission_paragraph(tr(DESCRIPTION))
                             .text_size(rems(0.85))
                             .line_height(relative(1.65))
                             .text_color(muted),
                     ),
             )
-            .child(paragraph(LATER.into()).text_color(muted))
+            .child(paragraph(tr(LATER).into()).text_color(muted))
             .children(
                 self.error
                     .clone()
@@ -514,7 +516,7 @@ impl Render for PermissionView {
         let footer = ui::dialog_footer(
             div()
                 .child(
-                    ui::button("credential-permission-later", None, "Later")
+                    ui::button("credential-permission-later", None, tr("Later"))
                         .outline()
                         .disabled(busy)
                         .on_click(cx.listener(|this, _, window, cx| this.later(window, cx))),
@@ -523,7 +525,7 @@ impl Render for PermissionView {
                     ui::button(
                         "credential-permission-continue",
                         None,
-                        if busy { "Waiting for macOS…" } else { "Continue" },
+                        if busy { tr("Waiting for macOS…") } else { tr("Continue") },
                     )
                     .primary()
                     .disabled(busy)

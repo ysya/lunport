@@ -1,5 +1,6 @@
 //! A rename of the installed macOS app bundle that this launch could not finish: what happened, and a
 //! restart that tries again. Each desktop start attempts the rename before it opens anything.
+use crate::i18n::tr;
 use gpui::{
     AnyWindowHandle, App, Bounds, Context, Entity, FontWeight, Global, PromptLevel,
     TitlebarOptions, Window, WindowBounds, WindowOptions, div, prelude::*, px, relative, rems,
@@ -96,13 +97,13 @@ fn open_review(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
-                title: Some(TITLE.into()),
+                title: Some(tr(TITLE).into()),
                 ..Default::default()
             }),
             ..crate::window_options()
         },
         |window, cx| {
-            window.set_window_title(TITLE);
+            window.set_window_title(tr(TITLE));
             crate::settings::watch_window(window);
             let review = cx.new(|_| Review {
                 core,
@@ -138,9 +139,9 @@ impl Review {
         }
         let answer = window.prompt(
             PromptLevel::Warning,
-            QUESTION,
-            Some(CONSEQUENCE),
-            &["Cancel", "Restart and finish rename"],
+            tr(QUESTION),
+            Some(tr(CONSEQUENCE)),
+            &[tr("Cancel"), tr("Restart and finish rename")],
             cx,
         );
         self.busy = true;
@@ -219,7 +220,7 @@ impl Render for Review {
                             .text_size(rems(0.95))
                             .line_height(relative(1.5))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(TITLE),
+                            .child(tr(TITLE)),
                     )
                     .when_some(self.status.message.clone(), |heading, message| {
                         heading.child(
@@ -240,13 +241,13 @@ impl Render for Review {
                     .text_size(rems(0.875))
                     .line_height(rems(1.25))
                     .text_color(muted)
-                    .child(EXPLANATION),
+                    .child(tr(EXPLANATION)),
             )
             .child(
                 crate::ui::button(
                     "finish-rename",
                     None,
-                    if self.busy { "Restarting…" } else { "Finish rename…" },
+                    if self.busy { tr("Restarting…") } else { tr("Finish rename…") },
                 )
                 .outline()
                 .disabled(self.busy)
@@ -283,7 +284,7 @@ pub(crate) fn preview(cx: &mut App) {
 fn unfinished() -> InstallStatus {
     InstallStatus {
         needs_attention: true,
-        message: Some("Lunport needs permission to finish renaming this installation. You can retry here without reinstalling.".into()),
+        message: Some(tr("Lunport needs permission to finish renaming this installation. You can retry here without reinstalling.").into()),
         migrated: false,
     }
 }

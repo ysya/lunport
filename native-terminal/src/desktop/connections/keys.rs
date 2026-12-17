@@ -1,5 +1,6 @@
 //! The Keys page of the library window, as the web interface lays it out: its header with the ways to add a key, the search over
 //! the list of keys, a key's details over the page's right edge, and the dialogs that add, rename, delete and deploy a key.
+use crate::i18n::tr;
 use super::*;
 use crate::ui;
 use gpui::{AnyElement, ClickEvent, Div, ElementId, FontWeight, SharedString, px, relative, rems};
@@ -76,7 +77,7 @@ pub(super) struct PreviewKeys {
 impl KeysState {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Connections>) -> Self {
         let search = cx
-            .new(|cx| InputState::new(window, cx).placeholder("Search name, fingerprint or type…"));
+            .new(|cx| crate::i18n::input("Search name, fingerprint or type…", window, cx));
         cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 cx.notify();
@@ -135,36 +136,36 @@ fn action_error(error: &str, fallback: &str) -> String {
         "This key is still used by hosts or Groups. Confirm force deletion to continue."
         | "Key deletion review changed or is blocked. Refresh the workspace and try again." => error,
         "This key has no material on this device." | "The key material is unavailable on this device." => {
-            "The key reference exists, but its private key is missing on this device. Complete encrypted library sync, or import the matching private key and select it for the host."
+            tr("The key reference exists, but its private key is missing on this device. Complete encrypted library sync, or import the matching private key and select it for the host.")
         }
         "The vault key does not match its authoritative public identity."
         | "The vault key does not match the authoritative public identity."
         | "The saved SSH private key does not match this key reference." => {
-            "The saved private key does not match this key reference. Review its fingerprint and the host’s selected key before retrying."
+            tr("The saved private key does not match this key reference. Review its fingerprint and the host’s selected key before retrying.")
         }
         "The vault is unavailable; its original file was retained." => {
-            "The encrypted vault could not be unlocked. Allow access to your system credential store and retry. The original vault is retained."
+            tr("The encrypted vault could not be unlocked. Allow access to your system credential store and retry. The original vault is retained.")
         }
         "The vault key cannot be read." | "The saved key cannot be read." => {
-            "The saved private key could not be decrypted or read. The original vault is retained."
+            tr("The saved private key could not be decrypted or read. The original vault is retained.")
         }
         "The saved private key differs from the encrypted account copy." => {
-            "This device’s private key differs from the current encrypted account copy. Sync the account before retrying."
+            tr("This device’s private key differs from the current encrypted account copy. Sync the account before retrying.")
         }
         "The saved SSH private key could not be parsed." => {
-            "The saved private key is not readable OpenSSH material. The original vault is retained."
+            tr("The saved private key is not readable OpenSSH material. The original vault is retained.")
         }
         "The saved private key's passphrase state does not match this key reference." => {
-            "The saved key’s passphrase state differs from its account metadata. Review the key on the device that originally synced it."
+            tr("The saved key’s passphrase state differs from its account metadata. Review the key on the device that originally synced it.")
         }
         "record account is not writable" => {
-            "Account sync is blocked. Open Account to resolve the migration, update or sync error before retrying."
+            tr("Account sync is blocked. Open Account to resolve the migration, update or sync error before retrying.")
         }
         "the sync code could not be read" | "the sync code is unavailable on this device" => {
-            "The account’s sync credentials are unavailable. Allow credential-store access and check the Account page before retrying."
+            tr("The account’s sync credentials are unavailable. Allow credential-store access and check the Account page before retrying.")
         }
         "synced private material is unavailable" => {
-            "This account has no synced private copy of this key. Sync it from a device that still holds the private key."
+            tr("This account has no synced private copy of this key. Sync it from a device that still holds the private key.")
         }
         _ => fallback,
     }
@@ -322,13 +323,13 @@ impl Connections {
         let locked = self.keys.busy || !entries.editable;
         let actions = div()
             .child(
-                button("import-key", Some("upload"), "Import private key")
+                button("import-key", Some("upload"), tr("Import private key"))
                     .outline()
                     .disabled(locked)
                     .on_click(cx.listener(|this, _, window, cx| this.add_key(false, window, cx))),
             )
             .child(
-                button("generate-key", Some("plus"), "Generate key")
+                button("generate-key", Some("plus"), tr("Generate key"))
                     .primary()
                     .disabled(locked)
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -341,7 +342,7 @@ impl Connections {
             .pt(rems(1.1))
             .pb(rems(0.85))
             .child(ui::page_header(
-                "Keys",
+                tr("Keys"),
                 Some(cards.len()),
                 None,
                 Some(actions),
@@ -391,7 +392,7 @@ impl Connections {
                     .text_color(muted)
                     .child(text.clone())
                     .child(
-                        ui::small_button("keys-open-sync", None, "Open sync")
+                        ui::small_button("keys-open-sync", None, tr("Open sync"))
                             .ghost()
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.launch(Open::Sync, window, cx)
@@ -450,9 +451,9 @@ impl Connections {
         let muted = cx.theme().muted_foreground;
         div().mb(rems(0.8)).flex().flex_wrap().items_center().justify_between().gap(rems(0.5))
             .child(div().text_size(rems(0.8)).text_color(muted)
-                .child("Keys stay local unless you enable encrypted sync for all managed keys."))
+                .child(tr("Keys stay local unless you enable encrypted sync for all managed keys.")))
             .child(
-                ui::small_button("keys-set-up-sync", None, "Set up sync")
+                ui::small_button("keys-set-up-sync", None, tr("Set up sync"))
                     .outline()
                     .disabled(self.keys.busy)
                     .on_click(cx.listener(|this, _, window, cx| this.launch(Open::Sync, window, cx))),
@@ -476,18 +477,18 @@ impl Connections {
                 div()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.foreground)
-                    .child(if searching { "No matching keys" } else { "No key references yet." }),
+                    .child(if searching { tr("No matching keys") } else { tr("No key references yet.") }),
             )
             .child(if searching {
-                "Try another name, fingerprint or key type."
+                tr("Try another name, fingerprint or key type.")
             } else if central {
-                "Generate or import a key to sync it automatically with your approved devices."
+                tr("Generate or import a key to sync it automatically with your approved devices.")
             } else {
-                "Generate a key or import one into this device. Sign in and unlock to sync all managed keys automatically."
+                tr("Generate a key or import one into this device. Sign in and unlock to sync all managed keys automatically.")
             });
         if searching {
             empty = empty.child(
-                button("keys-clear-search", None, "Clear search")
+                button("keys-clear-search", None, tr("Clear search"))
                     .outline()
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.keys
@@ -579,7 +580,7 @@ impl Connections {
             .when(facts.status == KeyState::NeedsMaterial && !facts.held_outside(), |row| {
                 let id = key.id.clone();
                 row.child(
-                    ui::small_button(("repair-key", index), None, "Repair key…")
+                    ui::small_button(("repair-key", index), None, tr("Repair key…"))
                         .outline().disabled(locked)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
@@ -640,7 +641,7 @@ impl Connections {
         if matches!(facts.status, KeyState::Available | KeyState::NeedsMaterial) {
             buttons = buttons
                 .child(
-                    button("key-rename", Some("pencil-line"), "Rename")
+                    button("key-rename", Some("pencil-line"), tr("Rename"))
                         .outline()
                         .flex_1()
                         .disabled(changes_locked)
@@ -649,7 +650,7 @@ impl Connections {
                         })),
                 )
                 .child(
-                    button("key-delete", Some("trash-2"), "Delete key")
+                    button("key-delete", Some("trash-2"), tr("Delete key"))
                         .outline()
                         .flex_1()
                         .disabled(changes_locked)
@@ -662,7 +663,7 @@ impl Connections {
             let deploy = key.id.clone();
             buttons =
                 buttons.child(
-                    button("key-deploy", Some("arrow-up-right"), "Deploy public key")
+                    button("key-deploy", Some("arrow-up-right"), tr("Deploy public key"))
                         .outline()
                         .flex_1()
                         .disabled(self.keys.busy)
@@ -672,7 +673,7 @@ impl Connections {
                 );
         }
         buttons = buttons.child(
-            button("key-copy", Some("copy"), "Copy public key")
+            button("key-copy", Some("copy"), tr("Copy public key"))
                 .outline()
                 .flex_1()
                 .disabled(self.keys.busy)
@@ -683,9 +684,9 @@ impl Connections {
         let conflict = (facts.status == KeyState::Conflict).then(|| {
             task_error(
                 if central {
-                    "Review this key’s identity conflict before connecting."
+                    tr("Review this key’s identity conflict before connecting.")
                 } else {
-                    "Local and account key metadata conflict. Review the key identity before connecting or migrating this library."
+                    tr("Local and account key metadata conflict. Review the key identity before connecting or migrating this library.")
                 },
                 cx,
             )
@@ -697,13 +698,13 @@ impl Connections {
                 .text_color(muted)
                 .child(match facts.storage {
                     Some(KeyHolder::Hardware) => {
-                        "Connect this key’s hardware device to use it on this computer."
+                        tr("Connect this key’s hardware device to use it on this computer.")
                     }
                     Some(KeyHolder::ExternalAgent) => {
-                        "Connect the SSH agent that holds this key to use it on this computer."
+                        tr("Connect the SSH agent that holds this key to use it on this computer.")
                     }
                     _ => {
-                        "The matching private key is not available on this device. Check sync, or import the matching key and select it in the host’s authentication settings."
+                        tr("The matching private key is not available on this device. Check sync, or import the matching key and select it in the host’s authentication settings.")
                     }
                 })
         });
@@ -718,7 +719,7 @@ impl Connections {
                     .flex_wrap()
                     .gap(rems(0.5))
                     .child(
-                        ui::small_button("key-check-sync", None, "Check sync")
+                        ui::small_button("key-check-sync", None, tr("Check sync"))
                             .outline()
                             .disabled(self.keys.busy)
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -726,7 +727,7 @@ impl Connections {
                             })),
                     )
                     .child(
-                        ui::small_button("key-import-matching", None, "Import matching key…")
+                        ui::small_button("key-import-matching", None, tr("Import matching key…"))
                             .outline()
                             .disabled(locked)
                             .on_click(
@@ -736,26 +737,26 @@ impl Connections {
             );
         }
         let sync = if !central {
-            "Local library"
+            tr("Local library")
         } else if facts.held_outside() {
-            "Key reference syncs automatically"
+            tr("Key reference syncs automatically")
         } else {
-            "Automatic encrypted sync"
+            tr("Automatic encrypted sync")
         };
-        availability = availability.child(heading("Availability and sync")).child(
+        availability = availability.child(heading(tr("Availability and sync"))).child(
             div()
                 .flex()
                 .flex_col()
                 .gap(rems(0.9))
-                .child(field("Type", reveal(&key.kind)))
-                .child(field("Sync", sync.into())),
+                .child(field(tr("Type"), reveal(&key.kind)))
+                .child(field(tr("Sync"), sync.into())),
         );
         if facts.status == KeyState::Available {
             availability = availability.child(
                 div()
                     .mt(rems(0.75))
                     .text_color(muted)
-                    .child("Private key availability is checked when connecting."),
+                    .child(tr("Private key availability is checked when connecting.")),
             );
         }
         if central {
@@ -763,12 +764,12 @@ impl Connections {
                 div()
                     .mt(rems(0.75))
                     .text_color(muted)
-                    .child("All managed keys sync automatically to approved devices."),
+                    .child(tr("All managed keys sync automatically to approved devices.")),
             );
         }
-        let mut used = section("Used by");
+        let mut used = section(tr("Used by"));
         if key.used_by.is_empty() {
-            used = used.child(div().text_color(muted).child("No hosts use this key yet."));
+            used = used.child(div().text_color(muted).child(tr("No hosts use this key yet.")));
         }
         for host in &key.used_by {
             used = used.child(div().child(reveal(host)));
@@ -798,14 +799,14 @@ impl Connections {
             .child(availability)
             .child(buttons)
             .child(
-                section("Fingerprint").child(
+                section(tr("Fingerprint")).child(
                     div()
                         .font_family(family.clone())
                         .child(key.fingerprint.clone()),
                 ),
             )
             .child(
-                section("Public key").child(
+                section(tr("Public key")).child(
                     div()
                         .font_family(family)
                         .text_color(muted)
@@ -842,13 +843,13 @@ impl Connections {
                     .border_color(border)
                     .text_size(rems(0.78))
                     .text_color(muted)
-                    .child(if facts.status == KeyState::NeedsMaterial && !facts.held_outside() { "Repair SSH key" } else { "Key details" })
+                    .child(if facts.status == KeyState::NeedsMaterial && !facts.held_outside() { tr("Repair SSH key") } else { tr("Key details") })
                     .child(
                         Button::new("key-details-close")
                             .ghost()
                             .size(rems(1.75))
                             .icon(ui::icon("close").size(rems(1.)))
-                            .tooltip("Close details")
+                            .tooltip(tr("Close details"))
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.keys.selected = None;
                                 cx.notify();
@@ -862,21 +863,21 @@ impl Connections {
 
 /// Whose a key is, as its row and details say it.
 fn whose(facts: KeyFacts) -> &'static str {
-    if facts.account() { "Account key" } else { "Local key" }
+    if facts.account() { tr("Account key") } else { tr("Local key") }
 }
 
 /// The state a key's row and its details end with, in the web interface's words: ready, or what keeps it from being used. An
 /// account's central server says why a private key is missing; a library of this device only that it is.
 fn status_label(facts: KeyFacts, central: bool) -> &'static str {
     match facts.status {
-        KeyState::Available if central => "Ready",
-        KeyState::Available => "Local library",
+        KeyState::Available if central => tr("Ready"),
+        KeyState::Available => tr("Local library"),
         KeyState::NeedsMaterial => match facts.storage {
-            Some(KeyHolder::Hardware) => "Hardware key required",
-            Some(KeyHolder::ExternalAgent) => "SSH agent required",
-            _ => "Missing private key",
+            Some(KeyHolder::Hardware) => tr("Hardware key required"),
+            Some(KeyHolder::ExternalAgent) => tr("SSH agent required"),
+            _ => tr("Missing private key"),
         },
-        KeyState::Conflict => "Conflict",
+        KeyState::Conflict => tr("Conflict"),
     }
 }
 

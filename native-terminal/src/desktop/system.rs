@@ -1,4 +1,5 @@
 //! System-tray and quick-connect events enter the GPUI foreground executor.
+use crate::i18n::{message, tr};
 #[cfg(debug_assertions)]
 mod smoke;
 #[cfg(debug_assertions)]
@@ -67,24 +68,39 @@ struct System {
 }
 impl Global for System {}
 
+fn install_menus(cx: &mut App) {
+    cx.set_menus(vec![gpui::Menu {
+        name: lunport_service::identity::current().product_name.into(),
+        items: vec![
+            gpui::MenuItem::action(tr("Connections"), connections::ShowConnections),
+            gpui::MenuItem::action(tr("Workspace"), connections::ShowWorkspace),
+            gpui::MenuItem::action(tr("Settings…"), settings::OpenSettings),
+            gpui::MenuItem::separator(),
+            gpui::MenuItem::action(tr("Quit"), QuitDesktop),
+        ],
+    }]);
+    cx.set_dock_menu(vec![
+        gpui::MenuItem::action(tr("Connections"), connections::ShowConnections),
+        gpui::MenuItem::action(tr("Workspace"), connections::ShowWorkspace),
+    ]);
+}
+
+pub(crate) fn refresh_language(cx: &mut App) {
+    if !cx.has_global::<System>() {
+        return;
+    }
+    if cfg!(target_os = "macos") {
+        install_menus(cx);
+    }
+    // Republish the tray even when visibility and hosts haven't changed.
+    cx.global_mut::<System>().tray_visible = None;
+}
+
 pub(crate) fn init(core: Arc<DesktopCore>, cx: &mut App) {
     cx.on_action(|_: &QuitDesktop, cx| connections::request_quit(cx));
     if cfg!(target_os = "macos") {
         cx.bind_keys([gpui::KeyBinding::new("cmd-q", QuitDesktop, None)]);
-        cx.set_menus(vec![gpui::Menu {
-            name: lunport_service::identity::current().product_name.into(),
-            items: vec![
-                gpui::MenuItem::action("Connections", connections::ShowConnections),
-                gpui::MenuItem::action("Workspace", connections::ShowWorkspace),
-                gpui::MenuItem::action("Settings…", settings::OpenSettings),
-                gpui::MenuItem::separator(),
-                gpui::MenuItem::action("Quit", QuitDesktop),
-            ],
-        }]);
-        cx.set_dock_menu(vec![
-            gpui::MenuItem::action("Connections", connections::ShowConnections),
-            gpui::MenuItem::action("Workspace", connections::ShowWorkspace),
-        ]);
+        install_menus(cx);
     }
     let (send, events) = async_channel::unbounded();
     let menus = send.clone();
@@ -207,7 +223,7 @@ fn route_event(event: Event, cx: &mut App) {
             system.shortcut_active = system.portal_trigger.is_some();
             system.shortcut_error = result
                 .err()
-                .map(|e| format!("Quick-connect shortcut is unavailable: {e}"));
+                .map(|e| message("Quick-connect shortcut is unavailable: {0}", &[&e]));
             if !system.shortcut_active && !system.tray_active {
                 restore_hidden(cx);
             }
@@ -264,6 +280,7 @@ fn publish_tray(system: &mut System, visible: bool) {
     system.tray_visible = Some(visible);
     if let Some(tray) = &mut system.tray {
         tray.update(tray::Model {
+            language: crate::i18n::Language::current(),
             visible,
             hosts: system.hosts.clone(),
         });
@@ -324,7 +341,7 @@ fn configure_hotkey(hotkey: bool, system: &mut System) {
             }
             Err(error) => {
                 system.shortcut_error =
-                    Some(format!("Quick-connect shortcut is unavailable: {error}"))
+                    Some(message("Quick-connect shortcut is unavailable: {0}", &[&error]))
             }
         }
     } else if !hotkey {
@@ -470,7 +487,7 @@ pub(crate) fn refresh_login(desired: Option<bool>, cx: &mut App) {
                 }
                 Err(error) => {
                     system.login = None;
-                    system.login_error = Some(format!("Could not access the login item: {error}"));
+                    system.login_error = Some(message("Could not access the login item: {0}", &[&error]));
                 }
             }
             cx.refresh_windows();

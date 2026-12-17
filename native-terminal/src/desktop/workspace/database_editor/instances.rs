@@ -1,4 +1,5 @@
 //! The Cloud SQL instances of the project the form names, to pick one instead of typing where it is.
+use crate::i18n::{message, tr};
 use super::{
     DatabaseEditor,
     form::{Form, segmented},
@@ -180,15 +181,15 @@ impl DatabaseEditor {
         let via = |id: &String| {
             let alias = self.hosts.iter().find(|host| &host.id == id).map(|host| &host.alias);
             match alias {
-                Some(alias) if sensitive_field(alias) => "via a hidden host name".to_owned(),
-                Some(alias) => format!("via {}", shown(alias)),
-                None => "Host unavailable".to_owned(),
+                Some(alias) if sensitive_field(alias) => tr("via a hidden host name").to_owned(),
+                Some(alias) => message("via {0}", &[&shown(alias)]),
+                None => tr("Host unavailable").to_owned(),
             }
         };
         let unchosen = if jump_hosts.is_empty() {
-            "Needs a jump host"
+            tr("Needs a jump host")
         } else {
-            "Choose a host"
+            tr("Choose a host")
         };
         match (chosen, route, jump_hosts) {
             (true, Some(Some(host)), _) => Some(via(host)),
@@ -204,7 +205,7 @@ impl DatabaseEditor {
         Some(
             segmented(
                 "instance-mode",
-                &["Pick from Google Cloud", "Enter a connection name"],
+                &[tr("Pick from Google Cloud"), tr("Enter a connection name")],
                 Some(if list.listing { 0 } else { 1 }),
                 self.busy,
                 |editor, index, window, cx| {
@@ -244,11 +245,11 @@ impl DatabaseEditor {
         let chosen_ground = ui::mix(primary, gpui::transparent_black(), 0.05);
         let note = |text: String, cx: &gpui::App| ui::hint(text, cx);
         let legend = match &list.read {
-            Read::Waiting => "Cloud SQL instances".to_owned(),
-            Read::Listed { project, .. } => format!("Cloud SQL instances in {project}"),
+            Read::Waiting => tr("Cloud SQL instances").to_owned(),
+            Read::Listed { project, .. } => message("Cloud SQL instances in {0}", &[&project]),
             _ => match form.cloud_lookup(cx).filter(|(project, _)| !project.is_empty()) {
-                Some((project, _)) => format!("Cloud SQL instances in {project}"),
-                None => "Cloud SQL instances".to_owned(),
+                Some((project, _)) => message("Cloud SQL instances in {0}", &[&project]),
+                None => tr("Cloud SQL instances").to_owned(),
             },
         };
         let mut view = div().flex().flex_col().gap(rems(0.5)).child(
@@ -259,7 +260,7 @@ impl DatabaseEditor {
         );
         view = match &list.read {
             Read::Waiting => view.child(note(
-                "Enter a project id to list its Cloud SQL instances.".into(),
+                tr("Enter a project id to list its Cloud SQL instances.").into(),
                 cx,
             )),
             Read::Loading => view.child(
@@ -268,7 +269,7 @@ impl DatabaseEditor {
                     .items_center()
                     .gap(rems(0.375))
                     .child(ui::icon("loader-circle").size(rems(0.75)).text_color(muted))
-                    .child(note("Loading instances…".into(), cx)),
+                    .child(note(tr("Loading instances…").into(), cx)),
             ),
             Read::Failed(message) => view.child(
                 div()
@@ -277,7 +278,7 @@ impl DatabaseEditor {
                     .child(shown(message)),
             ),
             Read::Listed { project, found } if found.instances.is_empty() => {
-                view.child(note(format!("No PostgreSQL instances in {project}."), cx))
+                view.child(note(message("No PostgreSQL instances in {0}.", &[&project]), cx))
             }
             Read::Listed { found, .. } => {
                 let place = form.cloud_place(cx);
@@ -301,7 +302,7 @@ impl DatabaseEditor {
                     let mut facts = vec![shown(&instance.region), addresses(instance).to_owned()];
                     if problem.is_none() {
                         facts.extend(self.host_note(instance, chosen, route, &found.jump_hosts));
-                        facts.push("IAM sign-in on".into());
+                        facts.push(tr("IAM sign-in on").into());
                     }
                     let pickable = !self.busy && problem.is_none();
                     let radio = div()
@@ -362,7 +363,7 @@ impl DatabaseEditor {
                     );
                 }
                 view.child(rows).child(note(
-                    "Listed from the Cloud SQL Admin API with your Google account. Choosing one fills in the settings below.".into(),
+                    tr("Listed from the Cloud SQL Admin API with your Google account. Choosing one fills in the settings below.").into(),
                     cx,
                 ))
             }

@@ -1,5 +1,7 @@
 //! What quitting Lunport ends, and the questions asked before a window closes or the app quits.
 #[cfg(feature = "owned-core")]
+use crate::i18n::{message, tr};
+#[cfg(feature = "owned-core")]
 use gpui::{App, Global, PromptLevel, Window};
 
 /// A yes-or-no question: what it asks, what it explains, and its two answers with the refusing one first.
@@ -15,9 +17,9 @@ impl Question {
     /// Whether what an editor holds may be dropped, in the words the host editor asks it in.
     pub(crate) fn discard() -> Self {
         Self {
-            title: "Discard your unsaved changes?",
-            detail: Some("What you changed in this editor has not been saved.".into()),
-            answers: ["Keep editing", "Discard changes"],
+            title: tr("Discard your unsaved changes?"),
+            detail: Some(tr("What you changed in this editor has not been saved.").into()),
+            answers: [tr("Keep editing"), tr("Discard changes")],
         }
     }
 }
@@ -51,31 +53,31 @@ impl Ending {
         }
         let running = |count: usize, thing: &str| match count {
             0 => None,
-            1 => Some(format!("1 running {thing}")),
-            count => Some(format!("{count} running {thing}s")),
+            1 => Some(message("1 running {0}", &[&thing])),
+            count => Some(message("{0} running {1}s", &[&count, &thing])),
         };
-        let stopped: Vec<String> = [running(self.tunnels, "tunnel"), running(self.databases, "database")]
+        let stopped: Vec<String> = [running(self.tunnels, tr("tunnel")), running(self.databases, tr("database"))]
             .into_iter()
             .flatten()
             .collect();
         let mut detail = Vec::new();
         if last_window {
-            detail.push("Closing the last window quits Lunport.".to_owned());
+            detail.push(tr("Closing the last window quits Lunport.").to_owned());
         }
         if !stopped.is_empty() {
-            detail.push(format!("{} will stop.", stopped.join(" and ")));
+            detail.push(message("{0} will stop.", &[&stopped.join(tr(" and "))]));
         }
         if self.unsaved {
-            detail.push("Unsaved changes in an open editor will be lost.".to_owned());
+            detail.push(tr("Unsaved changes in an open editor will be lost.").to_owned());
         }
         Some(Question {
             title: if self.sessions {
-                "Disconnect open sessions and quit Lunport?"
+                tr("Disconnect open sessions and quit Lunport?")
             } else {
-                "Quit Lunport?"
+                tr("Quit Lunport?")
             },
             detail: (!detail.is_empty()).then(|| detail.join(" ")),
-            answers: ["Cancel", "Quit"],
+            answers: [tr("Cancel"), tr("Quit")],
         })
     }
 }

@@ -1,4 +1,5 @@
 //! Menus and the rename editor for the attached tmux session and its windows.
+use crate::i18n::tr;
 use super::{Port, Snapshot, TmuxView};
 use gpui::{prelude::*, *};
 use gpui_component::{
@@ -60,8 +61,8 @@ impl Target {
 
     fn title(&self) -> &'static str {
         match self {
-            Self::Session => "Rename session",
-            Self::Window(_) => "Rename window",
+            Self::Session => tr("Rename session"),
+            Self::Window(_) => tr("Rename window"),
         }
     }
 }
@@ -158,12 +159,12 @@ impl TmuxView {
         };
         let multiple_panes = target.panes.len() > 1;
         let menu = menu.item(action_item(
-            "Rename window…",
+            tr("Rename window…"),
             view,
             session,
             Some(Action::Rename(Target::Window(id.to_owned()))),
         ));
-        let menu = [("Move left", -1), ("Move right", 1)].into_iter().fold(
+        let menu = [(tr("Move left"), -1), (tr("Move right"), 1)].into_iter().fold(
             menu,
             |menu, (label, offset)| {
                 menu.item(action_item(
@@ -179,11 +180,11 @@ impl TmuxView {
             },
         );
         let (view, session, id) = (view.clone(), session.clone(), id.to_owned());
-        menu.submenu("Pane layout", window, cx, move |menu, _, _| {
+        menu.submenu(tr("Pane layout"), window, cx, move |menu, _, _| {
             [
-                ("Tiled", "tiled"),
-                ("Even horizontal", "even-horizontal"),
-                ("Even vertical", "even-vertical"),
+                (tr("Tiled"), "tiled"),
+                (tr("Even horizontal"), "even-horizontal"),
+                (tr("Even vertical"), "even-vertical"),
             ]
             .into_iter()
             .fold(menu, |menu, (label, layout)| {
@@ -216,18 +217,18 @@ impl TmuxView {
         let window_id = active.id.clone();
         let pane_id = tmux.location.pane(active).to_owned();
         let menu = menu.separator().item(action_item(
-            "Rename session…",
+            tr("Rename session…"),
             view,
             &session,
             Some(Action::Rename(Target::Session)),
         ));
         let window_view = view.clone();
         let window_target = window_id.clone();
-        let menu = menu.submenu("Window actions", window, cx, move |menu, window, cx| {
+        let menu = menu.submenu(tr("Window actions"), window, cx, move |menu, window, cx| {
             Self::window_menu(menu, &window_view, &session, &window_target, window, cx)
         });
         let pane_view = view.clone();
-        menu.submenu("Pane actions", window, cx, move |menu, _, cx| {
+        menu.submenu(tr("Pane actions"), window, cx, move |menu, _, cx| {
             Self::pane_menu(menu, &pane_view, &window_id, &pane_id, cx)
         })
     }
@@ -268,7 +269,7 @@ impl TmuxView {
                     .borrow_mut()
                     .command(|control| control.select_layout(&id, layout))
             }
-            _ => Err("The tmux window or its layout changed. Open the menu again.".into()),
+            _ => Err(tr("The tmux window or its layout changed. Open the menu again.").into()),
         };
         if let Err(reason) = result {
             self.status = reason;
@@ -332,11 +333,11 @@ impl TmuxView {
             .and_then(|model| rename.target.name(model))
             .is_none()
         {
-            Err("The tmux rename target is no longer available.".into())
+            Err(tr("The tmux rename target is no longer available.").into())
         } else if name.trim().is_empty() {
-            Err("Enter a name.".into())
+            Err(tr("Enter a name.").into())
         } else if self.port.borrow().session.is_none() {
-            Err("There is no tmux connection.".into())
+            Err(tr("There is no tmux connection.").into())
         } else {
             self.port
                 .borrow_mut()
@@ -426,7 +427,7 @@ impl TmuxView {
                             Button::new("tmux-rename-save")
                                 .small()
                                 .primary()
-                                .child("Rename")
+                                .child(tr("Rename"))
                                 .on_click(cx.listener(|view, _, window, cx| {
                                     view.submit_rename(window, cx)
                                 })),
@@ -435,7 +436,7 @@ impl TmuxView {
                             Button::new("tmux-rename-cancel")
                                 .small()
                                 .ghost()
-                                .child("Cancel")
+                                .child(tr("Cancel"))
                                 .on_click(cx.listener(|view, _, window, cx| {
                                     view.cancel_rename(window, cx)
                                 })),

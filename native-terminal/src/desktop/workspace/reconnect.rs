@@ -1,4 +1,5 @@
 //! Automatic reconnection of an SSH shell whose connection dropped, in the same tab and terminal.
+use crate::i18n::message;
 use super::*;
 use std::time::{Duration, Instant};
 
@@ -66,7 +67,7 @@ impl Recovery {
     }
 
     pub(crate) fn reconnecting(&self) -> String {
-        format!("Reconnecting… (attempt {})", self.retries)
+        message("Reconnecting… (attempt {0})", &[&self.retries])
     }
 
     /// The person asked for a connection, so the attempts start over.
@@ -81,7 +82,7 @@ impl Recovery {
 }
 
 pub(crate) fn waiting(attempt: usize) -> String {
-    format!("Waiting to reconnect (attempt {attempt})")
+    message("Waiting to reconnect (attempt {0})", &[&attempt])
 }
 
 /// Waits for `delay` before an automatic attempt, or until the computer wakes up or its network comes back or changes. Returns

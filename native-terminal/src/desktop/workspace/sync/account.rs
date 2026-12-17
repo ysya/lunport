@@ -1,4 +1,5 @@
 //! Signing in, the account service, and the sync unlock password.
+use crate::i18n::tr;
 use super::*;
 
 impl SyncDocument {
@@ -43,7 +44,7 @@ impl SyncDocument {
             if offered {
                 self.request_login(status, known, Some(method), window, cx);
             } else {
-                self.set_error("This server does not offer that sign-in method.", true);
+                self.set_error(tr("This server does not offer that sign-in method."), true);
                 cx.notify();
             }
             return;
@@ -83,7 +84,7 @@ impl SyncDocument {
             .clone();
         let locked = self.busy() || s.login_pending || self.browser.is_some();
         area.child(
-            ui::field("Account service", ui::field_size(Input::new(&field)).disabled(locked)).w_full(),
+            ui::field(tr("Account service"), ui::field_size(Input::new(&field)).disabled(locked)).w_full(),
         )
     }
 
@@ -136,23 +137,23 @@ impl SyncDocument {
             .flex()
             .flex_col()
             .gap(rems(0.75))
-            .child(ui::field("Sync unlock password", ui::field_size(Input::new(&first)).disabled(net)));
+            .child(ui::field(tr("Sync unlock password"), ui::field_size(Input::new(&first)).disabled(net)));
         if setup {
-            form = form.child(ui::field("Confirm sync unlock password", ui::field_size(Input::new(&second)).disabled(net)));
+            form = form.child(ui::field(tr("Confirm sync unlock password"), ui::field_size(Input::new(&second)).disabled(net)));
         }
         form = form.child(text(
             if setup {
-                "Use at least 12 characters. Enter this same password once on each new device. It is processed in Lunport and never sent to your server."
+                tr("Use at least 12 characters. Enter this same password once on each new device. It is processed in Lunport and never sent to your server.")
             } else if recovering {
-                "Your local library stays here. If local changes need merging, you can review them before sync resumes."
+                tr("Your local library stays here. If local changes need merging, you can review them before sync resumes.")
             } else {
-                "After unlocking, this device will sync automatically."
+                tr("After unlocking, this device will sync automatically.")
             },
             true,
             cx,
         ));
         if setup {
-            form = form.child(small("Save this password in a password manager. Passkey sign-in cannot recover a forgotten sync password.", cx));
+            form = form.child(small(tr("Save this password in a password manager. Passkey sign-in cannot recover a forgotten sync password."), cx));
         }
         card.child(div().child(
             form.child(div().flex().flex_wrap().items_center().gap(rems(0.75)).child(
@@ -160,11 +161,11 @@ impl SyncDocument {
                     "submit-password",
                     None,
                     if setup {
-                        "Set password and sync"
+                        tr("Set password and sync")
                     } else if recovering {
-                        "Reconnect and sync"
+                        tr("Reconnect and sync")
                     } else {
-                        "Unlock and sync"
+                        tr("Unlock and sync")
                     },
                 )
                 .primary()

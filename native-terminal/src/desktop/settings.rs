@@ -1,3 +1,4 @@
+use crate::i18n::{Language, message, tr};
 mod appearance;
 mod frame;
 mod navigation;
@@ -258,6 +259,25 @@ pub(crate) fn history_budget(cx: &App) -> usize {
     usize::from(cx.global::<Settings>().prefs.history_mib) * 1024 * 1024
 }
 
+fn apply_language(cx: &mut App) {
+    let language = cx.global::<Settings>().document.values.language.unwrap_or_default();
+    if !language.apply(cx) {
+        return;
+    }
+    #[cfg(feature = "owned-core")]
+    crate::system::refresh_language(cx);
+    cx.defer(|cx| {
+        for handle in cx.windows() {
+            let title = (Some(handle) == cx.global::<Settings>().window).then(|| tr("Settings"));
+            #[cfg(feature = "owned-core")]
+            let title = title.or_else(|| crate::connections::window_title(handle, cx));
+            if let Some(title) = title {
+                let _ = handle.update(cx, |_, window, _| window.set_window_title(title));
+            }
+        }
+    });
+}
+
 fn refresh(cx: &mut App) {
     #[cfg(feature = "owned-core")]
     {
@@ -487,14 +507,14 @@ pub(crate) fn open_at(category: Option<Category>, cx: &mut App) {
                 window_min_size: Some(size(px(640.), px(500.))),
                 // The window's own buttons stand over the top of the window on macOS, as they do in the web interface.
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Settings".into()),
+                    title: Some(tr("Settings").into()),
                     appears_transparent: cfg!(target_os = "macos"),
                     ..Default::default()
                 }),
                 ..crate::window_options()
             },
             |window, cx| {
-                window.set_window_title("Settings");
+                window.set_window_title(tr("Settings"));
                 watch_window(window);
                 window.on_window_should_close(cx, may_close);
                 let view = cx.new(|cx| SettingsView::new(window, cx));
@@ -522,8 +542,35 @@ fn may_close(_: &mut Window, _: &mut App) -> bool {
 
 /// An option of one of the window's selects: its name, a detail beside it, and the value it stands for.
 #[derive(Clone)]
+enum ChoiceLabel {
+    Ui(&'static str),
+    Text(SharedString),
+}
+
+impl From<&'static str> for ChoiceLabel {
+    fn from(key: &'static str) -> Self {
+        Self::Ui(key)
+    }
+}
+
+impl From<String> for ChoiceLabel {
+    fn from(text: String) -> Self {
+        Self::Text(text.into())
+    }
+}
+
+impl ChoiceLabel {
+    fn display(&self) -> SharedString {
+        match self {
+            Self::Ui(key) => tr(key).into(),
+            Self::Text(text) => text.clone(),
+        }
+    }
+}
+
+#[derive(Clone)]
 struct Choice<T> {
-    label: SharedString,
+    label: ChoiceLabel,
     detail: Option<SharedString>,
     value: T,
 }
@@ -532,8 +579,8 @@ impl<T: Clone> SelectItem for Choice<T> {
     type Value = T;
     fn title(&self) -> SharedString {
         match &self.detail {
-            Some(detail) => format!("{} {detail}", self.label).into(),
-            None => self.label.clone(),
+            Some(detail) => format!("{} {detail}", self.label.display()).into(),
+            None => self.label.display(),
         }
     }
     fn display_title(&self) -> Option<gpui::AnyElement> {
@@ -542,7 +589,7 @@ impl<T: Clone> SelectItem for Choice<T> {
                 .flex()
                 .items_baseline()
                 .gap(rems(0.25))
-                .child(self.label.clone())
+                .child(self.label.display())
                 .child(div().text_size(rems(0.75)).opacity(0.65).child(detail.clone()))
                 .into_any_element()
         })
@@ -552,7 +599,7 @@ impl<T: Clone> SelectItem for Choice<T> {
             .flex()
             .items_baseline()
             .gap(rems(0.25))
-            .child(self.label.clone())
+            .child(self.label.display())
             .children(
                 self.detail
                     .clone()
@@ -568,7 +615,7 @@ type Choices<T> = Entity<SelectState<Vec<Choice<T>>>>;
 
 /// A select's state over `options`, with `selected` chosen.
 fn choices<T: Clone + PartialEq + 'static>(
-    options: impl IntoIterator<Item = (SharedString, Option<SharedString>, T)>,
+    options: impl IntoIterator<Item = (ChoiceLabel, Option<SharedString>, T)>,
     selected: &T,
     window: &mut Window,
     cx: &mut App,
@@ -630,6 +677,7 @@ struct SettingsView {
     show_themes: bool,
     show_theme_credits: bool,
     show_terminal_credits: bool,
+    language: Choices<Language>,
     text_size: Choices<u8>,
     motion: Choices<&'static str>,
     terminal_size: Choices<u8>,
@@ -653,7 +701,7 @@ impl SettingsView {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window);
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search settings…"));
+        let search = cx.new(|cx| crate::i18n::input("Search settings…", window, cx));
         cx.subscribe_in(&search, window, |this, _, event: &InputEvent, _, cx| {
             match event {
                 InputEvent::Change => cx.notify(),
@@ -669,6 +717,13 @@ impl SettingsView {
         .detach();
         let values = cx.global::<Settings>().document.values.clone();
         let prefs = cx.global::<Settings>().prefs;
+        let language = choices(
+            Language::ALL.map(|lang| (lang.name().into(), None, lang)),
+            &values.language.unwrap_or_default(),
+            window,
+            cx,
+        );
+        on_choice(&language, |v, lang| v.language = Some(lang), window, cx);
         let text_size = choices(
             TEXT_SIZES.map(|(size, name)| (name.into(), Some(format!("{size}px").into()), size)),
             &values.font_size.unwrap_or(15),
@@ -722,6 +777,7 @@ impl SettingsView {
             show_themes: false,
             show_theme_credits: false,
             show_terminal_credits: false,
+            language,
             text_size,
             motion,
             terminal_size,
@@ -782,6 +838,7 @@ impl SettingsView {
     fn sync_choices(&self, window: &mut Window, cx: &mut App) {
         let values = cx.global::<Settings>().document.values.clone();
         let prefs = cx.global::<Settings>().prefs;
+        sync_choice(&self.language, &values.language.unwrap_or_default(), window, cx);
         sync_choice(&self.text_size, &values.font_size.unwrap_or(15), window, cx);
         sync_choice(&self.motion, &motion_value(&values), window, cx);
         sync_choice(&self.terminal_size, &prefs.font_size, window, cx);
@@ -802,13 +859,13 @@ impl SettingsView {
             }
             let mut block = div()
                 .when(index > 0, |block| block.mt(rems(1.15)))
-                .child(frame::navigation_heading(group, cx));
+                .child(frame::navigation_heading(tr(group), cx));
             for category in members {
                 let view = cx.weak_entity();
                 block = block.child(frame::navigation_item(
                     gpui::ElementId::Name(format!("settings-category-{}", category.label()).into()),
                     category.icon(),
-                    category.label(),
+                    tr(category.label()),
                     !searching && category == current,
                     category == Category::Updates && attention,
                     std::rc::Rc::new(move |_, cx| {
@@ -856,11 +913,11 @@ impl SettingsView {
                     div()
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme.foreground)
-                        .child("No matching settings"),
+                        .child(tr("No matching settings")),
                 )
-                .child("Try a preference name such as “theme”, “terminal” or “logs”.")
+                .child(tr("Try a preference name such as “theme”, “terminal” or “logs”."))
                 .child(
-                    ui::small_button("clear-settings-search", None, "Clear search")
+                    ui::small_button("clear-settings-search", None, tr("Clear search"))
                         .outline()
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.search.update(cx, |search, cx| {
@@ -902,19 +959,19 @@ impl SettingsView {
                         .flex()
                         .flex_col()
                         .gap(rems(0.3))
-                        .child(div().text_size(rems(0.7)).text_color(muted).child(category.label()))
+                        .child(div().text_size(rems(0.7)).text_color(muted).child(tr(category.label())))
                         .child(
                             div()
                                 .text_size(rems(0.85))
                                 .font_weight(gpui::FontWeight::MEDIUM)
-                                .child(entry.title),
+                                .child(tr(entry.title)),
                         )
                         .child(
                             div()
                                 .text_size(rems(0.75))
                                 .line_height(relative(1.5))
                                 .text_color(muted)
-                                .child(entry.detail),
+                                .child(tr(entry.detail)),
                         ),
                 )
                 .child(ui::icon("arrow-right").size(rems(1.)).flex_none())
@@ -930,7 +987,7 @@ impl SettingsView {
             Category::Connections => self.connections_pane(window, cx).into_any_element(),
             Category::About => self.about_pane(window, cx).into_any_element(),
             #[cfg(feature = "owned-core")]
-            Category::General => panes::general(cx).into_any_element(),
+            Category::General => panes::general(&self.language, cx).into_any_element(),
             #[cfg(feature = "owned-core")]
             Category::Updates => match &self.updates {
                 Some(panel) => panel.clone().into_any_element(),
@@ -988,14 +1045,14 @@ impl Render for SettingsView {
         }
         let (title, description): (SharedString, SharedString) = if searching {
             (
-                "Search results".into(),
+                tr("Search results").into(),
                 match navigation::search(&query).len() {
-                    1 => "1 matching section".into(),
-                    count => format!("{count} matching sections").into(),
+                    1 => tr("1 matching section").into(),
+                    count => message("{0} matching sections", &[&count]).into(),
                 },
             )
         } else {
-            (current.label().into(), current.description().into())
+            (tr(current.label()).into(), tr(current.description()).into())
         };
         let content = if searching {
             self.results(&query, cx)
@@ -1126,7 +1183,7 @@ pub(crate) fn set_update_channel(channel: &str, cx: &mut App) -> Result<(), Stri
     let channel = match channel {
         "stable" => preferences::Channel::Stable,
         "beta" => preferences::Channel::Beta,
-        _ => return Err("Unknown update channel.".into()),
+        _ => return Err(tr("Unknown update channel.").into()),
     };
     preferences::change(cx, |values| values.update_channel = Some(channel))
 }
@@ -1232,7 +1289,7 @@ pub(crate) fn smoke(window: &mut Window, cx: &mut App) {
                     });
                     window.resize(gpui::size(px(640.), px(500.)));
                     preferences::change(cx, |values| values.font_size = Some(17)).unwrap();
-                    smoke_search(view, settings, 0, window, cx);
+                    smoke_language(view, settings, 0, window, cx);
                 });
             });
         }).unwrap();
@@ -1240,9 +1297,29 @@ pub(crate) fn smoke(window: &mut Window, cx: &mut App) {
 }
 
 #[cfg(feature = "owned-core")]
+fn smoke_language(view: Entity<SettingsView>, settings: AnyWindowHandle, step: usize, window: &mut Window, cx: &mut App) {
+    let Some(language) = Language::ALL.into_iter().skip(1).chain([Language::English]).nth(step) else {
+        smoke_search(view, settings, 0, window, cx);
+        return;
+    };
+    view.read(cx).language.clone().update(cx, |select, cx| {
+        select.set_selected_value(&language, window, cx);
+        cx.emit(SelectEvent::Confirm(select.selected_value().copied()));
+    });
+    window.on_next_frame(move |window, cx| {
+        assert_eq!(Language::current(), language);
+        assert_eq!(view.read(cx).language.read(cx).selected_value(), Some(&language));
+        let exported = preferences::transfer_json(cx).unwrap();
+        assert_eq!(preferences::read_transfer(&exported).unwrap().language, Some(language));
+        assert_eq!(terminal_style(cx).background, 0x2e3440);
+        smoke_language(view, settings, step + 1, window, cx);
+    });
+}
+
+#[cfg(feature = "owned-core")]
 fn smoke_search(view: Entity<SettingsView>, settings: AnyWindowHandle, step: usize, window: &mut Window, cx: &mut App) {
     use gpui::Focusable;
-    let queries = ["known hosts", "scrollback", "Kanagawa"];
+    let queries = ["日本語", "known hosts", "scrollback", "Kanagawa"];
     let Some(query) = queries.get(step).copied() else {
         // Only an explicit second Enter may apply a palette.
         assert!(window.dispatch_keystroke(gpui::Keystroke::parse("enter").unwrap(), cx));
@@ -1269,6 +1346,9 @@ fn smoke_search(view: Entity<SettingsView>, settings: AnyWindowHandle, step: usi
                 assert_eq!(state.document.values.color_theme.as_deref(), Some("nord"));
                 assert!(state.jump.as_ref().is_some_and(|jump| !jump.pending), "unresolved result: {query}");
                 let page = view.read(cx);
+                if query == "日本語" {
+                    assert!(page.language.focus_handle(cx).contains_focused(window, cx));
+                }
                 if query == "scrollback" {
                     assert!(page.scrollback.focus_handle(cx).contains_focused(window, cx));
                 }

@@ -1,3 +1,5 @@
+#[cfg(feature = "owned-core")]
+use crate::i18n::tr;
 use super::{Mode, Preferences, Settings, refresh};
 use gpui::App;
 use serde::{Deserialize, Serialize};
@@ -32,6 +34,7 @@ impl TerminalMode {
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(super) struct Values {
+    pub language: Option<crate::i18n::Language>,
     pub theme: Option<Mode>,
     pub terminal_font_size: Option<u8>,
     pub scrollback_mib: Option<u8>,
@@ -80,6 +83,7 @@ impl Values {
             ($($field:ident),+) => { $(if self.$field.is_none() { self.$field = old.$field; })+ };
         }
         import!(
+            language,
             theme,
             terminal_font_size,
             auto_check_updates,
@@ -121,7 +125,7 @@ impl Default for Document {
 impl Document {
     fn parse(text: &str) -> Result<Self, String> {
         let document = serde_json::from_str::<Self>(text)
-            .map_err(|_| "The native preferences file cannot be read.")?;
+            .map_err(|_| tr("The native preferences file cannot be read."))?;
         if document.version != 1
             || document
                 .values
@@ -136,7 +140,7 @@ impl Document {
                 .scrollback_mib
                 .is_some_and(|v| ![1, 4, 8].contains(&v))
         {
-            return Err("The native preferences file uses an unsupported format.".into());
+            return Err(tr("The native preferences file uses an unsupported format.").into());
         }
         Ok(document)
     }
@@ -157,13 +161,14 @@ fn commit(cx: &mut App, next: Document) -> Result<(), String> {
         }
         if let Some(core) = &settings.owner {
             let json = serde_json::to_string_pretty(&next)
-                .map_err(|_| "Could not encode native preferences.")?;
+                .map_err(|_| tr("Could not encode native preferences."))?;
             core.save_window_preferences(&json)?;
         }
     }
     let settings = cx.global_mut::<Settings>();
     settings.prefs = next.values.resolved();
     settings.document = next;
+    super::apply_language(cx);
     #[cfg(feature = "owned-core")]
     crate::system::apply_preferences(cx);
     refresh(cx);
@@ -191,6 +196,7 @@ pub(super) fn load(cx: &mut App) {
     settings.prefs = doc.values.resolved();
     let imported = doc.imported;
     settings.document = doc;
+    super::apply_language(cx);
     crate::system::apply_preferences(cx);
     if imported {
         crate::updates::preferences_ready(cx);
@@ -208,7 +214,7 @@ pub(super) fn load(cx: &mut App) {
             }
             let result = result.and_then(|value| {
                 let old: Values = serde_json::from_value(value)
-                    .map_err(|_| "Could not decode earlier preferences.")?;
+                    .map_err(|_| tr("Could not decode earlier preferences."))?;
                 let mut next = cx.global::<Settings>().document.clone();
                 next.values.merge_legacy(old);
                 next.imported = true;
@@ -235,15 +241,15 @@ pub(super) fn read_transfer(text: &str) -> Result<Values, String> {
         state: serde_json::Value,
     }
     let envelope: Envelope =
-        serde_json::from_str(text).map_err(|_| "Choose a Lunport preferences export.")?;
+        serde_json::from_str(text).map_err(|_| tr("Choose a Lunport preferences export."))?;
     if envelope.version > 1 {
-        return Err("This preferences export requires a newer version of Lunport.".into());
+        return Err(tr("This preferences export requires a newer version of Lunport.").into());
     }
     if !envelope.state.is_object() {
-        return Err("The preferences export has no settings object.".into());
+        return Err(tr("The preferences export has no settings object.").into());
     }
     let mut values: Values = serde_json::from_value(envelope.state)
-        .map_err(|_| "The preferences export contains an invalid value.")?;
+        .map_err(|_| tr("The preferences export contains an invalid value."))?;
     if envelope.version == 0 {
         values.terminal_id = Some(Some("lunport".into()));
     }
@@ -268,7 +274,7 @@ pub(super) fn read_transfer(text: &str) -> Result<Values, String> {
             .as_deref()
             .is_some_and(|s| !["system", "reduced"].contains(&s))
     {
-        return Err("The preferences export contains an unsupported setting.".into());
+        return Err(tr("The preferences export contains an unsupported setting.").into());
     }
     Ok(values)
 }
@@ -292,6 +298,7 @@ pub(super) fn transfer_json(cx: &App) -> Result<String, String> {
     let v = &cx.global::<Settings>().document.values;
     let prefs = v.resolved();
     let state = serde_json::json!({
+        "language": v.language.unwrap_or_default(),
         "theme": prefs.mode, "terminalMode": v.terminal_mode.unwrap_or_default(),
         "terminalFontSize": prefs.font_size, "scrollbackMib": prefs.history_mib,
         "fontSize": v.font_size.unwrap_or(15), "confirmTerminalClose": v.confirm_terminal_close.unwrap_or(true),
@@ -422,4 +429,22 @@ mod tests {
         assert_eq!(doc.values.new_tab_connect, Some(true));
         assert!(Document::parse(r#"{"version":2,"imported":true,"values":{}}"#).is_err());
     }
+}
+
+#[cfg(all(test, feature = "owned-core"))]
+#[test]
+fn language_preferences_are_backward_compatible_and_validated() {
+    use crate::i18n::Language;
+    let prior = Document::parse(r#"{"version":1,"imported":false,"values":{"fontSize":16}}"#).unwrap();
+    assert_eq!(prior.values.language.unwrap_or_default(), Language::English);
+    assert_eq!(prior.values.font_size, Some(16));
+    for lang in Language::ALL {
+        let mut doc = prior.clone();
+        doc.values.language = Some(lang);
+        let saved = serde_json::to_string(&doc).unwrap();
+        assert_eq!(Document::parse(&saved).unwrap().values.language, Some(lang));
+    }
+    assert!(read_transfer(r#"{"state":{"language":"unsupported"}}"#).is_err());
+    assert_eq!(read_transfer(r#"{"state":{"language":"zh-Hant"}}"#).unwrap().language, Some(Language::Traditional));
+    assert_eq!(read_transfer(r#"{"state":{"language":"zh-Hans"}}"#).unwrap().language, Some(Language::Simplified));
 }

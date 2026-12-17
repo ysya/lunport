@@ -1,5 +1,6 @@
 //! The library window: browse and search what is saved, edit a host or a key in the drawer over its right edge, and send
 //! everything else to the shared Workspace window.
+use crate::i18n::{message, tr};
 use crate::{
     backend::{self, Catalog, Host},
     databases,
@@ -162,21 +163,20 @@ pub(crate) fn register_workspace(window: &Window, view: &Entity<Workspace>, cx: 
     cx.global_mut::<Windows>().workspace = Some((window.window_handle(), view.downgrade()));
 }
 
-#[cfg(target_os = "linux")]
 pub(crate) fn window_title(handle: AnyWindowHandle, cx: &App) -> Option<&'static str> {
-    let windows = cx.global::<Windows>();
+    let windows = cx.try_global::<Windows>()?;
     if windows
         .connections
         .as_ref()
         .is_some_and(|(h, _)| *h == handle)
     {
-        Some("Connections")
+        Some(tr("Connections"))
     } else if windows
         .workspace
         .as_ref()
         .is_some_and(|(h, _)| *h == handle)
     {
-        Some("Workspace")
+        Some(tr("Workspace"))
     } else {
         None
     }
@@ -352,7 +352,7 @@ fn new_launcher(
             window_min_size: Some(size(px(800.), px(560.))),
             // The top bar takes the title bar's place on macOS, under the window's own buttons.
             titlebar: Some(TitlebarOptions {
-                title: Some("Connections".into()),
+                title: Some(tr("Connections").into()),
                 appears_transparent: cfg!(target_os = "macos"),
                 traffic_light_position: cfg!(target_os = "macos")
                     .then(|| gpui::point(px(14.), px(14.))),
@@ -360,7 +360,7 @@ fn new_launcher(
             ..crate::window_options()
         },
         |window, cx| {
-            window.set_window_title("Connections");
+            window.set_window_title(tr("Connections"));
             settings::watch_window(window);
             let view = cx.new(|cx| Connections::new(window, cx));
             let closing = view.downgrade();
@@ -492,9 +492,10 @@ pub(crate) fn preview(document: &str, cx: &mut App) {
                 view.inspected = Some(HOST.into());
             }))
         }
-        "details-iap" => {
+        "details-iap" | "hosts-iap" => {
+            let inspect = document == "details-iap";
             return when_read(
-                |view, _, cx| {
+                move |view, _, cx| {
                     use lunport_service::desktop_core::cloud::{HostTransport, TransportKind};
                     if let Some(entries) = &mut view.entries
                         && let Some(snapshot) = &mut entries.snapshot
@@ -512,8 +513,13 @@ pub(crate) fn preview(document: &str, cx: &mut App) {
                                 pam: None,
                             },
                         });
-                        view.selected = Some(HOST.into());
-                        view.inspected = Some(HOST.into());
+                        if let Some(card) = entries.hosts.iter_mut().find(|card| card.id == HOST) {
+                            card.iap = Some(IapRoute { account: Some("frank@example.com".into()) });
+                        }
+                        if inspect {
+                            view.selected = Some(HOST.into());
+                            view.inspected = Some(HOST.into());
+                        }
                         cx.notify();
                     }
                 },
@@ -623,7 +629,7 @@ pub(crate) fn preview(document: &str, cx: &mut App) {
     let action = match document {
         name if name.starts_with("workspace") => Open::Workspace,
         _ => {
-            eprintln!("Preview documents: ai-migration-toast, details, collapsed, hosts-group, hosts-move, hosts-selecting, hosts-attention, hosts-attention-route, hosts-recent, hosts-recent-empty; host, host-end, host-iap, host-iap-options, host-duplicate, new-host, new-iap-host, new-key, group, new-group; keys…, key-…, databases, databases-empty, databases-earlier, database, database-server, database-unsupported, database-grant, database-server-grant, database-create-tunnel, ports, new-database…, database-edit…, activity…, tunnels, new-tunnel, cloud…, sync…, import…, settings-…, ask-…, workspace-….");
+            eprintln!("Preview documents: ai-migration-toast, details, details-iap, collapsed, hosts-iap, hosts-group, hosts-move, hosts-selecting, hosts-attention, hosts-attention-route, hosts-recent, hosts-recent-empty; host, host-end, host-iap, host-iap-options, host-duplicate, new-host, new-iap-host, new-key, group, new-group; keys…, key-…, databases, databases-empty, databases-earlier, database, database-server, database-unsupported, database-grant, database-server-grant, database-create-tunnel, ports, new-database…, database-edit…, activity…, tunnels, new-tunnel, cloud…, sync…, import…, settings-…, ask-…, workspace-….");
             return;
         }
     };
@@ -761,7 +767,7 @@ fn show_workspace(action: Open, display: Option<DisplayId>, cx: &mut App) -> Res
         crate::open_workspace(cx.global::<Windows>().source.clone(), display, false, cx)?;
         workspace = cx.global::<Windows>().workspace.clone();
     }
-    let (window, view) = workspace.ok_or("Could not open Workspace.")?;
+    let (window, view) = workspace.ok_or(tr("Could not open Workspace."))?;
     window
         .update(cx, |_, window, cx| {
             crate::system::reveal(window, cx);
@@ -770,7 +776,18 @@ fn show_workspace(action: Open, display: Option<DisplayId>, cx: &mut App) -> Res
             })
         })
         .and_then(|r| r)
-        .map_err(|_| "Could not open Workspace.".to_string())
+        .map_err(|_| tr("Could not open Workspace.").to_string())
+}
+
+/// A route without a named account follows the system default on this computer.
+struct IapRoute {
+    account: Option<String>,
+}
+
+impl IapRoute {
+    fn label(&self) -> &str {
+        self.account.as_deref().unwrap_or_else(|| tr("System default account"))
+    }
 }
 
 /// A saved host as its card shows it.
@@ -789,8 +806,7 @@ struct HostCard {
     readiness: &'static str,
     /// What to change about its saved route, when that is what keeps it.
     problem: Option<String>,
-    /// Whether it is reached through Google Cloud IAP.
-    iap: bool,
+    iap: Option<IapRoute>,
     port: u16,
     authentication: String,
     notes: String,
@@ -903,7 +919,10 @@ impl Entries {
                         ready: host.ready,
                         readiness: host.readiness,
                         problem: host.problem.clone(),
-                        iap: host.route.is_some(),
+                        iap: host.route.as_ref().map(|route| {
+                            let lunport_service::desktop_core::cloud::TransportKind::GcpIap { account, .. } = &route.kind;
+                            IapRoute { account: account.clone() }
+                        }),
                         port: host.effective_port,
                         authentication: host.auth_label.clone(),
                         notes: host.details.notes.clone(),
@@ -977,9 +996,9 @@ impl Entries {
                     path: String::new(),
                     tags: Vec::new(),
                     ready: true,
-                    readiness: "Ready",
+                    readiness: tr("Ready"),
                     problem: None,
-                    iap: false,
+                    iap: None,
                     port: 22,
                     authentication: String::new(),
                     notes: String::new(),
@@ -1020,11 +1039,11 @@ impl Entries {
 }
 
 impl HostCard {
-    /// A host is found by its name, address, user, Groups or tags.
+    /// A host is found by its name, address, user, Google account, Groups or tags.
     fn matches(&self, query: &str) -> bool {
         matches_text(
             query,
-            &[&self.name, &self.address, &self.user, &self.path, &self.tags.join(" ")],
+            &[&self.name, &self.address, &self.user, &self.path, &self.tags.join(" "), self.iap.as_ref().map_or("", IapRoute::label)],
         )
     }
 }
@@ -1087,14 +1106,14 @@ impl Scope {
 /// name a record's fields rather than what to do.
 fn organize_refusal(error: &str) -> String {
     if error.starts_with("RevisionConflict") {
-        "This host changed since its menu opened. Refresh and reopen its menu to review the latest saved version.".into()
+        tr("This host changed since its menu opened. Refresh and reopen its menu to review the latest saved version.").into()
     } else if error.contains("MissingJump") {
-        "Another host connects through this host, so it cannot be removed. Change that host’s route first.".into()
+        tr("Another host connects through this host, so it cannot be removed. Change that host’s route first.").into()
     } else if error.ends_with('.') {
         // The library's own sentences end in a full stop; its other refusals are a record error's name and fields.
         error.to_owned()
     } else {
-        "Could not change this host. Refresh and reopen its menu to review the latest saved version.".into()
+        tr("Could not change this host. Refresh and reopen its menu to review the latest saved version.").into()
     }
 }
 
@@ -1150,9 +1169,9 @@ struct Connections {
 impl Connections {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Search name, address, username or tag…")
+            crate::i18n::input("Search name, address, user, account or tag…", window, cx)
         });
-        let find = cx.new(|cx| InputState::new(window, cx).placeholder("Find groups or tags…"));
+        let find = cx.new(|cx| crate::i18n::input("Find groups or tags…", window, cx));
         cx.subscribe(&find, |_, _, event, cx| {
             if matches!(event, InputEvent::Change) {
                 cx.notify();
@@ -1259,9 +1278,9 @@ impl Connections {
                     let detail = crate::ai_request::reveal(&error);
                     let _ = window.prompt(
                         gpui::PromptLevel::Critical,
-                        "Could not start sync",
+                        tr("Could not start sync"),
                         Some(&detail),
-                        &["OK"],
+                        &[tr("OK")],
                         cx,
                     );
                 }
@@ -1435,7 +1454,7 @@ impl Connections {
             .map(|g| g.group.scope.clone())
             .or_else(|| snapshot.groups.creation_scope.clone())
         else {
-            self.error = Some("The current library is unavailable.".into());
+            self.error = Some(tr("The current library is unavailable.").into());
             cx.notify();
             return None;
         };
@@ -1727,10 +1746,10 @@ fn opens_outside(action: &Open, external: bool) -> bool {
 /// What is asked before one saved host is deleted, from its card or from its editor: the question and what deleting does.
 /// `synced` is whether the host is the library's, which the other devices hold too.
 pub(crate) fn delete_host_question(name: &str, synced: bool) -> (&'static str, String) {
-    let sync = if synced { " This change syncs to your other devices." } else { "" };
+    let sync = if synced { tr(" This change syncs to your other devices.") } else { "" };
     (
-        "Delete host?",
-        format!("{name} will be removed from your library with its saved route. The server and saved keys are kept.{sync}"),
+        tr("Delete host?"),
+        message("{0} will be removed from your library with its saved route. The server and saved keys are kept.{1}", &[&name, &sync]),
     )
 }
 
@@ -1738,10 +1757,10 @@ pub(crate) fn delete_host_question(name: &str, synced: bool) -> (&'static str, S
 /// to change. `editable` is whether the library can be changed here, which is what puts Edit beside the buttons the note speaks of.
 fn attention_note(editable: bool, problem: Option<&str>) -> String {
     match (problem, editable) {
-        (Some(problem), true) => format!("Connect and tmux are off until this is fixed. {problem}"),
-        (Some(problem), false) => format!("Connect and tmux are off until this is fixed, on a device that can change the library. {problem}"),
-        (None, true) => "Connect and tmux are off until this is fixed. Choose Edit to review this host’s settings and key.".into(),
-        (None, false) => "Connect and tmux are off until this host’s settings and key are reviewed.".into(),
+        (Some(problem), true) => message("Connect and tmux are off until this is fixed. {0}", &[&problem]),
+        (Some(problem), false) => message("Connect and tmux are off until this is fixed, on a device that can change the library. {0}", &[&problem]),
+        (None, true) => tr("Connect and tmux are off until this is fixed. Choose Edit to review this host’s settings and key.").into(),
+        (None, false) => tr("Connect and tmux are off until this host’s settings and key are reviewed.").into(),
     }
 }
 
@@ -1866,12 +1885,23 @@ mod tests {
             ready,
             readiness: if ready { "Ready" } else { "Needs key" },
             problem: None,
-            iap: false,
+            iap: None,
             port: 22,
             authentication: "SSH key".into(),
             notes: String::new(),
             recent: None,
         }
+    }
+
+    #[test]
+    fn only_iap_cards_show_and_match_their_own_google_account() {
+        let mut card = host("web-1", None, &[], true);
+        assert!(!card.matches("default"));
+        card.iap = Some(IapRoute { account: None });
+        assert!(card.matches("system default"));
+        card.iap = Some(IapRoute { account: Some("frank@example.com".into()) });
+        assert!(card.matches("web-1 frank@example.com"));
+        assert!(!card.matches("default") && !card.matches("ops@example.com"));
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! The chrome around a session, as the web interface's workspace draws it: the strip of session tabs with each one's state, the
 //! status bar under a terminal, the banner that offers to reconnect an ended shell, and the header of a terminal docked below
 //! another tab.
+use crate::i18n::{message, tr};
 use super::*;
 use crate::{tmux_view::spinner, ui};
 use gpui::{FontWeight, Hsla, rems};
@@ -66,39 +67,39 @@ fn recovery(shell: &Shell, phase: Phase) -> Recovery {
         ("The saved SSH private key could not be parsed.", "SSH private key unreadable"),
         ("The saved private key's passphrase state does not match this key reference.", "SSH key metadata mismatch"),
     ];
-    if let Some((_, title)) = KEY_PROBLEMS.iter().find(|(text, _)| *text == shell.status) {
+    if let Some((text, title)) = KEY_PROBLEMS.iter().find(|(text, _)| *text == shell.status) {
         return Recovery {
-            title: (*title).into(),
-            text: shell.status.clone(),
-            hint: "Open Keys to review the fingerprint, sync state and the host’s selected key. The saved private key has been retained.",
+            title: tr(title).into(),
+            text: tr(text).into(),
+            hint: tr("Open Keys to review the fingerprint, sync state and the host’s selected key. The saved private key has been retained."),
             needs_key: true,
         };
     }
     if let Some((host, _)) = missing_key(&shell.status) {
         return Recovery {
-            title: "SSH private key unavailable".into(),
-            text: format!("The SSH private key for “{host}” is unavailable on this device."),
-            hint: "Review or restore the expected key before retrying.",
+            title: tr("SSH private key unavailable").into(),
+            text: message("The SSH private key for “{0}” is unavailable on this device.", &[&host]),
+            hint: tr("Review or restore the expected key before retrying."),
             needs_key: true,
         };
     }
     match phase {
         Phase::Waiting => Recovery {
-            title: "Reconnecting automatically".into(),
-            text: format!("Attempt {} · Enter to retry now", shell.attempt_number()),
-            hint: "Previous output stays here. Reconnect opens a new shell.",
+            title: tr("Reconnecting automatically").into(),
+            text: message("Attempt {0} · Enter to retry now", &[&shell.attempt_number()]),
+            hint: tr("Previous output stays here. Reconnect opens a new shell."),
             needs_key: false,
         },
         Phase::Failed => Recovery {
-            title: "Connection failed".into(),
+            title: tr("Connection failed").into(),
             text: shell.status.clone(),
-            hint: "Review the error above, then try again.",
+            hint: tr("Review the error above, then try again."),
             needs_key: false,
         },
         _ => Recovery {
-            title: "Session ended".into(),
+            title: tr("Session ended").into(),
             text: shell.status.clone(),
-            hint: "Previous output stays here. Reconnect opens a new shell.",
+            hint: tr("Previous output stays here. Reconnect opens a new shell."),
             needs_key: false,
         },
     }
@@ -397,21 +398,21 @@ impl Workspace {
             _ => ui::icon("unplug").size(rems(1.)).into_any_element(),
         };
         let again = match phase {
-            Phase::Waiting => "Retry now",
-            Phase::Failed => "Try again",
-            _ => "Reconnect",
+            Phase::Waiting => tr("Retry now"),
+            Phase::Failed => tr("Try again"),
+            _ => tr("Reconnect"),
         };
         let mut actions = div().flex().flex_wrap().flex_none().items_center().gap(rems(0.4));
         #[cfg(feature = "owned-core")]
         if words.needs_key {
             let targeted = missing_key(&shell.status).is_some();
             actions = actions.child(if targeted {
-                small(("repair-key", id), Some("key-round"), "Repair key…", 0.8)
+                small(("repair-key", id), Some("key-round"), tr("Repair key…"), 0.8)
                     .primary()
                     .disabled(self.repairing_key)
                     .on_click(cx.listener(move |this, _, window, cx| this.repair_key(id, window, cx)))
             } else {
-                small(("open-keys", id), Some("key-round"), "Open Keys", 0.8)
+                small(("open-keys", id), Some("key-round"), tr("Open Keys"), 0.8)
                     .primary()
                     .on_click(|_, _, cx| crate::connections::open_in_library(crate::connections::Open::Keys, cx))
             });
@@ -425,7 +426,7 @@ impl Workspace {
         });
         if phase == Phase::Waiting {
             actions = actions.child(
-                small(("stop-retrying", id), None, "Stop retrying", 0.8)
+                small(("stop-retrying", id), None, tr("Stop retrying"), 0.8)
                     .outline()
                     .on_click(cx.listener(move |this, _, _, cx| this.stop_retrying(id, cx))),
             );
@@ -468,7 +469,7 @@ impl Workspace {
     pub(super) fn status_bar(&self, id: usize, content: &Content, docked: bool, cx: &mut Context<Self>) -> gpui::Div {
         let theme = cx.theme().clone();
         let view = cx.entity().downgrade();
-        let dock_label = if docked { "Undock" } else { "Dock below" };
+        let dock_label = if docked { tr("Undock") } else { tr("Dock below") };
         let mut connection = div().flex().flex_1().items_center().gap(rems(0.93)).min_w_0();
         let mut actions = div().flex().flex_none().items_center().gap(rems(0.2));
         let mut warning = None;
@@ -477,7 +478,7 @@ impl Workspace {
                 let phase = shell.phase();
                 let label = match phase {
                     Phase::Failed => recovery(shell, phase).title,
-                    Phase::Question => "Authentication required".into(),
+                    Phase::Question => tr("Authentication required").into(),
                     Phase::Open | Phase::Silent => shell.health.label(),
                     _ => shell.status.clone(),
                 };
@@ -513,12 +514,12 @@ impl Workspace {
                 actions = actions
                     .when(matches!(phase, Phase::Open | Phase::Silent), |actions| {
                         actions.child(
-                            icon_extra_small(("reconnect", id), "rotate-cw", "Reconnect terminal")
+                            icon_extra_small(("reconnect", id), "rotate-cw", tr("Reconnect terminal"))
                                 .on_click(cx.listener(move |this, _, window, cx| this.request_reconnect(id, window, cx))),
                         )
                     })
                     .child(
-                        icon_extra_small(("find", id), "search", if cfg!(target_os = "macos") { "Find in terminal (⌘F)" } else { "Find in terminal (Ctrl+F)" })
+                        icon_extra_small(("find", id), "search", if cfg!(target_os = "macos") { tr("Find in terminal (⌘F)") } else { tr("Find in terminal (Ctrl+F)") })
                             .disabled(!searchable)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if let Some(shell) = this.shell(id) {
@@ -527,7 +528,7 @@ impl Workspace {
                             })),
                     )
                     .child(
-                        icon_extra_small(("terminal-options", id), "ellipsis", "Terminal options")
+                        icon_extra_small(("terminal-options", id), "ellipsis", tr("Terminal options"))
                             .dropdown_menu_with_anchor(gpui::Corner::BottomRight, move |menu: PopupMenu, window, cx| {
                                 let on = |run: fn(&mut Workspace, usize, &mut Window, &mut Context<Workspace>)| {
                                     let view = view.clone();
@@ -546,13 +547,13 @@ impl Workspace {
                                     .separator();
                                 #[cfg(feature = "owned-core")]
                                 let menu = menu.item(
-                                    PopupMenuItem::new("Open files")
+                                    PopupMenuItem::new(tr("Open files"))
                                         .icon(ui::icon("folder"))
                                         .on_click(on(Workspace::open_shell_files)),
                                 );
                                 let menu = menu
                                     .item(
-                                        PopupMenuItem::new("Find in terminal")
+                                        PopupMenuItem::new(tr("Find in terminal"))
                                             .icon(ui::icon("search"))
                                             .action(Box::new(crate::terminal::FindTerminal))
                                             .disabled(!searchable)
@@ -562,7 +563,7 @@ impl Workspace {
                                                 }
                                             })),
                                     )
-                                    .item(PopupMenuItem::new("Copy selection").icon(ui::icon("copy")).on_click(on(
+                                    .item(PopupMenuItem::new(tr("Copy selection")).icon(ui::icon("copy")).on_click(on(
                                         |this, id, _, cx| {
                                             if let Some(view) = this.shell(id).map(|shell| shell.view.clone()) {
                                                 view.update(cx, |view, cx| view.copy_selection(cx));
@@ -571,42 +572,42 @@ impl Workspace {
                                     )))
                                     .submenu_with_icon_and_hint(
                                         Some(ui::icon("type")),
-                                        "Text size",
+                                        tr("Text size"),
                                         Some(format!("{text_size} px").into()),
                                         window,
                                         cx,
                                         move |menu, _, _| {
                                             menu.action_context(submenu_keys.clone())
                                                 .item(
-                                                    PopupMenuItem::new("Increase")
+                                                    PopupMenuItem::new(tr("Increase"))
                                                         .icon(ui::icon("plus"))
                                                         .action(Box::new(crate::terminal::IncreaseTextSize))
                                                         .disabled(text_size >= 24)
                                                         .on_click(|_, _, cx| crate::terminal::change_text_size(Some(1), cx)),
                                                 )
                                                 .item(
-                                                    PopupMenuItem::new("Decrease")
+                                                    PopupMenuItem::new(tr("Decrease"))
                                                         .icon(ui::icon("minus"))
                                                         .action(Box::new(crate::terminal::DecreaseTextSize))
                                                         .disabled(text_size <= 10)
                                                         .on_click(|_, _, cx| crate::terminal::change_text_size(Some(-1), cx)),
                                                 )
                                                 .item(
-                                                    PopupMenuItem::new("Reset to default")
+                                                    PopupMenuItem::new(tr("Reset to default"))
                                                         .action(Box::new(crate::terminal::ResetTextSize))
                                                         .on_click(|_, _, cx| crate::terminal::change_text_size(None, cx)),
                                                 )
                                         },
                                     )
                                     .separator()
-                                    .item(PopupMenuItem::new("Automatically reconnect").checked(reconnects).on_click({
+                                    .item(PopupMenuItem::new(tr("Automatically reconnect")).checked(reconnects).on_click({
                                         let view = view.clone();
                                         move |_, _, cx| {
                                             let _ = view.update(cx, |this, cx| this.set_reconnects(id, !reconnects, cx));
                                         }
                                     }))
                                     .item(
-                                        PopupMenuItem::new("Reconnect")
+                                        PopupMenuItem::new(tr("Reconnect"))
                                             .icon(ui::icon("rotate-cw"))
                                             .disabled(matches!(phase, Phase::Connecting | Phase::Question))
                                             .on_click(on(|this, id, window, cx| this.request_reconnect(id, window, cx))),
@@ -616,7 +617,7 @@ impl Workspace {
                                         |menu| {
                                             menu.item(
                                                 ui::danger_item(
-                                                    if waiting { "Stop retrying" } else { "Disconnect session" },
+                                                    if waiting { tr("Stop retrying") } else { tr("Disconnect session") },
                                                     Some("unplug"),
                                                     false,
                                                     cx,
@@ -637,7 +638,7 @@ impl Workspace {
                                         },
                                     )))
                                     .item(
-                                        PopupMenuItem::new("Close terminal")
+                                        PopupMenuItem::new(tr("Close terminal"))
                                             .icon(ui::icon("close"))
                                             .on_click(on(|this, id, window, cx| this.request_close(id, window, cx))),
                                     )
@@ -666,26 +667,26 @@ impl Workspace {
                         div()
                             .flex_none()
                             .text_size(rems(0.73))
-                            .child("May end when the last client detaches"),
+                            .child(tr("May end when the last client detaches")),
                     );
                 }
                 let tmux = tmux.downgrade();
                 let detach = tmux.clone();
                 actions = actions
                     .child(
-                        extra_small(("detach", id), Some("unplug"), if session.is_some() { "Detach" } else { "Close" })
+                        extra_small(("detach", id), Some("unplug"), if session.is_some() { tr("Detach") } else { tr("Close") })
                             .outline()
                             .on_click(move |_, _, cx| {
                                 let _ = detach.update(cx, |view, cx| view.request_detach(cx));
                             }),
                     )
                     .child(
-                        icon_extra_small(("tmux-options", id), "ellipsis", "tmux options")
+                        icon_extra_small(("tmux-options", id), "ellipsis", tr("tmux options"))
                             .dropdown_menu_with_anchor(gpui::Corner::BottomRight, move |menu: PopupMenu, window, cx| {
                                 let (view, tmux) = (view.clone(), tmux.clone());
                                 let find = tmux.clone();
                                 let mut menu = menu
-                                    .item(PopupMenuItem::new("Find in pane").icon(ui::icon("search")).on_click(
+                                    .item(PopupMenuItem::new(tr("Find in pane")).icon(ui::icon("search")).on_click(
                                         move |_, window, cx| {
                                             let terminal = find
                                                 .upgrade()
@@ -709,7 +710,7 @@ impl Workspace {
                                 if attached {
                                     menu = TmuxView::layout_options(menu, &tmux, window, cx).separator();
                                     for (label, session) in
-                                        [("Terminate window…", false), ("Terminate session…", true)]
+                                        [(tr("Terminate window…"), false), (tr("Terminate session…"), true)]
                                     {
                                         let tmux = tmux.clone();
                                         menu = menu.item(ui::danger_item(label, None, false, cx).on_click(move |_, window, cx| {
@@ -790,7 +791,7 @@ impl Workspace {
                         ghost(
                             ("maximize", id),
                             Some(if maximized { "panel-bottom" } else { "maximize-2" }),
-                            if maximized { "Dock" } else { "Maximize" },
+                            if maximized { tr("Dock") } else { tr("Maximize") },
                         )
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.layout.maximized = !this.layout.maximized;
@@ -799,15 +800,15 @@ impl Workspace {
                         })),
                     )
                     .child(
-                        ghost(("hide", id), Some("minus"), "Hide")
+                        ghost(("hide", id), Some("minus"), tr("Hide"))
                             .on_click(cx.listener(|this, _, window, cx| this.toggle_dock(window, cx))),
                     )
                     .child(
-                        ghost(("undock", id), None, "Undock")
+                        ghost(("undock", id), None, tr("Undock"))
                             .on_click(cx.listener(|this, _, window, cx| this.undock(window, cx))),
                     )
                     .child(
-                        ghost(("close", id), None, if tmux { "Detach" } else { "Close terminal" })
+                        ghost(("close", id), None, if tmux { tr("Detach") } else { tr("Close terminal") })
                             .on_click(cx.listener(move |this, _, window, cx| this.request_close(id, window, cx))),
                     ),
             )

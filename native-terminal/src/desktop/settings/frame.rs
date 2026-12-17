@@ -20,7 +20,7 @@ pub(super) type Activate = Rc<dyn Fn(&mut Window, &mut App)>;
 /// A temporary non-tab-stop at the start of the match. Once layout is known,
 /// move to its first control (or the enclosing palette card) without activating it.
 pub(crate) fn search_marker(name: &str, card: bool, cx: &App) -> Option<Div> {
-    let jump = cx.global::<super::Settings>().jump.as_ref().filter(|jump| jump.target == name)?;
+    let jump = cx.global::<super::Settings>().jump.as_ref().filter(|jump| jump.target == name || crate::i18n::tr(jump.target) == name)?;
     let marker = jump.marker.clone();
     let tint = ui::mix(cx.theme().primary, gpui::transparent_black(), 0.12);
     Some(div().absolute().inset_0().bg(tint).when(jump.pending, |layer| {
@@ -36,13 +36,11 @@ pub(crate) fn search_marker(name: &str, card: bool, cx: &App) -> Option<Div> {
                     let scroll = &jump.scroll;
                     let y = scroll.offset().y + scroll.bounds().origin.y - bounds.origin.y + px(16.);
                     scroll.set_offset(gpui::point(px(0.), y.clamp(-scroll.max_offset().height, px(0.))));
-                    if jump.target != "Language" {
-                        marker.focus(window);
-                        if card {
-                            window.focus_prev();
-                        } else {
-                            window.focus_next();
-                        }
+                    marker.focus(window);
+                    if card {
+                        window.focus_prev();
+                    } else {
+                        window.focus_next();
                     }
                     window.refresh();
                 });

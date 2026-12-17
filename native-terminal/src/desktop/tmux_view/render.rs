@@ -1,5 +1,6 @@
 //! A tmux tab laid out as the web interface's tmux workspace: the windows and pane actions over the panes, the session picker,
 //! and the connection's progress or failure in the middle of the tab.
+use crate::i18n::{message, tr};
 use super::{DetachRequested, MISSING_RESUME, Split, TmuxView};
 use crate::ui;
 use gpui::{prelude::*, *};
@@ -100,7 +101,7 @@ impl TmuxView {
             .as_ref()
             .is_some_and(|s| s.can_extend_layout(active, split.is_some()))
         {
-            self.status = "The tmux layout is at its supported capacity.".into();
+            self.status = tr("The tmux layout is at its supported capacity.").into();
             cx.notify();
             return;
         }
@@ -217,7 +218,7 @@ impl TmuxView {
                         .focus(move |close| close.border_color(focus).opacity(1.))
                         .hover(move |close| close.bg(close_hover))
                         .cursor_pointer()
-                        .tooltip(|window, cx| Tooltip::new("Terminate window…").build(window, cx))
+                        .tooltip(|window, cx| Tooltip::new(tr("Terminate window…")).build(window, cx))
                         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
@@ -258,21 +259,21 @@ impl TmuxView {
             .border_l_1()
             .border_color(theme.border)
             .child(
-                icon_small("split-horizontal", "columns-2", "Split pane side by side")
+                icon_small("split-horizontal", "columns-2", tr("Split pane side by side"))
                     .disabled(!selected)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.layout_change(Some(Split::Horizontal), window, cx)
                     })),
             )
             .child(
-                icon_small("split-vertical", "rows-2", "Split pane top and bottom")
+                icon_small("split-vertical", "rows-2", tr("Split pane top and bottom"))
                     .disabled(!selected)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.layout_change(Some(Split::Vertical), window, cx)
                     })),
             )
             .child(
-                icon_small("find-pane", "search", "Find in pane")
+                icon_small("find-pane", "search", tr("Find in pane"))
                     .on_click(cx.listener(|this, _, window, cx| this.find(window, cx))),
             );
         Some(
@@ -289,7 +290,7 @@ impl TmuxView {
                 .bg(theme.group_box)
                 .child(windows)
                 .child(
-                    icon_small("new-window", "plus", "New window")
+                    icon_small("new-window", "plus", tr("New window"))
                         .on_click(cx.listener(|this, _, window, cx| this.layout_change(None, window, cx))),
                 )
                 .child(pane_actions),
@@ -311,7 +312,7 @@ impl TmuxView {
             let actions = actions.when_some(last.filter(|(index, _)| *index == i), |actions, (_, saved)| {
                 let (session, saved) = (row.clone(), saved.clone());
                 actions.child(
-                    small("resume-tmux", Some("rotate-cw"), "Resume last pane")
+                    small("resume-tmux", Some("rotate-cw"), tr("Resume last pane"))
                         .with_variant(ButtonVariant::Secondary)
                         .on_click(cx.listener(move |view, _, window, cx| {
                             view.choose_remembered(session.clone(), &saved, window, cx)
@@ -342,14 +343,14 @@ impl TmuxView {
                                         .mt(rems(0.13))
                                         .text_size(rems(0.75))
                                         .text_color(theme.muted_foreground)
-                                        .child("May end when the last client detaches"),
+                                        .child(tr("May end when the last client detaches")),
                                 )
                             }),
                     )
                     .child(
-                        actions.child(small(("tmux-session", i), None, "Attach")
+                        actions.child(small(("tmux-session", i), None, tr("Attach"))
                             .outline()
-                            .tooltip(SharedString::from(format!("Attach to {}", row.name)))
+                            .tooltip(SharedString::from(message("Attach to {0}", &[&row.name])))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.choose(Some(choice.clone()), window, cx)
                             }))),
@@ -358,7 +359,7 @@ impl TmuxView {
         }
         #[cfg(feature = "owned-core")]
         let resume: Option<AnyElement> = (self.remembered.is_some() && last.is_none()).then(|| {
-            div().child("Your last tmux session is no longer available.").into_any_element()
+            div().child(tr("Your last tmux session is no longer available.")).into_any_element()
         });
         #[cfg(not(feature = "owned-core"))]
         let resume: Option<AnyElement> = None;
@@ -379,7 +380,7 @@ impl TmuxView {
                     .text_size(rems(1.27))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.foreground)
-                    .child("Choose a tmux session"),
+                    .child(tr("Choose a tmux session")),
             )
             .children(resume)
             .when(!matches!(self.status.as_str(), "Choose a remote session." | "No remote sessions."), |picker| {
@@ -387,7 +388,7 @@ impl TmuxView {
             })
             .map(|picker| {
                 if sessions.is_empty() {
-                    picker.child(div().my(rems(0.8)).child("No running tmux sessions on this host."))
+                    picker.child(div().my(rems(0.8)).child(tr("No running tmux sessions on this host.")))
                 } else {
                     picker.child(list)
                 }
@@ -402,7 +403,7 @@ impl TmuxView {
                         div()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.foreground)
-                            .child("New session name"),
+                            .child(tr("New session name")),
                     )
                     .child(
                         div()
@@ -415,7 +416,7 @@ impl TmuxView {
                                 ),
                             )
                             .child(
-                                ui::button("new-tmux", Some("plus"), "Create session")
+                                ui::button("new-tmux", Some("plus"), tr("Create session"))
                                     .h(rems(1.87))
                                     .flex_none()
                                     .primary()
@@ -447,7 +448,7 @@ impl TmuxView {
                     .xsmall()
                     .size(rems(1.5))
                     .icon(ui::icon("close").size(rems(0.75)))
-                    .tooltip("Dismiss error")
+                    .tooltip(tr("Dismiss error"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.resume_unavailable = false;
                         this.health.dismiss();
@@ -477,7 +478,7 @@ impl TmuxView {
                 div()
                     .font_weight(FontWeight::BOLD)
                     .text_center()
-                    .child(if self.asking() { "Authentication required".into() } else { self.status.clone() }),
+                    .child(if self.asking() { tr("Authentication required").into() } else { self.status.clone() }),
             );
         let waiting = self.retry.is_some();
         let retrying = self.recovery.retrying();
@@ -485,7 +486,7 @@ impl TmuxView {
             message = message.child(div().flex().flex_wrap().gap(rems(0.4))
                 .when(self.ended, |actions| {
                     actions.child(
-                        small("tmux-retry", Some("rotate-cw"), if waiting { "Retry now" } else { "Reconnect" })
+                        small("tmux-retry", Some("rotate-cw"), if waiting { tr("Retry now") } else { tr("Reconnect") })
                             .primary()
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.focus.focus(window);
@@ -495,7 +496,7 @@ impl TmuxView {
                 })
                 .when(self.ended && !waiting, |actions| {
                     actions.child(
-                        small("tmux-choose-again", None, "Choose a session")
+                        small("tmux-choose-again", None, tr("Choose a session"))
                             .outline()
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.focus.focus(window);
@@ -505,7 +506,7 @@ impl TmuxView {
                 })
                 .when(retrying, |actions| {
                     actions.child(
-                        small("tmux-stop-retry", None, "Stop retrying")
+                        small("tmux-stop-retry", None, tr("Stop retrying"))
                             .outline()
                             .on_click(cx.listener(|this, _, _, cx| this.stop_retrying(cx))),
                     )
@@ -587,12 +588,12 @@ impl TmuxView {
                     .justify_center()
                     .gap(rems(0.4))
                     .text_size(rems(0.8))
-                    .child(format!("Unable to load pane: {reason}"))
+                    .child(message("Unable to load pane: {0}", &[&reason]))
                     .child(
                         small(
                             SharedString::from(format!("reload-{id}")),
                             Some("rotate-cw"),
-                            "Reload pane",
+                            tr("Reload pane"),
                         )
                         .outline()
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -675,12 +676,12 @@ impl TmuxView {
                     .gap(rems(0.35))
                     .text_size(rems(0.8))
                     .text_color(theme.muted_foreground)
-                    .child(format!("Pane {} exited", pane.id))
+                    .child(message("Pane {0} exited", &[&pane.id]))
                     .child(
                         small(
                             SharedString::from(format!("restart-exited-pane-{}", pane.id)),
                             None,
-                            "Restart",
+                            tr("Restart"),
                         )
                         .ghost()
                         .disabled(self.ending)
@@ -699,7 +700,7 @@ impl TmuxView {
                         small(
                             SharedString::from(format!("close-exited-pane-{}", pane.id)),
                             None,
-                            "Close…",
+                            tr("Close…"),
                         )
                         .ghost()
                         .disabled(self.ending)
@@ -776,7 +777,7 @@ impl Render for TmuxView {
         if let Some(sessions) = self.sessions.clone() {
             let name_input = self.name_input(window, cx);
             return root.child(self.picker(&sessions, &name_input, cx)).when(self.resume_unavailable, |root| {
-                root.child(Self::error_bar(MISSING_RESUME, cx))
+                root.child(Self::error_bar(tr(MISSING_RESUME), cx))
             });
         }
         if self.snapshot.is_none() {

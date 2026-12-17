@@ -1,4 +1,5 @@
 //! Review only the versions and library ticket returned for the observed account.
+use crate::i18n::{message, tr};
 use super::*;
 use gpui::Div;
 use lunport_service::desktop_core::sync_ui::{
@@ -34,10 +35,10 @@ fn merges(row: &Conflict) -> bool {
 /// What confirming a version does to the record.
 fn effect(merges: bool, local: bool) -> &'static str {
     match (merges, local) {
-        (true, true) => "This device’s values will be used for the settings listed. Every other change from both devices stays.",
-        (true, false) => "The synced values will be used for the settings listed. Every other change from both devices stays.",
-        (false, true) => "Your current device’s version will replace the synced version for this record.",
-        (false, false) => "The reviewed synced version will replace this device’s current record.",
+        (true, true) => tr("This device’s values will be used for the settings listed. Every other change from both devices stays."),
+        (true, false) => tr("The synced values will be used for the settings listed. Every other change from both devices stays."),
+        (false, true) => tr("Your current device’s version will replace the synced version for this record."),
+        (false, false) => tr("The reviewed synced version will replace this device’s current record."),
     }
 }
 
@@ -62,24 +63,24 @@ fn display(value: Option<&Value>) -> String {
 /// A setting's name as the comparison shows it.
 fn label(field: &str) -> String {
     match field {
-        "alias" => "Host name",
-        "hostname" => "Address",
-        "port" => "Port",
-        "user" => "User",
-        "auth" => "Authentication",
-        "key_id" => "SSH key",
-        "jump" => "Jump hosts",
-        "group_id" => "Group",
-        "parent_id" => "Parent Group",
-        "name" => "Name",
-        "tags" => "Tags",
-        "notes" => "Notes",
-        "fingerprint" => "Fingerprint",
-        "server_key" => "Server key",
-        "type" => "Key type",
-        "keepalive_secs" => "Keepalive interval",
-        "keepalive_max_missed" => "Missed keepalives",
-        "connect_timeout_secs" => "Connection timeout",
+        "alias" => tr("Host name"),
+        "hostname" => tr("Address"),
+        "port" => tr("Port"),
+        "user" => tr("User"),
+        "auth" => tr("Authentication"),
+        "key_id" => tr("SSH key"),
+        "jump" => tr("Jump hosts"),
+        "group_id" => tr("Group"),
+        "parent_id" => tr("Parent Group"),
+        "name" => tr("Name"),
+        "tags" => tr("Tags"),
+        "notes" => tr("Notes"),
+        "fingerprint" => tr("Fingerprint"),
+        "server_key" => tr("Server key"),
+        "type" => tr("Key type"),
+        "keepalive_secs" => tr("Keepalive interval"),
+        "keepalive_max_missed" => tr("Missed keepalives"),
+        "connect_timeout_secs" => tr("Connection timeout"),
         other => return other.replace('_', " "),
     }
     .into()
@@ -141,7 +142,7 @@ fn comparison(head: &'static str, rows: Vec<(String, String, String)>, cx: &App)
         .rounded(rems(0.4))
         .text_size(rems(0.75))
         .child(
-            cells(div().child(head), div().child("This device"), div().child("Synced version"))
+            cells(div().child(head), div().child(tr("This device")), div().child(tr("Synced version")))
                 .border_b_1()
                 .border_color(line)
                 .bg(theme.muted)
@@ -167,7 +168,7 @@ fn difference(row: &Conflict, cx: &App) -> Div {
                 review
                     .over
                     .clone()
-                    .unwrap_or_else(|| "Lunport combines both devices’ changes on the next sync.".into()),
+                    .unwrap_or_else(|| tr("Lunport combines both devices’ changes on the next sync.").into()),
                 true,
                 cx,
             );
@@ -181,7 +182,7 @@ fn difference(row: &Conflict, cx: &App) -> Div {
                 let kind = display(item.get("kind"));
                 let key = display(item.get("id").or(item.get("host_id")).or(item.get("scope")));
                 let side = |name| match item.get(name) {
-                    None | Some(Value::Null) => "Removed".to_owned(),
+                    None | Some(Value::Null) => tr("Removed").to_owned(),
                     value => display(value),
                 };
                 (format!("{kind} {key}"), side("local"), side("remote"))
@@ -191,8 +192,8 @@ fn difference(row: &Conflict, cx: &App) -> Div {
             .flex()
             .flex_col()
             .gap(rems(0.5))
-            .child(text("Another device changed the same items at the same time. When you choose, Lunport keeps every other change from both devices. Until then, changes to tunnels, routes, databases, search scopes, grant memory and collections wait on this device.", false, cx))
-            .child(comparison("Item", rows, cx))
+            .child(text(tr("Another device changed the same items at the same time. When you choose, Lunport keeps every other change from both devices. Until then, changes to tunnels, routes, databases, search scopes, grant memory and collections wait on this device."), false, cx))
+            .child(comparison(tr("Item"), rows, cx))
             .children(review.over.clone().map(|over| text(over, false, cx)));
     }
     let (left, right) = (entries(row.local.as_ref()), entries(row.remote.as_ref()));
@@ -205,8 +206,8 @@ fn difference(row: &Conflict, cx: &App) -> Div {
         .map(|field| {
             (
                 label(field),
-                if row.local_deleted { "Deleted".into() } else { display(left.get(field)) },
-                if row.remote_deleted { "Deleted".into() } else { display(right.get(field)) },
+                if row.local_deleted { tr("Deleted").into() } else { display(left.get(field)) },
+                if row.remote_deleted { tr("Deleted").into() } else { display(right.get(field)) },
             )
         })
         .collect();
@@ -214,20 +215,20 @@ fn difference(row: &Conflict, cx: &App) -> Div {
         return text(
             if row.kind == "password" {
                 if row.database {
-                    "Saved database passwords differ. Choose which version to keep; passwords are never displayed."
+                    tr("Saved database passwords differ. Choose which version to keep; passwords are never displayed.")
                 } else {
-                    "Saved SSH passwords differ. Choose which version to keep; passwords are never displayed."
+                    tr("Saved SSH passwords differ. Choose which version to keep; passwords are never displayed.")
                 }
             } else if row.kind == "key" {
-                "Private key material differs. It stays inside Lunport and is never displayed."
+                tr("Private key material differs. It stays inside Lunport and is never displayed.")
             } else {
-                "The saved versions differ in protected metadata. Review the choice before continuing."
+                tr("The saved versions differ in protected metadata. Review the choice before continuing.")
             },
             true,
             cx,
         );
     }
-    let table = comparison("Setting", rows, cx);
+    let table = comparison(tr("Setting"), rows, cx);
     if merges(row) { div().flex().flex_col().gap(rems(0.5)).child(text(MERGE_NOTE, false, cx)).child(table) } else { table }
 }
 
@@ -248,12 +249,12 @@ impl SyncDocument {
         let expected = s.clone();
         let mut area = boxed(0.5, cx)
             .gap(rems(0.75))
-            .child(subheading("Review sync conflicts"))
-            .child(text("Choose the version to use, or keep a host copy. Before applying your choice, Lunport keeps an encrypted local recovery snapshot. Unrelated records continue syncing.", true, cx));
+            .child(subheading(tr("Review sync conflicts")))
+            .child(text(tr("Choose the version to use, or keep a host copy. Before applying your choice, Lunport keeps an encrypted local recovery snapshot. Unrelated records continue syncing."), true, cx));
         if self.reviews.conflicts_failed {
-            area = area.child(text("Could not load conflict review. Refresh the account or retry loading.", false, cx));
+            area = area.child(text(tr("Could not load conflict review. Refresh the account or retry loading."), false, cx));
         } else if self.reviews.conflicts.is_empty() && (self.working || !self.reviews.conflicts_asked) {
-            area = area.child("Loading verified versions…");
+            area = area.child(tr("Loading verified versions…"));
         }
         for index in 0..self.reviews.conflicts.len() {
             let shown = self.conflict(index, &self.reviews.conflicts[index], s, net, cx);
@@ -261,7 +262,7 @@ impl SyncDocument {
         }
         area.child(
             div().flex().child(
-                ui::small_button("review-conflicts", None, "Refresh conflicts")
+                ui::small_button("review-conflicts", None, tr("Refresh conflicts"))
                     .ghost()
                     .disabled(net)
                     .on_click(cx.listener(move |view, _, _, cx| {
@@ -276,38 +277,38 @@ impl SyncDocument {
     fn conflict(&self, index: usize, row: &Conflict, s: &Status, net: bool, cx: &mut Context<Self>) -> Div {
         let name = row.name.escape_debug().to_string();
         let title = if row.catalog.is_some() {
-            CATALOG_TITLE.to_owned()
+            tr(CATALOG_TITLE).to_owned()
         } else if row.kind == "password" && row.database {
             name.clone()
         } else {
-            format!("{name} · {}", if row.kind == "password" { "SSH password" } else { row.kind.as_str() })
+            format!("{name} · {}", if row.kind == "password" { tr("SSH password") } else { row.kind.as_str() })
         };
         let mut area = boxed(0.4, cx)
             .gap(rems(0.5))
             .child(div().text_size(rems(0.875)).font_weight(FontWeight::MEDIUM).child(title));
         if row.catalog.is_none() {
             if row.local_deleted {
-                area = area.child(text("Deleted on this device", false, cx));
+                area = area.child(text(tr("Deleted on this device"), false, cx));
             }
             if row.remote_deleted {
-                area = area.child(text("Deleted on another device", false, cx));
+                area = area.child(text(tr("Deleted on another device"), false, cx));
             }
         }
         area = area.child(difference(row, cx));
         if !row.can_resolve {
-            area = area.child(text("Sync must verify the pending write receipt before this conflict can be resolved.", true, cx));
+            area = area.child(text(tr("Sync must verify the pending write receipt before this conflict can be resolved."), true, cx));
         } else if row.catalog.is_none() && !row.can_remote {
-            area = area.child(text("This record contains key material or library structure. You can retain this device’s version; previous encrypted versions remain in history. Private keys are never displayed here.", true, cx));
+            area = area.child(text(tr("This record contains key material or library structure. You can retain this device’s version; previous encrypted versions remain in history. Private keys are never displayed here."), true, cx));
         }
         let choices = match &row.catalog {
             Some(catalog) => vec![
-                (ConflictChoice::Local, "Keep this device’s versions…", catalog.can_local),
-                (ConflictChoice::Remote, "Use the synced versions…", catalog.can_remote),
+                (ConflictChoice::Local, tr("Keep this device’s versions…"), catalog.can_local),
+                (ConflictChoice::Remote, tr("Use the synced versions…"), catalog.can_remote),
             ],
             None => vec![
-                (ConflictChoice::Local, "Keep this device’s version…", true),
-                (ConflictChoice::Remote, "Use synced version…", row.can_remote),
-                (ConflictChoice::CopyRemote, "Keep both hosts…", row.can_copy),
+                (ConflictChoice::Local, tr("Keep this device’s version…"), true),
+                (ConflictChoice::Remote, tr("Use synced version…"), row.can_remote),
+                (ConflictChoice::CopyRemote, tr("Keep both hosts…"), row.can_copy),
             ],
         };
         let (catalog, merges) = (row.catalog.is_some(), merges(row));
@@ -332,23 +333,20 @@ impl SyncDocument {
                         let (title, detail) = if catalog {
                             (
                                 if matches!(choice, ConflictChoice::Local) {
-                                    "Keep this device’s versions of these items?"
+                                    tr("Keep this device’s versions of these items?")
                                 } else {
-                                    "Use the synced versions of these items?"
+                                    tr("Use the synced versions of these items?")
                                 },
-                                format!("{CATALOG_TITLE}\n\nEvery other change from both devices stays. Previous versions are kept in an encrypted local recovery snapshot on this device."),
+                                message("{0}\n\nEvery other change from both devices stays. Previous versions are kept in an encrypted local recovery snapshot on this device.", &[&tr(CATALOG_TITLE)]),
                             )
                         } else {
                             (
-                                "Use this version?",
-                                format!(
-                                    "{name}\n\n{} Previous versions are kept in an encrypted local recovery snapshot on this device.",
-                                    effect(merges, matches!(choice, ConflictChoice::Local))
-                                ),
+                                tr("Use this version?"),
+                                message("{0}\n\n{1} Previous versions are kept in an encrypted local recovery snapshot on this device.", &[&name, &effect(merges, matches!(choice, ConflictChoice::Local))]),
                             )
                         };
                         let (expected, id, token) = (expected.clone(), id.clone(), token.clone());
-                        view.confirm(title, &detail, "Confirm version", window, cx, move |view, cx| {
+                        view.confirm(title, &detail, tr("Confirm version"), window, cx, move |view, cx| {
                             view.run(expected, SyncAction::ResolveConflict { id, token, choice, alias: None }, cx);
                         });
                     })),
@@ -367,21 +365,21 @@ impl SyncDocument {
                     .flex()
                     .flex_col()
                     .gap(rems(0.75))
-                    .child(ui::field("New host name", ui::field_size(Input::new(&field)).disabled(net)))
+                    .child(ui::field(tr("New host name"), ui::field_size(Input::new(&field)).disabled(net)))
                     .child(div().flex().child(
-                        ui::small_button("create-conflict-copy", None, "Confirm version")
+                        ui::small_button("create-conflict-copy", None, tr("Confirm version"))
                             .primary()
                             .disabled(net)
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 let alias = field.read(cx).value().to_string();
                                 if alias.trim().is_empty() || alias.chars().count() > 128 {
-                                    view.set_error("Enter a host name of up to 128 characters.", true);
+                                    view.set_error(tr("Enter a host name of up to 128 characters."), true);
                                     cx.notify();
                                     return;
                                 }
                                 let (expected, id, token) = (expected.clone(), id.clone(), token.clone());
-                                let detail = format!("{}\n\nKeep this device’s host and create a separate host using the synced settings. Assign and verify its authentication before connecting. Previous versions are kept in an encrypted local recovery snapshot on this device.", alias.escape_debug());
-                                view.confirm("Keep both host versions?", &detail, "Confirm version", window, cx, move |view, cx| {
+                                let detail = message("{0}\n\nKeep this device’s host and create a separate host using the synced settings. Assign and verify its authentication before connecting. Previous versions are kept in an encrypted local recovery snapshot on this device.", &[&alias.escape_debug()]);
+                                view.confirm(tr("Keep both host versions?"), &detail, tr("Confirm version"), window, cx, move |view, cx| {
                                     view.run(expected, SyncAction::ResolveConflict { id, token, choice: ConflictChoice::CopyRemote, alias: Some(alias) }, cx);
                                 });
                             })),
@@ -405,49 +403,49 @@ impl SyncDocument {
             .border_t_1()
             .border_color(line)
             .child(subheading(if s.needs_reconciliation {
-                "Reconcile restored library"
+                tr("Reconcile restored library")
             } else if progress.as_ref().is_some_and(|p| p.mode == "join") {
-                "Connect this device"
+                tr("Connect this device")
             } else {
-                "Enable encrypted library sync"
+                tr("Enable encrypted library sync")
             }))
             .child(match progress.as_ref().map(|p| p.phase) {
-                None => "Checking saved migration progress.",
-                Some("idle") => "Review the complete library before enabling encrypted sync.",
-                Some("capturing") => "Preparing and verifying the complete source snapshot.",
-                Some("waiting") => "Waiting for the existing encrypted library to become available.",
-                Some("review") => "Your complete library is ready for review.",
-                Some("staging") => "Uploading the confirmed encrypted library.",
-                Some("reading") => "Reading back and verifying the committed library.",
-                Some("publishing") => "Finishing the protected local library transaction.",
-                Some(_) => "The encrypted library is connected.",
+                None => tr("Checking saved migration progress."),
+                Some("idle") => tr("Review the complete library before enabling encrypted sync."),
+                Some("capturing") => tr("Preparing and verifying the complete source snapshot."),
+                Some("waiting") => tr("Waiting for the existing encrypted library to become available."),
+                Some("review") => tr("Your complete library is ready for review."),
+                Some("staging") => tr("Uploading the confirmed encrypted library."),
+                Some("reading") => tr("Reading back and verifying the committed library."),
+                Some("publishing") => tr("Finishing the protected local library transaction."),
+                Some(_) => tr("The encrypted library is connected."),
             });
         if s.needs_reconciliation {
-            area = area.child("Review the restored history before merging it with your encrypted library. Original files stay preserved; sync resumes after the merge is verified.");
+            area = area.child(tr("Review the restored history before merging it with your encrypted library. Original files stay preserved; sync resumes after the merge is verified."));
         }
         let Some(progress) = progress else {
             let expected = s.clone();
             return area.child(
-                ui::small_button("review-progress", None, "Check library progress")
+                ui::small_button("review-progress", None, tr("Check library progress"))
                     .ghost()
                     .disabled(net)
                     .on_click(cx.listener(move |view, _, _, cx| view.run(expected.clone(), SyncAction::MigrationStatus, cx))),
             );
         };
         if progress.mode == "publish" && !progress.approved {
-            area = area.child("Original local data and saved progress are retained until this library setup finishes.");
+            area = area.child(tr("Original local data and saved progress are retained until this library setup finishes."));
         }
         if progress.legacy_sources {
-            return area.child("This saved setup requires the retired chain service and cannot continue. Your local files are retained. Start a new Records workspace, import hosts from the old local sync-state.json, then enable encrypted library sync.");
+            return area.child(tr("This saved setup requires the retired chain service and cannot continue. Your local files are retained. Start a new Records workspace, import hosts from the old local sync-state.json, then enable encrypted library sync."));
         }
         if progress.mode == "join" && progress.phase == "waiting" {
-            area = area.child("Verify the existing encrypted library before connecting this device. Any local data will be reviewed as a separate merge before upload.");
+            area = area.child(tr("Verify the existing encrypted library before connecting this device. Any local data will be reviewed as a separate merge before upload."));
         }
         if progress.total > 0 {
             area = area.child(if progress.mode == "join" {
-                format!("{} of {} records verified · {} local records merged", progress.verified, progress.total, progress.staged)
+                message("{0} of {1} records verified · {2} local records merged", &[&progress.verified, &progress.total, &progress.staged])
             } else {
-                format!("{} of {} records staged · {} verified by readback", progress.staged, progress.total, progress.verified)
+                message("{0} of {1} records staged · {2} verified by readback", &[&progress.staged, &progress.total, &progress.verified])
             });
         }
         if progress.phase == "complete" {
@@ -456,7 +454,7 @@ impl SyncDocument {
         if progress.approved {
             let expected = s.clone();
             return area.child(
-                ui::button("continue-library", None, "Continue library sync")
+                ui::button("continue-library", None, tr("Continue library sync"))
                     .primary()
                     .disabled(net)
                     .on_click(cx.listener(move |view, _, _, cx| view.run(expected.clone(), SyncAction::ContinueMigration, cx))),
@@ -470,9 +468,9 @@ impl SyncDocument {
                     "prepare-library",
                     None,
                     match progress.phase {
-                        "idle" => "Prepare library review",
-                        "review" => "Review complete library",
-                        _ => "Continue preparing",
+                        "idle" => tr("Prepare library review"),
+                        "review" => tr("Review complete library"),
+                        _ => tr("Continue preparing"),
                     },
                 )
                 .primary()
@@ -482,11 +480,8 @@ impl SyncDocument {
         };
         let summary = &preview.summary;
         area = area
-            .child(format!("{} hosts · {} Groups · {} collections", summary.hosts, summary.groups, summary.collections))
-            .child(format!(
-                "{} managed private key versions and {} history records are included. Older retained versions stay in the encrypted history.",
-                summary.private_key_versions, summary.history_records
-            ));
+            .child(message("{0} hosts · {1} Groups · {2} collections", &[&summary.hosts, &summary.groups, &summary.collections]))
+            .child(message("{0} managed private key versions and {1} history records are included. Older retained versions stay in the encrypted history.", &[&summary.private_key_versions, &summary.history_records]));
         if !summary.key_versions.is_empty() {
             area = area.child(
                 div()
@@ -501,22 +496,22 @@ impl SyncDocument {
                         boxed(0.25, cx)
                             .p(rems(0.5))
                             .w_full()
-                            .child(format!("{}{}", key.name.escape_debug(), if key.retained { " (retained version)" } else { "" }))
+                            .child(format!("{}{}", key.name.escape_debug(), if key.retained { tr(" (retained version)") } else { "" }))
                             .child(div().font_family(ui::mono(cx)).text_size(rems(0.75)).child(key.fingerprint.escape_debug().to_string()))
                             .child(format!(
                                 "{} · {}",
                                 key.key_type.escape_debug(),
                                 match (key.storage, key.has_passphrase) {
-                                    ("managed", true) => "Managed key, passphrase protected",
-                                    ("managed", false) => "Managed key",
-                                    ("hardware", _) => "Hardware key reference",
-                                    _ => "External agent reference",
+                                    ("managed", true) => tr("Managed key, passphrase protected"),
+                                    ("managed", false) => tr("Managed key"),
+                                    ("hardware", _) => tr("Hardware key reference"),
+                                    _ => tr("External agent reference"),
                                 }
                             ))
                     })),
             );
         }
-        area = area.child("Managed SSH private keys are encrypted before upload and become available on your approved devices. Hardware and external agent keys remain public references. Saved SSH passwords are encrypted with your library. Key passphrases stay on this device.");
+        area = area.child(tr("Managed SSH private keys are encrypted before upload and become available on your approved devices. Hardware and external agent keys remain public references. Saved SSH passwords are encrypted with your library. Key passphrases stay on this device."));
         if progress.phase != "review" {
             return area;
         }
@@ -525,7 +520,7 @@ impl SyncDocument {
         let generation = self.review_generation;
         area.child(
             gpui_component::checkbox::Checkbox::new("acknowledge-library")
-                .label("I agree to sync this complete library, including saved SSH passwords and the managed SSH private keys shown above, to my approved devices.")
+                .label(tr("I agree to sync this complete library, including saved SSH passwords and the managed SSH private keys shown above, to my approved devices."))
                 .checked(acknowledged)
                 .disabled(net)
                 .on_click(cx.listener(|view, checked: &bool, _, cx| {
@@ -534,7 +529,7 @@ impl SyncDocument {
                 })),
         )
         .child(
-            ui::button("confirm-library", None, "Confirm library sync")
+            ui::button("confirm-library", None, tr("Confirm library sync"))
                 .primary()
                 .disabled(net || !acknowledged)
                 .on_click(cx.listener(move |view, _, _, cx| {
