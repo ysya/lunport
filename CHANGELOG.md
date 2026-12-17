@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.10.0](https://github.com/ysya/lunport/compare/v2.9.0...v2.10.0) (2026-12-17)
+
+
+### Features
+
+* **desktop:** separate terminal themes and streamline settings and connections ([#57](https://github.com/ysya/lunport/issues/57)) ([3b64f6d](https://github.com/ysya/lunport/commit/3b64f6df4428bcfba9126fc44e59db2fbc2f0afc))
+
 ## [2.9.0](https://github.com/ysya/lunport/compare/v2.8.0...v2.9.0) (2026-12-16)
 
 
