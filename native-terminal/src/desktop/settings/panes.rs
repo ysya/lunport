@@ -1,5 +1,5 @@
-//! The categories whose preferences this window keeps itself: General, Appearance, the terminal part of Connections, and About.
-use super::{Mode, Settings, SettingsView, appearance, frame, frame::Activate};
+//! The categories whose preferences this window keeps itself: General, Appearance, Terminal, Connections, and About.
+use super::{Mode, Settings, SettingsView, appearance, frame, frame::Activate, preferences::TerminalMode};
 use crate::ui;
 use gpui::{
     AnyElement, App, Context, Div, FontWeight, Window, div, prelude::*, px, relative, rems,
@@ -89,6 +89,51 @@ impl SettingsView {
             .collect(),
             cx,
         );
+        let display = frame::section("Display", None, true, cx)
+            .child(frame::group(
+                [
+                    frame::row(
+                        "Color mode",
+                        Some("System follows your OS appearance.".into()),
+                        modes,
+                        cx,
+                    ),
+                    frame::row(
+                        "Text size",
+                        Some("Scales the interface. Adjust terminal text separately in Terminal.".into()),
+                        frame::select_size(Select::new(&self.text_size)),
+                        cx,
+                    ),
+                    frame::row(
+                        "Motion",
+                        Some("System follows your OS preference for reduced motion.".into()),
+                        frame::select_size(Select::new(&self.motion)),
+                        cx,
+                    ),
+                ],
+                cx,
+            ));
+        frame::pane().child(display)
+    }
+
+    pub(super) fn terminal_pane(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let mode = cx.global::<Settings>().document.values.terminal_mode.unwrap_or_default();
+        let modes = frame::segmented(
+            "terminal-mode",
+            [
+                ("monitor", "Follow app", TerminalMode::App),
+                ("sun", "Light", TerminalMode::Light),
+                ("moon", "Dark", TerminalMode::Dark),
+            ]
+            .into_iter()
+            .map(|(icon, label, value)| {
+                (icon, label, mode == value, activate(move |cx| {
+                    Self::change(cx, |v| v.terminal_mode = Some(value))
+                }))
+            })
+            .collect(),
+            cx,
+        );
         let view = cx.weak_entity();
         let credits = frame::disclosure(
             "theme-credits",
@@ -103,93 +148,67 @@ impl SettingsView {
             cx,
         );
         let muted = cx.theme().muted_foreground;
-        let color_theme = frame::section(
-            "Color theme",
-            Some("Choose a palette for Lunport and its in-app terminal. External terminals keep their own themes."),
-            true,
-            cx,
-        )
-        .child(frame::group(
-            [frame::row(
-                "Appearance",
-                Some("System follows your OS light or dark mode.".into()),
-                modes,
-                cx,
-            )],
-            cx,
-        ))
-        .child(theme_picker(cx))
-        .child(
-            div()
-                .mt(rems(0.9))
-                .flex()
-                .flex_col()
-                .text_size(rems(0.7))
-                .text_color(muted)
-                .child(credits)
-                .when(self.show_theme_credits, |details| {
-                    details.child(
-                        div()
-                            .id("theme-notices")
-                            .max_h(rems(12.))
-                            .overflow_y_scroll()
-                            .mt(rems(0.6))
-                            .text_size(rems(0.65))
-                            .line_height(relative(1.6))
-                            .child(include_str!("../../../../src/lib/theme-notices.txt")),
-                    )
-                }),
-        );
-        let display = frame::section("Display", Some("Text size scales the whole interface."), false, cx)
+        let (palette, dark) = appearance::terminal(cx);
+        let choose = ui::small_button("choose-theme", None,
+            if self.show_themes { "Hide palettes" } else { "Change palette…" })
+            .outline().on_click(cx.listener(|this, _, _, cx| {
+                this.show_themes = !this.show_themes;
+                cx.notify();
+            }));
+        let color_theme = frame::section("Terminal theme", None, true, cx)
             .child(frame::group(
                 [
+                    frame::row("Color mode", None, modes, cx),
                     frame::row(
-                        "Text size",
+                        "Terminal text size",
                         None,
-                        frame::select_size(Select::new(&self.text_size)),
-                        cx,
-                    ),
-                    frame::row(
-                        "Motion",
-                        Some("System follows your OS preference for reduced motion.".into()),
-                        frame::select_size(Select::new(&self.motion)),
+                        frame::select_size(Select::new(&self.terminal_size)),
                         cx,
                     ),
                 ],
                 cx,
-            ));
-        frame::pane().child(color_theme).child(display)
-    }
-
-    pub(super) fn connections_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let mut pane = frame::pane();
-        #[cfg(feature = "owned-core")]
-        let tools = self.tools.clone();
-        #[cfg(feature = "owned-core")]
-        if let Some(tools) = &tools {
-            pane = pane.child(tools.update(cx, |tools, cx| tools.terminal_section(window, cx)));
-        }
-        #[cfg(feature = "owned-core")]
-        let first = tools.is_none();
-        #[cfg(not(feature = "owned-core"))]
-        let first = true;
+            ))
+            .child(
+                div().mt(rems(0.75)).flex().flex_wrap().items_center().gap(rems(0.8))
+                    .child(div().w(rems(12.)).rounded(rems(0.5)).border_1().border_color(cx.theme().border).overflow_hidden()
+                        .child(theme_preview(palette, dark, cx.theme().border, cx)))
+                    .child(div().flex_1().min_w(rems(6.)).text_size(rems(0.875))
+                        .font_weight(FontWeight::MEDIUM).child(palette.name.clone()))
+                    .child(choose),
+            )
+            .when(self.show_themes, |section| section.child(theme_picker(window, cx)))
+            .child(
+                div()
+                    .mt(rems(0.9))
+                    .flex()
+                    .flex_col()
+                    .text_size(rems(0.7))
+                    .text_color(muted)
+                    .child(credits)
+                    .when(self.show_theme_credits, |details| {
+                        details.child(
+                            div()
+                                .id("theme-notices")
+                                .max_h(rems(12.))
+                                .overflow_y_scroll()
+                                .mt(rems(0.6))
+                                .text_size(rems(0.65))
+                                .line_height(relative(1.6))
+                                .child(include_str!("../../../../src/lib/theme-notices.txt")),
+                        )
+                    }),
+            );
         let blink = cx.global::<Settings>().document.values.terminal_cursor_blink.unwrap_or(true);
         let confirm = super::confirm_terminal_close(cx);
         let reconnects = super::auto_reconnect(cx);
         let terminal = frame::section(
-            "In-app terminal",
-            Some("Colors follow Appearance. Search with ⌘F / Ctrl+F, switch sessions with Ctrl+Tab, and zoom with ⌘ / Ctrl + or −."),
-            first,
+            "Sessions",
+            Some("Search with ⌘F / Ctrl+F, switch sessions with Ctrl+Tab, and zoom with ⌘ / Ctrl + or −."),
+            false,
             cx,
         )
         .child(frame::group(
             [
-                frame::row(
-                    "Terminal text size",
-                    Some("Applies to all in-app terminal tabs without reconnecting.".into()),
-                    frame::select_size(Select::new(&self.terminal_size)),
-                    cx,
-                ),
                 frame::row(
                     "Blink cursor",
                     Some("Reduced-motion preferences take priority.".into()),
@@ -231,15 +250,18 @@ impl SettingsView {
             "Switching tabs keeps SSH connected. Closing a tab, quitting or installing an update ends its session. Reconnect starts a new shell.",
             cx,
         ).mt(rems(0.75)));
-        pane = pane.child(terminal);
-        #[cfg(feature = "owned-core")]
-        if let Some(tools) = &tools {
-            pane = pane
+        frame::pane().child(color_theme).child(terminal)
+    }
+
+    #[cfg(feature = "owned-core")]
+    pub(super) fn connections_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        if let Some(tools) = self.tools.clone() {
+            return frame::pane()
+                .child(tools.update(cx, |tools, cx| tools.terminal_section(window, cx)))
                 .children(tools.update(cx, |tools, cx| tools.file_transfers_section(window, cx)))
                 .child(tools.update(cx, |tools, cx| tools.known_hosts_section(cx)));
         }
-        let _ = window;
-        pane
+        frame::pane()
     }
 
     pub(super) fn about_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -371,11 +393,15 @@ impl SettingsView {
     }
 }
 
-/// The color themes as cards: a small picture of the window in the theme's colors over its name and what it is like.
-fn theme_picker(cx: &App) -> Div {
-    let selected = appearance::current(cx).0;
+/// Keep the samples readable at the minimum window size and larger UI text sizes.
+fn theme_columns(width_rem: f32) -> u16 {
+    let available = width_rem - frame::NAVIGATION_WIDTH - 3.;
+    ((available + 0.7) / 12.).floor().clamp(1., 3.) as u16
+}
+
+fn theme_picker(window: &Window, cx: &App) -> Div {
+    let (selected, dark) = appearance::terminal(cx);
     let theme = cx.theme();
-    let dark = theme.mode.is_dark();
     let (border, card, primary, muted, hover) = (
         theme.border,
         theme.group_box,
@@ -388,7 +414,7 @@ fn theme_picker(cx: &App) -> Div {
         .flex_none()
         .mt(rems(1.))
         .grid()
-        .grid_cols(3)
+        .grid_cols(theme_columns(window.viewport_size().width / window.rem_size()))
         .gap(rems(0.7))
         .children(THEMES.into_iter().map(move |id| {
             let palette = preset(Some(id));
@@ -397,6 +423,7 @@ fn theme_picker(cx: &App) -> Div {
                 gpui::ElementId::Name(format!("color-theme-{id}").into()),
                 activate(move |cx| SettingsView::change(cx, |v| v.color_theme = Some(id.into()))),
             )
+            .relative()
             .min_w_0()
             .overflow_hidden()
             .border_1()
@@ -416,7 +443,8 @@ fn theme_picker(cx: &App) -> Div {
                     .hover(move |option| option.border_color(hover))
                     .focus(move |option| option.border_color(ring))
             })
-            .child(theme_preview(palette, dark, border))
+            .child(theme_preview(palette, dark, border, cx))
+            .children(frame::search_marker(id, true, cx))
             .child(
                 div()
                     .flex()
@@ -451,63 +479,43 @@ fn theme_picker(cx: &App) -> Div {
         }))
 }
 
-/// A window in miniature, in a theme's own colors for the current mode.
-fn theme_preview(palette: &Preset, dark: bool, line: gpui::Hsla) -> Div {
-    let c = palette.surfaces.get(dark);
-    let color = |value: u32| -> gpui::Hsla { gpui::rgb(value).into() };
-    let (primary, muted, foreground, border, card) = (
-        color(c.primary.0),
-        color(c.muted_foreground.0),
-        color(c.foreground.0),
-        color(c.border.0),
-        color(c.card.0),
-    );
-    let bar = |first: bool| {
-        div()
-            .h(rems(0.2))
-            .rounded(rems(1.))
-            .bg(if first { primary } else { muted.opacity(0.6) })
-    };
-    let tile = |first: bool| {
-        div()
-            .h(rems(1.1))
-            .flex_1()
-            .border_1()
-            .border_color(if first { primary } else { border })
-            .rounded(rems(0.2))
-            .bg(card)
+/// Render the same prompt, command and output in each terminal palette.
+fn theme_preview(palette: &Preset, dark: bool, line: gpui::Hsla, cx: &App) -> Div {
+    let colors = palette.surfaces.get(dark);
+    let ansi = palette.ansi.get(dark);
+    let token = |index: usize, text: &'static str| {
+        div().text_color(gpui::rgb(ansi[index].0)).child(text)
     };
     div()
-        .h(rems(3.6))
         .flex()
-        .gap(rems(0.55))
+        .flex_col()
+        .gap(rems(0.15))
+        .px(rems(0.7))
+        .py(rems(0.55))
+        .rounded_t(rems(0.45))
         .border_b_1()
         .border_color(line)
-        .bg(color(c.background.0))
+        .bg(gpui::rgb(colors.background.0))
+        .text_color(gpui::rgb(colors.foreground.0))
+        .font_family(ui::mono(cx))
+        .text_size(rems(0.78))
+        .line_height(relative(1.35))
+        .whitespace_nowrap()
         .child(
-            div()
-                .w(relative(0.25))
-                .flex()
-                .flex_col()
-                .justify_center()
-                .gap(rems(0.3))
-                .p(rems(0.5))
-                .bg(color(c.sidebar.0))
-                .child(bar(true))
-                .child(bar(false))
-                .child(bar(false)),
+            div().flex().items_center().gap(rems(0.35))
+                .child(token(2, "$"))
+                .child("ls")
+                .child(token(6, "-F")),
         )
         .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .justify_center()
-                .gap(rems(0.45))
-                .pr(rems(0.55))
-                .child(div().w(relative(0.5)).h(rems(0.25)).rounded(rems(1.)).bg(foreground))
-                .child(div().flex().gap(rems(0.3)).child(tile(true)).child(tile(false))),
+            div().flex().gap(rems(0.35))
+                .child(token(4, "src/"))
+                .child("main.rs"),
+        )
+        .child(
+            div().flex().gap(rems(0.35))
+                .child(token(1, "error.log"))
+                .child(token(2, "run*")),
         )
 }
 
@@ -665,7 +673,7 @@ pub(super) fn general(cx: &mut App) -> Div {
     )
     .child(frame::group(
         [frame::row(
-            "Language",
+            "Interface language",
             None,
             div().text_size(rems(0.875)).text_color(muted).child("English"),
             cx,
@@ -693,6 +701,13 @@ mod tests {
             keep_running_note(false, false, "system tray icon"),
             "Needs the system tray icon or the global shortcut, which bring a window back."
         );
+    }
+
+    #[test]
+    fn theme_cards_adapt_to_the_settings_width_and_text_size() {
+        assert_eq!(theme_columns(900. / 15.), 3);
+        assert_eq!(theme_columns(640. / 15.), 2);
+        assert_eq!(theme_columns(640. / 17.), 1);
     }
 
     #[test]

@@ -54,6 +54,10 @@ impl Drop for HostFiles {
     }
 }
 
+fn exceeds_limit(bytes: u64, mib: u32) -> bool {
+    bytes > u64::from(mib) * 1024 * 1024
+}
+
 fn child(parent: &str, name: &str) -> String {
     format!("{}/{name}", parent.trim_end_matches('/'))
 }
@@ -469,6 +473,13 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::{child, render::*};
+
+    #[test]
+    fn the_transfer_limit_includes_the_last_byte() {
+        assert!(!super::exceeds_limit(1024 * 1024, 1));
+        assert!(super::exceeds_limit(1024 * 1024 + 1, 1));
+        assert!(!super::exceeds_limit(10_u64 << 30, 10240));
+    }
 
     #[test]
     fn remote_paths_and_sizes_read_like_the_server_folder() {

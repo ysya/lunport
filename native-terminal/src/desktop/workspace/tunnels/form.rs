@@ -98,6 +98,7 @@ impl Form {
                 .placeholder("Production database")
                 .default_value(rule.name)
         });
+        name.update(cx, |field, cx| field.focus(window, cx));
         let mut input =
             |value: String| cx.new(|cx| InputState::new(window, cx).default_value(value));
         Self {

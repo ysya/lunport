@@ -165,6 +165,13 @@ impl HostFiles {
                 )
             }
             EntryKind::File => {
+                if let Some(limit) = self.limit_mib.filter(|limit| exceeds_limit(entry.size, *limit)) {
+                    return row.child(name)
+                        .child(note(format!("{} · Over {limit} MiB", size_label(entry.size))))
+                        .child(small(("file-limit", index), None, "Change limit…").outline()
+                            .disabled(self.occupied())
+                            .on_click(|_, _, cx| crate::settings::open_transfer_limit(cx)));
+                }
                 let file = entry.clone();
                 row.child(name).child(note(size_label(entry.size))).child(
                     small(("download-file", index), Some("arrow-down-to-line"), "Download…")
@@ -173,8 +180,8 @@ impl HostFiles {
                         .on_click(cx.listener(move |view, _, _, cx| view.download(&file, cx))),
                 )
             }
-            EntryKind::Link => row.child(name).child(note("Link".into())),
-            EntryKind::Other => row.child(name).child(note("Other".into())),
+            EntryKind::Link => row.child(name).child(note("Link · Only regular files can be downloaded".into())),
+            EntryKind::Other => row.child(name).child(note("Only regular files can be downloaded".into())),
         }
     }
 
@@ -233,6 +240,7 @@ impl HostFiles {
 
 impl Render for HostFiles {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.limit_mib = self.core.file_transfer_limit_mib().ok();
         let theme = cx.theme().clone();
         let muted = |text: &'static str| {
             div()
@@ -330,7 +338,7 @@ impl Render for HostFiles {
                         .px(rems(0.625))
                         .disabled(self.active.is_some())
                         .child(div().text_size(rems(0.8)).child("Change transfer limit"))
-                        .on_click(|_, _, cx| crate::settings::open_connections(cx)),
+                        .on_click(|_, _, cx| crate::settings::open_transfer_limit(cx)),
                 ),
         );
         div()

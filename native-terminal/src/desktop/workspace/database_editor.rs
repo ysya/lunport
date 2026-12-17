@@ -754,15 +754,20 @@ impl Render for DatabaseEditor {
                     ui::button(
                         "save-database",
                         busy.then_some("loader-circle"),
-                        "Save database",
+                        if busy { "Saving…" } else { "Save database" },
                     )
                     .primary()
+                    .tooltip(crate::connections::SAVE_TOOLTIP)
                     .disabled(busy || !ready)
                     .on_click(cx.listener(|this, _, _, cx| this.submit(cx))),
                 ),
             cx,
         );
-        root.child(body).child(footer)
+        root.key_context("LibraryEditor")
+            .on_action(cx.listener(move |this, _: &crate::connections::SaveEditor, _, cx| {
+                if ready && !this.busy { this.submit(cx); }
+            }))
+            .child(body).child(footer)
     }
 }
 

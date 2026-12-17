@@ -1109,11 +1109,12 @@ impl Render for ApprovalView {
     }
 }
 
-/// The size of the window a question opens in, as the web interface opens it: the host key window, the window of a server's
-/// question, and the taller one of the Request-a-grant form.
+/// Leave room to compare the saved and presented fingerprints before making a trust decision.
 fn window_size(prompt: &Prompt) -> gpui::Size<gpui::Pixels> {
     let (width, height) = match prompt {
-        Prompt::HostKey(_) => (480., 320.),
+        Prompt::HostKey(r) if r.ai.is_some() => (540., 540.),
+        Prompt::HostKey(r) if r.changed.is_some() => (540., 440.),
+        Prompt::HostKey(_) => (520., 360.),
         Prompt::Authentication(r) if r.grant.is_some() => (520., 500.),
         Prompt::Authentication(_) => (480., 360.),
     };

@@ -300,11 +300,29 @@ impl TmuxView {
     fn picker(&self, sessions: &[crate::backend::TmuxSession], name_input: &Entity<InputState>, cx: &mut Context<Self>) -> Stateful<Div> {
         let theme = cx.theme();
         let mut list = div().flex().flex_col().my(rems(0.8));
+        #[cfg(feature = "owned-core")]
+        let last = self.remembered.as_ref().and_then(|saved| {
+            sessions.iter().position(|row| saved.session.matches(&row.id, &row.created, &row.server))
+                .map(|index| (index, saved))
+        });
         for (i, row) in sessions.iter().enumerate() {
+            let actions = div().flex().flex_none().flex_wrap().items_center().gap(rems(0.4));
+            #[cfg(feature = "owned-core")]
+            let actions = actions.when_some(last.filter(|(index, _)| *index == i), |actions, (_, saved)| {
+                let (session, saved) = (row.clone(), saved.clone());
+                actions.child(
+                    small("resume-tmux", Some("rotate-cw"), "Resume last pane")
+                        .with_variant(ButtonVariant::Secondary)
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.choose_remembered(session.clone(), &saved, window, cx)
+                        })),
+                )
+            });
             let choice = row.clone();
             list = list.child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(rems(0.53))
@@ -314,7 +332,8 @@ impl TmuxView {
                     .border_color(theme.border)
                     .child(
                         div()
-                            .min_w_0()
+                            .flex_1()
+                            .min_w(rems(6.))
                             .text_color(theme.foreground)
                             .child(row.name.clone())
                             .when(row.destroy_unattached, |name| {
@@ -328,28 +347,18 @@ impl TmuxView {
                             }),
                     )
                     .child(
-                        small(("tmux-session", i), None, "Attach")
+                        actions.child(small(("tmux-session", i), None, "Attach")
                             .outline()
                             .tooltip(SharedString::from(format!("Attach to {}", row.name)))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.choose(Some(choice.clone()), window, cx)
-                            })),
+                            }))),
                     ),
             );
         }
         #[cfg(feature = "owned-core")]
-        let resume = self.remembered.as_ref().map(|saved| {
-            if let Some(previous) = sessions.iter().find(|row| saved.session.matches(&row.id, &row.created, &row.server)) {
-                let (session, saved) = (previous.clone(), saved.clone());
-                div().flex().child(
-                    small("resume-tmux", Some("rotate-cw"), format!("Resume {}", session.name.escape_debug()))
-                        .h(rems(1.87))
-                        .with_variant(ButtonVariant::Secondary)
-                        .on_click(cx.listener(move |view, _, window, cx| view.choose_remembered(session.clone(), &saved, window, cx))),
-                ).into_any_element()
-            } else {
-                div().child("Your last tmux session is no longer available.").into_any_element()
-            }
+        let resume: Option<AnyElement> = (self.remembered.is_some() && last.is_none()).then(|| {
+            div().child("Your last tmux session is no longer available.").into_any_element()
         });
         #[cfg(not(feature = "owned-core"))]
         let resume: Option<AnyElement> = None;
@@ -511,7 +520,8 @@ impl TmuxView {
 
         let active = self.active()?;
         let theme = cx.theme();
-        let font_size = crate::settings::terminal_style(cx).font_size;
+        let style = crate::settings::terminal_style(cx);
+        let font_size = style.font_size;
         let mut area = div()
             .relative()
             .flex_1()
@@ -519,7 +529,7 @@ impl TmuxView {
             .mx(rems(0.8))
             .my(rems(0.53))
             .overflow_hidden()
-            .bg(theme.border);
+            .bg(ui::mix(rgb(style.text).into(), rgb(style.background).into(), 0.22));
         if self.host.is_some() {
             let entity = cx.weak_entity();
             area = area.child(
@@ -556,7 +566,7 @@ impl TmuxView {
                 .size_full(),
             );
         }
-        let selected = ui::mix(theme.primary, gpui::transparent_black(), 0.64);
+        let selected = ui::mix(theme.primary, rgb(style.text).into(), 0.64);
         for pane in active.panes.iter().filter(|p| p.visible) {
             let Some(view) = self.panes.get(&pane.id) else {
                 continue;
@@ -712,8 +722,9 @@ impl TmuxView {
                 .flex_col()
                 .flex_1()
                 .min_h_0()
+                .bg(rgb(style.background))
                 .child(area)
-                .when(has_actions, |viewport| viewport.child(actions)),
+                .when(has_actions, |viewport| viewport.child(actions.bg(theme.background))),
         )
     }
 }

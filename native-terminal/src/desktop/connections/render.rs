@@ -198,9 +198,10 @@ impl Connections {
                     .small()
                     .icon(ui::icon("ellipsis"))
                     .tooltip("More options")
-                    .dropdown_menu_with_anchor(gpui::Corner::TopRight, |menu, _, _| {
+                    .dropdown_menu_with_anchor(gpui::Corner::TopRight, |menu, _, cx| {
+                        let mode = if cx.theme().mode.is_dark() { "Switch to light mode" } else { "Switch to dark mode" };
                         menu.menu_with_icon("Refresh connections", ui::icon("rotate-cw"), Box::new(ReloadLibrary))
-                            .item(PopupMenuItem::new("Toggle theme").icon(ui::icon("sun-moon")).on_click(|_, _, cx| {
+                            .item(PopupMenuItem::new(mode).icon(ui::icon("sun-moon")).on_click(|_, _, cx| {
                                 if let Err(error) = settings::toggle_theme(cx) {
                                     eprintln!("Could not change the theme: {error}");
                                 }

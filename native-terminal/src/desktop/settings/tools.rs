@@ -51,9 +51,11 @@ pub(super) struct Tools {
     terminals: Vec<system::TerminalInfo>,
     terminal: Choices<Option<String>>,
     ai: Option<Ai>,
+    pub(super) ai_target: Option<&'static str>,
     identities: Option<Entity<known_hosts::KnownHosts>>,
     /// Whether the Known hosts dialog shows made-up OpenSSH entries, as a preview does.
     synthetic: bool,
+    show_capabilities: bool,
 }
 
 /// The terminal SSH connections open in: Lunport's own, the system's default, or an installed one.
@@ -101,8 +103,10 @@ impl Tools {
             terminals,
             terminal,
             ai: None,
+            ai_target: None,
             identities: None,
             synthetic: false,
+            show_capabilities: false,
         }
     }
 
@@ -411,12 +415,7 @@ impl Tools {
             "known-hosts",
             42.,
             [
-                ui::dialog_header(
-                    "Known hosts",
-                    Some("Review the server identities you have trusted in Lunport and OpenSSH.".into()),
-                    cx,
-                )
-                .into_any_element(),
+                ui::dialog_header("Known hosts", None, cx).into_any_element(),
                 ui::dialog_body("known-hosts-body").child(identities).into_any_element(),
                 ui::dialog_footer(
                     div().child(
@@ -447,6 +446,7 @@ impl Tools {
         let button = |id: &'static str, label: &'static str| {
             ui::small_button(id, None, label)
                 .h(rems(1.75))
+                .outline()
                 .disabled(busy)
         };
         let open = |id: &'static str, label: &'static str, action: Open| {
@@ -458,50 +458,32 @@ impl Tools {
         frame::pane()
             .child(
                 frame::section(
-                    "Library & workspace tools",
-                    Some("Use the library locally without an account. Signing in and unlocking enables automatic encrypted sync, including saved SSH passwords and all managed SSH keys. Import copies settings and leaves the source files in place."),
-                    true,
-                    cx,
+                    "Hosts and Groups",
+                    Some("Review changes before adding them to your library. Source files stay intact."),
+                    true, cx,
                 )
                 .child(frame::group(
                     [
                         frame::row(
                             "Import hosts and Groups",
-                            Some("Review SSH configuration, host exports or saved workspaces before adding settings.".into()),
-                            open("open-import", "Open import…", Open::LibraryFiles),
-                            cx,
+                            Some("Add from SSH config, a host export or a saved workspace. Shared changes sync to your devices.".into()),
+                            open("open-import", "Import…", Open::LibraryFiles), cx,
                         ),
                         frame::row(
-                            "Automatic sync",
-                            Some("Manage your account, devices and self-hosted server in the Sync workspace.".into()),
-                            open("open-sync", "Open sync", Open::Sync),
-                            cx,
+                            "Export hosts and Groups",
+                            Some("Choose this library or a saved workspace. Passwords, private keys and account credentials are excluded.".into()),
+                            open("open-saved-workspaces", "Export…", Open::SavedWorkspaces), cx,
                         ),
-                        frame::row(
-                            "Host and Group settings",
-                            Some("Export this library or choose a retained workspace. Passwords, SSH private keys and account credentials are excluded.".into()),
-                            open("open-saved-workspaces", "Export / saved workspaces…", Open::SavedWorkspaces),
-                            cx,
-                        ),
-                    ],
-                    cx,
+                    ], cx,
                 )),
             )
             .child(frame::section(
-                "Preferences transfer",
-                Some("Preferences only — your SSH config, keys, and hosts are never included."),
-                false,
-                cx,
+                "App preferences",
+                Some("Only on this device. Excludes hosts, SSH configuration, keys and passwords."),
+                false, cx,
             )
             .child(frame::group(
                 [
-                    frame::row(
-                        "Export app preferences",
-                        Some("Save all preferences to a JSON file.".into()),
-                        button("export-prefs", "Export…")
-                            .on_click(cx.listener(|v, _, w, cx| v.export(w, cx))),
-                        cx,
-                    ),
                     frame::row(
                         "Import app preferences",
                         Some("Replace all preferences from a JSON file.".into()),
@@ -509,10 +491,24 @@ impl Tools {
                             .on_click(cx.listener(|v, _, w, cx| v.import(w, cx))),
                         cx,
                     ),
+                    frame::row(
+                        "Export app preferences",
+                        Some("Save all preferences to a JSON file.".into()),
+                        button("export-prefs", "Export…")
+                            .on_click(cx.listener(|v, _, w, cx| v.export(w, cx))),
+                        cx,
+                    ),
                 ],
                 cx,
             ))
             .children(self.status_of(Category::LocalData, cx)))
+            .child(frame::section("Sync", None, false, cx).child(frame::group([
+                frame::row(
+                    "Automatic sync",
+                    Some("After sign-in and unlock, shared hosts, Groups, saved SSH passwords and managed private keys sync across approved devices.".into()),
+                    open("open-sync", "Manage sync", Open::Sync), cx,
+                ),
+            ], cx)))
     }
 
     /// The AI access view, made when a category first shows a part of it. `None` when the library is unavailable.
@@ -539,11 +535,23 @@ impl Tools {
                 .child("The connection library is unavailable.")
                 .into_any_element();
         };
+        if let Some(target) = self.ai_target.take() {
+            access.update(cx, |access, cx| access.show_section(target, cx));
+        }
         frame::pane().child(access).into_any_element()
     }
 
     fn diagnostics_pane(&mut self, cx: &mut Context<Self>) -> Div {
         let muted = cx.theme().muted_foreground;
+        let view = cx.weak_entity();
+        let expanded = self.show_capabilities;
+        let details = frame::disclosure("workspace-capabilities", "AI permissions and approvals", expanded,
+            move |_, cx| {
+                let _ = view.update(cx, |tools, cx| {
+                    tools.show_capabilities = !tools.show_capabilities;
+                    cx.notify();
+                });
+            }, cx);
         frame::pane()
             .child(
                 frame::section(
@@ -554,9 +562,9 @@ impl Tools {
                 )
                 .child(frame::group(
                     [frame::row(
-                        "Diagnostic logs",
+                        "Startup and error logs",
                         Some("Local startup and error logs. Hosts, credentials and sync codes are excluded.".into()),
-                        ui::small_button("logs", None, "Open logs").h(rems(1.75)).on_click(cx.listener(
+                        ui::small_button("logs", None, "Open logs").outline().h(rems(1.75)).on_click(cx.listener(
                             |v, _, _, cx| match system::diagnostics_directory() {
                                 Ok(path) => cx.reveal_path(&path.join("app.log")),
                                 Err(e) => v.finish(Category::Diagnostics, Err(e), cx),
@@ -575,13 +583,14 @@ impl Tools {
                     false,
                     cx,
                 )
-                .child(
-                    div()
+                .child(details)
+                .when(expanded, |section| section.child(
+                    div().mt(rems(0.5))
                         .text_size(rems(0.875))
                         .line_height(relative(1.625))
                         .text_color(muted)
                         .child("MCP can inspect hosts allowed individually or through explicitly allowed Groups, and execute SSH commands with Ask approval or explicitly acknowledged Auto-log. Databases can be allowed individually in AI access; direct SQL writes always require confirmation. Connection defaults alone never grant AI access. Both modes can request credentials through Lunport’s native windows for the current connection."),
-                ),
+                )),
             )
     }
 

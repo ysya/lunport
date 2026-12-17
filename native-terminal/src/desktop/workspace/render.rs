@@ -339,8 +339,9 @@ impl Workspace {
             Content::Shell(shell) => div()
                 .flex_1()
                 .min_h_0()
-                .mx(gpui::rems(0.93))
-                .my(gpui::rems(0.67))
+                .bg(rgb(crate::settings::terminal_style(cx).background))
+                .px(gpui::rems(0.93))
+                .py(gpui::rems(0.67))
                 .child(shell.view.clone()),
             Content::Tmux(view) => div().flex_1().min_h_0().child(view.clone()),
             _ => unreachable!("only terminals can dock"),

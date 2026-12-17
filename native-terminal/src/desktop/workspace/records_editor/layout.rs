@@ -162,40 +162,28 @@ impl Render for RecordsEditor {
             (_, Some(false)) => "Unsaved changes",
             _ => "Save this host before connecting.",
         };
-        let save = if self.saving {
-            "Working…"
-        } else {
-            match self.edit {
-                Edit::NewHost(_) | Edit::Duplicate(_) => "Create host",
-                Edit::Host(_) => "Save changes",
-            }
-        };
+        let can_save = !self.saving && saved != Some(true) && !self.route_blocks_save(cx);
+        let save = if self.saving { "Saving…" } else { "Save host" };
+        editor = editor.key_context("LibraryEditor")
+            .on_action(cx.listener(move |this, _: &crate::connections::SaveEditor, _, cx| {
+                if can_save { this.submit(false, cx); }
+            }));
         let mut buttons = div()
-                    .child(
-                        Button::new("cancel-record")
-                            .ghost()
-                            .child(ui::button_label("Cancel"))
-                            .disabled(self.saving)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.request_close(window, cx)),
-                            ),
-                    )
-                    .child(
-                        Button::new("save-record")
-                            .primary()
-                            .child(ui::button_label(save))
-                            .disabled(
-                                self.saving
-                                    || saved == Some(true)
-                                    || self.route_blocks_save(cx),
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| this.submit(false, cx))),
-                    );
+            .child(
+                ui::button("cancel-record", None, "Cancel").outline()
+                    .disabled(self.saving)
+                    .on_click(cx.listener(|this, _, window, cx| this.request_close(window, cx))),
+            )
+            .child(
+                ui::button("save-record", None, save).primary()
+                    .tooltip(crate::connections::SAVE_TOOLTIP)
+                    .disabled(!can_save)
+                    .on_click(cx.listener(|this, _, _, cx| this.submit(false, cx))),
+            );
         if matches!(&self.edit, Edit::NewHost(_)) {
             buttons = buttons.child(
-                Button::new("create-and-connect-record")
+                ui::button("create-and-connect-record", None, "Save and connect")
                     .outline()
-                    .child(ui::button_label("Save and connect"))
                     .disabled(self.saving || self.route_blocks_save(cx))
                     .on_click(cx.listener(|this, _, _, cx| this.submit(true, cx))),
             );
@@ -204,9 +192,8 @@ impl Render for RecordsEditor {
         if let Edit::Host(host) = &self.edit {
             let id = host.id.clone();
             buttons = buttons.child(
-                Button::new("connect-record")
+                ui::button("connect-record", None, "Connect")
                     .outline()
-                    .child(ui::button_label("Connect"))
                     .disabled(self.saving || saved != Some(true) || !host.ready)
                     .on_click(cx.listener(move |_, _, _, cx| cx.emit(Connect(id.clone())))),
             );

@@ -1,9 +1,10 @@
-//! The Settings categories in the web interface's order and words, and the search over their sections.
+//! The Settings categories, and the search over their sections.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Category {
     General,
     Appearance,
+    Terminal,
     Connections,
     LocalData,
     Ai,
@@ -13,9 +14,10 @@ pub(crate) enum Category {
 }
 
 impl Category {
-    pub(super) const ALL: [Self; 8] = [
+    pub(super) const ALL: [Self; 9] = [
         Self::General,
         Self::Appearance,
+        Self::Terminal,
         Self::Connections,
         Self::LocalData,
         Self::Ai,
@@ -28,6 +30,7 @@ impl Category {
         match self {
             Self::General => "General",
             Self::Appearance => "Appearance",
+            Self::Terminal => "Terminal",
             Self::Connections => "Connections",
             Self::LocalData => "Local data",
             Self::Ai => "AI access",
@@ -40,8 +43,9 @@ impl Category {
     pub(super) fn description(self) -> &'static str {
         match self {
             Self::General => "Startup, window behavior and shortcuts.",
-            Self::Appearance => "Color themes, light and dark mode, text size and motion.",
-            Self::Connections => "Terminal preferences, file transfers and trusted server identities.",
+            Self::Appearance => "App appearance, text size and motion.",
+            Self::Terminal => "Colors, text size and session behavior for the in-app terminal and tmux.",
+            Self::Connections => "Default terminal, file transfers and trusted server identities.",
             Self::LocalData => "Your local library, workspace tools and preferences.",
             Self::Ai => "Manage AI resources, approvals and local tools.",
             Self::Updates => "Installed version, release channel and update status.",
@@ -52,7 +56,7 @@ impl Category {
 
     pub(super) fn group(self) -> &'static str {
         match self {
-            Self::General | Self::Appearance | Self::Connections => "Application",
+            Self::General | Self::Appearance | Self::Terminal | Self::Connections => "Application",
             Self::LocalData | Self::Ai => "Workspace",
             Self::Updates | Self::Diagnostics | Self::About => "Maintenance",
         }
@@ -62,7 +66,8 @@ impl Category {
         match self {
             Self::General => "settings-2",
             Self::Appearance => "sun-moon",
-            Self::Connections => "square-terminal",
+            Self::Terminal => "square-terminal",
+            Self::Connections => "server",
             Self::LocalData => "folder-cog",
             Self::Ai => "bot",
             Self::Updates => "refresh-cw",
@@ -75,7 +80,7 @@ impl Category {
     /// library's owner.
     pub(super) fn available(self) -> bool {
         cfg!(feature = "owned-core")
-            || matches!(self, Self::Appearance | Self::Connections | Self::About)
+            || matches!(self, Self::Appearance | Self::Terminal | Self::About)
     }
 
     /// The category a window opens on when none was chosen before.
@@ -97,17 +102,18 @@ pub(super) struct Entry {
 }
 
 const ENTRIES: &[Entry] = &[
-    Entry { category: Category::General, title: "Startup & window", detail: "Menu bar, tray icon, close Workspace when the last tab closes and launch at login" },
+    Entry { category: Category::General, title: "Startup & window", detail: "Menu bar, tray icon, keep running, close Workspace when the last tab closes and launch at login" },
     Entry { category: Category::General, title: "Quick connect", detail: "Global keyboard hotkey shortcut" },
     Entry { category: Category::General, title: "Language", detail: "Interface language: English" },
-    Entry { category: Category::Appearance, title: "Color theme", detail: "Lunport, Nord, Dracula, Catppuccin, Tokyo Night, Solarized, One Dark Pro, GitHub, Gruvbox, Rosé Pine, Everforest, Kanagawa; palette colors; system, light or dark mode" },
-    Entry { category: Category::Appearance, title: "Display", detail: "Text and font size; reduced motion" },
-    Entry { category: Category::Connections, title: "Terminal", detail: "Default terminal and new tab connections" },
-    Entry { category: Category::Connections, title: "In-app terminal", detail: "SSH sessions, terminal font text size, blink cursor, search, keyboard shortcuts and colors" },
+    Entry { category: Category::Terminal, title: "Terminal theme", detail: "Lunport, Nord, Dracula, Catppuccin, Tokyo Night, Solarized, One Dark Pro, GitHub, Gruvbox, Rosé Pine, Everforest, Kanagawa; color palette, ANSI, tmux, font and text size, Follow app, light or dark mode" },
+    Entry { category: Category::Appearance, title: "Display", detail: "System, light or dark mode; text and font size; reduced motion" },
+    Entry { category: Category::Connections, title: "Terminal", detail: "Default terminal and open connections in a new tab" },
+    Entry { category: Category::Terminal, title: "Sessions", detail: "SSH sessions, blink cursor, scrollback, close confirmation, automatically reconnect, search and keyboard shortcuts" },
     Entry { category: Category::Connections, title: "Known hosts", detail: "Server identities, trusted host fingerprints and OpenSSH known_hosts" },
-    Entry { category: Category::LocalData, title: "Library & workspace tools", detail: "Local hosts, Groups and keys, import or export settings, saved workspaces and automatic Sync" },
-    Entry { category: Category::LocalData, title: "Preferences transfer", detail: "Export settings to JSON or import and replace preferences" },
-    Entry { category: Category::Ai, title: "Allow AI access", detail: "Turn AI access (MCP) on or off; local approval broker status" },
+    Entry { category: Category::LocalData, title: "Hosts and Groups", detail: "Local hosts, Groups and keys, import or export settings and saved workspaces" },
+    Entry { category: Category::LocalData, title: "Automatic sync", detail: "Account, devices and encrypted sync" },
+    Entry { category: Category::LocalData, title: "App preferences", detail: "Export settings to JSON or import and replace preferences" },
+    Entry { category: Category::Ai, title: "Enable AI access", detail: "Turn AI access (MCP) on or off; local approval broker status" },
     Entry { category: Category::Ai, title: "AI operation approval", detail: "Ask and Auto-log command and file transfer review" },
     Entry { category: Category::Connections, title: "File transfers", detail: "Adjust the single-file SCP transfer limit" },
     Entry { category: Category::Ai, title: "Connect an AI tool", detail: "Set up Codex, Claude, Cursor, VS Code or other MCP clients" },
@@ -116,7 +122,7 @@ const ENTRIES: &[Entry] = &[
     Entry { category: Category::Ai, title: "Activity", detail: "Latest AI activity and the AI activity page with every result" },
     Entry { category: Category::Updates, title: "Software update", detail: "Installed version, check, download, install and restart" },
     Entry { category: Category::Updates, title: "Update preferences", detail: "Stable or Beta release channel and automatic checks" },
-    Entry { category: Category::About, title: "About Lunport", detail: "Your SSH workspace, version, GitHub, release notes, support, license and Frank Sung" },
+    Entry { category: Category::About, title: "About Lunport", detail: "Your SSH workspace, version, GitHub, release notes, support, report an issue, license and Frank Sung" },
     Entry { category: Category::Diagnostics, title: "Diagnostic logs", detail: "Open local startup and error logs" },
     Entry { category: Category::Diagnostics, title: "Workspace capabilities", detail: "Built-in SSH engine, local data and AI access boundaries" },
 ];
@@ -124,6 +130,55 @@ const ENTRIES: &[Entry] = &[
 /// Lower case and without the one accent the sections' words have, so "rose pine" finds Rosé Pine.
 fn plain(text: &str) -> String {
     text.to_lowercase().replace('é', "e")
+}
+
+/// Resolve a result to the displayed row, including named terminal palettes.
+pub(super) fn target(entry: &Entry, query: &str) -> &'static str {
+    let q = plain(query);
+    let has = |word: &str| q.split_whitespace().any(|part| part.len() >= 3 && word.contains(part));
+    match entry.title {
+        "Terminal theme" => {
+            let terms: Vec<_> = q.split_whitespace()
+                .filter(|word| !matches!(*word, "terminal" | "theme" | "color" | "palette" | "dark" | "light"))
+                .collect();
+            if !terms.is_empty() {
+                for (id, theme) in lunport_terminal_replay::colors::presets() {
+                    let name = plain(&theme.name);
+                    if terms.iter().all(|word| name.contains(word)) {
+                        return id;
+                    }
+                }
+            }
+            if has("font text size") { "Terminal text size" } else { "Color mode" }
+        }
+        "Display" if has("font text size") => "Text size",
+        "Display" if has("motion reduced") => "Motion",
+        "Display" => "Color mode",
+        "Sessions" if has("scrollback") => "Scrollback per new terminal",
+        "Sessions" if has("reconnect automatically") => "Automatically reconnect",
+        "Sessions" if has("close confirmation") => "Confirm before closing a terminal",
+        "Sessions" => "Blink cursor",
+        "Startup & window" if has("launch login") => "Launch at login",
+        "Startup & window" if has("keep running") => "Keep running after closing Connections and Workspace",
+        "Startup & window" if has("last tab close") => "Close Workspace when the last tab closes",
+        "Quick connect" => "Global quick-connect hotkey",
+        "Known hosts" => "Saved server identities",
+        "Terminal" if has("new tab") => "Open connections in a new tab",
+        "Terminal" => "Default terminal",
+        "File transfers" => "Single-file transfer limit",
+        "Database access" => "Resource access",
+        "App preferences" if has("import replace") => "Import app preferences",
+        "App preferences" if has("export") => "Export app preferences",
+        "Hosts and Groups" if has("import") => "Import hosts and Groups",
+        "Hosts and Groups" if has("export saved workspaces") => "Export hosts and Groups",
+        "Update preferences" if has("automatic") => "Check automatically",
+        "Update preferences" => "Release channel",
+        "About Lunport" if has("support issue") => "Report an issue",
+        "About Lunport" if has("license") => "License",
+        "About Lunport" if has("release notes") => "Release notes",
+        "About Lunport" => "Project",
+        title => title,
+    }
 }
 
 /// The sections every word of `query` is found in, by the category's name, the section's title or its words.
@@ -148,10 +203,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn search_targets_a_row_or_palette_without_selecting_it() {
+        for (query, row) in [
+            ("scrollback", "Scrollback per new terminal"),
+            ("Nord", "nord"),
+            ("terminal rose pine", "rose-pine"),
+            ("terminal font size", "Terminal text size"),
+            ("reconnect", "Automatically reconnect"),
+        ] {
+            assert_eq!(target(search(query)[0], query), row);
+        }
+        if Category::Connections.available() {
+            for (query, row) in [
+                ("known hosts", "Saved server identities"),
+                ("new tab", "Open connections in a new tab"),
+                ("keep running", "Keep running after closing Connections and Workspace"),
+                ("export preferences", "Export app preferences"),
+                ("import hosts", "Import hosts and Groups"),
+                ("transfer limit", "Single-file transfer limit"),
+            ] {
+                assert_eq!(target(search(query)[0], query), row, "{query}");
+            }
+        }
+    }
+
+    #[test]
     fn search_needs_every_word_and_reads_the_category_name() {
         assert!(search("  ").is_empty());
         let theme: Vec<_> = search("theme").iter().map(|entry| entry.title).collect();
-        assert_eq!(theme, ["Color theme"]);
+        assert_eq!(theme, ["Terminal theme"]);
+        assert_eq!(search("appearance dark")[0].category, Category::Appearance);
+        assert_eq!(search("terminal dark")[0].category.label(), "Terminal");
         let logs: Vec<_> = search("open LOGS").iter().map(|entry| entry.title).collect();
         if Category::Diagnostics.available() {
             assert_eq!(logs, ["Diagnostic logs"]);
@@ -164,7 +246,7 @@ mod tests {
             .map(|entry| entry.title)
             .collect();
         if Category::LocalData.available() {
-            assert_eq!(workspaces, ["Library & workspace tools"]);
+            assert_eq!(workspaces, ["Hosts and Groups"]);
         } else {
             assert!(workspaces.is_empty());
         }
@@ -178,7 +260,7 @@ mod tests {
         let names = lunport_terminal_replay::colors::presets().map(|(_, theme)| theme.name.as_str());
         for name in names.chain(["rose pine"]) {
             let found: Vec<_> = search(name).iter().map(|entry| entry.title).collect();
-            assert!(found.contains(&"Color theme"), "{name}: {found:?}");
+            assert!(found.contains(&"Terminal theme"), "{name}: {found:?}");
         }
     }
 
@@ -189,7 +271,7 @@ mod tests {
         // A build without the owned core has no AI access category to search.
         if Category::Ai.available() {
             let found = search("mcp");
-            assert!(found.iter().any(|entry| entry.title == "Allow AI access"));
+            assert!(found.iter().any(|entry| entry.title == "Enable AI access"));
             assert!(found.iter().all(|entry| entry.category == Category::Ai));
         }
     }
@@ -198,6 +280,10 @@ mod tests {
     fn the_transfer_limit_is_found_under_connections() {
         // The limit applies to the person's own transfers as well as an AI client's, so it is a connection setting.
         let found = search("transfer limit");
+        if !Category::Connections.available() {
+            assert!(found.is_empty());
+            return;
+        }
         assert_eq!(found.iter().map(|entry| entry.title).collect::<Vec<_>>(), ["File transfers"]);
         assert!(found.iter().all(|entry| entry.category == Category::Connections));
     }

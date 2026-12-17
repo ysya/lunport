@@ -5,6 +5,7 @@ use gpui::{AnyElement, ElementId, FontWeight, SharedString, div, rems};
 use gpui_component::{
     ActiveTheme, Disableable,
     button::ButtonVariants,
+    menu::{DropdownMenu, PopupMenu, PopupMenuItem},
     input::{InputEvent, InputState},
 };
 
@@ -177,7 +178,8 @@ impl TunnelDocument {
             .disabled(locked || host.is_none())
             .on_click(cx.listener(move |this, _, _, cx| this.run(Change::Start(start.clone()), cx)))
         };
-        let (edit, delete) = (rule.clone(), rule.clone());
+        let menu_view = cx.weak_entity();
+        let rule = rule.clone();
         let actions = ui::cell()
             .flex_1()
             .px(rems(0.75))
@@ -187,18 +189,21 @@ impl TunnelDocument {
             .gap(rems(0.25))
             .child(toggle)
             .child(
-                ui::icon_button(id("tunnel-edit"), "pencil", super::rule_action_tip(active, "Edit tunnel"))
+                ui::icon_button(id("tunnel-actions"), "ellipsis", super::rule_action_tip(active, "Tunnel actions"))
                     .disabled(active || locked)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.edit(Some(edit.clone()), window, cx)
-                    })),
-            )
-            .child(
-                ui::icon_button(id("tunnel-delete"), "trash-2", super::rule_action_tip(active, "Delete tunnel"))
-                    .disabled(active || locked)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.confirm_delete(delete.clone(), window, cx)
-                    })),
+                    .dropdown_menu_with_anchor(gpui::Corner::TopRight, move |menu: PopupMenu, _, cx| {
+                        let (edit_view, delete_view) = (menu_view.clone(), menu_view.clone());
+                        let (edit, delete) = (rule.clone(), rule.clone());
+                        menu.item(PopupMenuItem::new("Edit tunnel…").icon(ui::icon("pencil"))
+                            .on_click(move |_, window, cx| {
+                                let _ = edit_view.update(cx, |this, cx| this.edit(Some(edit.clone()), window, cx));
+                            }))
+                            .separator()
+                            .item(ui::danger_item("Delete tunnel…", Some("trash-2"), false, cx)
+                                .on_click(move |_, window, cx| {
+                                    let _ = delete_view.update(cx, |this, cx| this.confirm_delete(delete.clone(), window, cx));
+                                }))
+                    }),
             );
         let line = ui::table_row(id("tunnel"), true, cx)
             .child(tunnel)
@@ -255,6 +260,7 @@ impl TunnelDocument {
                 .child(
                     ui::button("save-tunnel", None, if saving { "Saving…" } else { "Save tunnel" })
                         .primary()
+                        .tooltip(crate::connections::SAVE_TOOLTIP)
                         .disabled(saving || !editable)
                         .on_click(cx.listener(|this, _, _, cx| this.submit(cx))),
                 ),
@@ -280,7 +286,14 @@ impl TunnelDocument {
                     footer.into_any_element(),
                 ],
                 cx,
-            ),
+            )
+            .key_context("LibraryEditor")
+            .on_action(cx.listener(move |this, _: &crate::connections::SaveEditor, _, cx| {
+                if editable && !this.busy { this.submit(cx); }
+            }))
+            .on_action(cx.listener(|this, _: &crate::connections::DismissEditor, window, cx| {
+                this.close_editor(window, cx);
+            })),
         )
     }
 }

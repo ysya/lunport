@@ -24,7 +24,7 @@ use gpui_component::{
 };
 // The Updates category is laid out with the same blocks as the others.
 #[cfg(feature = "owned-core")]
-pub(crate) use frame::{footnote, group, row, section, switch, symbol};
+pub(crate) use frame::{footnote, group, row, search_marker, section, switch, symbol};
 use navigation::Category;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -66,7 +66,16 @@ impl Default for Preferences {
     }
 }
 
+/// A one-shot search jump, measured after layout so custom font sizes and wrapped rows work.
+struct SearchJump {
+    target: &'static str,
+    marker: FocusHandle,
+    scroll: gpui::ScrollHandle,
+    pending: bool,
+}
+
 struct Settings {
+    jump: Option<SearchJump>,
     prefs: Preferences,
     system: WindowAppearance,
     system_reduced_motion: bool,
@@ -110,12 +119,12 @@ pub(crate) fn owner(cx: &App) -> Option<std::sync::Arc<lunport_service::desktop_
 }
 
 pub(crate) fn palette(cx: &App) -> Palette {
-    let (preset, dark) = appearance::current(cx);
-    appearance::palette(preset, dark)
+    let s = cx.global::<Settings>();
+    appearance::palette(s.prefs.mode.dark(s.system))
 }
 
 pub(crate) fn terminal_style(cx: &App) -> TerminalStyle {
-    let (preset, dark) = appearance::current(cx);
+    let (preset, dark) = appearance::terminal(cx);
     TerminalStyle::from_preset(
         f32::from(cx.global::<Settings>().prefs.font_size),
         dark,
@@ -191,7 +200,7 @@ pub(crate) fn set_new_tab_connect(on: bool, cx: &mut App) -> Result<(), String> 
     preferences::change(cx, |values| values.new_tab_connect = Some(on))
 }
 
-/// Switches to the light or dark mode the windows do not show now, as the web interface's Toggle theme does.
+/// Toggle the interface between light and dark. Terminals set to follow the app switch too.
 #[cfg(feature = "owned-core")]
 pub(crate) fn toggle_theme(cx: &mut App) -> Result<(), String> {
     let mode = if cx.theme().mode.is_dark() { Mode::Light } else { Mode::Dark };
@@ -206,8 +215,15 @@ pub(crate) fn open_ai_access(cx: &mut App) {
 
 /// Opens the Settings window on its Connections category, which holds the file transfer limit.
 #[cfg(feature = "owned-core")]
-pub(crate) fn open_connections(cx: &mut App) {
+pub(crate) fn open_transfer_limit(cx: &mut App) {
     open_at(Some(Category::Connections), cx);
+    cx.defer(|cx| {
+        if let Some(view) = cx.global::<Settings>().view.as_ref().and_then(WeakEntity::upgrade)
+            && let Some(entry) = navigation::search("transfer limit").first()
+        {
+            view.update(cx, |view, cx| view.reveal(entry, "transfer limit", cx));
+        }
+    });
 }
 
 /// The terminals' text size, in pixels.
@@ -246,15 +262,15 @@ fn refresh(cx: &mut App) {
     #[cfg(feature = "owned-core")]
     {
         let settings = cx.global::<Settings>();
-        let mode = if settings.prefs.mode.dark(settings.system) {
+        let dark = settings.prefs.mode.dark(settings.system);
+        let mode = if dark {
             gpui_component::ThemeMode::Dark
         } else {
             gpui_component::ThemeMode::Light
         };
-        let (preset, dark) = appearance::current(cx);
         let size = ui_font_size(cx);
         gpui_component::Theme::change(mode, None, cx);
-        appearance::apply_components(preset, dark, cx);
+        appearance::apply_components(dark, cx);
         cx.global_mut::<gpui_component::Theme>().font_size = px(f32::from(size));
     }
     #[cfg(not(feature = "owned-core"))]
@@ -323,6 +339,7 @@ pub(crate) fn init(_source: &crate::workspace::Source, cx: &mut App) {
         .as_str()
         .expect("configured product version");
     cx.set_global(Settings {
+        jump: None,
         prefs: Preferences::default(),
         system_reduced_motion: false,
         document: Default::default(),
@@ -379,7 +396,8 @@ pub(crate) fn preview(state: &str, cx: &mut App) {
     }
     let category = match state {
         "appearance" => Category::Appearance,
-        "connections" | "terminal" | "known-hosts" => Category::Connections,
+        "terminal" => Category::Terminal,
+        "connections" | "known-hosts" => Category::Connections,
         "local-data" => Category::LocalData,
         "ai" => Category::Ai,
         "diagnostics" => Category::Diagnostics,
@@ -391,6 +409,14 @@ pub(crate) fn preview(state: &str, cx: &mut App) {
         crate::updates::preview(state, cx);
     }
     open_at(Some(category), cx);
+    if let Some(query) = state.strip_prefix("search-") {
+        let query = query.replace('-', " ");
+        with_view(cx, move |view, _, cx| {
+            if let Some(entry) = navigation::search(&query).first() {
+                view.reveal(entry, &query, cx);
+            }
+        });
+    }
     if state == "known-hosts" {
         with_view(cx, |view, window, cx| view.show_known_hosts(window, cx));
     }
@@ -601,6 +627,7 @@ struct SettingsView {
     search: Entity<InputState>,
     /// Empties the search at the next frame, after a result or a category was chosen.
     clear_search: bool,
+    show_themes: bool,
     show_theme_credits: bool,
     show_terminal_credits: bool,
     text_size: Choices<u8>,
@@ -633,8 +660,7 @@ impl SettingsView {
                 InputEvent::PressEnter { .. } => {
                     let query = this.search.read(cx).value().to_string();
                     if let Some(first) = navigation::search(&query).first() {
-                        let category = first.category;
-                        this.navigate(category, cx);
+                        this.reveal(first, &query, cx);
                     }
                 }
                 _ => {}
@@ -693,6 +719,7 @@ impl SettingsView {
             previous_pane: None,
             search,
             clear_search: false,
+            show_themes: false,
             show_theme_credits: false,
             show_terminal_credits: false,
             text_size,
@@ -713,9 +740,33 @@ impl SettingsView {
         }
     }
 
+    fn reveal(&mut self, entry: &navigation::Entry, query: &str, cx: &mut Context<Self>) {
+        self.navigate(entry.category, cx);
+        let target = navigation::target(entry, query);
+        self.show_themes = lunport_terminal_replay::colors::presets().any(|(id, _)| id == target);
+        let marker = cx.focus_handle();
+        cx.global_mut::<Settings>().jump = Some(SearchJump {
+            target, marker: marker.clone(), scroll: self.content_scroll.clone(), pending: true,
+        });
+        #[cfg(feature = "owned-core")]
+        if entry.category == Category::Ai && let Some(tools) = &self.tools {
+            tools.update(cx, |tools, _| tools.ai_target = Some(entry.title));
+        }
+        cx.spawn(async move |_, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(1600)).await;
+            let _ = cx.update(|cx| {
+                if cx.global::<Settings>().jump.as_ref().is_some_and(|jump| jump.marker == marker) {
+                    cx.global_mut::<Settings>().jump = None;
+                    cx.refresh_windows();
+                }
+            });
+        }).detach();
+    }
+
     /// Shows `category`, leaving any search.
     fn navigate(&mut self, category: Category, cx: &mut Context<Self>) {
         cx.global_mut::<Settings>().category = category;
+        cx.global_mut::<Settings>().jump = None;
         self.clear_search = true;
         cx.notify();
     }
@@ -828,11 +879,12 @@ impl SettingsView {
             .gap(rems(0.5))
             .children(results.into_iter().enumerate().map(|(index, entry)| {
                 let category = entry.category;
+                let query = query.to_owned();
                 let view = cx.weak_entity();
                 frame::choice(
                     gpui::ElementId::NamedInteger("settings-result".into(), index as u64),
                     std::rc::Rc::new(move |_, cx| {
-                        let _ = view.update(cx, |view, cx| view.navigate(category, cx));
+                        let _ = view.update(cx, |view, cx| view.reveal(entry, &query, cx));
                     }),
                 )
                 .flex()
@@ -873,6 +925,8 @@ impl SettingsView {
     fn category(&mut self, category: Category, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         match category {
             Category::Appearance => self.appearance_pane(cx).into_any_element(),
+            Category::Terminal => self.terminal_pane(window, cx).into_any_element(),
+            #[cfg(feature = "owned-core")]
             Category::Connections => self.connections_pane(window, cx).into_any_element(),
             Category::About => self.about_pane(window, cx).into_any_element(),
             #[cfg(feature = "owned-core")]
@@ -913,7 +967,8 @@ fn updates_need_attention(_: &App) -> bool {
 
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if std::mem::take(&mut self.clear_search) {
+        let navigating = std::mem::take(&mut self.clear_search);
+        if navigating {
             self.search.update(cx, |search, cx| search.set_value("", window, cx));
         }
         self.sync_choices(window, cx);
@@ -925,11 +980,19 @@ impl Render for SettingsView {
             std::mem::replace(&mut self.previous_pane, (!searching).then_some(current));
         if !searching && previous_pane != Some(current) {
             self.content_scroll.set_offset(gpui::Point::default());
+            // The previous category's focused control has gone away. Keep shortcuts
+            // in Settings, without taking focus from someone clearing a search.
+            if navigating || previous_pane.is_some() {
+                self.focus.focus(window);
+            }
         }
         let (title, description): (SharedString, SharedString) = if searching {
             (
                 "Search results".into(),
-                format!("{} matching sections", navigation::search(&query).len()).into(),
+                match navigation::search(&query).len() {
+                    1 => "1 matching section".into(),
+                    count => format!("{count} matching sections").into(),
+                },
             )
         } else {
             (current.label().into(), current.description().into())
@@ -1137,20 +1200,6 @@ pub(crate) fn smoke(window: &mut Window, cx: &mut App) {
         let settings = cx.global::<Settings>().window.expect("Settings opened from the workspace");
         settings.update(cx, |_, window, _| {
             window.on_next_frame(move |window, cx| {
-                #[cfg(debug_assertions)]
-                {
-                    let view = cx
-                        .global::<Settings>()
-                        .view
-                        .as_ref()
-                        .and_then(WeakEntity::upgrade)
-                        .expect("Settings view");
-                    assert!(
-                        view.read(cx).content_scroll.max_offset().height > px(0.),
-                        "The Appearance content below the viewport must be scrollable"
-                    );
-                    println!("Appearance content below the viewport is scrollable.");
-                }
                 // The sidebar's search comes first, as its field keeps its own place in the order; then System and Light.
                 for _ in 0..3 {
                     assert!(window.dispatch_keystroke(gpui::Keystroke::parse("tab").unwrap(), cx));
@@ -1158,20 +1207,77 @@ pub(crate) fn smoke(window: &mut Window, cx: &mut App) {
                 assert!(window.dispatch_keystroke(gpui::Keystroke::parse("enter").unwrap(), cx));
                 assert_eq!(cx.global::<Settings>().prefs.mode, Mode::Light);
                 assert_eq!(terminal_style(cx).background, 0xf6f7f9);
+                preferences::change(cx, |v| {
+                    v.color_theme = Some("nord".into());
+                    v.terminal_mode = Some(preferences::TerminalMode::Dark);
+                }).unwrap();
+                assert_eq!(terminal_style(cx).background, 0x2e3440);
+                assert_eq!(palette(cx).background, 0xf6f7f9);
+                assert_eq!(cx.theme().background, gpui::Hsla::from(gpui::rgb(0xf6f7f9)));
+                let transfer = preferences::read_transfer(&preferences::transfer_json(cx).unwrap()).unwrap();
+                assert_eq!(transfer.terminal_mode, Some(preferences::TerminalMode::Dark));
+                assert_eq!(transfer.color_theme.as_deref(), Some("nord"));
+                cx.global_mut::<Settings>().category = Category::Terminal;
                 assert!(window.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx));
-                cx.defer(move |cx| {
+                window.on_next_frame(move |window, cx| {
                     assert!(cx.global::<Settings>().window == Some(settings), "reuse the Settings window");
-                    settings.update(cx, |_, window, cx| {
-                        let close = if cfg!(target_os = "macos") { "cmd-w" } else { "ctrl-w" };
-                        assert!(window.dispatch_keystroke(gpui::Keystroke::parse(close).unwrap(), cx));
-                    }).unwrap();
-                    cx.defer(move |cx| {
-                        assert!(!cx.windows().contains(&settings));
-                        println!("Opened Settings from the workspace, selected Light with the keyboard, raised the same settings window and closed it independently.");
-                        cx.quit();
+                    let view = cx.global::<Settings>().view.as_ref().and_then(WeakEntity::upgrade).unwrap();
+                    assert!(view.read(cx).content_scroll.max_offset().height > px(0.),
+                        "The Terminal content below the viewport must be scrollable");
+                    // The smoke workspace has no library. Build only the Connections controls.
+                    view.update(cx, |view, cx| {
+                        if view.tools.is_none() {
+                            view.tools = Some(cx.new(|cx| tools::Tools::new(window, cx)));
+                        }
                     });
+                    window.resize(gpui::size(px(640.), px(500.)));
+                    preferences::change(cx, |values| values.font_size = Some(17)).unwrap();
+                    smoke_search(view, settings, 0, window, cx);
                 });
             });
         }).unwrap();
+    });
+}
+
+#[cfg(feature = "owned-core")]
+fn smoke_search(view: Entity<SettingsView>, settings: AnyWindowHandle, step: usize, window: &mut Window, cx: &mut App) {
+    use gpui::Focusable;
+    let queries = ["known hosts", "scrollback", "Kanagawa"];
+    let Some(query) = queries.get(step).copied() else {
+        // Only an explicit second Enter may apply a palette.
+        assert!(window.dispatch_keystroke(gpui::Keystroke::parse("enter").unwrap(), cx));
+        assert_eq!(cx.global::<Settings>().document.values.color_theme.as_deref(), Some("kanagawa"));
+        let close = if cfg!(target_os = "macos") { "cmd-w" } else { "ctrl-w" };
+        assert!(window.dispatch_keystroke(gpui::Keystroke::parse(close).unwrap(), cx));
+        cx.defer(move |cx| {
+            assert!(!cx.windows().contains(&settings));
+            println!("Applied Nord Dark only to terminals, focused search results and closed Settings independently.");
+            cx.quit();
+        });
+        return;
+    };
+    view.read(cx).search.clone().update(cx, |search, cx| {
+        search.set_value(query, window, cx);
+        search.focus(window, cx);
+    });
+    window.on_next_frame(move |window, cx| {
+        assert!(window.dispatch_keystroke(gpui::Keystroke::parse("enter").unwrap(), cx));
+        window.on_next_frame(move |window, _| {
+            window.refresh();
+            window.on_next_frame(move |window, cx| {
+                let state = cx.global::<Settings>();
+                assert_eq!(state.document.values.color_theme.as_deref(), Some("nord"));
+                assert!(state.jump.as_ref().is_some_and(|jump| !jump.pending), "unresolved result: {query}");
+                let page = view.read(cx);
+                if query == "scrollback" {
+                    assert!(page.scrollback.focus_handle(cx).contains_focused(window, cx));
+                }
+                if query == "Kanagawa" {
+                    assert!(page.show_themes && page.content_scroll.offset().y < px(0.));
+                }
+                println!("Reached {query} from Settings search without changing any preferences.");
+                smoke_search(view, settings, step + 1, window, cx);
+            });
+        });
     });
 }

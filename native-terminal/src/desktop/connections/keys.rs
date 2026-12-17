@@ -448,28 +448,11 @@ impl Connections {
     /// What the page says of keeping keys on this device, and of syncing them all.
     fn sync_notice(&self, cx: &mut Context<Self>) -> Div {
         let muted = cx.theme().muted_foreground;
-        let line = |text: &'static str| {
-            div()
-                .text_size(rems(0.875))
-                .line_height(relative(1.43))
-                .text_color(muted)
-                .child(text)
-        };
-        ui::notice(cx)
-            .gap(rems(0.75))
-            .mb(rems(1.))
+        div().mb(rems(0.8)).flex().flex_wrap().items_center().justify_between().gap(rems(0.5))
+            .child(div().text_size(rems(0.8)).text_color(muted)
+                .child("Keys stay local unless you enable encrypted sync for all managed keys."))
             .child(
-                div()
-                    .text_size(rems(0.95))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Sync all keys automatically"),
-            )
-            .child(line(
-                "Sign in with Passkey and unlock with your sync password. Hosts, Groups, saved SSH passwords and all managed SSH private keys then sync automatically across your devices.",
-            ))
-            .child(line("You can keep using your keys locally without signing in."))
-            .child(
-                button("keys-set-up-sync", None, "Set up automatic sync")
+                ui::small_button("keys-set-up-sync", None, "Set up sync")
                     .outline()
                     .disabled(self.keys.busy)
                     .on_click(cx.listener(|this, _, window, cx| this.launch(Open::Sync, window, cx))),
@@ -593,6 +576,18 @@ impl Connections {
                     .text_color(if attention { danger } else { muted })
                     .child(status_label(facts, central)),
             )
+            .when(facts.status == KeyState::NeedsMaterial && !facts.held_outside(), |row| {
+                let id = key.id.clone();
+                row.child(
+                    ui::small_button(("repair-key", index), None, "Repair key…")
+                        .outline().disabled(locked)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.keys.selected = Some(id.clone());
+                            cx.notify();
+                        })),
+                )
+            })
             .into_any_element()
     }
 
@@ -695,7 +690,7 @@ impl Connections {
                 cx,
             )
         });
-        let missing = (central && facts.status == KeyState::NeedsMaterial).then(|| {
+        let missing = (facts.status == KeyState::NeedsMaterial).then(|| {
             div()
                 .text_size(rems(0.875))
                 .line_height(relative(1.43))
@@ -798,10 +793,10 @@ impl Connections {
                     .text_color(muted)
                     .child(format!("{} · {}", whose(facts), status_label(facts, central))),
             )
-            .child(buttons)
             .children(conflict)
             .children(missing)
             .child(availability)
+            .child(buttons)
             .child(
                 section("Fingerprint").child(
                     div()
@@ -847,7 +842,7 @@ impl Connections {
                     .border_color(border)
                     .text_size(rems(0.78))
                     .text_color(muted)
-                    .child("Key details")
+                    .child(if facts.status == KeyState::NeedsMaterial && !facts.held_outside() { "Repair SSH key" } else { "Key details" })
                     .child(
                         Button::new("key-details-close")
                             .ghost()
@@ -876,13 +871,12 @@ fn status_label(facts: KeyFacts, central: bool) -> &'static str {
     match facts.status {
         KeyState::Available if central => "Ready",
         KeyState::Available => "Local library",
-        KeyState::NeedsMaterial if central => match facts.storage {
+        KeyState::NeedsMaterial => match facts.storage {
             Some(KeyHolder::Hardware) => "Hardware key required",
             Some(KeyHolder::ExternalAgent) => "SSH agent required",
-            _ => "Private key unavailable",
+            _ => "Missing private key",
         },
-        KeyState::NeedsMaterial => "needs material",
-        KeyState::Conflict => "conflict",
+        KeyState::Conflict => "Conflict",
     }
 }
 

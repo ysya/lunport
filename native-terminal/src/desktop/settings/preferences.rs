@@ -10,6 +10,25 @@ pub(super) enum Channel {
     Beta,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum TerminalMode {
+    #[default]
+    App,
+    Light,
+    Dark,
+}
+
+impl TerminalMode {
+    pub(super) fn dark(self, app_dark: bool) -> bool {
+        match self {
+            Self::App => app_dark,
+            Self::Light => false,
+            Self::Dark => true,
+        }
+    }
+}
+
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(super) struct Values {
@@ -20,6 +39,7 @@ pub(super) struct Values {
     pub confirm_terminal_close: Option<bool>,
     pub terminal_cursor_blink: Option<bool>,
     pub terminal_auto_reconnect: Option<bool>,
+    pub terminal_mode: Option<TerminalMode>,
     pub color_theme: Option<String>,
     pub motion: Option<String>,
     pub show_host_tags: Option<bool>,
@@ -272,7 +292,8 @@ pub(super) fn transfer_json(cx: &App) -> Result<String, String> {
     let v = &cx.global::<Settings>().document.values;
     let prefs = v.resolved();
     let state = serde_json::json!({
-        "theme": prefs.mode, "terminalFontSize": prefs.font_size, "scrollbackMib": prefs.history_mib,
+        "theme": prefs.mode, "terminalMode": v.terminal_mode.unwrap_or_default(),
+        "terminalFontSize": prefs.font_size, "scrollbackMib": prefs.history_mib,
         "fontSize": v.font_size.unwrap_or(15), "confirmTerminalClose": v.confirm_terminal_close.unwrap_or(true),
         "terminalCursorBlink": v.terminal_cursor_blink.unwrap_or(true), "colorTheme": v.color_theme.as_deref().unwrap_or("lunport"),
         "motion": v.motion.as_deref().unwrap_or("system"), "showHostTags": v.show_host_tags.unwrap_or(true),
@@ -301,6 +322,22 @@ pub(crate) fn external_terminal(cx: &App) -> Option<(Option<String>, bool)> {
 #[cfg(all(test, feature = "owned-core"))]
 mod tests {
     use super::*;
+    #[test]
+    fn terminal_mode_survives_saving_and_import_and_older_palettes_follow_the_app() {
+        let old = read_transfer(r#"{"version":1,"state":{"theme":"light","colorTheme":"nord"}}"#).unwrap();
+        assert_eq!(old.terminal_mode.unwrap_or_default(), TerminalMode::App);
+        assert_eq!(old.color_theme.as_deref(), Some("nord"));
+        for mode in [TerminalMode::App, TerminalMode::Light, TerminalMode::Dark] {
+            let mut doc = Document::default();
+            doc.values.terminal_mode = Some(mode);
+            let saved = serde_json::to_string(&doc).unwrap();
+            assert_eq!(Document::parse(&saved).unwrap().values.terminal_mode, Some(mode));
+            let export = serde_json::json!({"version": 1, "state": {"terminalMode": mode}});
+            assert_eq!(read_transfer(&export.to_string()).unwrap().terminal_mode, Some(mode));
+        }
+        assert!(read_transfer(r#"{"version":1,"state":{"terminalMode":"invalid"}}"#).is_err());
+    }
+
     #[test]
     fn closing_workspace_with_the_last_tab_is_opt_in_and_survives_saving_and_transfer() {
         let mut doc = Document::parse(r#"{"version":1,"imported":true,"values":{}}"#).unwrap();

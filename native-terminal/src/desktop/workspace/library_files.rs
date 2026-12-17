@@ -670,7 +670,7 @@ impl LibraryFiles {
             ui::page_header(
                 "Import hosts and Groups",
                 None,
-                Some("Review an SSH configuration, a Lunport host export, or an old Lunport sync-state.json. Saved-workspace imports restore hosts and Groups; assign new SSH keys afterward. Source files stay in place.".into()),
+                Some("Review and add hosts and Groups from SSH config, a host export or a saved workspace. Source files stay intact. Reassign keys after a workspace import.".into()),
                 None,
                 cx,
             )
@@ -705,8 +705,8 @@ impl LibraryFiles {
         match preview {
             None => parts.push(
                 ui::section(
-                    if self.receipt.is_some() { "Import another file" } else { "Source file" },
-                    Some("Choose an SSH configuration or a saved sync-state.json, then review the hosts before importing.".into()),
+                    if self.receipt.is_some() { "Import another file" } else { "Choose a file" },
+                    None,
                     None,
                     cx,
                 )

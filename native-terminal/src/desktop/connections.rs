@@ -78,8 +78,10 @@ impl Global for Windows {}
 
 actions!(
     native_connections,
-    [ShowConnections, ShowWorkspace, CloseConnections, ReloadLibrary, DismissEditor]
+    [ShowConnections, ShowWorkspace, CloseConnections, ReloadLibrary, DismissEditor, SaveEditor]
 );
+
+pub(crate) const SAVE_TOOLTIP: &str = if cfg!(target_os = "macos") { "Save (⌘S)" } else { "Save (Ctrl+S)" };
 
 pub(crate) fn init(source: Source, cx: &mut App) {
     if let Source::Owned { core, .. } = &source {
@@ -122,6 +124,7 @@ pub(crate) fn init(source: Source, cx: &mut App) {
         ),
         KeyBinding::new(close, CloseConnections, Some("Connections")),
         KeyBinding::new("escape", DismissEditor, Some("Connections")),
+        KeyBinding::new(if cfg!(target_os = "macos") { "cmd-s" } else { "ctrl-s" }, SaveEditor, Some("LibraryEditor")),
     ]);
     cx.on_action(|_: &ShowConnections, cx| open(None, cx));
     cx.on_action(|_: &ShowWorkspace, cx| {

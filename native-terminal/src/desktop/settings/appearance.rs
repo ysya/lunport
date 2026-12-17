@@ -2,16 +2,15 @@ use super::{Palette, Settings};
 use gpui::App;
 use lunport_terminal_replay::colors::{Preset, preset};
 
-pub(super) fn current(cx: &App) -> (&'static Preset, bool) {
+pub(super) fn terminal(cx: &App) -> (&'static Preset, bool) {
     let s = cx.global::<Settings>();
-    (
-        preset(s.document.values.color_theme.as_deref()),
-        s.prefs.mode.dark(s.system),
-    )
+    let values = &s.document.values;
+    let dark = values.terminal_mode.unwrap_or_default().dark(s.prefs.mode.dark(s.system));
+    (preset(values.color_theme.as_deref()), dark)
 }
 
-pub(super) fn palette(preset: &Preset, dark: bool) -> Palette {
-    let c = preset.surfaces.get(dark);
+pub(super) fn palette(dark: bool) -> Palette {
+    let c = preset(None).surfaces.get(dark);
     Palette {
         background: c.background.0,
         surface: c.card.0,
@@ -25,8 +24,8 @@ pub(super) fn palette(preset: &Preset, dark: bool) -> Palette {
 }
 
 #[cfg(feature = "owned-core")]
-pub(super) fn apply_components(preset: &Preset, dark: bool, cx: &mut App) {
-    let c = preset.surfaces.get(dark);
+pub(super) fn apply_components(dark: bool, cx: &mut App) {
+    let c = preset(None).surfaces.get(dark);
     let t = &mut cx.global_mut::<gpui_component::Theme>().colors;
     macro_rules! use_color {
         ($role:ident => $($field:ident),+) => {{
@@ -194,26 +193,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn native_surfaces_and_terminal_use_the_same_preset_in_both_modes() {
-        use lunport_terminal_replay::colors::presets;
-        let all = presets().collect::<Vec<_>>();
-        assert_eq!(all.len(), 12);
-        for (_, theme) in all {
-            for dark in [false, true] {
-                let app = palette(theme, dark);
-                let terminal = crate::paint::TerminalStyle::from_preset(14., dark, theme);
-                assert_eq!(
-                    (terminal.text, terminal.background),
-                    (app.text, app.background)
-                );
+    fn terminal_modes_and_palettes_are_independent_of_app_surfaces() {
+        use super::super::preferences::TerminalMode;
+        for app_dark in [false, true] {
+            let app = palette(app_dark);
+            assert_eq!(app.background, if app_dark { 0x111214 } else { 0xf6f7f9 });
+            for (mode, dark) in [
+                (TerminalMode::App, app_dark),
+                (TerminalMode::Light, false),
+                (TerminalMode::Dark, true),
+            ] {
+                assert_eq!(mode.dark(app_dark), dark);
+                for (_, theme) in lunport_terminal_replay::colors::presets() {
+                    let terminal = crate::paint::TerminalStyle::from_preset(14., mode.dark(app_dark), theme);
+                    assert_eq!(terminal.background, theme.surfaces.get(dark).background.0);
+                    assert_eq!(terminal.text, theme.surfaces.get(dark).foreground.0);
+                }
             }
         }
-        assert_eq!(palette(preset(Some("nord")), false).background, 0xeceff4);
-        assert_eq!(palette(preset(Some("one-dark-pro")), true).background, 0x282c34);
-        assert_eq!(
-            palette(preset(Some("solarized")), true).background,
-            0x002b36
-        );
         assert!(std::ptr::eq(preset(Some("unknown")), preset(None)));
     }
 

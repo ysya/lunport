@@ -40,8 +40,8 @@ use tokio::runtime::Handle;
 mod grants;
 
 /// The share of the table's width its Database and Connection columns take; the actions have the rest.
-const DATABASE: f32 = 0.45;
-const CONNECTION: f32 = 0.36;
+const DATABASE: f32 = 0.40;
+const CONNECTION: f32 = 0.25;
 /// The width of the details that open over the page's right edge.
 const DETAILS_WIDTH: f32 = 400.;
 /// Under a minute left, the write lock says when writes lock again.
@@ -1163,6 +1163,7 @@ impl DatabasesPage {
         let element = |name: &'static str| ElementId::NamedInteger(name.into(), index as u64);
         let mut heading = div()
             .flex()
+            .flex_wrap()
             .min_w_0()
             .items_center()
             .gap(rems(0.5))
@@ -1188,7 +1189,7 @@ impl DatabasesPage {
                 warning,
             ));
         } else {
-            first = first.child(ui::detail(shown(&route_line(database, alias)), cx));
+            first = first.child(line(shown(&route_line(database, alias)), muted));
             // A server's row marks the missing host with the warning sign, a Cloud SQL row in words alone.
             if unavailable && kind == DatabaseKind::CloudSql {
                 first = first.child(line(HOST_UNAVAILABLE, warning));
@@ -1295,7 +1296,8 @@ impl DatabasesPage {
             }
         } else {
             if let Some(server) = database.server.as_ref().filter(|_| !unsupported) {
-                second = second.child(format!("Encryption: {}", tls_label(server.tls)));
+                first = first.child(line(format!("TLS · {}", tls_label(server.tls)), muted));
+                second = second.child(line("No local port", muted));
             }
             if view.blocked {
                 second = second.child(line("Sync review needed", muted));
@@ -1303,7 +1305,7 @@ impl DatabasesPage {
         }
         second = second.child(synced);
         let mut actions = ui::cell()
-            .flex_1()
+            .flex_1().flex_wrap()
             .px(rems(0.75))
             .flex()
             .items_center()
@@ -1313,7 +1315,7 @@ impl DatabasesPage {
         if console {
             let target = id.clone();
             actions = actions.child(
-                ui::small_button(element("database-open"), Some("square-terminal"), "Open")
+                ui::small_button(element("database-open"), Some("square-terminal"), "Open console")
                     .outline()
                     .on_click(cx.listener(move |page, _, window, cx| {
                         cx.stop_propagation();
@@ -1323,11 +1325,11 @@ impl DatabasesPage {
         }
         if controllable {
             let verb = if running {
-                "Stop"
+                "Stop local port"
             } else if live.phase == DatabasePhase::Error {
-                "Retry"
+                "Retry local port"
             } else {
-                "Start"
+                "Start local port"
             };
             let (target, action) = (id.clone(), if running { PortAction::Stop } else { PortAction::Start });
             let button = ui::small_button(
@@ -1401,7 +1403,7 @@ impl DatabasesPage {
                     ui::small_button(
                         ElementId::NamedInteger("database-open".into(), index as u64),
                         Some("square-terminal"),
-                        "Open",
+                        "Open console",
                     )
                     .outline()
                     .on_click(cx.listener(move |page, _, window, cx| {
@@ -1415,7 +1417,7 @@ impl DatabasesPage {
     fn table(&self, rows: Vec<AnyElement>, matched: bool, cx: &App) -> Div {
         let head = ui::table_head(cx)
             .child(ui::cell().w(relative(DATABASE)).child("Database"))
-            .child(ui::cell().w(relative(CONNECTION)).child("Connection"))
+            .child(ui::cell().w(relative(CONNECTION)).child(if self.ports.is_some() { "Local port" } else { "Connection" }))
             .child(ui::cell().flex_1());
         ui::table(cx).child(head).children(rows).when(!matched, |table| {
             table.child(
@@ -1774,7 +1776,7 @@ impl DatabasesPage {
                                 "Start the local port to let other apps connect; the SQL console works without it."
                             }))
                             .child(
-                                ui::small_button("database-details-start", None, if failed { "Retry" } else { "Start" })
+                                ui::small_button("database-details-start", None, if failed { "Retry local port" } else { "Start local port" })
                                     .primary()
                                     .disabled(ports_busy || !has_row)
                                     .on_click(cx.listener(move |page, _, window, cx| {
@@ -1795,7 +1797,7 @@ impl DatabasesPage {
                                     .child("The local port is running. Copy the connection URL and password to use it from other apps."),
                             )
                             .child(
-                                ui::small_button("database-details-stop", Some("square"), "Stop")
+                                ui::small_button("database-details-stop", Some("square"), "Stop local port")
                                     .outline()
                                     .disabled(ports_busy || !has_row)
                                     .on_click(cx.listener(move |page, _, window, cx| {
@@ -1994,7 +1996,7 @@ impl DatabasesPage {
         let open = console.then(|| {
             let target = database.id.clone();
             div().flex().child(
-                ui::small_button("database-details-open", Some("square-terminal"), "Open")
+                ui::small_button("database-details-open", Some("square-terminal"), "Open console")
                     .primary()
                     .on_click(cx.listener(move |page, _, window, cx| {
                         page.launch(Open::Database(target.clone()), window, cx)
