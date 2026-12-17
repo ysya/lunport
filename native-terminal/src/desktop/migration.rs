@@ -1,4 +1,5 @@
 //! Foreground review of an existing workspace before regular desktop services start.
+use crate::i18n::{message, tr};
 mod smoke;
 use crate::ui;
 use gpui::{
@@ -47,13 +48,13 @@ pub(crate) fn run(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(gpui::TitlebarOptions {
-                    title: Some(WINDOW_TITLE.into()),
+                    title: Some(tr(WINDOW_TITLE).into()),
                     ..Default::default()
                 }),
                 ..crate::window_options()
             },
             |window, cx| {
-                window.set_window_title(WINDOW_TITLE);
+                window.set_window_title(tr(WINDOW_TITLE));
                 let view = cx.new(|cx| Migration::new(gate, handle, host, None, window, cx));
                 let weak = view.downgrade();
                 window.on_window_should_close(cx, move |_, cx| {
@@ -232,7 +233,7 @@ impl Migration {
                             Ok(listener) => listener,
                             Err(error) => {
                                 v.status = None;
-                                v.error = Some(format!("The migrated library could not start the desktop listener. Close and reopen Lunport. {error}"));
+                                v.error = Some(message("The migrated library could not start the desktop listener. Close and reopen Lunport. {0}", &[&error]));
                                 cx.notify();
                                 return;
                             }
@@ -313,21 +314,21 @@ fn muted(text: impl Into<SharedString>, cx: &App) -> gpui::Div {
 impl Migration {
     fn landing(&self, cx: &mut Context<Self>) -> Div {
         let pending = self.status.as_ref().is_some_and(|status| !status.pending.is_empty());
-        let open = if pending { "Review pending migrations" } else { "Preview migration" };
+        let open = if pending { tr("Review pending migrations") } else { tr("Preview migration") };
         let ready = self.status.as_ref().is_some_and(Status::ready);
         div().size_full().flex().items_center().justify_center().p(rems(1.5))
             .child(div().max_w(rems(31.)).flex().flex_col().items_center().gap(rems(1.))
-                .child(div().text_size(rems(1.55)).font_weight(FontWeight::SEMIBOLD).child("Your existing workspace"))
-                .child(muted("Lunport now keeps hosts, keys and Groups in its own library. Preview the saved OpenSSH workspace, then copy its hosts and keys into the library; the original files stay where they are.", cx).text_center())
+                .child(div().text_size(rems(1.55)).font_weight(FontWeight::SEMIBOLD).child(tr("Your existing workspace")))
+                .child(muted(tr("Lunport now keeps hosts, keys and Groups in its own library. Preview the saved OpenSSH workspace, then copy its hosts and keys into the library; the original files stay where they are."), cx).text_center())
                 .child(if ready {
-                    button("open-library", "Open library", self.busy, cx, |view, window, cx| view.start(Job::Enter, window, cx)).primary()
+                    button("open-library", tr("Open library"), self.busy, cx, |view, window, cx| view.start(Job::Enter, window, cx)).primary()
                 } else {
                     button("open-review", open, self.busy, cx, |view, _, cx| {
                         view.panel = true;
                         cx.notify();
                     }).primary()
                 })
-                .child(button("retry-workspace", "Retry", self.busy, cx, |view, window, cx| view.start(Job::Refresh, window, cx)).outline())
+                .child(button("retry-workspace", tr("Retry"), self.busy, cx, |view, window, cx| view.start(Job::Refresh, window, cx)).outline())
                 .children(self.status.as_ref().and_then(|status| status.reason.as_deref())
                     .map(|reason| muted(crate::ai_request::reveal(reason), cx).text_center()))
                 .children(self.error.as_ref().map(|error| ui::alert(crate::ai_request::reveal(error), None, cx))))
@@ -364,65 +365,62 @@ impl Migration {
 
     fn review_fields(&self, review: &Review, cx: &mut Context<Self>) -> Div {
         let p = review.preview();
-        let mut section = ui::section("Migration preview", None, None, cx)
-            .child(div().text_size(rems(0.875)).child(format!(
-                "{} hosts · {} keys · {} selected spaces",
-                p.host_count, p.key_count, p.selected_space_ids.len()
-            )))
-            .child(ui::hint(format!("Saved source: {} · Account format {}", crate::ai_request::reveal(&p.source_kind), p.account_schema), cx));
+        let mut section = ui::section(tr("Migration preview"), None, None, cx)
+            .child(div().text_size(rems(0.875)).child(message("{0} hosts · {1} keys · {2} selected spaces", &[&p.host_count, &p.key_count, &p.selected_space_ids.len()])))
+            .child(ui::hint(message("Saved source: {0} · Account format {1}", &[&crate::ai_request::reveal(&p.source_kind), &p.account_schema]), cx));
         if !p.diagnostics.is_empty() {
-            section = section.child(div().text_size(rems(0.875)).font_weight(FontWeight::MEDIUM).child("Preview notes"));
+            section = section.child(div().text_size(rems(0.875)).font_weight(FontWeight::MEDIUM).child(tr("Preview notes")));
             for note in &p.diagnostics {
                 let fragments = std::iter::once(crate::ai_request::reveal(&note.code).replace('_', " "))
-                    .chain(note.host_id.as_ref().map(|id| format!("Host {}", crate::ai_request::reveal(id))))
-                    .chain(note.space_id.as_ref().map(|id| format!("Space {}", crate::ai_request::reveal(id))))
+                    .chain(note.host_id.as_ref().map(|id| message("Host {0}", &[&crate::ai_request::reveal(id)])))
+                    .chain(note.space_id.as_ref().map(|id| message("Space {0}", &[&crate::ai_request::reveal(id)])))
                     .collect::<Vec<_>>();
                 section = section.child(ui::hint(fragments.join(" · "), cx));
             }
         }
         section
             .when(!p.can_confirm, |section| section.child(ui::hint(
-                "This preview cannot be confirmed. Resolve the listed issues and preview again.", cx,
+                tr("This preview cannot be confirmed. Resolve the listed issues and preview again."), cx,
             ).text_color(cx.theme().danger)))
-            .child(ui::hint("Migration uses saved settings. Save any edits before confirming. Existing sources are retained for recovery.", cx))
+            .child(ui::hint(tr("Migration uses saved settings. Save any edits before confirming. Existing sources are retained for recovery."), cx))
             .child(Checkbox::new("migration-compatibility")
                 .disabled(self.busy || !p.can_confirm)
                 .checked(self.compatible)
-                .label("I have saved my edits. The old apps are stopped or all participating devices use a compatible version.")
+                .label(tr("I have saved my edits. The old apps are stopped or all participating devices use a compatible version."))
                 .on_click(cx.listener(|view, checked, _, cx| {
                     view.compatible = *checked;
                     cx.notify();
                 })))
-            .child(button("migration-source-details", "Reviewed source details", false, cx, |view, _, cx| {
+            .child(button("migration-source-details", tr("Reviewed source details"), false, cx, |view, _, cx| {
                 view.source_details = !view.source_details;
                 cx.notify();
             }).ghost())
             .when(self.source_details, |section| {
-                section.child(muted(format!("Digest {}", p.source_digest), cx).font_family(ui::mono(cx)))
-                    .children(p.selected_space_ids.iter().map(|id| muted(format!("Space {id}"), cx).font_family(ui::mono(cx))))
+                section.child(muted(message("Digest {0}", &[&p.source_digest]), cx).font_family(ui::mono(cx)))
+                    .children(p.selected_space_ids.iter().map(|id| muted(message("Space {0}", &[&id]), cx).font_family(ui::mono(cx))))
             })
             .child(ui::action_bar("", div()
-                .child(button("back", "Cancel preview", self.busy, cx, |view, _, cx| {
+                .child(button("back", tr("Cancel preview"), self.busy, cx, |view, _, cx| {
                     view.clear_draft();
                     cx.notify();
                 }).outline())
-                .child(button("confirm", "Confirm migration", self.busy || !p.can_confirm || !self.compatible, cx, Self::confirm).primary()), cx)
+                .child(button("confirm", tr("Confirm migration"), self.busy || !p.can_confirm || !self.compatible, cx, Self::confirm).primary()), cx)
                 .px(px(0.)).bg(gpui::transparent_black()))
     }
 
     fn pending_migrations(&self, cx: &mut Context<Self>) -> Div {
-        let refresh = button("refresh-pending", "Refresh pending migrations", self.busy, cx, |view, window, cx| {
+        let refresh = button("refresh-pending", tr("Refresh pending migrations"), self.busy, cx, |view, window, cx| {
             view.start(Job::Pending, window, cx);
         }).outline();
-        let section = ui::section("Pending migrations", None, Some(refresh.into_any_element()), cx);
+        let section = ui::section(tr("Pending migrations"), None, Some(refresh.into_any_element()), cx);
         if self.pending_error {
-            return section.child(ui::alert("Pending migrations could not be read.", None, cx));
+            return section.child(ui::alert(tr("Pending migrations could not be read."), None, cx));
         }
         let Some(status) = &self.status else {
-            return section.child(muted("Loading pending migrations…", cx));
+            return section.child(muted(tr("Loading pending migrations…"), cx));
         };
         if status.pending.is_empty() {
-            return section.child(muted("No pending migrations.", cx));
+            return section.child(muted(tr("No pending migrations."), cx));
         }
         let border = cx.theme().border;
         let mut list = div().flex().flex_col().gap(rems(1.));
@@ -430,7 +428,7 @@ impl Migration {
             let journal = item.clone();
             let resume = button(
                 SharedString::from(format!("resume-{}", item.migration_id)),
-                "Resume migration", self.busy || item.phase == "invalid", cx,
+                tr("Resume migration"), self.busy || item.phase == "invalid", cx,
                 move |view, window, cx| view.resume(journal.clone(), window, cx),
             ).outline().flex_none();
             list = list.child(
@@ -439,7 +437,7 @@ impl Migration {
                     .when(index > 0, |row| row.border_t_1().border_color(border))
                     .child(div().min_w_0()
                         .child(div().text_size(rems(0.75)).font_family(ui::mono(cx)).child(crate::ai_request::reveal(&item.migration_id)))
-                        .child(ui::hint(format!("{} · {} hosts · {} keys", crate::ai_request::reveal(&item.phase), item.host_count, item.key_count), cx)))
+                        .child(ui::hint(message("{0} · {1} hosts · {2} keys", &[&crate::ai_request::reveal(&item.phase), &item.host_count, &item.key_count]), cx)))
                     .child(resume),
             );
         }
@@ -457,30 +455,30 @@ impl Render for Migration {
         let busy = self.busy;
         let complete = self.receipt.as_ref().is_some_and(|receipt| receipt.complete);
         let current = if self.receipt.is_some() { 2 } else if self.review.is_some() { 1 } else { 0 };
-        let close = button("close-migration", "Close migration", busy, cx, |view, _, cx| {
+        let close = button("close-migration", tr("Close migration"), busy, cx, |view, _, cx| {
             view.clear_draft();
             view.panel = false;
             view.error = None;
             cx.notify();
         }).outline();
         let mut form = ui::page("workspace-migration")
-            .child(ui::page_header(WINDOW_TITLE, None,
-                Some("Preview the saved workspace to see how many hosts and keys it holds before starting migration. The preview is read-only.".into()),
+            .child(ui::page_header(tr(WINDOW_TITLE), None,
+                Some(tr("Preview the saved workspace to see how many hosts and keys it holds before starting migration. The preview is read-only.").into()),
                 Some(div().child(close)), cx))
-            .child(ui::workflow_steps(&["Saved workspace", "Review", "Finish"], current, complete, cx));
+            .child(ui::workflow_steps(&[tr("Saved workspace"), tr("Review"), tr("Finish")], current, complete, cx));
         if let Some(error) = &self.error {
             form = form.child(ui::alert(crate::ai_request::reveal(error), None, cx).flex_none());
         }
         if let Some(receipt) = &self.receipt {
             let mut result = ui::notice(cx).flex_none()
-                .child(div().font_weight(FontWeight::MEDIUM).child(if complete { "Migration completed" } else { "Migration pending" }))
+                .child(div().font_weight(FontWeight::MEDIUM).child(if complete { tr("Migration completed") } else { tr("Migration pending") }))
                 .child(ui::hint(format!("{} · {}", crate::ai_request::reveal(&receipt.phase), crate::ai_request::reveal(&receipt.migration_id)), cx));
             if !complete {
-                result = result.child(ui::hint("Migration progress is retained when this panel closes. Resume this operation to continue; closing does not undo completed steps.", cx));
+                result = result.child(ui::hint(tr("Migration progress is retained when this panel closes. Resume this operation to continue; closing does not undo completed steps."), cx));
                 if let Some(journal) = self.status.as_ref().and_then(|status| {
                     status.pending.iter().find(|item| item.migration_id == receipt.migration_id && item.phase != "invalid")
                 }).cloned() {
-                    result = result.child(div().child(button("resume-receipt", "Resume migration", busy, cx,
+                    result = result.child(div().child(button("resume-receipt", tr("Resume migration"), busy, cx,
                         move |view, window, cx| view.resume(journal.clone(), window, cx)).primary()));
                 }
             }
@@ -489,15 +487,15 @@ impl Render for Migration {
         if let Some(review) = &self.review {
             form = form.child(self.review_fields(review, cx));
         } else if self.receipt.is_none() && self.status.as_ref().is_some_and(Status::can_preview) {
-            form = form.child(ui::section("Saved workspace", None, None, cx)
-                .child(self.source_code("Sync code (optional)", "Leave this blank to preview the stored account. Supply a code for an older account or if the stored code is unavailable.", window, cx))
+            form = form.child(ui::section(tr("Saved workspace"), None, None, cx)
+                .child(self.source_code(tr("Sync code (optional)"), tr("Leave this blank to preview the stored account. Supply a code for an older account or if the stored code is unavailable."), window, cx))
                 .child(ui::action_bar("", div()
-                    .child(button("clear-code", "Clear code", busy, cx, |view, _, cx| {
+                    .child(button("clear-code", tr("Clear code"), busy, cx, |view, _, cx| {
                         view.clear_draft();
                         view.error = None;
                         cx.notify();
                     }).outline())
-                    .child(button("preview", if busy { "Preparing preview…" } else { "Preview migration" }, busy, cx, |view, window, cx| {
+                    .child(button("preview", if busy { tr("Preparing preview…") } else { tr("Preview migration") }, busy, cx, |view, window, cx| {
                         let words = view.take_code(cx);
                         view.start(Job::Preview(words), window, cx);
                     }).primary()), cx).px(px(0.)).bg(gpui::transparent_black())));
@@ -505,14 +503,14 @@ impl Render for Migration {
         if self.receipt.as_ref().is_some_and(|receipt| !receipt.complete)
             || self.status.as_ref().is_some_and(|status| !status.pending.is_empty())
         {
-            let field = self.source_code("Migration recovery code (optional)", "Supply the original sync code if this device no longer has the staged account key. It is used only for the selected resume operation.", window, cx);
+            let field = self.source_code(tr("Migration recovery code (optional)"), tr("Supply the original sync code if this device no longer has the staged account key. It is used only for the selected resume operation."), window, cx);
             let empty = self.code.as_ref().is_none_or(|input| input.read(cx).value().is_empty());
-            form = form.child(field.child(div().flex().child(button("clear-recovery", "Clear recovery code", busy || empty, cx,
+            form = form.child(field.child(div().flex().child(button("clear-recovery", tr("Clear recovery code"), busy || empty, cx,
                 |view, _, cx| { view.code = None; cx.notify(); }).outline())));
         }
         form = form.child(self.pending_migrations(cx));
         if self.status.as_ref().is_some_and(Status::ready) {
-            form = form.child(div().child(button("open-library", "Open library", busy, cx, |view, window, cx| view.start(Job::Enter, window, cx)).primary()));
+            form = form.child(div().child(button("open-library", tr("Open library"), busy, cx, |view, window, cx| view.start(Job::Enter, window, cx)).primary()));
         }
         root.child(form)
     }
@@ -536,13 +534,13 @@ pub(crate) fn preview(state: &str, cx: &mut App) {
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     titlebar: Some(gpui::TitlebarOptions {
-                        title: Some(WINDOW_TITLE.into()),
+                        title: Some(tr(WINDOW_TITLE).into()),
                         ..Default::default()
                     }),
                     ..crate::window_options()
                 },
                 |window, cx| {
-                    window.set_window_title(WINDOW_TITLE);
+                    window.set_window_title(tr(WINDOW_TITLE));
                     let view = cx.new(|cx| {
                         let status = pending.then(smoke::pending_fixture);
                         let mut view = Migration::new(gate, handle, false, status, window, cx);

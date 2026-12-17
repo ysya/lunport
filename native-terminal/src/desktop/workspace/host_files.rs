@@ -1,4 +1,5 @@
 //! Browse a saved host's folders and move one file at a time. A transfer ends with its tab.
+use crate::i18n::{message, tr};
 mod render;
 mod smoke;
 pub(super) use smoke::smoke;
@@ -275,8 +276,8 @@ impl HostFiles {
                 match result {
                     Ok(_) => {
                         let done = match direction {
-                            TransferDirection::Upload => "File uploaded",
-                            TransferDirection::Download => "File downloaded",
+                            TransferDirection::Upload => tr("File uploaded"),
+                            TransferDirection::Download => tr("File downloaded"),
                         };
                         view.message = Some(format!("{done} · {name}"));
                         view.load(cx);
@@ -304,20 +305,20 @@ impl HostFiles {
     fn dropped(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
         match paths {
             [path] => self.upload(path.clone(), window, cx),
-            _ => self.fail("Choose one file at a time", cx),
+            _ => self.fail(tr("Choose one file at a time"), cx),
         }
     }
 
     fn upload(&mut self, local: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let Some(folder) = self.folder.as_ref().filter(|_| !self.loading) else {
             return self.fail(
-                "Wait for the remote folder to load, then drop the file again.",
+                tr("Wait for the remote folder to load, then drop the file again."),
                 cx,
             );
         };
         if self.active.is_some() || self.choosing {
             return self.fail(
-                "Finish the current transfer before uploading another file.",
+                tr("Finish the current transfer before uploading another file."),
                 cx,
             );
         }
@@ -326,11 +327,11 @@ impl HostFiles {
             .and_then(|name| name.to_str())
             .map(str::to_owned)
         else {
-            return self.fail("Choose a file with a name.", cx);
+            return self.fail(tr("Choose a file with a name."), cx);
         };
         let existing = folder.entries.iter().find(|entry| entry.name == name);
         if existing.is_some_and(|entry| entry.kind != EntryKind::File) {
-            return self.fail("A remote folder or link already has this name.", cx);
+            return self.fail(tr("A remote folder or link already has this name."), cx);
         }
         let mut request = FileTransfer {
             direction: TransferDirection::Upload,
@@ -345,9 +346,9 @@ impl HostFiles {
         self.choosing = true;
         let answer = window.prompt(
             PromptLevel::Warning,
-            &format!("Replace {name} on {}?", self.alias),
+            &message("Replace {0} on {1}?", &[&name, &self.alias]),
             None,
-            &["Cancel", "Replace"],
+            &[tr("Cancel"), tr("Replace")],
             cx,
         );
         cx.spawn(async move |view, cx| {
@@ -373,7 +374,7 @@ impl HostFiles {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Upload".into()),
+            prompt: Some(tr("Upload").into()),
         });
         cx.spawn_in(window, async move |view, cx| {
             let chosen = chosen.await;
@@ -384,7 +385,7 @@ impl HostFiles {
                         view.upload(paths.remove(0), window, cx)
                     }
                     Ok(Ok(_)) => {}
-                    _ => view.error = Some("Could not open the file picker.".into()),
+                    _ => view.error = Some(tr("Could not open the file picker.").into()),
                 }
                 cx.notify();
             });
@@ -463,7 +464,7 @@ impl Workspace {
         self.notice = None;
         self.tabs.push(Tab {
             id,
-            name: format!("{} · Files", host.name),
+            name: message("{0} · Files", &[&host.name]),
             content: Content::HostFiles(view),
         });
         self.select(id, window, cx);

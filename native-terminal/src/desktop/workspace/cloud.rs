@@ -1,4 +1,5 @@
 //! User-initiated Google Cloud account and PAM management, and the hosts that connect through IAP.
+use crate::i18n::{message, tr};
 use gpui::{App, Context, Entity, PromptLevel, SharedString, Window, div, prelude::*};
 use gpui_component::input::{InputEvent, InputState};
 use lunport_service::desktop_core::{DesktopCore, cloud::*};
@@ -196,7 +197,7 @@ impl CloudDocument {
         // A preview reaches neither gcloud nor Google: it shows what it was given.
         #[cfg(debug_assertions)]
         if preview::previewing() {
-            self.error = Some("The preview does not run gcloud or call Google.".into());
+            self.error = Some(tr("The preview does not run gcloud or call Google.").into());
             cx.notify();
             return;
         }
@@ -349,7 +350,7 @@ impl CloudDocument {
             PromptLevel::Warning,
             title,
             Some(details),
-            &["Cancel", label],
+            &[tr("Cancel"), label],
             cx,
         );
         cx.spawn_in(w, async move |view, cx| {
@@ -414,7 +415,7 @@ impl CloudDocument {
                 account,
             }) => {
                 if form::text(id, cx).is_empty() {
-                    self.error = Some("Enter a project ID, or a folder or organization number.".into());
+                    self.error = Some(tr("Enter a project ID, or a folder or organization number.").into());
                     cx.notify();
                     return;
                 }
@@ -423,7 +424,7 @@ impl CloudDocument {
                 let acct = account.value(cx);
                 self.run(false, w, cx, move |core, _, _, _| {
                     core.save_cloud_scope(&parent, &loc, acct)?;
-                    Ok(Outcome::Changed("Search scope saved.".into()))
+                    Ok(Outcome::Changed(tr("Search scope saved.").into()))
                 });
             }
             Some(Form::Grant {
@@ -435,10 +436,7 @@ impl CloudDocument {
                 let seconds = match form::minutes(duration, cx) {
                     Ok(v) if v / 60 <= words::max_minutes(row) => v,
                     Ok(_) => {
-                        self.error = Some(format!(
-                            "Enter a whole number from 1 to {} minutes.",
-                            words::max_minutes(row)
-                        ));
+                        self.error = Some(message("Enter a whole number from 1 to {0} minutes.", &[&words::max_minutes(row)]));
                         cx.notify();
                         return;
                     }
@@ -454,7 +452,7 @@ impl CloudDocument {
                 let reason = form::text(reason, cx);
                 let row = row.clone();
                 if reason.is_empty() {
-                    self.error = Some("Enter a justification for Google PAM.".into());
+                    self.error = Some(tr("Enter a justification for Google PAM.").into());
                     cx.notify();
                     return;
                 }
@@ -473,18 +471,18 @@ impl CloudDocument {
             "{} · {} · {}",
             words::parent_label(&scope.parent),
             scope.location,
-            scope.account.as_deref().unwrap_or(words::ACTIVE_ACCOUNT)
+            scope.account.as_deref().unwrap_or(tr(words::ACTIVE_ACCOUNT))
         );
         self.confirm(
-            "Remove this PAM search scope?",
+            tr("Remove this PAM search scope?"),
             &caption,
-            "Remove",
+            tr("Remove"),
             w,
             cx,
             move |v, w, cx| {
                 v.run(false, w, cx, move |core, _, _, _| {
                     core.remove_cloud_scope(&scope)?;
-                    Ok(Outcome::Changed("Search scope removed.".into()))
+                    Ok(Outcome::Changed(tr("Search scope removed.").into()))
                 })
             },
         );

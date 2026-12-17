@@ -141,10 +141,10 @@ mod x11 {
                 name
             };
             if name.value == title.as_bytes() && found.replace(id).is_some() {
-                return Err("More than one desktop window matches.".into());
+                return Err(crate::i18n::tr("More than one desktop window matches.").into());
             }
         }
-        let id = found.ok_or("The desktop window is not mapped.")?;
+        let id = found.ok_or(crate::i18n::tr("The desktop window is not mapped."))?;
         connection.unmap_window(id)?.check()?;
         Ok(id)
     }
@@ -152,7 +152,7 @@ mod x11 {
         let (connection, _) = x11rb::connect(None)?;
         let atoms = Atoms::new(&connection)?.reply()?;
         if owner(&connection, id, &atoms)? != std::process::id() {
-            return Err("The hidden desktop window changed.".into());
+            return Err(crate::i18n::tr("The hidden desktop window changed.").into());
         }
         connection.map_window(id)?.check()?;
         Ok(())
@@ -164,6 +164,6 @@ mod x11 {
         Ok(property
             .value32()
             .and_then(|mut values| values.next())
-            .ok_or("Missing owner")?)
+            .ok_or(crate::i18n::tr("Missing owner"))?)
     }
 }

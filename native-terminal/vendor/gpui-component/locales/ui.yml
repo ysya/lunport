@@ -106,6 +106,9 @@ Select:
     en: "Please select"
     zh-CN: "请选择"
     zh-HK: "請選擇"
+    zh-TW: "請選擇"
+    ja: 選択してください
+    ko: 선택하세요
     it: Seleziona
 Dock:
   Unnamed:
@@ -143,59 +146,98 @@ Dialog:
     en: OK
     zh-CN: 确定
     zh-HK: 確定
+    zh-TW: 確定
+    ja: OK
+    ko: 확인
     it: OK
   cancel:
     en: Cancel
     zh-CN: 取消
     zh-HK: 取消
+    zh-TW: 取消
+    ja: キャンセル
+    ko: 취소
     it: Annulla
 List:
   search_placeholder:
     en: Search...
     zh-CN: 搜索...
     zh-HK: 搜索...
+    zh-TW: 搜尋…
+    ja: 検索…
+    ko: 검색…
     it: Ricerca...
 Input:
   Replace:
     en: Replace
     zh-CN: 替换
     zh-HK: 替換
+    zh-TW: 替換
+    ja: 置換
+    ko: 바꾸기
   Replace All:
     en: Replace All
     zh-CN: 全部替换
     zh-HK: 全部替換
+    zh-TW: 全部替換
+    ja: すべて置換
+    ko: 모두 바꾸기
   Cut:
     en: Cut
     zh-CN: 剪切
     zh-HK: 剪切
+    zh-TW: 剪切
+    ja: 切り取り
+    ko: 잘라내기
   Copy:
     en: Copy
     zh-CN: 复制
     zh-HK: 複製
+    zh-TW: 複製
+    ja: コピー
+    ko: 복사
   Paste:
     en: Paste
     zh-CN: 粘贴
     zh-HK: 貼上
+    zh-TW: 貼上
+    ja: 貼り付け
+    ko: 붙여넣기
   Select All:
     en: Select All
     zh-CN: 全选
     zh-HK: 全選
+    zh-TW: 全選
+    ja: すべて選択
+    ko: 모두 선택
   Go to Definition:
     en: Go to Definition
     zh-CN: 跳转到定义
     zh-HK: 跳轉到定義
+    zh-TW: 移至定義
+    ja: 定義へ移動
+    ko: 정의로 이동
   Show Code Actions:
     en: Show Code Actions
     zh-CN: 显示代码操作
     zh-HK: 顯示代碼操作
+    zh-TW: 顯示程式碼動作
+    ja: コードアクションを表示
+    ko: 코드 작업 표시
 Settings:
   search_placeholder:
     en: Search...
     zh-CN: 搜索...
     zh-HK: 搜索...
+    zh-TW: 搜尋…
+    ja: 検索…
+    ko: 검색…
     it: Ricerca...
   Reset All:
     en: Reset All
     zh-CN: 重置全部
     zh-HK: 重置全部
+    zh-TW: 重置全部
+    ja: すべてリセット
+    ko: 모두 초기화
     it: Resetta Tutto

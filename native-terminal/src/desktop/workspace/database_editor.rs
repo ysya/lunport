@@ -1,5 +1,6 @@
 //! Native foreground management of saved database connections, laid out as the web interface's database editor: the kind step
 //! of a new database, then the kind's own fields, over Cancel and Save database.
+use crate::i18n::{message, tr};
 use crate::ui;
 use gpui::{
     AnyElement, App, Context, ElementId, Entity, EventEmitter, FocusHandle, Focusable,
@@ -280,7 +281,7 @@ impl DatabaseEditor {
                     Ok((saved, login)) => cx.emit(DatabaseSaved {
                         id: saved.database.id,
                         lost: login.err().map(|error| {
-                            format!("The database was saved, but its password was not: {error}")
+                            message("The database was saved, but its password was not: {0}", &[&error])
                         }),
                     }),
                     Err(error) => this.error = Some(error),
@@ -300,7 +301,7 @@ impl DatabaseEditor {
         };
         let (title, detail) =
             crate::databases::forget_password_question(&shown(&original.database.name), original.synced);
-        let answer = window.prompt(PromptLevel::Warning, &title, Some(detail), &["Cancel", "Forget password"], cx);
+        let answer = window.prompt(PromptLevel::Warning, &title, Some(detail), &[tr("Cancel"), tr("Forget password")], cx);
         cx.spawn_in(window, async move |view, cx| {
             if answer.await.ok() == Some(1) {
                 let _ = view.update(cx, |this, cx| this.forget(cx));
@@ -349,7 +350,7 @@ impl DatabaseEditor {
             original.synced,
             original.database.is_cloud_sql(),
         );
-        let answer = window.prompt(PromptLevel::Warning, &title, Some(detail), &["Cancel", "Delete database"], cx);
+        let answer = window.prompt(PromptLevel::Warning, &title, Some(detail), &[tr("Cancel"), tr("Delete database")], cx);
         let core = self.core.clone();
         cx.spawn_in(window, async move |view, cx| {
             let result = if answer.await.ok() == Some(1) {
@@ -389,19 +390,19 @@ impl DatabaseEditor {
         }
         if self.action == PasswordAction::Save && !idle {
             notes.push(if self.syncs {
-                "Saved passwords sync to your devices, end-to-end encrypted.".into()
+                tr("Saved passwords sync to your devices, end-to-end encrypted.").into()
             } else {
-                "Kept in this computer's keychain.".into()
+                tr("Kept in this computer's keychain.").into()
             });
         }
         if self.action == PasswordAction::Remember && typed {
-            notes.push("Lunport keeps this password until it quits, then asks again.".into());
+            notes.push(tr("Lunport keeps this password until it quits, then asks again.").into());
         }
         if saved && self.syncs && saved_password(self.status) {
-            notes.push("Forget password removes it on all your devices.".into());
+            notes.push(tr("Forget password removes it on all your devices.").into());
         }
         if saved && self.syncs && self.status == PasswordState::Remembered {
-            notes.push("Forget password also removes a saved one on all your devices.".into());
+            notes.push(tr("Forget password also removes a saved one on all your devices.").into());
         }
         let danger = cx.theme().danger;
         let field = div()
@@ -409,7 +410,7 @@ impl DatabaseEditor {
             .gap(rems(0.5))
             .child(div().flex_1().min_w_0().child(ui::field_size(Input::new(&self.password).disabled(self.busy))))
             .child(
-                ui::button("password-shown", None, if self.revealed { "Hide" } else { "Show" })
+                ui::button("password-shown", None, if self.revealed { tr("Hide") } else { tr("Show") })
                     .outline()
                     .h(rems(2.4))
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -421,7 +422,7 @@ impl DatabaseEditor {
             );
         let keep = segmented(
             "password-keep",
-            &["Save password", "Ask when connecting"],
+            &[tr("Save password"), tr("Ask when connecting")],
             Some(if self.action == PasswordAction::Save { 0 } else { 1 }),
             idle || self.busy,
             |editor, index, _, _| {
@@ -437,7 +438,7 @@ impl DatabaseEditor {
             .flex()
             .flex_col()
             .gap(rems(0.5))
-            .child(ui::field_label("Password"))
+            .child(ui::field_label(tr("Password")))
             .child(field)
             .child(keep)
             .children(notes.into_iter().map(|note| ui::hint(note, cx)))
@@ -450,7 +451,7 @@ impl DatabaseEditor {
                     ui::small_button(
                         "forget-password",
                         Some(if self.forgetting { "loader-circle" } else { "key-round" }),
-                        "Forget password",
+                        tr("Forget password"),
                     )
                     .outline()
                     .disabled(self.forgetting || self.busy)
@@ -464,7 +465,7 @@ impl DatabaseEditor {
             && self.action == PasswordAction::Remember
             && saved_password(self.status)
         {
-            group = group.child(ui::hint("This removes the saved password on all your devices.", cx));
+            group = group.child(ui::hint(tr("This removes the saved password on all your devices."), cx));
         }
         group.into_any_element()
     }
@@ -520,19 +521,19 @@ impl DatabaseEditor {
                                     .font_weight(FontWeight::MEDIUM)
                                     .child(kind_label(kind)),
                             )
-                            .child(ui::hint(description, cx)),
+                            .child(ui::hint(tr(description), cx)),
                     ),
             );
         }
         let footer = ui::dialog_footer(
             div()
                 .child(
-                    ui::button("database-kind-cancel", None, "Cancel")
+                    ui::button("database-kind-cancel", None, tr("Cancel"))
                         .outline()
                         .on_click(cx.listener(|this, _, window, cx| this.request_close(window, cx))),
                 )
                 .child(
-                    ui::button("database-kind-continue", None, "Continue")
+                    ui::button("database-kind-continue", None, tr("Continue"))
                         .primary()
                         .disabled(self.kind.is_none())
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -625,18 +626,18 @@ impl DatabaseEditor {
 /// What the editor says of the password this device holds for the saved server.
 fn password_line(state: PasswordState, syncs: bool) -> &'static str {
     match state {
-        PasswordState::Saved if syncs => "A password is saved. It syncs to your devices.",
-        PasswordState::Saved => "A password is saved in the keychain.",
-        PasswordState::Remembered => "Remembered until Lunport quits.",
-        PasswordState::None => "No password is saved.",
+        PasswordState::Saved if syncs => tr("A password is saved. It syncs to your devices."),
+        PasswordState::Saved => tr("A password is saved in the keychain."),
+        PasswordState::Remembered => tr("Remembered until Lunport quits."),
+        PasswordState::None => tr("No password is saved."),
         PasswordState::Stale => {
-            "The saved password belongs to earlier settings of this database. Enter it again."
+            tr("The saved password belongs to earlier settings of this database. Enter it again.")
         }
-        PasswordState::Refused => "The saved password was refused. Enter the current one.",
+        PasswordState::Refused => tr("The saved password was refused. Enter the current one."),
         PasswordState::Conflict => {
-            "This password was changed on two devices. Choose which to keep in Sync."
+            tr("This password was changed on two devices. Choose which to keep in Sync.")
         }
-        PasswordState::Locked => "Unlock your library to use the saved password.",
+        PasswordState::Locked => tr("Unlock your library to use the saved password."),
     }
 }
 
@@ -645,18 +646,18 @@ impl Render for DatabaseEditor {
         self.sync_test(cx);
         let kind = self.form.as_ref().map(|form| form.draft.kind());
         let title = if self.original.is_some() {
-            "Edit database"
+            tr("Edit database")
         } else {
-            "New database"
+            tr("New database")
         };
         let description = match kind {
-            None => "Choose the kind of database to add.",
+            None => tr("Choose the kind of database to add."),
             Some(DatabaseKind::CloudSql) => {
-                "Lunport signs in with your Google account, asks for a PAM grant when the database needs one, and can open a local port for your other apps."
+                tr("Lunport signs in with your Google account, asks for a PAM grant when the database needs one, and can open a local port for your other apps.")
             }
-            Some(DatabaseKind::Sqlite) => "Lunport opens the database file on this computer.",
+            Some(DatabaseKind::Sqlite) => tr("Lunport opens the database file on this computer."),
             Some(_) => {
-                "Lunport connects to the server directly or through a host of your library, and keeps its password in the keychain if you choose."
+                tr("Lunport connects to the server directly or through a host of your library, and keeps its password in the keychain if you choose.")
             }
         };
         let muted = cx.theme().muted_foreground;
@@ -668,12 +669,12 @@ impl Render for DatabaseEditor {
                     div()
                         .text_size(rems(0.75))
                         .text_color(muted)
-                        .child(format!("Type: {}", kind_label(kind)))
+                        .child(message("Type: {0}", &[&kind_label(kind)]))
                 })),
             )
             .child(
                 div().absolute().top(rems(1.)).right(rems(1.)).child(
-                    ui::icon_button("database-editor-close", "close", "Close")
+                    ui::icon_button("database-editor-close", "close", tr("Close"))
                         .on_click(cx.listener(|this, _, window, cx| this.request_close(window, cx))),
                 ),
             );
@@ -725,7 +726,7 @@ impl Render for DatabaseEditor {
             .children(test)
             .when(self.deletes && self.original.is_some(), |left| {
                 left.child(
-                    ui::button("delete-database", Some("trash-2"), "Delete")
+                    ui::button("delete-database", Some("trash-2"), tr("Delete"))
                         .outline()
                         .disabled(busy)
                         .on_click(cx.listener(|this, _, window, cx| this.confirm_delete(window, cx))),
@@ -745,7 +746,7 @@ impl Render for DatabaseEditor {
                         .child(shown(&error))
                 }))
                 .child(
-                    ui::button("cancel-database", None, "Cancel")
+                    ui::button("cancel-database", None, tr("Cancel"))
                         .outline()
                         .disabled(busy)
                         .on_click(cx.listener(|this, _, window, cx| this.request_close(window, cx))),
@@ -754,10 +755,10 @@ impl Render for DatabaseEditor {
                     ui::button(
                         "save-database",
                         busy.then_some("loader-circle"),
-                        if busy { "Saving…" } else { "Save database" },
+                        if busy { tr("Saving…") } else { tr("Save database") },
                     )
                     .primary()
-                    .tooltip(crate::connections::SAVE_TOOLTIP)
+                    .tooltip(tr(crate::connections::SAVE_TOOLTIP))
                     .disabled(busy || !ready)
                     .on_click(cx.listener(|this, _, _, cx| this.submit(cx))),
                 ),

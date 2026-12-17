@@ -2,6 +2,7 @@
 //! the hosts connected to last and every other host, the saved databases and a few commands, narrowed by what is typed. Enter
 //! opens the chosen row, Shift Enter opens a host with tmux, Command or Control Enter edits it, and Alt Enter opens SSH below
 //! the database tab in front.
+use crate::i18n::{message, tr};
 mod score;
 
 use super::*;
@@ -108,7 +109,7 @@ impl Workspace {
             palette.input.update(cx, |input, cx| input.focus(window, cx));
             return;
         }
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search hosts, databases, or open sessions…"));
+        let input = cx.new(|cx| crate::i18n::input("Search hosts, databases, or open sessions…", window, cx));
         input.update(cx, |input, cx| input.focus(window, cx));
         let events = cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change)
@@ -238,7 +239,7 @@ impl Workspace {
                     name: host.name.clone(),
                     address: host.address.clone(),
                     ready: true,
-                    readiness: "Ready".into(),
+                    readiness: tr("Ready").into(),
                     text: format!("{} {}", host.name, host.address),
                 })
                 .collect(),
@@ -263,7 +264,7 @@ impl Workspace {
             icon: Some("server"),
             title: host.name.clone(),
             detail: Some(host.address.clone()),
-            trailing: Trailing::Text(if host.ready { "Connect".into() } else { format!("Edit · {}", host.readiness) }),
+            trailing: Trailing::Text(if host.ready { tr("Connect").into() } else { message("Edit · {0}", &[&tr(&host.readiness)]) }),
             text: host.text.clone(),
         };
         let mut sessions = Vec::new();
@@ -283,7 +284,7 @@ impl Workspace {
                         title: tab.name.clone(),
                         text: format!("{} {address} SSH {host_text}", tab.name),
                         detail: Some(address),
-                        trailing: Trailing::Text(if shell.port.ready.get() { "Switch" } else { "Switch · Connecting…" }.into()),
+                        trailing: Trailing::Text(if shell.port.ready.get() { tr("Switch") } else { tr("Switch · Connecting…") }.into()),
                     });
                 }
                 Content::Tmux(view) if !view.read(cx).ended() => {
@@ -302,7 +303,7 @@ impl Workspace {
                         title: label.clone(),
                         text: format!("{label} {address} SSH tmux {host_text}"),
                         detail: Some(address),
-                        trailing: Trailing::Text(if read.connecting() { "Switch · Connecting…" } else { "Switch" }.into()),
+                        trailing: Trailing::Text(if read.connecting() { tr("Switch · Connecting…") } else { tr("Switch") }.into()),
                     });
                 }
                 Content::Database(_) | Content::Console(_) => {
@@ -319,7 +320,7 @@ impl Workspace {
                         choice: Choice::Database(tab.id),
                         icon: Some("database"),
                         title: tab.name.clone(),
-                        detail: Some("Switch".into()),
+                        detail: Some(tr("Switch").into()),
                         trailing: environment.map_or(Trailing::None, Trailing::Environment),
                         text: format!("{} {target} {} {database_id}", tab.name, environment_word(environment)),
                     });
@@ -354,7 +355,7 @@ impl Workspace {
                 text: format!("{title} tmux {}", host.text),
                 title,
                 detail: None,
-                trailing: Trailing::Text("Resume".into()),
+                trailing: Trailing::Text(tr("Resume").into()),
             }
         }).collect();
         let shown: Vec<&str> = recent_ids.iter().take(RECENT).copied().collect();
@@ -370,7 +371,7 @@ impl Workspace {
                 choice: Choice::SavedDatabase(db.id.clone()),
                 icon: Some("database"),
                 title: db.name.clone(),
-                detail: Some("Open console".into()),
+                detail: Some(tr("Open console").into()),
                 trailing: db.environment.map_or(Trailing::None, Trailing::Environment),
                 text: format!("{} {} {} {}", db.name, db.target, environment_word(db.environment), db.id),
             })
@@ -382,10 +383,10 @@ impl Workspace {
                 .map(|host| Row {
                     choice: Choice::Below(host.id.clone()),
                     icon: Some("panel-bottom"),
-                    title: format!("Open {} below", host.name),
+                    title: message("Open {0} below", &[&host.name]),
                     detail: None,
                     trailing: Trailing::None,
-                    text: format!("Open {} below · {}", host.name, host.text),
+                    text: message("Open {0} below · {1}", &[&host.name, &host.text]),
                 })
                 .collect()
         } else {
@@ -401,19 +402,19 @@ impl Workspace {
             text: format!("{title} {also}"),
         };
         let commands = vec![
-            command(Choice::NewHost, "New host", ""),
-            command(Choice::Settings, "Settings", ""),
-            command(Choice::AiAccess, "AI access", "MCP"),
+            command(Choice::NewHost, tr("New host"), ""),
+            command(Choice::Settings, tr("Settings"), ""),
+            command(Choice::AiAccess, tr("AI access"), "MCP"),
         ];
         let mut groups = [
-            ("Open SSH sessions", sessions),
-            ("Open databases", consoles),
-            ("Recent", recent),
-            ("Recent tmux workspaces", recent_tmux),
-            ("Hosts", others),
-            ("Saved databases", saved),
-            ("Open below the database", below),
-            ("Workspace", commands),
+            (tr("Open SSH sessions"), sessions),
+            (tr("Open databases"), consoles),
+            (tr("Recent"), recent),
+            (tr("Recent tmux workspaces"), recent_tmux),
+            (tr("Hosts"), others),
+            (tr("Saved databases"), saved),
+            (tr("Open below the database"), below),
+            (tr("Workspace"), commands),
         ]
         .into_iter()
         .filter_map(|(heading, rows)| {
@@ -715,7 +716,7 @@ impl Workspace {
                     .py(rems(1.5))
                     .text_center()
                     .text_size(rems(0.875))
-                    .child("No matching connections or commands."),
+                    .child(tr("No matching connections or commands.")),
             );
         }
         let kbd = |key: &'static str| div().font_family(ui::mono(cx)).child(key);
@@ -732,9 +733,9 @@ impl Workspace {
             .border_color(theme.border)
             .text_size(rems(0.75))
             .text_color(theme.muted_foreground)
-            .child(hint(["Shift", "Enter"], "to connect with tmux"));
+            .child(hint(["Shift", "Enter"], tr("to connect with tmux")));
         if self.database_in_front() {
-            footer = footer.child(hint(["Alt", "Enter"], "to open SSH below"));
+            footer = footer.child(hint(["Alt", "Enter"], tr("to open SSH below")));
         }
         let box_ = div()
             .id("quick-connect")

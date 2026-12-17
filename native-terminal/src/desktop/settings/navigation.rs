@@ -42,7 +42,7 @@ impl Category {
 
     pub(super) fn description(self) -> &'static str {
         match self {
-            Self::General => "Startup, window behavior and shortcuts.",
+            Self::General => "Language, startup, window behavior and shortcuts.",
             Self::Appearance => "App appearance, text size and motion.",
             Self::Terminal => "Colors, text size and session behavior for the in-app terminal and tmux.",
             Self::Connections => "Default terminal, file transfers and trusted server identities.",
@@ -104,7 +104,7 @@ pub(super) struct Entry {
 const ENTRIES: &[Entry] = &[
     Entry { category: Category::General, title: "Startup & window", detail: "Menu bar, tray icon, keep running, close Workspace when the last tab closes and launch at login" },
     Entry { category: Category::General, title: "Quick connect", detail: "Global keyboard hotkey shortcut" },
-    Entry { category: Category::General, title: "Language", detail: "Interface language: English" },
+    Entry { category: if cfg!(feature = "owned-core") { Category::General } else { Category::Appearance }, title: "Language", detail: "Language, English, Japanese, Korean, Traditional Chinese, Simplified Chinese" },
     Entry { category: Category::Terminal, title: "Terminal theme", detail: "Lunport, Nord, Dracula, Catppuccin, Tokyo Night, Solarized, One Dark Pro, GitHub, Gruvbox, Rosé Pine, Everforest, Kanagawa; color palette, ANSI, tmux, font and text size, Follow app, light or dark mode" },
     Entry { category: Category::Appearance, title: "Display", detail: "System, light or dark mode; text and font size; reduced motion" },
     Entry { category: Category::Connections, title: "Terminal", detail: "Default terminal and open connections in a new tab" },
@@ -132,9 +132,36 @@ fn plain(text: &str) -> String {
     text.to_lowercase().replace('é', "e")
 }
 
+/// English keys stay stable across language changes and identify the controls to focus.
+fn row_names(entry: &Entry) -> &'static [&'static str] {
+    match entry.title {
+        "Display" => &["Text size", "Motion", "Color mode"],
+        "Sessions" => &["Scrollback per new terminal", "Automatically reconnect", "Confirm before closing a terminal", "Blink cursor"],
+        "Startup & window" => &["Launch at login", "Keep running after closing Connections and Workspace", "Close Workspace when the last tab closes", "Show menu bar icon", "Show system tray icon"],
+        "Language" => &["Interface language"],
+        "Quick connect" => &["Global quick-connect hotkey"],
+        "Known hosts" => &["Saved server identities"],
+        "Terminal" => &["Open connections in a new tab", "Default terminal"],
+        "File transfers" => &["Single-file transfer limit"],
+        "Database access" => &["Resource access"],
+        "App preferences" => &["Import app preferences", "Export app preferences"],
+        "Hosts and Groups" => &["Import hosts and Groups", "Export hosts and Groups"],
+        "Update preferences" => &["Check automatically", "Release channel"],
+        "About Lunport" => &["Report an issue", "License", "Release notes", "Project"],
+        "Terminal theme" => &["Terminal text size", "Color mode"],
+        _ => &[],
+    }
+}
+
 /// Resolve a result to the displayed row, including named terminal palettes.
 pub(super) fn target(entry: &Entry, query: &str) -> &'static str {
     let q = plain(query);
+    if let Some(row) = row_names(entry).iter().find(|row| {
+        let label = plain(crate::i18n::tr(row));
+        label == q || (!q.is_ascii() && label.contains(&q))
+    }) {
+        return row;
+    }
     let has = |word: &str| q.split_whitespace().any(|part| part.len() >= 3 && word.contains(part));
     match entry.title {
         "Terminal theme" => {
@@ -161,6 +188,7 @@ pub(super) fn target(entry: &Entry, query: &str) -> &'static str {
         "Startup & window" if has("launch login") => "Launch at login",
         "Startup & window" if has("keep running") => "Keep running after closing Connections and Workspace",
         "Startup & window" if has("last tab close") => "Close Workspace when the last tab closes",
+        "Language" => "Interface language",
         "Quick connect" => "Global quick-connect hotkey",
         "Known hosts" => "Saved server identities",
         "Terminal" if has("new tab") => "Open connections in a new tab",
@@ -183,24 +211,59 @@ pub(super) fn target(entry: &Entry, query: &str) -> &'static str {
 
 /// The sections every word of `query` is found in, by the category's name, the section's title or its words.
 pub(super) fn search(query: &str) -> Vec<&'static Entry> {
+    search_in(query, crate::i18n::Language::current())
+}
+
+fn search_in(query: &str, lang: crate::i18n::Language) -> Vec<&'static Entry> {
     let words: Vec<String> = query.split_whitespace().map(plain).collect();
     if words.is_empty() {
         return Vec::new();
     }
-    ENTRIES
+    let mut results: Vec<_> = ENTRIES
         .iter()
         .filter(|entry| entry.category.available())
         .filter(|entry| {
-            let text =
-                plain(&format!("{} {} {}", entry.category.label(), entry.title, entry.detail));
+            let label = entry.category.label();
+            let mut text = plain(&format!(
+                "{label} {} {} {} {} {}", entry.title, entry.detail, lang.translate(label),
+                lang.translate(entry.title), lang.translate(entry.detail),
+            ));
+            for row in row_names(entry) {
+                text.push(' ');
+                text.push_str(&plain(row));
+                text.push(' ');
+                text.push_str(&plain(lang.translate(row)));
+            }
+            if entry.title == "Language" {
+                text.push_str(" 日本語 한국어 繁體中文 简体中文 語言 语言 言語 언어");
+            }
             words.iter().all(|word| text.contains(word))
         })
-        .collect()
+        .collect();
+    let query = plain(query.trim());
+    results.sort_by_key(|entry| {
+        !std::iter::once(entry.title).chain(row_names(entry).iter().copied())
+            .any(|key| plain(key) == query || plain(lang.translate(key)) == query)
+    });
+    results
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn find_languages_even_when_the_current_language_is_unfamiliar() {
+        for lang in crate::i18n::Language::ALL {
+            for query in ["language", "日本語", "한국어", "繁體中文", "简体中文", "語言", "语言", "言語", "언어"] {
+                let entry = search_in(query, lang)[0];
+                assert_eq!(entry.title, "Language", "{query}");
+                assert_eq!(target(entry, query), "Interface language");
+            }
+            assert_eq!(search_in(lang.translate("Text size"), lang)[0].category, Category::Appearance);
+            assert_eq!(search_in("scrollback", lang)[0].title, "Sessions");
+        }
+    }
 
     #[test]
     fn search_targets_a_row_or_palette_without_selecting_it() {

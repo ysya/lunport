@@ -1,3 +1,4 @@
+use crate::i18n::{message, tr};
 use super::{terminal_chrome::missing_key, *};
 use gpui::PathPromptOptions;
 
@@ -70,32 +71,27 @@ impl Workspace {
                 };
                 let expected = review.expected();
                 let guidance = if let Some(jump) = review.jump_name() {
-                    format!("This key belongs to jump host {jump}. Restore it for that host, then check whether this tab is ready.")
+                    message("This key belongs to jump host {0}. Restore it for that host, then check whether this tab is ready.", &[&jump])
                 } else if !review.can_assign() {
-                    "Authentication is set by this host’s group. Once the expected key is restored through encrypted library sync, check whether this tab is ready.".into()
+                    tr("Authentication is set by this host’s group. Once the expected key is restored through encrypted library sync, check whether this tab is ready.").into()
                 } else if review.inherits_authentication() {
-                    "Choosing a matching key sets authentication for this host only. Its group and other inherited settings stay as they are.".into()
+                    tr("Choosing a matching key sets authentication for this host only. Its group and other inherited settings stay as they are.").into()
                 } else {
-                    "The matching key will be saved for this host.".into()
+                    tr("The matching key will be saved for this host.").into()
                 };
-                let detail = format!(
-                    "Expected key: {} ({})\nFingerprint: {}\n\n{guidance}",
-                    expected.name,
-                    expected.kind,
-                    expected.fingerprint,
-                );
-                let existing_label = review.matching.as_ref().map(|key| format!("Use {}", key.name));
+                let detail = message("Expected key: {0} ({1})\nFingerprint: {2}\n\n{3}", &[&expected.name, &expected.kind, &expected.fingerprint, &guidance]);
+                let existing_label = review.matching.as_ref().map(|key| message("Use {0}", &[&key.name]));
                 let buttons = if !review.can_assign() {
-                    ["Cancel", "Check readiness", "View expected key"]
+                    [tr("Cancel"), tr("Check readiness"), tr("View expected key")]
                 } else if let Some(label) = existing_label.as_deref() {
-                    ["Cancel", label, "View expected key"]
+                    [tr("Cancel"), label, tr("View expected key")]
                 } else {
-                    ["Cancel", "Import matching key…", "View expected key"]
+                    [tr("Cancel"), tr("Import matching key…"), tr("View expected key")]
                 };
                 let answer = view.update_in(cx, |this, window, cx| {
                     origin.is_current(this).then(|| window.prompt(
                         PromptLevel::Info,
-                        &format!("Repair SSH key for {}", review.host_name()),
+                        &message("Repair SSH key for {0}", &[&review.host_name()]),
                         Some(&detail),
                         &buttons,
                         cx,
@@ -120,14 +116,14 @@ impl Workspace {
                                 files: true,
                                 directories: false,
                                 multiple: false,
-                                prompt: Some("Import matching OpenSSH private key".into()),
+                                prompt: Some(tr("Import matching OpenSSH private key").into()),
                             }))
                         }).ok().flatten();
                         let Some(picker) = picker else { return Ok(false) };
                         match picker.await {
                             Ok(Ok(Some(paths))) if paths.len() == 1 => paths.into_iter().next(),
                             Ok(Ok(_)) => return Ok(false),
-                            _ => return Err("Could not open the file picker.".into()),
+                            _ => return Err(tr("Could not open the file picker.").into()),
                         }
                     }
                     Some(1) => None,
@@ -137,9 +133,9 @@ impl Workspace {
                     let confirm = view.update_in(cx, |this, window, cx| {
                         origin.is_current(this).then(|| window.prompt(
                             PromptLevel::Warning,
-                            "Use matching key for this host only?",
-                            Some("This host will use its own SSH key instead of the group’s key. Future changes to the group’s authentication will no longer apply to this host."),
-                            &["Cancel", "Use matching key"],
+                            tr("Use matching key for this host only?"),
+                            Some(tr("This host will use its own SSH key instead of the group’s key. Future changes to the group’s authentication will no longer apply to this host.")),
+                            &[tr("Cancel"), tr("Use matching key")],
                             cx,
                         ))
                     }).ok().flatten();
@@ -160,9 +156,9 @@ impl Workspace {
                 let retry = view.update_in(cx, |this, window, cx| {
                     origin.is_current(this).then(|| window.prompt(
                         PromptLevel::Info,
-                        "Retry this terminal?",
-                        Some("The saved SSH key is ready. Retrying opens a new shell in this tab and keeps the previous output."),
-                        &["Close", "Retry terminal"],
+                        tr("Retry this terminal?"),
+                        Some(tr("The saved SSH key is ready. Retrying opens a new shell in this tab and keeps the previous output.")),
+                        &[tr("Close"), tr("Retry terminal")],
                         cx,
                     ))
                 }).ok().flatten();

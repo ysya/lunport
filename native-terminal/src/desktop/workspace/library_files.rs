@@ -1,5 +1,6 @@
 //! Explicit previews and confirmations for connection settings files, laid out as the web interface's Import page and its
 //! dialog of saved workspaces and exports.
+use crate::i18n::{message, tr};
 mod smoke;
 pub(super) use smoke::smoke;
 
@@ -79,7 +80,7 @@ impl LibraryFiles {
     /// The Import page.
     pub(super) fn new(core: Arc<DesktopCore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let source = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("/path/to/ssh/config or lunport-hosts.json")
+            crate::i18n::input("/path/to/ssh/config or lunport-hosts.json", window, cx)
         });
         cx.subscribe(&source, |_, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
@@ -192,7 +193,7 @@ impl LibraryFiles {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Choose SSH configuration or Lunport hosts".into()),
+            prompt: Some(tr("Choose SSH configuration or Lunport hosts").into()),
         });
         cx.spawn_in(window, async move |view, cx| {
             let path = match chosen.await {
@@ -200,7 +201,7 @@ impl LibraryFiles {
                 Ok(Ok(_)) => return,
                 _ => {
                     let _ = view.update(cx, |v, cx| {
-                        v.error = Some("Could not open the file picker.".into());
+                        v.error = Some(tr("Could not open the file picker.").into());
                         cx.notify();
                     });
                     return;
@@ -311,9 +312,9 @@ impl LibraryFiles {
         let answer = import_question(resume.as_deref()).map(|detail| {
             window.prompt(
                 PromptLevel::Warning,
-                "Confirm settings import?",
+                tr("Confirm settings import?"),
                 Some(&detail),
-                &["Cancel", "Import"],
+                &[tr("Cancel"), tr("Import")],
                 cx,
             )
         });
@@ -357,7 +358,7 @@ impl LibraryFiles {
                             )
                             .await
                     }
-                    None => Err("The import preview changed. Review the file again.".into()),
+                    None => Err(tr("The import preview changed. Review the file again.").into()),
                 }
             } else {
                 return;
@@ -434,7 +435,7 @@ impl LibraryFiles {
                                 .min_w_0()
                                 .child(entry_name(group.payload.name.escape_debug().to_string()))
                                 .children(group.payload.parent_id.as_ref().map(|parent| {
-                                    small(format!("Parent: {}", group_name(parent)), cx)
+                                    small(message("Parent: {0}", &[&group_name(parent)]), cx)
                                 })),
                         )
                         .into_any_element()
@@ -442,8 +443,8 @@ impl LibraryFiles {
                 .collect();
             parts.push(
                 ui::section(
-                    format!("Groups to import ({})", preview.groups.len()),
-                    Some("Groups, their hierarchy and connection defaults are saved to the local library.".into()),
+                    message("Groups to import ({0})", &[&preview.groups.len()]),
+                    Some(tr("Groups, their hierarchy and connection defaults are saved to the local library.").into()),
                     None,
                     cx,
                 )
@@ -466,11 +467,11 @@ impl LibraryFiles {
                             .min_w_0()
                             .child(entry_name(host.payload.alias.escape_debug().to_string()))
                             .child(code(
-                                format!("{}:{} · Local", host.payload.hostname.escape_debug(), host.payload.port),
+                                message("{0}:{1} · Local", &[&host.payload.hostname.escape_debug(), &host.payload.port]),
                                 cx,
                             ))
                             .children(host.payload.group_id.as_ref().map(|group| {
-                                small(format!("Group: {}", group_name(group)), cx)
+                                small(message("Group: {0}", &[&group_name(group)]), cx)
                             })),
                     )
                     .when(review, |row| {
@@ -478,7 +479,7 @@ impl LibraryFiles {
                             div()
                                 .text_size(rems(0.75))
                                 .text_color(danger)
-                                .child("Needs review before connecting"),
+                                .child(tr("Needs review before connecting")),
                         )
                     })
                     .into_any_element()
@@ -486,8 +487,8 @@ impl LibraryFiles {
             .collect();
         parts.push(
             ui::section(
-                format!("Hosts to import ({})", preview.candidates.len()),
-                Some("Hosts are saved to the local library. Review any connection warnings before continuing.".into()),
+                message("Hosts to import ({0})", &[&preview.candidates.len()]),
+                Some(tr("Hosts are saved to the local library. Review any connection warnings before continuing.").into()),
                 None,
                 cx,
             )
@@ -496,7 +497,7 @@ impl LibraryFiles {
         );
         if !preview.warnings.is_empty() {
             parts.push(
-                ui::section("Import notes", None, None, cx)
+                ui::section(tr("Import notes"), None, None, cx)
                     .children(preview.warnings.iter().map(|warning| {
                         div()
                             .text_size(rems(0.75))
@@ -525,7 +526,7 @@ impl LibraryFiles {
                     .gap(rems(0.25))
                     .child(
                         Checkbox::new(SharedString::from(format!("key-{id}")))
-                            .label(format!("Copy {}", reference.value.escape_debug()))
+                            .label(message("Copy {0}", &[&reference.value.escape_debug()]))
                             .text_size(rems(0.875))
                             .disabled(self.busy || self.consumed.is_some() || reference.resolved_path.is_none())
                             .checked(self.copies.contains(&id))
@@ -543,7 +544,7 @@ impl LibraryFiles {
                             format!(
                                 "{}{}",
                                 reference.resolved_path.as_ref().map_or_else(
-                                    || "Unresolved key path".to_owned(),
+                                    || tr("Unresolved key path").to_owned(),
                                     |path| path.display().to_string().escape_debug().to_string()
                                 ),
                                 reference
@@ -561,8 +562,8 @@ impl LibraryFiles {
         if !keys.is_empty() {
             parts.push(
                 ui::section(
-                    "Optional key copies",
-                    Some("Choose each private key to copy into Lunport. Source files remain in place. Hosts with missing keys can be saved and completed later.".into()),
+                    tr("Optional key copies"),
+                    Some(tr("Choose each private key to copy into Lunport. Source files remain in place. Hosts with missing keys can be saved and completed later.").into()),
                     None,
                     cx,
                 )
@@ -579,7 +580,7 @@ impl LibraryFiles {
                 .gap(rems(0.5))
                 .child(disclosure(
                     "reviewed-sources",
-                    format!("Reviewed source files ({})", preview.provenance.len()),
+                    message("Reviewed source files ({0})", &[&preview.provenance.len()]),
                     open,
                     0.75,
                     move |_, cx| {
@@ -593,12 +594,7 @@ impl LibraryFiles {
                 .when(open, |list| {
                     list.children(preview.provenance.iter().map(|source| {
                         small(
-                            format!(
-                                "{} · {} bytes\nSHA256 {}",
-                                source.path.display().to_string().escape_debug(),
-                                source.bytes,
-                                source.digest
-                            ),
+                            message("{0} · {1} bytes\nSHA256 {2}", &[&source.path.display().to_string().escape_debug(), &source.bytes, &source.digest]),
                             cx,
                         )
                     }))
@@ -612,10 +608,10 @@ impl LibraryFiles {
     fn pending_section(&self, cx: &mut Context<Self>) -> AnyElement {
         let line = cx.theme().border;
         let mut section = ui::section(
-            "Pending imports",
-            Some("Continue imports whose saved progress still needs to finish.".into()),
+            tr("Pending imports"),
+            Some(tr("Continue imports whose saved progress still needs to finish.").into()),
             Some(
-                ui::small_button("refresh-files", None, "Refresh pending imports")
+                ui::small_button("refresh-files", None, tr("Refresh pending imports"))
                     .outline()
                     .disabled(self.busy)
                     .on_click(cx.listener(|v, _, _, cx| v.refresh(cx)))
@@ -624,11 +620,11 @@ impl LibraryFiles {
             cx,
         );
         if !self.loaded {
-            section = section.child(text("Loading pending imports…", true, cx));
+            section = section.child(text(tr("Loading pending imports…"), true, cx));
         } else if self.pending_failed {
-            section = section.child(task_error("Pending imports could not be read.", cx));
+            section = section.child(task_error(tr("Pending imports could not be read."), cx));
         } else if self.pending.is_empty() {
-            section = section.child(text("No pending imports.", true, cx));
+            section = section.child(text(tr("No pending imports."), true, cx));
         } else {
             section = section.child(div().flex().flex_col().children(self.pending.iter().enumerate().map(|(index, item)| {
                 let id = item.import_id.clone();
@@ -639,18 +635,12 @@ impl LibraryFiles {
                             .min_w_0()
                             .child(code(item.import_id.clone(), cx).text_color(cx.theme().foreground))
                             .child(small(
-                                format!(
-                                    "{} · {} hosts · {} Groups · {} keys",
-                                    item.phase.escape_debug(),
-                                    item.host_count,
-                                    item.group_count,
-                                    item.key_count
-                                ),
+                                message("{0} · {1} hosts · {2} Groups · {3} keys", &[&item.phase.escape_debug(), &item.host_count, &item.group_count, &item.key_count]),
                                 cx,
                             )),
                     )
                     .child(
-                        ui::button(SharedString::from(format!("resume-{id}")), None, "Retry import")
+                        ui::button(SharedString::from(format!("resume-{id}")), None, tr("Retry import"))
                             .outline()
                             .disabled(self.busy)
                             .on_click(cx.listener(move |v, _, w, cx| v.confirm_import(Some(id.clone()), w, cx))),
@@ -668,15 +658,15 @@ impl LibraryFiles {
         let current = if preview.is_some() { 1 } else if self.receipt.is_some() { 2 } else { 0 };
         let mut parts = vec![
             ui::page_header(
-                "Import hosts and Groups",
+                tr("Import hosts and Groups"),
                 None,
-                Some("Review and add hosts and Groups from SSH config, a host export or a saved workspace. Source files stay intact. Reassign keys after a workspace import.".into()),
+                Some(tr("Review and add hosts and Groups from SSH config, a host export or a saved workspace. Source files stay intact. Reassign keys after a workspace import.").into()),
                 None,
                 cx,
             )
             .into_any_element(),
             workflow_steps(
-                &["Choose source", "Review", "Finish"],
+                &[tr("Choose source"), tr("Review"), tr("Finish")],
                 current,
                 self.receipt.is_some() && preview.is_none(),
                 cx,
@@ -690,11 +680,11 @@ impl LibraryFiles {
             parts.push(
                 ui::notice(cx)
                     .gap(rems(0.5))
-                    .child(div().text_size(rems(0.95)).font_weight(FontWeight::SEMIBOLD).child("Import completed"))
-                    .child(format!("Import completed: {hosts} hosts, {groups} Groups, {keys} copied keys."))
+                    .child(div().text_size(rems(0.95)).font_weight(FontWeight::SEMIBOLD).child(tr("Import completed")))
+                    .child(message("Import completed: {0} hosts, {1} Groups, {2} copied keys.", &[&hosts, &groups, &keys]))
                     .child(
                         div().flex().child(
-                            ui::small_button("import-show-hosts", Some("server"), "Show hosts")
+                            ui::small_button("import-show-hosts", Some("server"), tr("Show hosts"))
                                 .outline()
                                 .on_click(cx.listener(|_, _, _, cx| cx.emit(TransferEvent::Hosts))),
                         ),
@@ -705,13 +695,13 @@ impl LibraryFiles {
         match preview {
             None => parts.push(
                 ui::section(
-                    if self.receipt.is_some() { "Import another file" } else { "Choose a file" },
+                    if self.receipt.is_some() { tr("Import another file") } else { tr("Choose a file") },
                     None,
                     None,
                     cx,
                 )
                 .child(ui::field(
-                    "Source file",
+                    tr("Source file"),
                     ui::field_size(Input::new(&self.source))
                         .font_family(ui::mono(cx))
                         .disabled(self.busy),
@@ -720,13 +710,13 @@ impl LibraryFiles {
                     None,
                     div()
                         .child(
-                            ui::button("choose-import", None, "Choose file")
+                            ui::button("choose-import", None, tr("Choose file"))
                                 .outline()
                                 .disabled(self.busy)
                                 .on_click(cx.listener(|v, _, w, cx| v.choose_import(w, cx))),
                         )
                         .child(
-                            ui::button("import-settings", None, if self.busy { "Working…" } else { "Preview import" })
+                            ui::button("import-settings", None, if self.busy { tr("Working…") } else { tr("Preview import") })
                                 .primary()
                                 .disabled(self.busy || self.source.read(cx).value().trim().is_empty())
                                 .on_click(cx.listener(|v, _, _, cx| v.preview_source(cx))),
@@ -747,13 +737,13 @@ impl LibraryFiles {
                 let consumed = self.consumed.is_some();
                 review = review.child(action_bar(
                     Some(if consumed {
-                        "This preview was already submitted. Resume a pending import below, or preview the file again.".into()
+                        tr("This preview was already submitted. Resume a pending import below, or preview the file again.").into()
                     } else {
-                        format!("{copies} private key {} selected.", if copies == 1 { "copy" } else { "copies" }).into()
+                        message(if copies == 1 { "{0} private key copy selected." } else { "{0} private key copies selected." }, &[&copies]).into()
                     }),
                     div()
                         .child(
-                            ui::button("discard-preview", None, if consumed { "Preview again" } else { "Cancel import" })
+                            ui::button("discard-preview", None, if consumed { tr("Preview again") } else { tr("Cancel import") })
                                 .outline()
                                 .disabled(self.busy)
                                 .on_click(cx.listener(|v, _, window, cx| {
@@ -768,11 +758,11 @@ impl LibraryFiles {
                                 "confirm-import",
                                 None,
                                 if self.busy {
-                                    "Working…".to_owned()
+                                    tr("Working…").to_owned()
                                 } else if groups > 0 {
-                                    format!("Import {hosts} hosts and {groups} Groups")
+                                    message("Import {0} hosts and {1} Groups", &[&hosts, &groups])
                                 } else {
-                                    format!("Import {hosts} hosts")
+                                    message("Import {0} hosts", &[&hosts])
                                 },
                             )
                             .primary()
@@ -796,41 +786,41 @@ impl LibraryFiles {
             .flex_col()
             .items_start()
             .gap(rems(0.75))
-            .child(div().font_weight(FontWeight::MEDIUM).child("Saved workspaces"))
-            .child(text("Choose a source, export it, then open Import settings to preview hosts and Groups before adding them to this library.", true, cx));
+            .child(div().font_weight(FontWeight::MEDIUM).child(tr("Saved workspaces")))
+            .child(text(tr("Choose a source, export it, then open Import settings to preview hosts and Groups before adding them to this library."), true, cx));
         if !self.loaded {
-            saved = saved.child(text("Looking for saved workspaces…", false, cx));
+            saved = saved.child(text(tr("Looking for saved workspaces…"), false, cx));
         } else if self.workspaces_failed {
-            saved = saved.child(text("Could not list saved workspaces. Existing files are retained.", false, cx));
+            saved = saved.child(text(tr("Could not list saved workspaces. Existing files are retained."), false, cx));
         } else if self.workspaces.is_empty() {
-            saved = saved.child(text("No saved workspaces found.", false, cx));
+            saved = saved.child(text(tr("No saved workspaces found."), false, cx));
         }
         saved = saved.children(self.workspaces.iter().map(|row| {
             let id = row.id.clone();
             ui_box(cx)
                 .child(div().text_size(rems(0.875)).font_weight(FontWeight::MEDIUM).child(if row.active {
-                    "Current library"
+                    tr("Current library")
                 } else if row.id == "original" {
-                    "Original workspace"
+                    tr("Original workspace")
                 } else {
-                    "Saved server workspace"
+                    tr("Saved server workspace")
                 }))
-                .child(small(row.service.as_deref().unwrap_or("Local / older sync").escape_debug().to_string(), cx))
+                .child(small(row.service.as_deref().unwrap_or(tr("Local / older sync")).escape_debug().to_string(), cx))
                 .child(code(row.id.clone(), cx))
-                .children(row.modified_ms.map(|ms| small(format!("Saved {}", saved_time(ms)), cx)))
+                .children(row.modified_ms.map(|ms| small(message("Saved {0}", &[&saved_time(ms)]), cx)))
                 .child(match &row.error {
                     Some(error) => text(error.clone(), false, cx).text_color(cx.theme().danger),
-                    None => text(format!("{} hosts · {} Groups", row.hosts, row.groups), false, cx),
+                    None => text(message("{0} hosts · {1} Groups", &[&row.hosts, &row.groups]), false, cx),
                 })
                 .child(
-                    ui::small_button(SharedString::from(format!("export-{id}")), None, "Export settings…")
+                    ui::small_button(SharedString::from(format!("export-{id}")), None, tr("Export settings…"))
                         .outline()
                         .disabled(busy || row.error.is_some() || (row.hosts == 0 && row.groups == 0))
                         .on_click(cx.listener(move |v, _, w, cx| v.export(Some(id.clone()), w, cx))),
                 )
         }));
         saved = saved.child(
-            ui::small_button("refresh-workspaces", None, "Refresh saved workspaces")
+            ui::small_button("refresh-workspaces", None, tr("Refresh saved workspaces"))
                 .ghost()
                 .disabled(busy)
                 .on_click(cx.listener(|v, _, _, cx| v.refresh(cx))),
@@ -843,13 +833,13 @@ impl LibraryFiles {
                     .flex_wrap()
                     .gap(rems(0.5))
                     .child(
-                        ui::button("export-current", None, "Export current library…")
+                        ui::button("export-current", None, tr("Export current library…"))
                             .primary()
                             .disabled(busy)
                             .on_click(cx.listener(|v, _, w, cx| v.export(None, w, cx))),
                     )
                     .child(
-                        ui::button("transfer-import", None, "Import settings…")
+                        ui::button("transfer-import", None, tr("Import settings…"))
                             .outline()
                             .disabled(busy)
                             .on_click(cx.listener(|v, _, _, cx| v.close_transfer(true, cx))),
@@ -861,8 +851,8 @@ impl LibraryFiles {
         }
         let parts = vec![
             ui::dialog_header(
-                "Host and Group settings",
-                Some("Export connection settings from this library or a retained workspace. Private keys, passwords and account credentials are excluded. Source files stay in place.".into()),
+                tr("Host and Group settings"),
+                Some(tr("Export connection settings from this library or a retained workspace. Private keys, passwords and account credentials are excluded. Source files stay in place.").into()),
                 cx,
             )
             .into_any_element(),
@@ -872,7 +862,7 @@ impl LibraryFiles {
                 .top(rems(0.5))
                 .right(rems(0.5))
                 .child(
-                    ui::icon_button("close-transfer", "close", "Close")
+                    ui::icon_button("close-transfer", "close", tr("Close"))
                         .disabled(busy)
                         .on_click(cx.listener(|v, _, _, cx| v.close_transfer(false, cx))),
                 )
@@ -911,7 +901,7 @@ async fn write_export(
         .map_err(|e| e.to_string())?;
     let Some(path) = chosen
         .await
-        .map_err(|_| "Save dialog closed unexpectedly.")?
+        .map_err(|_| tr("Save dialog closed unexpectedly."))?
         .map_err(|e| e.to_string())?
     else {
         return Ok(None);
@@ -927,9 +917,9 @@ async fn write_export(
             .update(|w, cx| {
                 w.prompt(
                     PromptLevel::Warning,
-                    "Replace this export file?",
+                    tr("Replace this export file?"),
                     Some(&name),
-                    &["Cancel", "Replace"],
+                    &[tr("Cancel"), tr("Replace")],
                     cx,
                 )
             })
@@ -961,11 +951,11 @@ pub(crate) fn export_library(core: Arc<DesktopCore>, window: &mut Window, cx: &m
             let notice = match result {
                 Ok(None) => return,
                 Ok(Some((hosts, groups))) => Notification::success(
-                    "Passwords, SSH private keys and account credentials are excluded. Import this file on your other device, then assign SSH keys.",
+                    tr("Passwords, SSH private keys and account credentials are excluded. Import this file on your other device, then assign SSH keys."),
                 )
-                .title(format!("Exported {hosts} hosts and {groups} Groups")),
+                .title(message("Exported {0} hosts and {1} Groups", &[&hosts, &groups])),
                 Err(error) => Notification::error(error.escape_debug().to_string())
-                    .title("Could not export host settings"),
+                    .title(tr("Could not export host settings")),
             };
             let _ = cx.update(|window, cx| window.push_notification(notice, cx));
         })
@@ -973,8 +963,8 @@ pub(crate) fn export_library(core: Arc<DesktopCore>, window: &mut Window, cx: &m
 }
 
 pub(super) fn saved_workspace_exported(hosts: usize, groups: usize) -> Notification {
-    Notification::success("Import this file into your local library. Assign SSH keys afterward.")
-        .title(format!("Exported {hosts} hosts and {groups} Groups"))
+    Notification::success(tr("Import this file into your local library. Assign SSH keys afterward."))
+        .title(message("Exported {0} hosts and {1} Groups", &[&hosts, &groups]))
 }
 
 /// The name of what a review lists.
@@ -1100,7 +1090,7 @@ impl Render for LibraryFiles {
 /// session, so it is named and confirmed. An import reviewed on the page was confirmed by its own button, which says how
 /// many hosts and Groups it adds beside how many keys it copies.
 fn import_question(resume: Option<&str>) -> Option<String> {
-    resume.map(|id| format!("Continue the saved import {} in this library.", id.escape_debug()))
+    resume.map(|id| message("Continue the saved import {0} in this library.", &[&id.escape_debug()]))
 }
 
 #[cfg(test)]

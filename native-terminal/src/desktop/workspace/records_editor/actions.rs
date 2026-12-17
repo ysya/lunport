@@ -1,3 +1,4 @@
+use crate::i18n::{message, tr};
 use super::layout::{action, actions};
 use super::*;
 use gpui::{ClipboardItem, PromptLevel};
@@ -14,8 +15,8 @@ impl RecordsEditor {
     pub(super) fn group_control(&self, form: Div, cx: &mut Context<Self>) -> Div {
         if let (Edit::NewHost(_), Some(group)) = (&self.edit, &self.group) {
             return form.child(ui::field(
-                "Group",
-                ui::field_size(Select::new(group).placeholder("Choose an available Group"))
+                tr("Group"),
+                ui::field_size(Select::new(group).placeholder(tr("Choose an available Group")))
                     .disabled(self.saving),
             ));
         }
@@ -27,7 +28,7 @@ impl RecordsEditor {
             .as_ref()
             .is_some_and(|g| g.as_ref().map(|v| &v.group.id) != host.group_id.as_ref());
         form.child(ui::field(
-            "Group",
+            tr("Group"),
             div()
                 .flex()
                 .items_center()
@@ -40,7 +41,7 @@ impl RecordsEditor {
                 )
                 .when(changed, |row| {
                     row.child(
-                        action("move-host-group", "Move host…")
+                        action("move-host-group", tr("Move host…"))
                             .disabled(self.saving)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if let Some(target) = selected.clone() {
@@ -54,7 +55,7 @@ impl RecordsEditor {
 
     /// The server key a saved host is trusted by, and the ways to verify, copy and forget it.
     pub(super) fn identity_box(&self, cx: &mut Context<Self>) -> Div {
-        let mut form = ui::form_box("Server identity", cx);
+        let mut form = ui::form_box(tr("Server identity"), cx);
         let Edit::Host(host) = &self.edit else {
             return form;
         };
@@ -78,7 +79,7 @@ impl RecordsEditor {
                     ));
                 buttons = buttons
                     .child(
-                        action("copy-host-fingerprint", "Copy fingerprint").on_click(
+                        action("copy-host-fingerprint", tr("Copy fingerprint")).on_click(
                             move |_, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(
                                     fingerprint.clone(),
@@ -87,18 +88,18 @@ impl RecordsEditor {
                         ),
                     )
                     .child(
-                        action("forget-host-identity", "Forget server identity…")
+                        action("forget-host-identity", tr("Forget server identity…"))
                             .disabled(self.saving)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.confirm_host(HostAction::ForgetIdentity, window, cx)
                             })),
                     );
             }
-            None => form = form.child(ui::hint("No server key has been verified yet.", cx)),
+            None => form = form.child(ui::hint(tr("No server key has been verified yet."), cx)),
         }
         form = form
             .child(ui::hint(
-                "Compare the server fingerprint in Lunport before login. No remote command is run.",
+                tr("Compare the server fingerprint in Lunport before login. No remote command is run."),
                 cx,
             ))
             .child(buttons);
@@ -111,17 +112,17 @@ impl RecordsEditor {
             return None;
         };
         Some(
-            ui::form_box("Manage host", cx)
+            ui::form_box(tr("Manage host"), cx)
                 .child(
                     actions().child(
-                        action("delete-host", "Delete host…")
+                        action("delete-host", tr("Delete host…"))
                             .disabled(self.saving)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.confirm_host(HostAction::Delete, window, cx)
                             })),
                     ),
                 )
-                .child(ui::hint(format!("Host ID: {}", host.id), cx).font_family(ui::mono(cx))),
+                .child(ui::hint(message("Host ID: {0}", &[&host.id]), cx).font_family(ui::mono(cx))),
         )
     }
 
@@ -134,41 +135,38 @@ impl RecordsEditor {
         };
         let (title, detail, button) = match &action {
             HostAction::Move(_) => (
-                "Move this saved host?",
-                format!(
-                    "Move {} to {} and retain its current effective connection settings. Unsaved edits in this tab will be discarded.",
-                    host.draft.alias,
-                    self.group.as_ref()
+                tr("Move this saved host?"),
+                message("Move {0} to {1} and retain its current effective connection settings. Unsaved edits in this tab will be discarded.", &[&host.draft.alias, &self.group.as_ref()
                         .and_then(|group| group.read(cx).selected_item())
                         .map(SelectItem::title)
-                        .unwrap_or_else(|| "Ungrouped".into())
-                ),
-                "Move host",
+                        .unwrap_or_else(|| tr("Ungrouped").into())]),
+                tr("Move host"),
             ),
             HostAction::ForgetIdentity => {
                 let Some((_, fingerprint)) = host.fingerprint() else {
                     return;
                 };
                 (
-                    "Forget this server identity?",
+                    tr("Forget this server identity?"),
                     format!(
-                        "{}:{}\n{fingerprint}\nVerify the fingerprint on the next connection.",
-                        host.effective_address, host.effective_port
+                        "{}:{}\n{fingerprint}\n{}",
+                        host.effective_address, host.effective_port,
+                        tr("Verify the fingerprint on the next connection.")
                     ),
-                    "Forget identity",
+                    tr("Forget identity"),
                 )
             }
             // The same question as the host's card asks, which says itself whether the change syncs.
             HostAction::Delete => {
                 let (title, detail) = crate::connections::delete_host_question(&host.draft.alias, host.shared);
-                (title, detail, "Delete host")
+                (title, detail, tr("Delete host"))
             }
         };
         let detail = if !matches!(action, HostAction::Delete)
             && (host.shared
                 || matches!(&action, HostAction::Move(Some(g)) if matches!(g.group.scope, lunport_service::desktop_core::groups::HostScope::Space {..})))
         {
-            format!("{detail}\nThis change syncs to your other devices.")
+            message("{0}\nThis change syncs to your other devices.", &[&detail])
         } else {
             detail
         };
@@ -176,7 +174,7 @@ impl RecordsEditor {
             PromptLevel::Warning,
             title,
             Some(&detail),
-            &["Cancel", button],
+            &[tr("Cancel"), button],
             cx,
         );
         let host = host.clone();

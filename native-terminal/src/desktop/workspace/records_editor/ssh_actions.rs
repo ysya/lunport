@@ -1,3 +1,4 @@
+use crate::i18n::{message, tr};
 use super::layout::{action, actions};
 use super::*;
 use crate::approval::ApprovalView;
@@ -33,7 +34,7 @@ impl Drop for SshActions {
 impl RecordsEditor {
     /// A saved host's fingerprint is verified as it is saved, so the button waits for unsaved changes to be saved or dropped.
     pub(super) fn verify_button(&self, cx: &mut Context<Self>) -> Button {
-        action("verify-server-key", "Verify server fingerprint…")
+        action("verify-server-key", tr("Verify server fingerprint…"))
             .disabled(self.saving || !self.unchanged(cx))
             .on_click(cx.listener(|v, _, w, cx| v.verify_host(w, cx)))
     }
@@ -46,7 +47,7 @@ impl RecordsEditor {
         if self.ssh.running.is_some() {
             form = form.child(
                 actions().child(
-                    action("cancel-host-operation", "Cancel operation").on_click(cx.listener(
+                    action("cancel-host-operation", tr("Cancel operation")).on_click(cx.listener(
                         |v, _, _, cx| {
                             v.ssh.cancel();
                             cx.notify();
@@ -65,14 +66,11 @@ impl RecordsEditor {
             return;
         };
         let host = h.clone();
-        let details = format!(
-            "Check {}:{} through its saved SSH route. Review any server identity prompt against its trusted fingerprint.",
-            h.effective_address, h.effective_port
-        );
+        let details = message("Check {0}:{1} through its saved SSH route. Review any server identity prompt against its trusted fingerprint.", &[&h.effective_address, &h.effective_port]);
         self.ask(
-            "Verify this SSH server?",
+            tr("Verify this SSH server?"),
             &details,
-            "Verify",
+            tr("Verify"),
             w,
             cx,
             move |v, cx| {
@@ -100,7 +98,7 @@ impl RecordsEditor {
             PromptLevel::Warning,
             title,
             Some(details),
-            &["Cancel", label],
+            &[tr("Cancel"), label],
             cx,
         );
         cx.spawn(async move |view, cx| {

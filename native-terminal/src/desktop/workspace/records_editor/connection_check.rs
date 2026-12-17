@@ -1,4 +1,5 @@
 //! Whether the saved host can be reached from this computer. Login and trust are checked elsewhere.
+use crate::i18n::tr;
 use super::layout::{action, actions};
 use super::*;
 use lunport_service::desktop_core::ConnectionCheck;
@@ -18,11 +19,11 @@ impl RecordsEditor {
         };
         let (muted, danger) = (cx.theme().muted_foreground, cx.theme().danger);
         let label = if self.check.busy {
-            "Checking…"
+            tr("Checking…")
         } else if host.route.is_some() {
-            "Check through IAP"
+            tr("Check through IAP")
         } else {
-            "Check port"
+            tr("Check port")
         };
         let mut section = form
             .child(ui::hint(host.check_description(), cx))
@@ -44,7 +45,7 @@ impl RecordsEditor {
                 .child(ui::hint(found.summary(), cx));
             if found.via_jump {
                 section = section.child(ui::hint(
-                    "Use “Verify server fingerprint…” in this editor to check through the configured jump route.",
+                    tr("Use “Verify server fingerprint…” in this editor to check through the configured jump route."),
                     cx,
                 ));
             }

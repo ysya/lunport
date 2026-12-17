@@ -1,4 +1,5 @@
 //! The Known hosts dialog: the server identities Lunport saved for its hosts, and this computer's OpenSSH known_hosts.
+use crate::i18n::{message, tr};
 use super::super::{Settings, frame};
 use crate::ui;
 use gpui::{
@@ -60,10 +61,10 @@ fn synthetic_entries() -> Vec<KnownHostEntry> {
 impl KnownHosts {
     pub fn new(synthetic: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Search host, fingerprint or key type…")
+            crate::i18n::input("Search host, fingerprint or key type…", window, cx)
         });
         let hosts_search = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Search host, fingerprint or key type…")
+            crate::i18n::input("Search host, fingerprint or key type…", window, cx)
         });
         cx.subscribe(&search, |this, _, event, cx| {
             if matches!(event, InputEvent::Change) {
@@ -140,23 +141,17 @@ impl KnownHosts {
             return;
         }
         let fingerprint = host.fingerprint().map(|(_, f)| f.to_owned()).unwrap_or_default();
-        let title = format!(
-            "Forget {}’s server identity?",
-            host.draft.alias.escape_debug()
-        );
-        let detail = format!(
-            "Lunport will ask you to verify the fingerprint on the next connection. {}The saved host and its login keys are kept.\n\n{fingerprint}",
-            if host.shared {
-                "This change syncs to your computers. "
+        let title = message("Forget {0}’s server identity?", &[&host.draft.alias.escape_debug()]);
+        let detail = message("Lunport will ask you to verify the fingerprint on the next connection. {0}The saved host and its login keys are kept.\n\n{1}", &[&(if host.shared {
+                tr("This change syncs to your computers. ")
             } else {
                 ""
-            }
-        );
+            }), &fingerprint]);
         let answer = window.prompt(
             PromptLevel::Warning,
             &title,
             Some(&detail),
-            &["Cancel", "Forget identity"],
+            &[tr("Cancel"), tr("Forget identity")],
             cx,
         );
         self.hosts_busy = true;
@@ -221,30 +216,23 @@ impl KnownHosts {
         if self.busy || self.synthetic {
             return;
         }
-        let title = format!(
-            "Remove {}?",
-            if entry.hashed {
-                "hashed entry".to_owned()
+        let title = message("Remove {0}?", &[&(if entry.hashed {
+                tr("hashed entry").to_owned()
             } else {
                 entry.hosts.escape_debug().to_string()
-            }
-        );
-        let mut detail = format!(
-            "This removes the host key from known_hosts (a backup is taken first). You will re-verify the server's key on the next connect.\n\n{} · {}",
-            entry.key_type.escape_debug(),
-            entry
+            })]);
+        let mut detail = message("This removes the host key from known_hosts (a backup is taken first). You will re-verify the server's key on the next connect.\n\n{0} · {1}", &[&entry.key_type.escape_debug(), &entry
                 .fingerprint_sha256
                 .as_deref()
-                .unwrap_or("Fingerprint unavailable")
-        );
+                .unwrap_or(tr("Fingerprint unavailable"))]);
         if entry.marker.as_deref() == Some("@revoked") {
-            detail.push_str("\n\nThis entry marks a revoked key. Removing it also removes that revocation rule.");
+            detail.push_str(tr("\n\nThis entry marks a revoked key. Removing it also removes that revocation rule."));
         }
         let answer = window.prompt(
             PromptLevel::Warning,
             &title,
             Some(&detail),
-            &["Cancel", "Remove"],
+            &[tr("Cancel"), tr("Remove")],
             cx,
         );
         self.busy = true;
@@ -279,7 +267,7 @@ impl KnownHosts {
         ui::icon_button(
             id.clone(),
             if copied { "check" } else { "copy" },
-            if copied { "Copied" } else { "Copy fingerprint" },
+            if copied { tr("Copied") } else { tr("Copy fingerprint") },
         )
         .on_click(cx.listener(move |this, _, _, cx| {
             cx.write_to_clipboard(ClipboardItem::new_string(fingerprint.clone()));
@@ -317,14 +305,14 @@ impl KnownHosts {
             .flex_col()
             .gap(rems(0.75))
             .child(frame::footnote(
-                "Shared hosts sync across your computers. Local identities stay on this device.",
+                tr("Shared hosts sync across your computers. Local identities stay on this device."),
                 cx,
             ))
             .child(
                 div().flex().items_center().gap(rems(0.5))
                     .child(div().flex_1().min_w_0().child(ui::search_field(&self.hosts_search, cx)))
                     .child(
-                        ui::small_button("reload-lunport", None, "Reload")
+                        ui::small_button("reload-lunport", None, tr("Reload"))
                             .outline()
                             .disabled(self.hosts_busy)
                             .on_click(cx.listener(|v, _, _, cx| v.reload_hosts(cx))),
@@ -336,11 +324,11 @@ impl KnownHosts {
         if hosts.is_empty() {
             return tab.child(frame::task_state(
                 if self.hosts_busy {
-                    "Reading saved server identities…"
+                    tr("Reading saved server identities…")
                 } else if query.is_empty() {
-                    "No saved server identities."
+                    tr("No saved server identities.")
                 } else {
-                    "No matching identities."
+                    tr("No matching identities.")
                 },
                 cx,
             ));
@@ -352,14 +340,14 @@ impl KnownHosts {
             let tags = div().flex().items_center().gap(rems(0.4))
                 .child(key_type(algorithm, cx))
                 .child(ui::badge(
-                    if host.shared { "Synced host" } else { "Local host" },
+                    if host.shared { tr("Synced host") } else { tr("Local host") },
                     ui::Tone::Outline,
                     cx,
                 ));
             let actions = div().flex().items_center()
                 .child(self.copy_button(id("copy-identity"), fingerprint.into(), cx))
                 .child(
-                    ui::icon_button(id("forget-identity"), "trash-2", "Forget identity…")
+                    ui::icon_button(id("forget-identity"), "trash-2", tr("Forget identity…"))
                         .text_color(cx.theme().muted_foreground)
                         .disabled(self.hosts_busy || self.synthetic)
                         .on_click(cx.listener({
@@ -417,7 +405,7 @@ impl KnownHosts {
             .flex_col()
             .gap(rems(0.75))
             .child(frame::footnote(
-                "Lunport backs up ~/.ssh/known_hosts before removal. Hashed hostnames stay hidden.",
+                tr("Lunport backs up ~/.ssh/known_hosts before removal. Hashed hostnames stay hidden."),
                 cx,
             ))
             .child(
@@ -427,22 +415,22 @@ impl KnownHosts {
                     .gap(rems(0.5))
                     .child(div().flex_1().min_w_0().child(ui::search_field(&self.search, cx)))
                     .child(
-                        ui::small_button("reload-openssh", None, "Reload")
+                        ui::small_button("reload-openssh", None, tr("Reload"))
                             .outline()
                             .disabled(self.busy)
                             .on_click(cx.listener(|v, _, _, cx| v.reload(cx))),
                     ),
             );
         if self.busy && self.entries.is_empty() {
-            return tab.child(frame::task_state("Reading known_hosts…", cx));
+            return tab.child(frame::task_state(tr("Reading known_hosts…"), cx));
         }
         if let Some(error) = self.error.clone() {
             tab = tab.child(
-                frame::task_state("Could not read known hosts.", cx)
+                frame::task_state(tr("Could not read known hosts."), cx)
                     .text_color(danger)
                     .child(div().text_size(rems(0.75)).child(error))
                     .child(
-                        ui::small_button("retry-openssh", None, "Retry")
+                        ui::small_button("retry-openssh", None, tr("Retry"))
                             .outline()
                             .on_click(cx.listener(|v, _, _, cx| v.reload(cx))),
                     ),
@@ -452,10 +440,10 @@ impl KnownHosts {
             }
         }
         if self.entries.is_empty() {
-            return tab.child(frame::task_state("No entries — known_hosts is empty or missing.", cx));
+            return tab.child(frame::task_state(tr("No entries — known_hosts is empty or missing."), cx));
         }
         if matches.is_empty() {
-            return tab.child(frame::task_state("No matching entries.", cx));
+            return tab.child(frame::task_state(tr("No matching entries."), cx));
         }
         let rows = matches
             .iter().copied()
@@ -476,7 +464,7 @@ impl KnownHosts {
                 let actions = div().flex().items_center()
                     .children(fingerprint.map(|fp| self.copy_button(id("copy-openssh"), fp.into(), cx)))
                     .child(
-                        ui::icon_button(id("forget-openssh"), "trash-2", "Remove entry…")
+                        ui::icon_button(id("forget-openssh"), "trash-2", tr("Remove entry…"))
                             .text_color(muted)
                             .disabled(self.busy || self.synthetic)
                             .on_click(cx.listener({
@@ -486,7 +474,7 @@ impl KnownHosts {
                     );
                 identity_row(
                     id("openssh-row"),
-                    if entry.hashed { "Hashed host".into() } else { entry.hosts.escape_debug().to_string() },
+                    if entry.hashed { tr("Hashed host").into() } else { entry.hosts.escape_debug().to_string() },
                     None, tags, fingerprint, actions, cx,
                 )
             });
@@ -499,7 +487,7 @@ impl KnownHosts {
                     .items_center()
                     .gap(rems(0.5))
                     .child(
-                        ui::small_button("previous-identities", None, "Previous")
+                        ui::small_button("previous-identities", None, tr("Previous"))
                             .outline()
                             .disabled(self.page == 0)
                             .on_click(cx.listener(|v, _, _, cx| {
@@ -508,7 +496,7 @@ impl KnownHosts {
                             })),
                     )
                     .child(
-                        ui::small_button("next-identities", None, "Next")
+                        ui::small_button("next-identities", None, tr("Next"))
                             .outline()
                             .disabled(last)
                             .on_click(cx.listener(|v, _, _, cx| {
@@ -582,7 +570,7 @@ fn identity_row(
         }))
         .child(
             div().w_full().font_family(ui::mono(cx)).text_size(rems(0.78))
-                .child(fingerprint.unwrap_or("Fingerprint unavailable").to_owned()),
+                .child(fingerprint.unwrap_or(tr("Fingerprint unavailable")).to_owned()),
         )
         .into_any_element()
 }
@@ -592,7 +580,7 @@ impl Render for KnownHosts {
         let view = cx.weak_entity();
         let tabs = ui::tabs(
             "known-hosts-tabs",
-            &["Lunport identities", "OpenSSH known_hosts"],
+            &[tr("Lunport identities"), tr("OpenSSH known_hosts")],
             self.tab,
             move |index, window, cx| {
                 let _ = view.update(cx, |view, cx| {

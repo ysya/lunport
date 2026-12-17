@@ -42,7 +42,7 @@ fn binding(shortcuts: &[Shortcut]) -> Result<Option<String>, String> {
         .map(|s| s.trigger_description().trim())
         .filter(|trigger| !trigger.is_empty())
         .map(|trigger| Some(trigger.to_owned()))
-        .ok_or_else(|| "Assign Quick Connect in your desktop shortcut settings.".into())
+        .ok_or_else(|| crate::i18n::tr("Assign Quick Connect in your desktop shortcut settings.").into())
 }
 
 async fn register(
@@ -55,7 +55,7 @@ async fn register(
     let session = portal.create_session().await.map_err(message)?;
     // ashpd serializes the session as its D-Bus object path.
     let session_id = serde_json::to_value(&session).map_err(|e| e.to_string())?;
-    let publish = |event| events.try_send(event).map_err(|_| "The desktop closed.");
+    let publish = |event| events.try_send(event).map_err(|_| crate::i18n::tr("The desktop closed."));
     let stop = stop.recv().fuse();
     let activity = async {
         let mut activated = portal.receive_activated().await.map_err(message)?;
@@ -65,7 +65,7 @@ async fn register(
         let assigned = if listed.shortcuts().iter().any(|s| s.id() == ID) {
             binding(listed.shortcuts())
         } else {
-            let shortcut = NewShortcut::new(ID, "Open Lunport Connections").preferred_trigger("CTRL+ALT+k");
+            let shortcut = NewShortcut::new(ID, crate::i18n::tr("Open Lunport Connections")).preferred_trigger("CTRL+ALT+k");
             let bound = portal.bind_shortcuts(&session, &[shortcut], None).await.map_err(message)?.response().map_err(message)?;
             binding(bound.shortcuts())
         };

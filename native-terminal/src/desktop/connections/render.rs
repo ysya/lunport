@@ -1,5 +1,6 @@
 //! The library window, laid out as the web interface lays it out: the navigation column from top to bottom, and beside it the title
 //! bar, the column that narrows the hosts, the page of cards with a host's details over its right edge, and the status bar.
+use crate::i18n::tr;
 use super::*;
 use crate::ui;
 use gpui::{Div, FontWeight, Stateful, rems};
@@ -33,11 +34,11 @@ impl Connections {
                 column.child(ui::navigation_heading(heading, cx))
             }
         };
-        let mut library = group("Library", cx).child(
+        let mut library = group(tr("Library"), cx).child(
             ui::navigation_item(
                 "page-hosts",
                 "server",
-                "Hosts",
+                tr("Hosts"),
                 entries.map(|rows| rows.hosts.len()),
                 self.page == Page::Hosts,
                 collapsed,
@@ -51,7 +52,7 @@ impl Connections {
                     ui::navigation_item(
                         "page-keys",
                         "key-round",
-                        "Keys",
+                        tr("Keys"),
                         entries.map(|rows| self.key_cards(rows).len()),
                         self.page == Page::Keys,
                         collapsed,
@@ -63,7 +64,7 @@ impl Connections {
                     ui::navigation_item(
                         "page-activity",
                         "bot",
-                        "AI activity",
+                        tr("AI activity"),
                         None,
                         self.page == Page::Activity,
                         collapsed,
@@ -72,13 +73,13 @@ impl Connections {
                     .on_click(cx.listener(page(Page::Activity))),
                 );
         }
-        let mut connections = group("Connections", cx);
+        let mut connections = group(tr("Connections"), cx);
         if owned {
             connections = connections.child(
                 ui::navigation_item(
                     "page-tunnels",
                     "arrow-left-right",
-                    "Tunnels",
+                    tr("Tunnels"),
                     None,
                     self.page == Page::Tunnels,
                     collapsed,
@@ -91,7 +92,7 @@ impl Connections {
             ui::navigation_item(
                 "page-databases",
                 "database",
-                "Databases",
+                tr("Databases"),
                 entries.map(|rows| rows.catalog.databases.len()),
                 self.page == Page::Databases,
                 collapsed,
@@ -110,7 +111,7 @@ impl Connections {
             .child(library)
             .child(connections);
         if owned {
-            sections = sections.child(group("Cloud", cx).child(
+            sections = sections.child(group(tr("Cloud"), cx).child(
                 ui::navigation_item(
                     "page-cloud",
                     "cloud",
@@ -167,7 +168,7 @@ impl Connections {
             Button::new("open-workspace")
                 .outline()
                 .small()
-                .label("Workspace")
+                .label(tr("Workspace"))
                 .child(ui::icon("arrow-up-right"))
                 .on_click(cx.listener(|this, _, window, cx| this.launch(Open::Workspace, window, cx))),
         );
@@ -177,9 +178,9 @@ impl Connections {
                     .ghost()
                     .small()
                     .icon(ui::icon("cloud"))
-                    .label("Sync")
+                    .label(tr("Sync"))
                     .selected(self.page == Page::Sync)
-                    .tooltip("Open Sync")
+                    .tooltip(tr("Open Sync"))
                     .on_click(cx.listener(|this, _, window, cx| this.launch(Open::Sync, window, cx))),
             );
         }
@@ -189,7 +190,7 @@ impl Connections {
                     .ghost()
                     .small()
                     .icon(ui::icon("settings"))
-                    .tooltip("Settings")
+                    .tooltip(tr("Settings"))
                     .on_click(|_, _, cx| settings::open(cx)),
             )
             .child(
@@ -197,10 +198,10 @@ impl Connections {
                     .ghost()
                     .small()
                     .icon(ui::icon("ellipsis"))
-                    .tooltip("More options")
+                    .tooltip(tr("More options"))
                     .dropdown_menu_with_anchor(gpui::Corner::TopRight, |menu, _, cx| {
-                        let mode = if cx.theme().mode.is_dark() { "Switch to light mode" } else { "Switch to dark mode" };
-                        menu.menu_with_icon("Refresh connections", ui::icon("rotate-cw"), Box::new(ReloadLibrary))
+                        let mode = if cx.theme().mode.is_dark() { tr("Switch to light mode") } else { tr("Switch to dark mode") };
+                        menu.menu_with_icon(tr("Refresh connections"), ui::icon("rotate-cw"), Box::new(ReloadLibrary))
                             .item(PopupMenuItem::new(mode).icon(ui::icon("sun-moon")).on_click(|_, _, cx| {
                                 if let Err(error) = settings::toggle_theme(cx) {
                                     eprintln!("Could not change the theme: {error}");
@@ -208,7 +209,7 @@ impl Connections {
                             }))
                             .separator()
                             .item(
-                                PopupMenuItem::new("AI access")
+                                PopupMenuItem::new(tr("AI access"))
                                     .icon(ui::icon("bot"))
                                     .on_click(|_, _, cx| settings::open_ai_access(cx)),
                             )
@@ -230,7 +231,7 @@ impl Connections {
                     .ghost()
                     .small()
                     .icon(ui::icon(if collapsed { "panel-left-open" } else { "panel-left-close" }))
-                    .tooltip(if collapsed { "Expand sidebar" } else { "Collapse sidebar" })
+                    .tooltip(if collapsed { tr("Expand sidebar") } else { tr("Collapse sidebar") })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.navigation_collapsed = !this.navigation_collapsed;
                         cx.notify();
@@ -307,7 +308,7 @@ impl Connections {
                 .primary()
                 .small()
                 .icon(ui::icon("arrow-up-right"))
-                .label("Connect")
+                .label(tr("Connect"))
                 .disabled(!host.ready)
                 .on_click(cx.listener({
                     let id = host.id.clone();
@@ -322,14 +323,14 @@ impl Connections {
         if editable {
             buttons = buttons.child(action("details-edit",
                 "pencil",
-                "Edit",
+                tr("Edit"),
                 Open::EditHost(host.id.clone()),
                 cx,
             ));
         }
         buttons = buttons.child(action("details-files",
             "folder-open",
-            "Files",
+            tr("Files"),
             Open::HostFiles(host.id.clone()),
             cx,
         ));
@@ -375,35 +376,35 @@ impl Connections {
                     .border_color(ui::mix(danger, border, 0.3))
                     .rounded(rems(0.5))
                     .text_size(rems(0.8))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).text_color(danger).child(host.readiness))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).text_color(danger).child(tr(host.readiness)))
                     .child(div().mt(rems(0.35)).child(super::attention_note(editable, host.problem.as_deref().map(reveal).as_deref()))),
             );
         }
         let connection = match route {
             Some(TransportKind::GcpIap { project, zone, instance, account, os_login, pam, .. }) => {
-                let checks = [os_login.then_some("OS Login"), pam.as_ref().map(|_| "PAM grant")]
+                let checks = [os_login.then_some(tr("OS Login")), pam.as_ref().map(|_| tr("PAM grant"))]
                     .into_iter().flatten().collect::<Vec<_>>().join(" · ");
-                section("Connection")
-                    .child(field("Connect via", "Google Cloud IAP".into(), false))
-                    .child(field("Instance", reveal(&format!("{instance} · {zone}")), true))
-                    .child(field("Project", reveal(project), true))
-                    .child(field("Google account", reveal(account.as_deref().unwrap_or("gcloud's active account")), false))
-                    .children((!checks.is_empty()).then(|| field("Checks", checks, false)))
+                section(tr("Connection"))
+                    .child(field(tr("Connect via"), tr("Google Cloud IAP").into(), false))
+                    .child(field(tr("Instance"), reveal(&format!("{instance} · {zone}")), true))
+                    .child(field(tr("Project"), reveal(project), true))
+                    .child(field(tr("Google account"), reveal(account.as_deref().unwrap_or(tr("System default account"))), false))
+                    .children((!checks.is_empty()).then(|| field(tr("Checks"), checks, false)))
             }
-            None => section("Connection").child(field("Address", reveal(&host.address), true)),
+            None => section(tr("Connection")).child(field(tr("Address"), reveal(&host.address), true)),
         };
         body = body.child(connection
-            .child(field("Username", if user.is_empty() { "Terminal default".into() } else { reveal(user) }, true))
-            .child(field("Port", host.port.to_string(), true))
-            .child(field("Group", if host.path.is_empty() { "Ungrouped".into() } else { reveal(&host.path) }, false))
+            .child(field(tr("Username"), if user.is_empty() { tr("Terminal default").into() } else { reveal(user) }, true))
+            .child(field(tr("Port"), host.port.to_string(), true))
+            .child(field(tr("Group"), if host.path.is_empty() { tr("Ungrouped").into() } else { reveal(&host.path) }, false))
         );
         if !host.authentication.is_empty() {
-            body = body.child(section("Authentication").child(field("Method", host.authentication.clone(), false)));
+            body = body.child(section(tr("Authentication")).child(field(tr("Method"), host.authentication.clone(), false)));
         }
-        body = body.children(self.host_connection_check(section("Connection check"), cx));
+        body = body.children(self.host_connection_check(section(tr("Connection check")), cx));
         if !host.tags.is_empty() {
             body = body.child(
-                section("Tags").child(
+                section(tr("Tags")).child(
                     div()
                         .flex()
                         .flex_wrap()
@@ -413,7 +414,7 @@ impl Connections {
             );
         }
         if !host.notes.is_empty() {
-            body = body.child(section("Notes").child(div().text_size(rems(0.8)).child(host.notes.clone())));
+            body = body.child(section(tr("Notes")).child(div().text_size(rems(0.8)).child(host.notes.clone())));
         }
         div()
             .id("details")
@@ -443,13 +444,13 @@ impl Connections {
                     .border_color(border)
                     .text_size(rems(0.78))
                     .text_color(muted)
-                    .child("Connection details")
+                    .child(tr("Connection details"))
                     .child(
                         Button::new("details-close")
                             .ghost()
                             .xsmall()
                             .icon(ui::icon("close"))
-                            .tooltip("Close details")
+                            .tooltip(tr("Close details"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.inspected = None;
                                 cx.notify();
@@ -473,16 +474,16 @@ impl Connections {
             });
         let (state, action) = if owned && (entries.is_some() || failed || status.is_some()) {
             let (text, action) = status.as_ref().map(crate::workspace::sync::summary).unwrap_or_else(|| {
-                ("Checking sync status…".to_owned(), "Open sync")
+                (tr("Checking sync status…").to_owned(), tr("Open sync"))
             });
-            let text = if failed { "Sync status unavailable · Open to retry".to_owned() } else { text };
+            let text = if failed { tr("Sync status unavailable · Open to retry").to_owned() } else { text };
             (text, Some(action))
         } else if entries.is_some() {
-            ("Local library".to_owned(), None)
+            (tr("Local library").to_owned(), None)
         } else if self.loading {
-            ("Loading the library…".to_owned(), None)
+            (tr("Loading the library…").to_owned(), None)
         } else {
-            ("The library is unavailable.".to_owned(), None)
+            (tr("The library is unavailable.").to_owned(), None)
         };
         let mut bar = div()
             .min_h(rems(ui::STATUS_HEIGHT))
@@ -521,7 +522,7 @@ impl Connections {
                 Button::new("status-sync")
                     .ghost()
                     .xsmall()
-                    .label(if self.syncing { "Syncing…" } else { action })
+                    .label(if self.syncing { tr("Syncing…") } else { tr(action) })
                     .disabled(busy)
                     .on_click(cx.listener(move |this, _, window, cx| match round.clone() {
                         Some(status) => this.sync_now(status, window, cx),
@@ -530,7 +531,7 @@ impl Connections {
             );
         }
         if entries.is_some_and(|rows| owned && !rows.editable) {
-            bar = bar.child("Restore this device’s access in Sync to edit this library.");
+            bar = bar.child(tr("Restore this device’s access in Sync to edit this library."));
         }
         bar.child(div().flex_1()).children(owned.then(|| self.terminal_options(cx)))
     }
@@ -546,8 +547,8 @@ impl Connections {
             Some(id) => terminals
                 .iter()
                 .find(|terminal| terminal.id == id)
-                .map_or_else(|| "System default terminal".into(), |terminal| terminal.label.clone().into()),
-            None => "System default terminal".into(),
+                .map_or_else(|| tr("System default terminal").into(), |terminal| terminal.label.clone().into()),
+            None => tr("System default terminal").into(),
         };
         let supports_tab = chosen
             .as_deref()
@@ -557,7 +558,7 @@ impl Connections {
         Button::new("terminal-options")
             .ghost()
             .xsmall()
-            .tooltip("Connection options")
+            .tooltip(tr("Connection options"))
             .child(
                 div()
                     .flex()
@@ -579,15 +580,15 @@ impl Connections {
                 };
                 let mut menu = menu
                     .min_w(px(240.))
-                    .label("Open connections in")
-                    .item(choose("Lunport (in app)".into(), Some("lunport".into()), in_app))
-                    .item(choose("System default terminal".into(), None, chosen.is_none()));
+                    .label(tr("Open connections in"))
+                    .item(choose(tr("Lunport (in app)").into(), Some("lunport".into()), in_app))
+                    .item(choose(tr("System default terminal").into(), None, chosen.is_none()));
                 for terminal in &terminals {
                     let checked = chosen.as_deref() == Some(terminal.id.as_str());
                     menu = menu.item(choose(terminal.label.clone().into(), Some(terminal.id.clone()), checked));
                 }
                 menu.separator().item(
-                    PopupMenuItem::new("Open in a new tab")
+                    PopupMenuItem::new(tr("Open in a new tab"))
                         .checked(in_app || new_tab)
                         .disabled(!supports_tab)
                         .on_click(move |_, _, cx| {
@@ -681,7 +682,7 @@ impl Render for Connections {
                     div()
                         .p(rems(ui::PAGE_INSET))
                         .text_color(cx.theme().muted_foreground)
-                        .child("Loading connections…"),
+                        .child(tr("Loading connections…")),
                 )
             }
             None => {}

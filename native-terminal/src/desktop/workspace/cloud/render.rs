@@ -1,5 +1,6 @@
 //! The Google Cloud page as the web interface lays it out: its header and tabs, the Accounts, Access and IAP hosts tabs, the
 //! route of a host in the editor's drawer, and the dialogs an account action, a search scope and a grant request open in.
+use crate::i18n::{message, tr};
 use super::form::{AccountPick, SCOPE_KINDS};
 use super::words::{self, ACTIVE_ACCOUNT, SignIn};
 use super::*;
@@ -172,7 +173,7 @@ impl CloudDocument {
             .then(|| self.error.clone())
             .flatten()
             .filter(|_| self.pending.is_none());
-        let check = ui::small_button("cloud-check-again", None, "Check again")
+        let check = ui::small_button("cloud-check-again", None, tr("Check again"))
             .outline()
             .disabled(self.busy() || self.running.is_some())
             .on_click(cx.listener(|v, _, w, cx| v.load(true, w, cx)));
@@ -185,7 +186,7 @@ impl CloudDocument {
                 .gap(rems(0.75))
                 .child(failure(error.clone(), 0.875, cx).min_w_0())
                 .child(check),
-            (None, None) => quiet("Looking for gcloud…", cx),
+            (None, None) => quiet(tr("Looking for gcloud…"), cx),
             (None, Some(_)) => {
                 let place = match &gcloud {
                     Some(path) => div()
@@ -195,7 +196,7 @@ impl CloudDocument {
                         .items_baseline()
                         .gap(rems(0.3))
                         .text_size(rems(0.875))
-                        .child("gcloud found at")
+                        .child(tr("gcloud found at"))
                         .child(
                             div()
                                 .min_w_0()
@@ -211,11 +212,11 @@ impl CloudDocument {
                         .text_size(rems(0.875))
                         .child("Lunport could not find gcloud on this computer.\u{a0}")
                         .child(
-                            link("cloud-install-gcloud", "Install the Google Cloud CLI", false, cx)
+                            link("cloud-install-gcloud", tr("Install the Google Cloud CLI"), false, cx)
                                 .hover(|link| link.underline())
                                 .on_click(|_, _, cx| cx.open_url(INSTALL_URL)),
                         )
-                        .child(", then press Check again."),
+                        .child(tr(", then press Check again.")),
                 };
                 div()
                     .flex()
@@ -229,19 +230,19 @@ impl CloudDocument {
         };
         let cli = ui::section(
             "gcloud",
-            Some("Lunport runs gcloud on this computer to sign in, add, remove and activate accounts.".into()),
+            Some(tr("Lunport uses gcloud to manage sign-ins and the default account on this computer.").into()),
             None,
             cx,
         )
         .child(found);
 
-        let add = ui::small_button("cloud-account-add", Some("plus"), "Add account")
+        let add = ui::small_button("cloud-account-add", Some("plus"), tr("Add account"))
             .outline()
             .disabled(!usable)
             .on_click(cx.listener(|v, _, w, cx| v.account_action(AccountAction::Add, 0, false, w, cx)));
         let list: Div = match (&failed, data) {
             (Some(error), _) => failure(error.clone(), 0.875, cx),
-            (None, None) => quiet("Checking Google sign-ins…", cx),
+            (None, None) => quiet(tr("Checking Google sign-ins…"), cx),
             (None, Some(data)) => {
                 let routes = words::route_accounts(self.library.as_ref());
                 let rows = if data.accounts.config_found {
@@ -251,7 +252,7 @@ impl CloudDocument {
                 };
                 if rows.is_empty() {
                     match gcloud {
-                        Some(_) => quiet("gcloud has no Google account on this computer yet.", cx),
+                        Some(_) => quiet(tr("gcloud has no Google account on this computer yet."), cx),
                         None => div()
                             .flex()
                             .flex_wrap()
@@ -259,9 +260,9 @@ impl CloudDocument {
                             .gap(rems(0.3))
                             .text_size(rems(0.875))
                             .text_color(muted)
-                            .child("gcloud has no signed-in Google account on this computer. Run")
+                            .child(tr("gcloud has no signed-in Google account on this computer. Run"))
                             .child(div().font_family(ui::mono(cx)).child("gcloud auth login"))
-                            .child("to sign in."),
+                            .child(tr("to sign in.")),
                     }
                 } else {
                     let rows = rows
@@ -284,7 +285,7 @@ impl CloudDocument {
                                 .font_weight(FontWeight::MEDIUM)
                                 .child(ui::dot(color))
                                 .child(div().min_w_0().child(row.account.clone()))
-                                .when(row.active, |name| name.child(ui::badge("gcloud active", ui::Tone::Secondary, cx)));
+                                .when(row.active, |name| name.child(ui::badge(tr("System default account"), ui::Tone::Secondary, cx)));
                             let mut about = div()
                                 .flex_1().min_w(rems(12.))
                                 .flex()
@@ -308,7 +309,7 @@ impl CloudDocument {
                             }
                             let (routes, active) = (row.routes, row.active);
                             let account = row.account.clone();
-                            let sign_in = ui::small_button(id("cloud-sign-in"), None, "Sign in again")
+                            let sign_in = ui::small_button(id("cloud-sign-in"), None, tr("Sign in again"))
                                 .disabled(!usable)
                                 .on_click(cx.listener(move |v, _, w, cx| {
                                     let action = AccountAction::SignIn { account: account.clone() };
@@ -325,19 +326,19 @@ impl CloudDocument {
                                 let account = row.account.clone();
                                 let view = cx.weak_entity();
                                 buttons = buttons.child(
-                                    ui::icon_button(id("cloud-actions"), "ellipsis", "Account actions")
+                                    ui::icon_button(id("cloud-actions"), "ellipsis", tr("Account actions"))
                                         .disabled(!usable)
                                         .dropdown_menu_with_anchor(gpui::Corner::TopRight, move |mut menu: PopupMenu, _, cx| {
                                             if !active {
                                                 let (account, view) = (account.clone(), view.clone());
-                                                menu = menu.item(PopupMenuItem::new("Make active").icon(ui::icon("check"))
+                                                menu = menu.item(PopupMenuItem::new(tr("Set as default")).icon(ui::icon("check"))
                                                     .on_click(move |_, window, cx| {
                                                         let action = AccountAction::Activate { account: account.clone() };
                                                         let _ = view.update(cx, |v, cx| v.account_action(action, routes, active, window, cx));
                                                     })).separator();
                                             }
                                             let (account, view) = (account.clone(), view.clone());
-                                            menu.item(ui::danger_item("Remove from gcloud…", Some("trash-2"), false, cx)
+                                            menu.item(ui::danger_item(tr("Remove from gcloud…"), Some("trash-2"), false, cx)
                                                 .on_click(move |_, window, cx| {
                                                     let action = AccountAction::Remove { account: account.clone() };
                                                     let _ = view.update(cx, |v, cx| v.account_action(action, routes, active, window, cx));
@@ -353,8 +354,8 @@ impl CloudDocument {
             }
         };
         let accounts = ui::section(
-            "Google accounts",
-            Some("Accounts come from gcloud on this computer and are not synced. Changes here change gcloud for every tool on this computer.".into()),
+            tr("Google accounts"),
+            Some(tr("Each IAP host and Cloud SQL database can use a different account at the same time. Changes here affect gcloud on this computer only.").into()),
             Some(add.into_any_element()),
             cx,
         )
@@ -390,7 +391,7 @@ impl CloudDocument {
             .then(|| self.error.clone())
             .flatten()
             .filter(|_| self.pending.is_none());
-        let add = ui::small_button("cloud-scope-add", Some("plus"), "Add project or scope")
+        let add = ui::small_button("cloud-scope-add", Some("plus"), tr("Add project or scope"))
             .outline()
             .disabled(busy || !writable)
             .on_click(cx.listener(|v, _, w, cx| {
@@ -398,8 +399,8 @@ impl CloudDocument {
                 v.open_form(form, w, cx);
             }));
         let mut scopes = ui::section(
-            "Projects and scopes",
-            Some("Lunport checks projects used by IAP hosts automatically. Add a project, folder, or organization to find more access grants. Added locations sync with your library.".into()),
+            tr("Projects and scopes"),
+            Some(tr("Lunport checks projects used by IAP hosts automatically. Add a project, folder, or organization to find more access grants. Added locations sync with your library.").into()),
             Some(add.into_any_element()),
             cx,
         );
@@ -409,9 +410,9 @@ impl CloudDocument {
         }
         scopes = match (&failed, &self.overview) {
             (Some(error), _) => scopes.child(failure(error.clone(), 0.875, cx)),
-            (None, None) => scopes.child(quiet("Looking for projects and scopes…", cx)),
+            (None, None) => scopes.child(quiet(tr("Looking for projects and scopes…"), cx)),
             (None, Some(overview)) if overview.scopes.is_empty() => {
-                scopes.child(quiet("No projects or scopes to check yet.", cx))
+                scopes.child(quiet(tr("No projects or scopes to check yet."), cx))
             }
             (None, Some(overview)) => scopes.child(
                 div()
@@ -434,19 +435,19 @@ impl CloudDocument {
                                     .gap(rems(0.5))
                                     .child(lead(words::parent_label(&scope.parent)))
                                     .when(scope.from_routes, |line| {
-                                        line.child(ui::badge("From IAP hosts", ui::Tone::Secondary, cx))
+                                        line.child(ui::badge(tr("From IAP hosts"), ui::Tone::Secondary, cx))
                                     }),
                             )
                             .child(small(
                                 format!(
                                     "{} · {}",
                                     scope.location,
-                                    scope.account.as_deref().unwrap_or(ACTIVE_ACCOUNT)
+                                    scope.account.as_deref().unwrap_or(tr(ACTIVE_ACCOUNT))
                                 ),
                                 cx,
                             ));
                         if !used.is_empty() {
-                            about = about.child(small(format!("Used by {}", used.join(", ")), cx));
+                            about = about.child(small(message("Used by {0}", &[&used.join(", ")]), cx));
                         }
                         about = about.children(scope.message.clone().map(|message| failure(message, 0.75, cx)));
                         // A scope the person added can be removed; one the routes look in goes with them.
@@ -459,7 +460,7 @@ impl CloudDocument {
                                 .cloned()
                         });
                         card(cx).child(about).children(saved.map(|saved| {
-                            ui::small_button(ElementId::NamedInteger("cloud-scope-remove".into(), index as u64), None, "Remove")
+                            ui::small_button(ElementId::NamedInteger("cloud-scope-remove".into(), index as u64), None, tr("Remove"))
                                 .ghost()
                                 .disabled(busy || !writable)
                                 .on_click(cx.listener(move |v, _, w, cx| v.remove_scope(saved.clone(), w, cx)))
@@ -470,10 +471,10 @@ impl CloudDocument {
 
         let now = words::now_ms();
         let grants: Div = match (&failed, &self.overview) {
-            (Some(_), _) => quiet("Access grants are unavailable until this check succeeds.", cx),
-            (None, None) => quiet("Looking for access grants…", cx),
+            (Some(_), _) => quiet(tr("Access grants are unavailable until this check succeeds."), cx),
+            (None, None) => quiet(tr("Looking for access grants…"), cx),
             (None, Some(overview)) if overview.entitlements.is_empty() => dashed(
-                "No access grants found. Add a project or scope above, or require a grant in an IAP host's Google Cloud options.",
+                tr("No access grants found. Add a project or scope above, or require a grant in an IAP host's Google Cloud options."),
                 cx,
             ),
             (None, Some(overview)) => div().flex().flex_col().gap(rems(0.75)).children(
@@ -484,8 +485,8 @@ impl CloudDocument {
                     let held = words::grant_held(&row.state, until, now);
                     let details: Vec<String> = [
                         row.max_duration_secs.map(words::up_to),
-                        row.needs_approval.then(|| "Needs approval".to_owned()),
-                        (!used.is_empty()).then(|| format!("Used by {}", used.join(", "))),
+                        row.needs_approval.then(|| tr("Needs approval").to_owned()),
+                        (!used.is_empty()).then(|| message("Used by {0}", &[&used.join(", ")])),
                     ]
                     .into_iter()
                     .flatten()
@@ -502,7 +503,7 @@ impl CloudDocument {
                                 "{} · {} · {}",
                                 words::parent_label(&row.parent),
                                 row.location,
-                                row.account.as_deref().unwrap_or(ACTIVE_ACCOUNT)
+                                row.account.as_deref().unwrap_or(tr(ACTIVE_ACCOUNT))
                             ),
                             cx,
                         ));
@@ -524,7 +525,7 @@ impl CloudDocument {
                             .text_color(foreground)
                             .group(ui::HOVER)
                             .child(ui::hover_tint(Some(primary), move || ui::icon(if open { "chevron-down" } else { "chevron-right" }).size(rems(0.75))))
-                            .child(ui::hover_tint(Some(primary), move || format!("View {count} {}", if count == 1 { "role" } else { "roles" })))
+                            .child(ui::hover_tint(Some(primary), move || message(if count == 1 { "View {0} role" } else { "View {0} roles" }, &[&count])))
                             .on_click(cx.listener(move |v, _, _, cx| {
                                 if !v.roles.remove(&key) {
                                     v.roles.insert(key.clone());
@@ -543,7 +544,7 @@ impl CloudDocument {
                                     .flex_col()
                                     .gap(rems(0.35))
                                     .children(row.roles.iter().map(|role| {
-                                        small(format!("{} on {}", role.role, role.resource), cx)
+                                        small(message("{0} on {1}", &[&role.role, &role.resource]), cx)
                                     })),
                             );
                         }
@@ -568,7 +569,7 @@ impl CloudDocument {
                                 .child(state),
                         )
                         .child(
-                            ui::small_button(id("cloud-request-grant"), None, "Request grant")
+                            ui::small_button(id("cloud-request-grant"), None, tr("Request grant"))
                                 .outline()
                                 .disabled(busy || row.account.is_none() || words::grant_busy(&row.state, until, now))
                                 .on_click(cx.listener(move |v, _, w, cx| {
@@ -581,13 +582,13 @@ impl CloudDocument {
             ),
         };
         // Grants are read when the tab opens; Refresh reads them again, as a grant ends or an approver answers.
-        let refresh = ui::small_button("cloud-access-refresh", Some("refresh-cw"), "Refresh")
+        let refresh = ui::small_button("cloud-access-refresh", Some("refresh-cw"), tr("Refresh"))
             .outline()
             .disabled(busy)
             .on_click(cx.listener(|v, _, w, cx| v.load(false, w, cx)));
         let grants = ui::section(
-            "Access grants",
-            Some("Request temporary Google Cloud access for an account. Approved roles also apply to other tools using that account until the grant expires. Lunport cannot end a grant early.".into()),
+            tr("Access grants"),
+            Some(tr("Request temporary Google Cloud access for an account. Approved roles also apply to other tools using that account until the grant expires. Lunport cannot end a grant early.").into()),
             Some(refresh.into_any_element()),
             cx,
         )
@@ -604,7 +605,7 @@ impl CloudDocument {
     fn hosts_panel(&self, cx: &mut Context<Self>) -> Div {
         let theme = cx.theme();
         let (primary, warning) = (theme.primary, theme.warning);
-        let section = ui::section("Hosts through IAP", None, None, cx);
+        let section = ui::section(tr("Hosts through IAP"), None, None, cx);
         let Some(library) = &self.library else {
             return section.children(
                 self.error
@@ -634,7 +635,7 @@ impl CloudDocument {
         }
         if listed.is_empty() {
             return section.child(dashed(
-                "No host connects through IAP yet. Open a host and choose Google Cloud IAP under Connect via, or create one with New IAP host.",
+                tr("No host connects through IAP yet. Open a host and choose Google Cloud IAP under Connect via, or create one with New IAP host."),
                 cx,
             ));
         }
@@ -669,14 +670,14 @@ impl CloudDocument {
                     .gap(rems(0.25))
                     .child(alias)
                     .child(small(format!("{project} / {instance} · {zone}"), cx))
-                    .child(small(account.clone().unwrap_or_else(|| ACTIVE_ACCOUNT.into()), cx));
+                    .child(small(account.clone().unwrap_or_else(|| tr(ACTIVE_ACCOUNT).into()), cx));
                 if apart(host) {
                     about = about.child(
                         small(
                             if full(host) {
-                                "Saved on this computer only: the library has no room for this route"
+                                tr("Saved on this computer only: the library has no room for this route")
                             } else {
-                                "Saved on this computer only"
+                                tr("Saved on this computer only")
                             },
                             cx,
                         )
@@ -750,21 +751,21 @@ impl CloudDocument {
                     .grid_cols(3)
                     .gap(rems(0.75))
                     .child(dialog_field(
-                        "Kind",
+                        tr("Kind"),
                         Select::new(kind).h(rems(2.25)).text_size(rems(0.875)).disabled(busy),
                     ))
                     .child({
                         let mut field = dialog_field(
                             if chosen == "projects" {
-                                "Project ID".to_owned()
+                                tr("Project ID").to_owned()
                             } else {
-                                format!("{kind_label} number")
+                                message("{0} number", &[&kind_label])
                             },
                             plain(Input::new(id)).disabled(busy),
                         )
                         .col_span(2);
                         if chosen == "projects" {
-                            field = field.child(small("Use the project ID, not its display name.", cx));
+                            field = field.child(small(tr("Use the project ID, not its display name."), cx));
                         }
                         field
                     }),
@@ -775,13 +776,13 @@ impl CloudDocument {
                     .grid_cols(3)
                     .gap(rems(0.75))
                     .child(
-                        dialog_field("PAM location", plain(Input::new(location)).disabled(busy))
-                            .child(small("Usually global.", cx)),
+                        dialog_field(tr("PAM location"), plain(Input::new(location)).disabled(busy))
+                            .child(small(tr("Usually global."), cx)),
                     )
                     .child(
-                        dialog_field("Google account", account_control)
+                        dialog_field(tr("Google account"), account_control)
                             .col_span(2)
-                            .child(small("Leave as active to use this computer's gcloud account.", cx)),
+                            .child(small(tr("Use the system default to follow this computer's gcloud account."), cx)),
                     ),
             );
         if let Some(error) = &self.error {
@@ -790,13 +791,13 @@ impl CloudDocument {
         let footer = ui::dialog_footer(
             div()
                 .child(
-                    ui::button("cloud-cancel-scope", None, "Cancel")
+                    ui::button("cloud-cancel-scope", None, tr("Cancel"))
                         .outline()
                         .disabled(busy)
                         .on_click(cx.listener(|v, _, _, cx| v.close_form(cx))),
                 )
                 .child(
-                    ui::button("cloud-save-scope", None, if busy { "Adding…" } else { "Add location" })
+                    ui::button("cloud-save-scope", None, if busy { tr("Adding…") } else { tr("Add location") })
                         .primary()
                         .disabled(busy)
                         .on_click(cx.listener(|v, _, w, cx| v.submit(w, cx))),
@@ -808,8 +809,8 @@ impl CloudDocument {
                 "cloud-scope-dialog",
                 vec![
                     ui::dialog_header(
-                        "Add a project or scope",
-                        Some("Choose where Lunport should look for access grants. This location syncs with your library.".into()),
+                        tr("Add a project or scope"),
+                        Some(tr("Choose where Lunport should look for access grants. This location syncs with your library.").into()),
                         cx,
                     )
                     .into_any_element(),
@@ -835,24 +836,19 @@ impl CloudDocument {
         };
         let busy = self.busy();
         let settled = answer.is_some();
-        let description = format!(
-            "A Privileged Access Manager grant on {} ({}), requested as {}. Lunport waits until it is active, or until it waits for an approver; the entitlement's own maximum applies.",
-            row.entitlement,
-            words::parent_label(&row.parent),
-            row.account.as_deref().unwrap_or(ACTIVE_ACCOUNT)
-        );
+        let description = message("A Privileged Access Manager grant on {0} ({1}), requested as {2}. Lunport waits until it is active, or until it waits for an approver; the entitlement's own maximum applies.", &[&row.entitlement, &words::parent_label(&row.parent), &row.account.as_deref().unwrap_or(tr(ACTIVE_ACCOUNT))]);
         let mut body = ui::dialog_body("cloud-grant-body")
             .gap(rems(0.75))
             .child(dialog_field(
-                "Justification",
+                tr("Justification"),
                 plain(Input::new(reason)).disabled(busy || settled),
             ))
             .child(dialog_field(
-                "Duration (minutes)",
+                tr("Duration (minutes)"),
                 div().w(rems(7.)).child(plain(Input::new(duration)).disabled(busy || settled)),
             ));
         if busy {
-            body = body.child(small("Requesting the grant and waiting for it to become active…", cx));
+            body = body.child(small(tr("Requesting the grant and waiting for it to become active…"), cx));
         }
         if let Some(answer) = answer {
             body = body.child(
@@ -865,7 +861,7 @@ impl CloudDocument {
         if let Some(error) = &self.error {
             body = body.child(failure(error.clone(), 0.75, cx));
         }
-        let cancel = ui::button("cloud-cancel-grant", None, if settled { "Close" } else { "Cancel" }).outline();
+        let cancel = ui::button("cloud-cancel-grant", None, if settled { tr("Close") } else { tr("Cancel") }).outline();
         // While the request waits, Cancel stops the wait.
         let cancel = if busy {
             cancel
@@ -877,7 +873,7 @@ impl CloudDocument {
         let mut buttons = div().child(cancel);
         if !settled {
             buttons = buttons.child(
-                ui::button("cloud-request", None, if busy { "Requesting…" } else { "Request" })
+                ui::button("cloud-request", None, if busy { tr("Requesting…") } else { tr("Request") })
                     .primary()
                     .disabled(
                         busy || self.access.is_none()
@@ -890,7 +886,7 @@ impl CloudDocument {
             self.dialog(
                 "cloud-grant-dialog",
                 vec![
-                    ui::dialog_header("Request a grant", Some(description.into()), cx).into_any_element(),
+                    ui::dialog_header(tr("Request a grant"), Some(description.into()), cx).into_any_element(),
                     body.into_any_element(),
                     ui::dialog_footer(buttons, cx).into_any_element(),
                 ],
@@ -916,9 +912,9 @@ impl CloudDocument {
                         .gap(rems(0.3))
                         .text_size(rems(0.75))
                         .text_color(cx.theme().muted_foreground)
-                        .child("Browser did not open?")
+                        .child(tr("Browser did not open?"))
                         .child(
-                            link("cloud-open-sign-in", "Open the sign-in page", false, cx)
+                            link("cloud-open-sign-in", tr("Open the sign-in page"), false, cx)
                                 .hover(|link| link.underline())
                                 .on_click(move |_, _, cx| cx.open_url(&url)),
                         )
@@ -926,14 +922,14 @@ impl CloudDocument {
             }
         };
         let button = if running.ended.is_some() {
-            ui::button("cloud-close-running", None, "Close")
+            ui::button("cloud-close-running", None, tr("Close"))
                 .primary()
                 .on_click(cx.listener(|v, _, _, cx| {
                     v.running = None;
                     cx.notify();
                 }))
         } else {
-            ui::button("cloud-cancel-running", None, "Cancel")
+            ui::button("cloud-cancel-running", None, tr("Cancel"))
                 .outline()
                 .on_click(cx.listener(|v, _, _, cx| v.cancel_pending(cx)))
         };
@@ -943,7 +939,7 @@ impl CloudDocument {
                 vec![
                     ui::dialog_header(
                         words::running_title(&running.action),
-                        Some("Lunport runs gcloud on this computer; the change applies to every tool that uses gcloud.".into()),
+                        Some(tr("Lunport runs gcloud on this computer; the change applies to every tool that uses gcloud.").into()),
                         cx,
                     )
                     .into_any_element(),
@@ -961,13 +957,13 @@ impl Render for CloudDocument {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let writable = self.library.as_ref().is_some_and(|library| library.writable);
         let description = match self.page {
-            Page::Accounts => "Manage the Google accounts signed in on this computer.",
-            Page::Pam => "Find and request temporary access to Google Cloud resources.",
-            Page::Hosts => "Manage hosts that connect through Google Cloud IAP.",
+            Page::Accounts => tr("Manage the Google accounts signed in on this computer."),
+            Page::Pam => tr("Find and request temporary access to Google Cloud resources."),
+            Page::Hosts => tr("Manage hosts that connect through Google Cloud IAP."),
         };
         let actions = (self.page == Page::Hosts).then(|| {
             div().child(
-                ui::button("cloud-new-iap", Some("plus"), "New IAP host")
+                ui::button("cloud-new-iap", Some("plus"), tr("New IAP host"))
                     .primary()
                     .disabled(self.busy() || !writable)
                     .on_click(|_, _, cx| crate::connections::edit_host_in_library(None, cx)),
@@ -976,7 +972,7 @@ impl Render for CloudDocument {
         let view = cx.weak_entity();
         let tabs = ui::tabs(
             "cloud-tab",
-            &TABS.map(|(_, label)| label),
+            &TABS.map(|(_, label)| tr(label)),
             self.tab_index(),
             move |index, w, cx| {
                 let _ = view.update(cx, |v, cx| v.switch(TABS[index].0, w, cx));

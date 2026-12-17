@@ -1,4 +1,5 @@
 //! The categories whose preferences this window keeps itself: General, Appearance, Terminal, Connections, and About.
+use crate::i18n::{message, tr};
 use super::{Mode, Settings, SettingsView, appearance, frame, frame::Activate, preferences::TerminalMode};
 use crate::ui;
 use gpui::{
@@ -34,6 +35,7 @@ fn theme_description(id: &str) -> String {
         })
         .get(id)
         .and_then(|theme| theme["description"].as_str())
+        .map(tr)
         .unwrap_or_default()
         .to_owned()
 }
@@ -73,9 +75,9 @@ impl SettingsView {
         let modes = frame::segmented(
             "settings-mode",
             [
-                ("monitor", "System", Mode::System),
-                ("sun", "Light", Mode::Light),
-                ("moon", "Dark", Mode::Dark),
+                ("monitor", tr("System"), Mode::System),
+                ("sun", tr("Light"), Mode::Light),
+                ("moon", tr("Dark"), Mode::Dark),
             ]
             .into_iter()
             .map(|(icon, label, mode)| {
@@ -89,31 +91,34 @@ impl SettingsView {
             .collect(),
             cx,
         );
-        let display = frame::section("Display", None, true, cx)
+        let display = frame::section(tr("Display"), None, cfg!(feature = "owned-core"), cx)
             .child(frame::group(
                 [
                     frame::row(
-                        "Color mode",
-                        Some("System follows your OS appearance.".into()),
+                        tr("Color mode"),
+                        Some(tr("System follows your OS appearance.").into()),
                         modes,
                         cx,
                     ),
                     frame::row(
-                        "Text size",
-                        Some("Scales the interface. Adjust terminal text separately in Terminal.".into()),
+                        tr("Text size"),
+                        Some(tr("Scales the interface. Adjust terminal text separately in Terminal.").into()),
                         frame::select_size(Select::new(&self.text_size)),
                         cx,
                     ),
                     frame::row(
-                        "Motion",
-                        Some("System follows your OS preference for reduced motion.".into()),
+                        tr("Motion"),
+                        Some(tr("System follows your OS preference for reduced motion.").into()),
                         frame::select_size(Select::new(&self.motion)),
                         cx,
                     ),
                 ],
                 cx,
             ));
-        frame::pane().child(display)
+        let pane = frame::pane();
+        #[cfg(not(feature = "owned-core"))]
+        let pane = pane.child(language_section(&self.language, cx));
+        pane.child(display)
     }
 
     pub(super) fn terminal_pane(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
@@ -121,9 +126,9 @@ impl SettingsView {
         let modes = frame::segmented(
             "terminal-mode",
             [
-                ("monitor", "Follow app", TerminalMode::App),
-                ("sun", "Light", TerminalMode::Light),
-                ("moon", "Dark", TerminalMode::Dark),
+                ("monitor", tr("Follow app"), TerminalMode::App),
+                ("sun", tr("Light"), TerminalMode::Light),
+                ("moon", tr("Dark"), TerminalMode::Dark),
             ]
             .into_iter()
             .map(|(icon, label, value)| {
@@ -137,7 +142,7 @@ impl SettingsView {
         let view = cx.weak_entity();
         let credits = frame::disclosure(
             "theme-credits",
-            "Theme credits",
+            tr("Theme credits"),
             self.show_theme_credits,
             move |_, cx| {
                 let _ = view.update(cx, |view, cx| {
@@ -150,17 +155,17 @@ impl SettingsView {
         let muted = cx.theme().muted_foreground;
         let (palette, dark) = appearance::terminal(cx);
         let choose = ui::small_button("choose-theme", None,
-            if self.show_themes { "Hide palettes" } else { "Change palette…" })
+            if self.show_themes { tr("Hide palettes") } else { tr("Change palette…") })
             .outline().on_click(cx.listener(|this, _, _, cx| {
                 this.show_themes = !this.show_themes;
                 cx.notify();
             }));
-        let color_theme = frame::section("Terminal theme", None, true, cx)
+        let color_theme = frame::section(tr("Terminal theme"), None, true, cx)
             .child(frame::group(
                 [
-                    frame::row("Color mode", None, modes, cx),
+                    frame::row(tr("Color mode"), None, modes, cx),
                     frame::row(
-                        "Terminal text size",
+                        tr("Terminal text size"),
                         None,
                         frame::select_size(Select::new(&self.terminal_size)),
                         cx,
@@ -202,22 +207,22 @@ impl SettingsView {
         let confirm = super::confirm_terminal_close(cx);
         let reconnects = super::auto_reconnect(cx);
         let terminal = frame::section(
-            "Sessions",
-            Some("Search with ⌘F / Ctrl+F, switch sessions with Ctrl+Tab, and zoom with ⌘ / Ctrl + or −."),
+            tr("Sessions"),
+            Some(tr("Search with ⌘F / Ctrl+F, switch sessions with Ctrl+Tab, and zoom with ⌘ / Ctrl + or −.")),
             false,
             cx,
         )
         .child(frame::group(
             [
                 frame::row(
-                    "Blink cursor",
-                    Some("Reduced-motion preferences take priority.".into()),
+                    tr("Blink cursor"),
+                    Some(tr("Reduced-motion preferences take priority.").into()),
                     preference_switch("set-terminal-cursor", blink, |v, on| v.terminal_cursor_blink = Some(on), cx),
                     cx,
                 ),
                 frame::row(
-                    "Confirm before closing a terminal",
-                    Some("Ask before closing, disconnecting or reconnecting a connected or connecting in-app session.".into()),
+                    tr("Confirm before closing a terminal"),
+                    Some(tr("Ask before closing, disconnecting or reconnecting a connected or connecting in-app session.").into()),
                     preference_switch(
                         "set-terminal-close-confirmation",
                         confirm,
@@ -227,14 +232,14 @@ impl SettingsView {
                     cx,
                 ),
                 frame::row(
-                    "Scrollback per new terminal",
-                    Some("How much output a terminal opened from now on keeps to scroll back through.".into()),
+                    tr("Scrollback per new terminal"),
+                    Some(tr("How much output a terminal opened from now on keeps to scroll back through.").into()),
                     frame::select_size(Select::new(&self.scrollback)),
                     cx,
                 ),
                 frame::row(
-                    "Automatically reconnect",
-                    Some("Connect an SSH terminal again when its connection drops.".into()),
+                    tr("Automatically reconnect"),
+                    Some(tr("Connect an SSH terminal again when its connection drops.").into()),
                     preference_switch(
                         "set-terminal-reconnect",
                         reconnects,
@@ -247,7 +252,7 @@ impl SettingsView {
             cx,
         ))
         .child(frame::footnote(
-            "Switching tabs keeps SSH connected. Closing a tab, quitting or installing an update ends its session. Reconnect starts a new shell.",
+            tr("Switching tabs keeps SSH connected. Closing a tab, quitting or installing an update ends its session. Reconnect starts a new shell."),
             cx,
         ).mt(rems(0.75)));
         frame::pane().child(color_theme).child(terminal)
@@ -298,25 +303,25 @@ impl SettingsView {
                             .mt(rems(0.25))
                             .text_size(rems(0.875))
                             .text_color(muted)
-                            .child(product["tagline"].as_str().unwrap_or_default().to_owned()),
+                            .child(tr(product["tagline"].as_str().unwrap_or_default()).to_owned()),
                     )
                     .child(
                         div()
                             .mt(rems(0.25))
                             .text_size(rems(0.75))
                             .text_color(muted)
-                            .child(format!("Version {version}")),
+                            .child(message("Version {0}", &[&version])),
                     ),
             );
         let repository = product["repository"].as_str().unwrap_or_default().to_owned();
         let links = [
-            ("Project", "Source code and the getting started guide.", "GitHub", ""),
-            ("Release notes", "Changes and downloads for each version.", "View releases", "/releases"),
-            ("Report an issue", "Share a problem or suggest an improvement.", "Open issues", "/issues"),
+            (tr("Project"), tr("Source code and the getting started guide."), "GitHub", ""),
+            (tr("Release notes"), tr("Changes and downloads for each version."), tr("View releases"), "/releases"),
+            (tr("Report an issue"), tr("Share a problem or suggest an improvement."), tr("Open issues"), "/issues"),
             (
-                "License",
+                tr("License"),
                 product["license"].as_str().unwrap_or_default(),
-                "View license",
+                tr("View license"),
                 "/blob/main/LICENSE",
             ),
         ]
@@ -335,7 +340,7 @@ impl SettingsView {
         let view = cx.weak_entity();
         let credits = frame::disclosure(
             "terminal-credits",
-            "Terminal credits and licenses",
+            tr("Terminal credits and licenses"),
             self.show_terminal_credits,
             move |_, cx| {
                 let _ = view.update(cx, |view, cx| {
@@ -357,7 +362,7 @@ impl SettingsView {
                     .text_size(rems(0.875))
                     .line_height(relative(1.625))
                     .text_color(muted)
-                    .child(product["description"].as_str().unwrap_or_default().to_owned()),
+                    .child(tr(product["description"].as_str().unwrap_or_default()).to_owned()),
             );
         #[cfg(feature = "owned-core")]
         if let Some(tools) = self.tools.clone() {
@@ -365,7 +370,7 @@ impl SettingsView {
         }
         let _ = window;
         pane.child(
-            frame::section("Project & support", None, false, cx).child(frame::group(links, cx)),
+            frame::section(tr("Project & support"), None, false, cx).child(frame::group(links, cx)),
         )
         .child(frame::footnote(
             product["copyright"].as_str().unwrap_or_default().to_owned(),
@@ -524,17 +529,17 @@ fn theme_preview(palette: &Preset, dark: bool, line: gpui::Hsla, cx: &App) -> Di
 #[cfg(feature = "owned-core")]
 fn keep_running_note(on: bool, reachable: bool, icon: &str) -> String {
     match (reachable, on) {
-        (true, _) => "Closing both windows leaves Lunport, its sessions and its tunnels running.".into(),
+        (true, _) => tr("Closing both windows leaves Lunport, its sessions and its tunnels running.").into(),
         (false, true) => {
-            format!("Has no effect now: turn on the {icon} or the global shortcut, which bring a window back.")
+            message("Has no effect now: turn on the {0} or the global shortcut, which bring a window back.", &[&icon])
         }
-        (false, false) => format!("Needs the {icon} or the global shortcut, which bring a window back."),
+        (false, false) => message("Needs the {0} or the global shortcut, which bring a window back.", &[&icon]),
     }
 }
 
 /// The General category: startup and the window, quick connect, and the language.
 #[cfg(feature = "owned-core")]
-pub(super) fn general(cx: &mut App) -> Div {
+pub(super) fn general(language: &super::Choices<crate::i18n::Language>, cx: &mut App) -> Div {
     let (tray, close, hotkey) = super::os_preferences(cx);
     let integration = crate::system::integration(cx);
     let allowed = lunport_service::app_profile::CURRENT.allows_os_integrations();
@@ -548,21 +553,21 @@ pub(super) fn general(cx: &mut App) -> Div {
     let mut startup = vec![
         frame::row(
             if cfg!(target_os = "macos") {
-                "Show menu bar icon"
+                tr("Show menu bar icon")
             } else {
-                "Show system tray icon"
+                tr("Show system tray icon")
             },
             None,
             frame::switch("set-tray", tray, false, set((!tray, close, hotkey)), cx),
             cx,
         ),
         frame::row(
-            "Keep running after closing Connections and Workspace",
+            tr("Keep running after closing Connections and Workspace"),
             Some(
                 keep_running_note(
                     close,
                     tray || hotkey,
-                    if cfg!(target_os = "macos") { "menu bar icon" } else { "system tray icon" },
+                    if cfg!(target_os = "macos") { tr("menu bar icon") } else { tr("system tray icon") },
                 )
                 .into(),
             ),
@@ -576,8 +581,8 @@ pub(super) fn general(cx: &mut App) -> Div {
             cx,
         ),
         frame::row(
-            "Close Workspace when the last tab closes",
-            Some("When off, the empty Workspace stays open.".into()),
+            tr("Close Workspace when the last tab closes"),
+            Some(tr("When off, the empty Workspace stays open.").into()),
             preference_switch(
                 "set-close-workspace-on-last-tab",
                 super::close_workspace_on_last_tab(cx),
@@ -587,11 +592,11 @@ pub(super) fn general(cx: &mut App) -> Div {
             cx,
         ),
         frame::row(
-            "Launch at login",
+            tr("Launch at login"),
             Some(if allowed {
-                "Reflects your system startup settings.".into()
+                tr("Reflects your system startup settings.").into()
             } else {
-                "OS startup integration is unavailable in development builds.".into()
+                tr("OS startup integration is unavailable in development builds.").into()
             }),
             frame::switch(
                 "set-launch-login",
@@ -605,19 +610,19 @@ pub(super) fn general(cx: &mut App) -> Div {
     ];
     if allowed && login.is_none() && !login_busy {
         startup.push(frame::row(
-            "Login item status is unknown",
+            tr("Login item status is unknown"),
             None,
-            ui::small_button("retry-login-item", None, "Retry")
+            ui::small_button("retry-login-item", None, tr("Retry"))
                 .outline()
                 .on_click(|_, _, cx| crate::system::refresh_login(None, cx)),
             cx,
         ));
     }
-    let mut startup_section = frame::section("Startup & window", None, true, cx).child(frame::group(startup, cx));
+    let mut startup_section = frame::section(tr("Startup & window"), None, false, cx).child(frame::group(startup, cx));
     if let Some(system) = &integration {
         if system.tray_missing {
             startup_section = startup_section.child(
-                frame::footnote("The desktop panel is not displaying a system tray.", cx).mt(rems(0.5)),
+                frame::footnote(tr("The desktop panel is not displaying a system tray."), cx).mt(rems(0.5)),
             );
         }
         for error in &system.errors {
@@ -646,14 +651,14 @@ pub(super) fn general(cx: &mut App) -> Div {
         .text_color(muted)
         .child(shortcut);
     let quick = frame::section(
-        "Quick connect",
-        Some("Brings Lunport to the front with Quick connect open, from any app."),
+        tr("Quick connect"),
+        Some(tr("Brings Lunport to the front with Quick connect open, from any app.")),
         false,
         cx,
     )
     .child(frame::group(
         [frame::row(
-            "Global quick-connect hotkey",
+            tr("Global quick-connect hotkey"),
             None,
             div()
                 .flex()
@@ -665,22 +670,25 @@ pub(super) fn general(cx: &mut App) -> Div {
         )],
         cx,
     ));
-    let language = frame::section(
-        "Language",
-        Some("More languages are planned. SSH keywords always stay in English."),
-        false,
+    frame::pane().child(language_section(language, cx)).child(startup_section).child(quick)
+}
+
+fn language_section(language: &super::Choices<crate::i18n::Language>, cx: &mut App) -> Div {
+    frame::section(
+        tr("Language"),
+        Some(tr("Choose the language for Lunport. Terminal output and commands stay unchanged.")),
+        true,
         cx,
     )
     .child(frame::group(
         [frame::row(
-            "Interface language",
+            tr("Interface language"),
             None,
-            div().text_size(rems(0.875)).text_color(muted).child("English"),
+            frame::select_size(Select::new(language)),
             cx,
         )],
         cx,
-    ));
-    frame::pane().child(startup_section).child(quick).child(language)
+    ))
 }
 
 #[cfg(test)]

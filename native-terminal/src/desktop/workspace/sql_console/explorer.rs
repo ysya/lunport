@@ -5,6 +5,7 @@
 //!
 //! Only the rows in sight are drawn, each at the place the rows above it leave, so a schema of thousands of tables stays quick to
 //! draw and to filter.
+use crate::i18n::tr;
 use super::{
     format,
     tree::{Owner, Row, TRUNCATED},
@@ -57,7 +58,7 @@ pub(in crate::workspace) struct Explorer {
 impl Explorer {
     pub(super) fn new(database: &str, window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self {
-            filter: cx.new(|cx| InputState::new(window, cx).placeholder("Filter…")),
+            filter: cx.new(|cx| crate::i18n::input("Filter…", window, cx)),
             expanded: HashSet::from([database.to_owned()]),
             collapsed_matches: HashSet::new(),
             listed: Listed::Loading,
@@ -208,7 +209,7 @@ impl SqlConsole {
     fn own_listing(&self) -> Listing {
         Listing {
             id: self.database.clone(),
-            name: self.record.as_ref().map_or_else(|| "Database".to_owned(), |r| r.database.name.clone()),
+            name: self.record.as_ref().map_or_else(|| tr("Database").to_owned(), |r| r.database.name.clone()),
             environment: self.record.as_ref().map_or(DatabaseEnvironment::Prod, |r| r.environment),
             cloud: self.record.as_ref().is_none_or(|r| r.database.kind() == DatabaseKind::CloudSql),
             route_unavailable: false,
@@ -282,7 +283,7 @@ impl SqlConsole {
     fn source_notes(console: &SqlConsole) -> Vec<(String, bool)> {
         let mut notes = Vec::new();
         match console.phase {
-            Phase::Connecting => notes.push(("Connecting…".to_owned(), false)),
+            Phase::Connecting => notes.push((tr("Connecting…").to_owned(), false)),
             Phase::Closed | Phase::Password | Phase::LockConfirmation if !console.status.is_empty() => {
                 notes.push((format::block(&console.status, None), true))
             }
@@ -292,13 +293,13 @@ impl SqlConsole {
             notes.push((format::block(error, None), true));
         }
         if console.schema.as_ref().is_some_and(|tree| tree.truncated) {
-            notes.push((TRUNCATED.to_owned(), false));
+            notes.push((tr(TRUNCATED).to_owned(), false));
         }
         let open = matches!(console.phase, Phase::Ready | Phase::Running | Phase::Schema);
         if open && console.schema_error.is_none() {
             match &console.schema {
-                None => notes.push(("Loading schema…".to_owned(), false)),
-                Some(tree) if tree.schemas.is_empty() => notes.push(("No schemas found.".to_owned(), false)),
+                None => notes.push((tr("Loading schema…").to_owned(), false)),
+                Some(tree) if tree.schemas.is_empty() => notes.push((tr("No schemas found.").to_owned(), false)),
                 _ => {}
             }
         }
@@ -340,10 +341,10 @@ impl SqlConsole {
                             .line_height(rems(1.2))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(muted)
-                            .child("Databases"),
+                            .child(tr("Databases")),
                     )
                     .child(
-                        ui::icon_button("collapse-databases", "list-collapse", "Collapse all")
+                        ui::icon_button("collapse-databases", "list-collapse", tr("Collapse all"))
                             .size(rems(1.866667))
                             .text_color(muted)
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -372,10 +373,10 @@ impl SqlConsole {
             push_note(&mut items, &format::block(error, None), true, false);
         }
         if loading && sources.is_empty() {
-            push_note(&mut items, "Loading databases…", false, false);
+            push_note(&mut items, tr("Loading databases…"), false, false);
         }
         if !loading && failed.is_none() && sources.is_empty() {
-            push_note(&mut items, "No databases saved.", false, false);
+            push_note(&mut items, tr("No databases saved."), false, false);
         }
         let mut any_visible = false;
         for (index, source) in sources.iter().enumerate() {
@@ -403,7 +404,7 @@ impl SqlConsole {
             items.extend(rows.into_iter().map(|row| Item::Tree(index, row)));
         }
         if filtering && !sources.is_empty() && !any_visible {
-            push_note(&mut items, "No matching objects.", false, false);
+            push_note(&mut items, tr("No matching objects."), false, false);
         }
 
         // Each row's height, as the web explorer's rows measure, and where it starts.
@@ -557,7 +558,7 @@ impl SqlConsole {
                                                 .line_height(rems(1.1))
                                                 .text_color(muted)
                                                 .font_weight(FontWeight::NORMAL)
-                                                .child(HOST_UNAVAILABLE),
+                                                .child(tr(HOST_UNAVAILABLE)),
                                         )
                                     }),
                             )
@@ -595,14 +596,14 @@ impl SqlConsole {
                             .cursor_pointer()
                             .hover(move |row| row.bg(hover))
                             .child(ui::icon("square-terminal").size(rems(0.875)).flex_none())
-                            .child("SQL Console")
+                            .child(tr("SQL Console"))
                             .on_click(move |_, _, cx| console.update(cx, |_, cx| cx.emit(ExplorerRequest::Query))),
                     )
                     .child(
                         ui::icon_button(
                             ElementId::NamedInteger("refresh-schema".into(), index as u64),
                             "rotate-cw",
-                            "Refresh schema",
+                            tr("Refresh schema"),
                         )
                         .size(rems(1.866667))
                         // Dimmed while the session is not open, as a disabled web button is.

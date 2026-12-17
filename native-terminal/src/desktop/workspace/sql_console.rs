@@ -1,5 +1,6 @@
 //! A direct PostgreSQL console backed by the workspace's owned session, laid out as the web interface's database console: the
 //! database's explorer beside a toolbar, the SQL editor and the results of the last run.
+use crate::i18n::tr;
 use gpui::{App, Context, Entity, FocusHandle, Focusable, Window, div, prelude::*, relative, rems};
 use gpui_component::{
     ActiveTheme, RopeExt,
@@ -23,6 +24,7 @@ mod execution;
 mod explorer;
 mod format;
 mod grid;
+mod navigation;
 #[cfg(debug_assertions)]
 mod preview;
 mod smoke;
@@ -54,6 +56,10 @@ struct Grid {
     offset: u32,
     page_size: u32,
     first_column: usize,
+    /// Keep each document's and statement's scroll position when switching tabs.
+    columns_scroll: gpui::ScrollHandle,
+    rows_scroll: gpui::UniformListScrollHandle,
+    widths: std::cell::OnceCell<Vec<f32>>,
     selected_row: Option<usize>,
     /// Whether the selected row's details are shown beside the grid.
     details: bool,
@@ -127,9 +133,9 @@ pub(super) struct SqlConsole {
     stash: HashMap<Option<usize>, (Vec<ResultTab>, usize)>,
     open_task: Option<tokio::task::AbortHandle>,
     generation: u64,
-    /// Where the result grid has scrolled to: its columns sideways, its rows under the column names.
-    grid_scroll: gpui::ScrollHandle,
-    grid_rows_scroll: gpui::ScrollHandle,
+    grid_focus: FocusHandle,
+    /// A local filter on column names and types. It never changes a query or the rows being exported.
+    field_filter: Entity<InputState>,
 }
 
 /// Whether closing a console would lose something: the SQL typed in its editor, or a statement that is still running.
@@ -202,7 +208,14 @@ impl SqlConsole {
         .detach();
         let password = Self::password_field(window, cx);
         let explorer = cx.new(|cx| explorer::Explorer::new(&database_id, window, cx));
+        let field_filter = cx.new(|cx| crate::i18n::input("Filter columns…", window, cx));
+        cx.subscribe(&field_filter, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        }).detach();
         let mut this = Self {
+            field_filter,
             core,
             runtime,
             database: database_id,
@@ -237,8 +250,7 @@ impl SqlConsole {
             stash: HashMap::new(),
             open_task: None,
             generation: 0,
-            grid_scroll: gpui::ScrollHandle::new(),
-            grid_rows_scroll: gpui::ScrollHandle::new(),
+            grid_focus: cx.focus_handle().tab_stop(true),
         };
         this.watch_explorer(cx);
         this
@@ -248,7 +260,7 @@ impl SqlConsole {
         cx.new(|cx| {
             InputState::new(window, cx)
                 .masked(true)
-                .placeholder("Database password")
+                .placeholder(tr("Database password"))
         })
     }
 
@@ -301,7 +313,7 @@ impl SqlConsole {
         self.read_record(cx);
         self.refresh_listing(cx);
         self.phase = Phase::Connecting;
-        self.status = "Connecting…".into();
+        self.status = tr("Connecting…").into();
         self.connection_info = None;
         self.opened = None;
         self.approval = None;
@@ -309,7 +321,6 @@ impl SqlConsole {
         // Each document's results belong to the connection that just ended.
         self.stash.clear();
         self.selected = 0;
-        self.reset_grid_scroll();
         self.cancel_request = None;
         self.schema = None;
         self.schema_error = None;
@@ -422,13 +433,12 @@ impl SqlConsole {
         // Each document's results belong to the connection that just ended.
         self.stash.clear();
         self.selected = 0;
-        self.reset_grid_scroll();
         self.prompt_task = None;
         self.approval = None;
         self.connection_info = None;
         self.opened = None;
         self.password = Self::password_field(window, cx);
-        self.status = "Disconnected.".into();
+        self.status = tr("Disconnected.").into();
         cx.notify();
     }
 
@@ -465,7 +475,7 @@ impl SqlConsole {
         };
         // The file is named after the database and the result, as the web console names it; a name holding a path separator would
         // make the default a path into another folder.
-        let database = self.record.as_ref().map_or("Database", |record| record.database.name.as_str());
+        let database = self.record.as_ref().map_or(tr("Database"), |record| record.database.name.as_str());
         let extension = match format {
             ExportFormat::Csv => "csv",
             ExportFormat::Json => "json",
@@ -545,34 +555,6 @@ impl SqlConsole {
         cx.notify();
     }
 
-    fn page(&mut self, forward: bool, cx: &mut Context<Self>) {
-        let Some(grid) = self.grid() else {
-            return;
-        };
-        let offset = if forward {
-            grid.offset + grid.page_size
-        } else {
-            grid.offset.saturating_sub(grid.page_size)
-        };
-        if offset >= grid.count {
-            return;
-        }
-        match self.core.sql().page(&self.id, grid.result_id, offset) {
-            Ok(rows) => {
-                let Some(grid) = self.grid_mut() else { return };
-                grid.offset = offset;
-                grid.rows = rows;
-                self.reset_grid_scroll();
-                let Some(grid) = self.grid_mut() else { return };
-                grid.selected_row = None;
-                grid.details = false;
-                grid.expanded = None;
-            }
-            Err(e) => self.status = e,
-        }
-        cx.notify();
-    }
-
     fn table(&self) -> Option<&TablePreview> {
         self.tables.get(&self.table_id?)
     }
@@ -630,7 +612,6 @@ impl SqlConsole {
         }
         self.table_id = id;
         (self.results, self.selected) = self.stash.remove(&id).unwrap_or_default();
-        self.reset_grid_scroll();
     }
 
     /// Reads the first rows of the table in sight again.
@@ -685,22 +666,32 @@ impl Render for SqlConsole {
         if let Some(approval) = self.approval.clone() {
             // A question the connection asks stands where the editor and its results are, until it is answered.
             main = main.child(div().flex_1().min_h_0().child(approval));
-        } else if let Some(table) = self.table() {
+        } else if let Some(table) = self.table().filter(|t| t.columns) {
             main = main
                 .track_focus(&self.table_focus)
                 .on_key_down(cx.listener(Self::table_key_down))
-                .child(if table.columns { self.table_columns(table, cx) } else { self.results(cx) });
+                .child(self.table_columns(table, cx));
         } else {
-            main = main
-                .child(
+            let mut document = div().flex_1().min_w_0().h_full().flex().flex_col();
+            if self.table().is_some() {
+                document = document
+                    .track_focus(&self.table_focus)
+                    .on_key_down(cx.listener(Self::table_key_down));
+            } else {
+                document = document.child(
                     self.editor_element(window, cx)
                         .flex_none()
                         .h(relative(0.38))
                         .min_h(rems(8.))
                         .border_b_1()
                         .border_color(border),
-                )
-                .child(self.results(cx));
+                );
+            }
+            main = main.child(
+                div().flex_1().min_h_0().min_w_0().flex()
+                    .child(document.on_key_down(cx.listener(Self::focus_results)).child(self.results(cx)))
+                    .children(self.details(cx)),
+            );
         }
         self.console_element(cx)
             .size_full()

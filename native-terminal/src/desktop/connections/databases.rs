@@ -1,6 +1,6 @@
-//! The Databases page of the library window, laid out as the web interface's: the saved databases as the rows of a table, the
-//! details of the chosen one over the page's right edge, and the editor in the drawer at the window's right edge. Cloud SQL
-//! ports are started, stopped, copied from and unlocked here, through the port panel the page holds.
+//! Saved databases and the selected connection share the library window. Cloud SQL local ports use the
+//! same port panel as the Workspace. The editor opens above both panes.
+use crate::i18n::{message, tr};
 use super::{Connections, DismissEditor, Open, Page, Windows};
 use crate::{
     ui,
@@ -10,7 +10,7 @@ use crate::{
     },
 };
 use gpui::{
-    AnyElement, App, ClickEvent, ClipboardItem, Context, Div, ElementId, Entity, Focusable,
+    AnyElement, App, ClipboardItem, Context, Div, ElementId, Entity, Focusable,
     FontWeight, Hsla, PromptLevel, SharedString, Subscription, WeakEntity, Window, div,
     prelude::*, px, relative, rems,
 };
@@ -42,8 +42,13 @@ mod grants;
 /// The share of the table's width its Database and Connection columns take; the actions have the rest.
 const DATABASE: f32 = 0.40;
 const CONNECTION: f32 = 0.25;
-/// The width of the details that open over the page's right edge.
-const DETAILS_WIDTH: f32 = 400.;
+/// Leave room for the database list and the connection fields at the current text size.
+const LIST_MIN: f32 = 22.;
+const DETAILS_MIN: f32 = 27.;
+
+fn split_fits(content: gpui::Pixels, rem: gpui::Pixels) -> bool {
+    content >= rem * (LIST_MIN + DETAILS_MIN)
+}
 /// Under a minute left, the write lock says when writes lock again.
 const LOCKING_SOON_SECONDS: u64 = 60;
 const HOST_UNAVAILABLE: &str = "Host unavailable";
@@ -64,6 +69,10 @@ pub(super) struct DatabasesPage {
     ports: Option<Entity<PortsDocument>>,
     /// The database whose details are shown.
     selected: Option<String>,
+    /// Management actions are separate from the connection and its credentials.
+    managing: bool,
+    /// The first click may move the row or replace it with the details on a narrow screen.
+    clicked_row: Option<String>,
     read: Option<Selection>,
     drawer: Option<Drawer>,
     /// A change the page makes itself is under way: a delete, a forgotten password, or a saved database being read for its editor.
@@ -233,7 +242,7 @@ impl DatabasesPage {
         cx: &mut Context<Self>,
     ) -> Self {
         let search =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search databases…"));
+            cx.new(|cx| crate::i18n::input("Search databases…", window, cx));
         let mut subscriptions = vec![cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 cx.notify();
@@ -253,6 +262,8 @@ impl DatabasesPage {
             search,
             ports,
             selected: None,
+            managing: false,
+            clicked_row: None,
             read: None,
             drawer: None,
             busy: false,
@@ -291,6 +302,10 @@ impl DatabasesPage {
                 ports.set_focus(id.clone());
                 ports.clear_notice();
             });
+        }
+        if self.selected != id {
+            self.clicked_row = None;
+            self.managing = false;
         }
         self.selected = id.clone();
         self.read = None;
@@ -481,7 +496,7 @@ impl DatabasesPage {
             view.synced,
             view.database.is_cloud_sql(),
         );
-        let answer = window.prompt(PromptLevel::Warning, &title, Some(detail), &["Cancel", "Delete database"], cx);
+        let answer = window.prompt(PromptLevel::Warning, &title, Some(detail), &[tr("Cancel"), tr("Delete database")], cx);
         cx.spawn_in(window, async move |page, cx| {
             if answer.await.ok() != Some(1) {
                 return;
@@ -514,7 +529,7 @@ impl DatabasesPage {
             return;
         };
         let (title, detail) = crate::databases::forget_password_question(&shown(&view.database.name), view.synced);
-        let answer = window.prompt(PromptLevel::Warning, &title, Some(detail), &["Cancel", "Forget password"], cx);
+        let answer = window.prompt(PromptLevel::Warning, &title, Some(detail), &[tr("Cancel"), tr("Forget password")], cx);
         let id = view.database.id.clone();
         cx.spawn_in(window, async move |page, cx| {
             if answer.await.ok() != Some(1) {
@@ -545,7 +560,7 @@ impl DatabasesPage {
     fn copy_server_url(&mut self, database: &SavedDatabase, cx: &mut Context<Self>) {
         if let Some(url) = server_url(database) {
             cx.write_to_clipboard(ClipboardItem::new_string(url));
-            self.notice = Some("URL copied.".into());
+            self.notice = Some(tr("URL copied.").into());
             cx.notify();
         }
     }
@@ -564,7 +579,10 @@ impl DatabasesPage {
                 self.preview.unsupported = true;
                 self.select(Some(PREVIEW_MYSQL.into()), cx);
             }
-            "database" => self.select(Some(ORDERS.into()), cx),
+            "database" | "database-management" => {
+                self.select(Some(ORDERS.into()), cx);
+                self.managing = state == "database-management";
+            }
             "database-server" => self.select(Some(WAREHOUSE.into()), cx),
             "database-grant" | "database-server-grant" => {
                 self.preview.grants = true;
@@ -672,12 +690,13 @@ impl Connections {
 /// The Databases page in the state `document` names, once the library has been read; false for a document of another page.
 #[cfg(debug_assertions)]
 pub(super) fn preview(document: &str, cx: &mut App) -> bool {
-    const DOCUMENTS: [&str; 19] = [
+    const DOCUMENTS: [&str; 20] = [
         "databases",
         "databases-empty",
         "databases-earlier",
         "database-unsupported",
         "database",
+        "database-management",
         "database-server",
         "database-grant",
         "database-server-grant",
@@ -798,7 +817,7 @@ fn route_line(database: &SavedDatabase, alias: Option<&str>) -> String {
         ),
     };
     match (route_host(database), alias) {
-        (Some(_), Some(alias)) => format!("{place} · via {alias}"),
+        (Some(_), Some(alias)) => message("{0} · via {1}", &[&place, &alias]),
         _ => place,
     }
 }
@@ -839,11 +858,14 @@ fn server_url(database: &SavedDatabase) -> Option<String> {
     Some(format!("{url}?sslmode={mode}"))
 }
 
-/// What the page's search looks in: the name, the kind, the server's host, and a Cloud SQL instance's project, region and name.
+/// Search both the database label and the connection values displayed in its details.
 fn search_text(view: &DatabaseView) -> String {
     let database = &view.database;
     format!(
-        "{} {} {} {} {} {}",
+        "{} {} {} {} {} {} {} {} {}",
+        database.default_database,
+        database.account.as_deref().unwrap_or_default(),
+        database.server.as_ref().map_or("", |server| server.user.as_str()),
         database.name,
         kind_label(database.kind()),
         database.server.as_ref().map_or("", |server| server.host.as_str()),
@@ -855,30 +877,27 @@ fn search_text(view: &DatabaseView) -> String {
 }
 
 fn connections_line(count: u32) -> String {
-    format!(
-        "{count} active connection{}",
-        if count == 1 { "" } else { "s" }
-    )
+    message(if count == 1 { "{0} active connection" } else { "{0} active connections" }, &[&count])
 }
 
 fn step_sentence(step: DatabaseStep, alias: Option<&str>) -> String {
     match step {
-        DatabaseStep::Grant => "Requesting grant…".into(),
+        DatabaseStep::Grant => tr("Requesting grant…").into(),
         DatabaseStep::Connect => match alias {
-            Some(alias) => format!("Connecting through {alias}…"),
-            None => "Connecting through the host…".into(),
+            Some(alias) => message("Connecting through {0}…", &[&alias]),
+            None => tr("Connecting through the host…").into(),
         },
-        DatabaseStep::Certificate => "Getting the Cloud SQL certificate…".into(),
+        DatabaseStep::Certificate => tr("Getting the Cloud SQL certificate…").into(),
     }
 }
 
 fn phase_label(phase: DatabasePhase) -> &'static str {
     match phase {
-        DatabasePhase::Stopped => "Stopped",
-        DatabasePhase::Starting => "Starting",
-        DatabasePhase::Running => "Running",
-        DatabasePhase::Stopping => "Stopping",
-        DatabasePhase::Error => "Failed",
+        DatabasePhase::Stopped => tr("Stopped"),
+        DatabasePhase::Starting => tr("Starting"),
+        DatabasePhase::Running => tr("Running"),
+        DatabasePhase::Stopping => tr("Stopping"),
+        DatabasePhase::Error => tr("Failed"),
     }
 }
 
@@ -903,18 +922,18 @@ fn writable_left(until_ms: Option<u64>) -> Option<String> {
 
 fn password_line(state: PasswordState, syncs: bool) -> &'static str {
     match state {
-        PasswordState::Saved if syncs => "A password is saved. It syncs to your devices.",
-        PasswordState::Saved => "A password is saved in the keychain.",
-        PasswordState::Remembered => "Remembered until Lunport quits.",
-        PasswordState::None => "No password is saved. Lunport asks when you connect.",
+        PasswordState::Saved if syncs => tr("A password is saved. It syncs to your devices."),
+        PasswordState::Saved => tr("A password is saved in the keychain."),
+        PasswordState::Remembered => tr("Remembered until Lunport quits."),
+        PasswordState::None => tr("No password is saved. Lunport asks when you connect."),
         PasswordState::Stale => {
-            "The saved password belongs to earlier settings of this database. Lunport asks when you connect."
+            tr("The saved password belongs to earlier settings of this database. Lunport asks when you connect.")
         }
-        PasswordState::Refused => "The saved password was refused. Lunport asks when you connect.",
+        PasswordState::Refused => tr("The saved password was refused. Lunport asks when you connect."),
         PasswordState::Conflict => {
-            "This password was changed on two devices. Choose which to keep in Sync."
+            tr("This password was changed on two devices. Choose which to keep in Sync.")
         }
-        PasswordState::Locked => "Unlock your library to use the saved password.",
+        PasswordState::Locked => tr("Unlock your library to use the saved password."),
     }
 }
 
@@ -942,15 +961,15 @@ fn route_parts(database: &SavedDatabase, live: &DatabaseLive, alias: Option<&str
         parts.push(("IAP".to_owned(), 1));
     }
     if through {
-        parts.push((alias.unwrap_or(HOST_UNAVAILABLE).to_owned(), 1));
+        parts.push((alias.unwrap_or(tr(HOST_UNAVAILABLE)).to_owned(), 1));
     }
     parts.push((
         live.address.clone().unwrap_or_else(|| {
-            if through { "Private IP" } else { "Public IP" }.to_owned()
+            if through { tr("Private IP") } else { tr("Public IP") }.to_owned()
         }),
         2,
     ));
-    parts.push(("Cloud SQL (TLS, IAM)".to_owned(), 3));
+    parts.push((tr("Cloud SQL (TLS, IAM)").to_owned(), 3));
     let state = |at: u8| match (live.phase, live.step) {
         (DatabasePhase::Running, _) => PartState::Done,
         (DatabasePhase::Starting, Some(step)) => match at.cmp(&step_at(step)) {
@@ -1024,22 +1043,23 @@ fn group(label: &'static str, cx: &App) -> Div {
 fn details_box(cx: &App) -> Div {
     let theme = cx.theme();
     div()
+        .flex_none()
         .flex()
         .flex_col()
-        .gap(rems(1.))
-        .p(rems(1.))
+        .gap(rems(0.8))
+        .p(rems(0.875))
         .border_1()
         .border_color(theme.border)
         .rounded(rems(0.5))
         .bg(ui::mix(theme.muted, gpui::transparent_black(), 0.3))
 }
 
-/// An address that can be selected and copied, in the box the web interface sets code in.
+/// Use the full line for a URL. Its copy actions wrap independently below it.
 fn code(text: impl Into<SharedString>, cx: &App) -> Div {
     let theme = cx.theme();
     div()
-        .flex_1()
-        .min_w(rems(14.))
+        .w_full()
+        .min_w_0()
         .px(rems(0.625))
         .py(rems(0.375))
         .border_1()
@@ -1074,10 +1094,10 @@ impl DatabasesPage {
         Some(views)
     }
 
-    fn header(&self, count: Option<usize>, library: &Library, cx: &mut Context<Self>) -> Div {
+    fn header(&self, count: Option<usize>, compact: bool, library: &Library, cx: &mut Context<Self>) -> Div {
         let actions = self.core.is_some().then(|| {
             div().child(
-                ui::button("new-database", Some("plus"), "New database")
+                ui::button("new-database", Some("plus"), tr("New database"))
                     .primary()
                     .disabled(self.busy || !library.editable)
                     .on_click(cx.listener(|page, _, window, cx| {
@@ -1086,12 +1106,11 @@ impl DatabasesPage {
             )
         });
         ui::page_header(
-            "Databases",
+            tr("Databases"),
             count,
-            Some(
-                "Databases you open in Lunport's console, and Cloud SQL connections Lunport signs in to for your other apps."
-                    .into(),
-            ),
+            (!compact).then(|| {
+                tr("Databases you open in Lunport's console, and Cloud SQL connections Lunport signs in to for your other apps.").into()
+            }),
             actions,
             cx,
         )
@@ -1128,9 +1147,9 @@ impl DatabasesPage {
                     .text_size(rems(0.75))
                     .text_color(cx.theme().muted_foreground)
                     .child(if connected {
-                        "Databases sync · Local ports start separately on each device"
+                        tr("Databases sync · Local ports start separately on each device")
                     } else {
-                        "Databases sync when you connect an account"
+                        tr("Databases sync when you connect an account")
                     }),
             )
     }
@@ -1143,6 +1162,7 @@ impl DatabasesPage {
         view: &DatabaseView,
         library: &Library,
         open: bool,
+        compact: bool,
         ports_busy: bool,
         last: bool,
         cx: &mut Context<Self>,
@@ -1180,19 +1200,22 @@ impl DatabasesPage {
                 .child(kind_badge(kind, cx));
         }
         let unsupported = !view.removed && !supported(kind);
-        let mut first = ui::cell().w(relative(DATABASE)).child(heading);
+        let mut first = ui::cell().w(relative(if compact { 1. } else { DATABASE })).child(heading);
         if unsupported {
-            first = first.child(line(UNSUPPORTED_KIND, muted));
+            first = first.child(line(tr(UNSUPPORTED_KIND), muted));
         } else if view.removed {
             first = first.child(line(
-                "Deleted on another device. Stop this running database to remove it here.",
+                tr("Deleted on another device. Stop this running database to remove it here."),
                 warning,
             ));
         } else {
             first = first.child(line(shown(&route_line(database, alias)), muted));
+            if kind == DatabaseKind::CloudSql {
+                first = first.child(line(crate::ai_request::reveal(database.account.as_deref().unwrap_or(tr("System default account"))), muted));
+            }
             // A server's row marks the missing host with the warning sign, a Cloud SQL row in words alone.
             if unavailable && kind == DatabaseKind::CloudSql {
-                first = first.child(line(HOST_UNAVAILABLE, warning));
+                first = first.child(line(tr(HOST_UNAVAILABLE), warning));
             } else if unavailable {
                 first = first.child(
                     div()
@@ -1203,23 +1226,23 @@ impl DatabasesPage {
                         .text_size(rems(0.75))
                         .text_color(warning)
                         .child(ui::icon("triangle-alert").size(rems(0.75)))
-                        .child(HOST_UNAVAILABLE),
+                        .child(tr(HOST_UNAVAILABLE)),
                 );
             }
             if view.changed {
                 first = first.child(line(
-                    "The database changed on another device. Stop and start it again to apply it.",
+                    tr("The database changed on another device. Stop and start it again to apply it."),
                     warning,
                 ));
             }
         }
         let synced = line(
             if view.removed {
-                "Removed elsewhere"
+                tr("Removed elsewhere")
             } else if view.synced {
-                "Synced database"
+                tr("Synced database")
             } else {
-                "On this computer"
+                tr("On this computer")
             },
             muted,
         );
@@ -1229,7 +1252,7 @@ impl DatabasesPage {
         let mut second = ui::cell().w(relative(CONNECTION));
         if kind == DatabaseKind::CloudSql {
             let port = live.port.or(database.local_port);
-            let address = port.map_or("Not shared".to_owned(), |port| format!("127.0.0.1:{port}"));
+            let address = port.map_or(tr("Not shared").to_owned(), |port| format!("127.0.0.1:{port}"));
             let mut state = div().flex().flex_wrap().items_center().gap_x(rems(0.375));
             if controllable {
                 let changing = matches!(live.phase, DatabasePhase::Starting | DatabasePhase::Stopping);
@@ -1265,7 +1288,7 @@ impl DatabasesPage {
             let note = match (live.phase, live.step) {
                 (DatabasePhase::Running, _) => Some(connections_line(live.connections)),
                 (DatabasePhase::Starting, Some(step)) => Some(step_sentence(step, alias)),
-                _ if view.blocked && !view.removed => Some("Sync review needed".to_owned()),
+                _ if view.blocked && !view.removed => Some(tr("Sync review needed").to_owned()),
                 _ => None,
             };
             if let (DatabasePhase::Error, Some(error)) = (live.phase, &live.error) {
@@ -1290,32 +1313,38 @@ impl DatabasesPage {
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(danger)
                             .child(ui::icon("lock-open").size(rems(0.75)))
-                            .child(format!("Writes on · {left}")),
+                            .child(message("Writes on · {0}", &[&left])),
                     ),
                 );
             }
         } else {
             if let Some(server) = database.server.as_ref().filter(|_| !unsupported) {
                 first = first.child(line(format!("TLS · {}", tls_label(server.tls)), muted));
-                second = second.child(line("No local port", muted));
+                second = second.child(line(tr("No local port"), muted));
             }
             if view.blocked {
-                second = second.child(line("Sync review needed", muted));
+                second = second.child(line(tr("Sync review needed"), muted));
             }
         }
-        second = second.child(synced);
+        if compact {
+            second = second.w_full().pt_0();
+        } else {
+            second = second.child(synced);
+        }
         let mut actions = ui::cell()
-            .flex_1().flex_wrap()
+            .when(compact, |cell| cell.w_full())
+            .when(!compact, |cell| cell.flex_1())
+            .flex_wrap()
             .px(rems(0.75))
             .flex()
             .items_center()
             .justify_end()
             .gap(rems(0.25));
         let console = !view.removed && !unsupported && library.console(&id);
-        if console {
+        if console && !compact {
             let target = id.clone();
             actions = actions.child(
-                ui::small_button(element("database-open"), Some("square-terminal"), "Open console")
+                ui::small_button(element("database-open"), Some("square-terminal"), tr("Open console"))
                     .outline()
                     .on_click(cx.listener(move |page, _, window, cx| {
                         cx.stop_propagation();
@@ -1323,13 +1352,13 @@ impl DatabasesPage {
                     })),
             );
         }
-        if controllable {
+        if controllable && (!compact || view.removed) {
             let verb = if running {
-                "Stop local port"
+                tr("Stop local port")
             } else if live.phase == DatabasePhase::Error {
-                "Retry local port"
+                tr("Retry local port")
             } else {
-                "Start local port"
+                tr("Start local port")
             };
             let (target, action) = (id.clone(), if running { PortAction::Stop } else { PortAction::Start });
             let button = ui::small_button(
@@ -1340,9 +1369,9 @@ impl DatabasesPage {
             actions = actions.child(
                 if running { button.outline() } else { button }
                     .tooltip(if running {
-                        "Stop the local port other apps connect to"
+                        tr("Stop the local port other apps connect to")
                     } else {
-                        "Start the local port other apps connect to"
+                        tr("Start the local port other apps connect to")
                     })
                     .disabled(ports_busy || live.phase == DatabasePhase::Stopping)
                     .on_click(cx.listener(move |page, _, window, cx| {
@@ -1368,17 +1397,17 @@ impl DatabasesPage {
             })
             .when(selectable, |row| {
                 row.cursor_pointer()
-                    .on_click(cx.listener(move |page, event: &ClickEvent, window, cx| {
-                        if event.click_count() > 1 && console {
-                            page.launch(Open::Database(id.clone()), window, cx);
-                        } else {
+                    .on_click(cx.listener(move |page, _, _, cx| {
+                        if page.selected.as_ref() != Some(&id) {
                             page.select(Some(id.clone()), cx);
                         }
+                        page.clicked_row = Some(id.clone());
                     }))
             })
+            .when(compact, |row| row.flex_col())
             .child(first)
-            .child(second)
-            .child(actions.py(rems(0.6)))
+            .when(!compact || controllable || view.blocked, |row| row.child(second))
+            .when(!compact || (view.removed && controllable), |row| row.child(actions.py(rems(0.6))))
             .into_any_element()
     }
 
@@ -1403,7 +1432,7 @@ impl DatabasesPage {
                     ui::small_button(
                         ElementId::NamedInteger("database-open".into(), index as u64),
                         Some("square-terminal"),
-                        "Open console",
+                        tr("Open console"),
                     )
                     .outline()
                     .on_click(cx.listener(move |page, _, window, cx| {
@@ -1416,8 +1445,8 @@ impl DatabasesPage {
 
     fn table(&self, rows: Vec<AnyElement>, matched: bool, cx: &App) -> Div {
         let head = ui::table_head(cx)
-            .child(ui::cell().w(relative(DATABASE)).child("Database"))
-            .child(ui::cell().w(relative(CONNECTION)).child(if self.ports.is_some() { "Local port" } else { "Connection" }))
+            .child(ui::cell().w(relative(DATABASE)).child(tr("Database")))
+            .child(ui::cell().w(relative(CONNECTION)).child(if self.ports.is_some() { tr("Local port") } else { tr("Connection") }))
             .child(ui::cell().flex_1());
         ui::table(cx).child(head).children(rows).when(!matched, |table| {
             table.child(
@@ -1426,7 +1455,7 @@ impl DatabasesPage {
                     .text_center()
                     .text_size(rems(0.875))
                     .text_color(cx.theme().muted_foreground)
-                    .child("No databases match this search."),
+                    .child(tr("No databases match this search.")),
             )
         })
     }
@@ -1469,25 +1498,21 @@ impl DatabasesPage {
         let blocked = crate::settings::access_block(on, route_access);
         let sql = crate::settings::sql_status(on, granted, route_access);
         let port = if database.local_port.is_none() {
-            "No port configured"
+            tr("No port configured")
         } else {
-            blocked.unwrap_or(if view.blocked { "Needs sync review to start" } else { "Allowed" })
+            blocked.unwrap_or(if view.blocked { tr("Needs sync review to start") } else { tr("Allowed") })
         };
         let source = if direct_host {
-            "Host grant".to_owned()
+            tr("Host grant").to_owned()
         } else if let Some((_, name)) = group {
-            format!("Group {}", shown(name))
+            message("Group {0}", &[&shown(name)])
         } else {
-            "Host access required".to_owned()
+            tr("Host access required").to_owned()
         };
         let route = match alias {
-            Some(alias) => Some(format!(
-                "Via {}{}",
-                shown(alias),
-                if read.is_some() { format!(" · {source}") } else { String::new() }
-            )),
-            None if private => Some("Route host unavailable".to_owned()),
-            None if kind == DatabaseKind::CloudSql => Some("Public IP".to_owned()),
+            Some(alias) => Some(message("Via {0}{1}", &[&shown(alias), &(if read.is_some() { format!(" · {source}") } else { String::new() })])),
+            None if private => Some(tr("Route host unavailable").to_owned()),
+            None if kind == DatabaseKind::CloudSql => Some(tr("Public IP").to_owned()),
             None => None,
         };
         let fact = |term: &'static str, value: &'static str| {
@@ -1506,18 +1531,18 @@ impl DatabasesPage {
                     .flex_wrap()
                     .gap_x(rems(1.25))
                     .gap_y(rems(0.25))
-                    .child(fact("Direct SQL", sql))
-                    .when(kind == DatabaseKind::CloudSql, |facts| facts.child(fact("Local port", port))),
+                    .child(fact(tr("Direct SQL"), sql))
+                    .when(kind == DatabaseKind::CloudSql, |facts| facts.child(fact(tr("Local port"), port))),
             )
             .children(route.map(|route| div().text_color(muted).child(route)))
             .when(kind == DatabaseKind::Postgres, |summary| {
                 summary
                     .child(div().text_color(muted).child(
-                        "SQL runs over Lunport's own connection to the server; no password is shared.",
+                        tr("SQL runs over Lunport's own connection to the server; no password is shared."),
                     ))
                     .when(granted, |summary| {
                         summary.child(div().text_color(muted).child(
-                            "Read queries run in read-only transactions. That stops a statement's own writes, but not everything a statement can do, so use a database user that can only read.",
+                            tr("Read queries run in read-only transactions. That stops a statement's own writes, but not everything a statement can do, so use a database user that can only read."),
                         ))
                     })
             });
@@ -1536,9 +1561,9 @@ impl DatabasesPage {
                     .items_center()
                     .justify_between()
                     .gap(rems(0.5))
-                    .child(div().text_size(rems(0.875)).font_weight(FontWeight::MEDIUM).child("AI access"))
+                    .child(div().text_size(rems(0.875)).font_weight(FontWeight::MEDIUM).child(tr("AI access")))
                     .child(
-                        ui::small_button("database-ai-access", None, "Manage AI access")
+                        ui::small_button("database-ai-access", None, tr("Manage AI access"))
                             .outline()
                             .on_click(|_, _, cx| crate::settings::open_ai_access(cx)),
                     ),
@@ -1546,65 +1571,29 @@ impl DatabasesPage {
             .child(summary)
     }
 
-    /// Edit and Delete, under the details, with why they are off when they are.
-    fn record_buttons(&self, view: &DatabaseView, library: &Library, cx: &mut Context<Self>) -> Div {
-        let read = self.editable(&view.database.id).is_some();
-        let locked = self.busy || view.blocked || !library.editable || active(&view.live);
-        let reason = crate::databases::change_block(library.editable, view.blocked, active(&view.live));
-        let (edit, delete) = (view.database.id.clone(), view.clone());
-        div()
-            .flex()
-            .flex_col()
-            .gap(rems(0.5))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(rems(0.5))
-                    .child(
-                        ui::small_button("database-edit", Some("pencil"), "Edit")
-                            .outline()
-                            .disabled(locked)
-                            .on_click(cx.listener(move |page, _, window, cx| {
-                                page.launch(Open::EditDatabase(edit.clone()), window, cx)
-                            })),
-                    )
-                    .child(
-                        ui::small_button("database-delete", Some("trash-2"), "Delete")
-                            .outline()
-                            .disabled(locked || !read)
-                            .on_click(cx.listener(move |page, _, window, cx| {
-                                page.confirm_delete(&delete, window, cx)
-                            })),
-                    ),
-            )
-            .children(reason.map(|reason| ui::hint(reason, cx)))
-    }
-
-    /// The details of a database whose kind Lunport cannot open: that it cannot be opened yet, and Delete.
-    fn unsupported_details(&self, view: &DatabaseView, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let read = self.editable(&view.database.id).is_some();
+    /// Keep destructive actions away from Open console and Edit.
+    fn management(&self, view: &DatabaseView, library: &Library, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut parts = Vec::new();
+        if supported(view.database.kind()) {
+            parts.push(self.ai_access(view, library, cx).into_any_element());
+        } else {
+            parts.push(ui::hint(tr(UNSUPPORTED_KIND), cx).into_any_element());
+        }
         let delete = view.clone();
-        vec![
-            details_box(cx)
-                .text_size(rems(0.875))
-                .text_color(cx.theme().muted_foreground)
-                .child(UNSUPPORTED_KIND)
-                .into_any_element(),
-            div()
-                .flex()
-                .flex_wrap()
-                .gap(rems(0.5))
-                .child(
-                    ui::small_button("database-delete", Some("trash-2"), "Delete")
-                        .outline()
-                        .disabled(self.busy || view.blocked || !read)
-                        .on_click(cx.listener(move |page, _, window, cx| {
-                            page.confirm_delete(&delete, window, cx)
-                        })),
-                )
-                .into_any_element(),
-        ]
+        let locked = self.busy || self.editable(&view.database.id).is_none()
+            || crate::databases::change_block(library.editable, view.blocked, active(&view.live)).is_some();
+        parts.push(
+            div().child(
+                ui::small_button("database-delete", Some("trash-2"), tr("Delete database"))
+                    .outline()
+                    .text_color(cx.theme().danger)
+                    .disabled(locked)
+                    .on_click(cx.listener(move |page, _, window, cx| {
+                        page.confirm_delete(&delete, window, cx)
+                    })),
+            ).into_any_element(),
+        );
+        parts
     }
 
     /// The details of a server: where it is and how it is reached, its encryption, its connection URL and the password this device
@@ -1632,7 +1621,7 @@ impl DatabasesPage {
                         .gap(rems(0.25))
                         .text_color(warning)
                         .child(ui::icon("triangle-alert").size(rems(0.75)))
-                        .child(HOST_UNAVAILABLE),
+                        .child(tr(HOST_UNAVAILABLE)),
                 });
             }
             route = route.child("→").child(
@@ -1642,9 +1631,9 @@ impl DatabasesPage {
                     .child(shown(&server_address(server))),
             );
             connection = connection
-                .child(group("Route", cx).child(route))
+                .child(group(tr("Route"), cx).child(route))
                 .child(
-                    group("Encryption", cx)
+                    group(tr("Encryption"), cx)
                         .child(div().text_size(rems(0.875)).child(tls_label(server.tls)))
                         .child(ui::hint(tls_description(server.tls), cx)),
                 );
@@ -1653,7 +1642,7 @@ impl DatabasesPage {
         if let Some(url) = server_url(database) {
             let copied = database.clone();
             connection = connection.child(
-                group("Connection URL", cx)
+                group(tr("Connection URL"), cx)
                     .child(
                         div()
                             .flex()
@@ -1662,14 +1651,11 @@ impl DatabasesPage {
                             .gap(rems(0.5))
                             .child(code(shown(&url), cx))
                             .child(
-                                ui::small_button("database-copy-url", Some("copy"), "Copy URL")
+                                ui::small_button("database-copy-url", Some("copy"), tr("Copy URL"))
                                     .outline()
                                     .on_click(cx.listener(move |page, _, _, cx| page.copy_server_url(&copied, cx))),
                             ),
-                    )
-                    .children(self.notice.clone().map(|notice| {
-                        ui::hint(notice, cx)
-                    })),
+                    ),
             );
         }
         if database.server.is_some() {
@@ -1679,19 +1665,19 @@ impl DatabasesPage {
                 .filter(|read| read.id == database.id)
                 .and_then(|read| read.editable.as_ref());
             let (text, color) = match read {
-                None => ("Checking for a saved password…".to_owned(), muted),
+                None => (tr("Checking for a saved password…").to_owned(), muted),
                 Some(Err(error)) => (shown(error), danger),
                 Some(Ok((_, state))) => (password_line(*state, view.synced).to_owned(), muted),
             };
             let holds = matches!(read, Some(Ok((_, state))) if has_password(*state));
             let forget = view.clone();
             connection = connection.child(
-                group("Password", cx)
+                group(tr("Password"), cx)
                     .child(div().text_size(rems(0.75)).text_color(color).child(text))
                     .when(holds, |group| {
                         group.child(
                             div().child(
-                                ui::small_button("database-forget-password", Some("key-round"), "Forget password")
+                                ui::small_button("database-forget-password", Some("key-round"), tr("Forget password"))
                                     .outline()
                                     .disabled(self.busy)
                                     .on_click(cx.listener(move |page, _, window, cx| {
@@ -1703,14 +1689,13 @@ impl DatabasesPage {
             );
         }
         let mut parts = vec![connection.into_any_element()];
-        parts.push(self.ai_access(view, library, cx).into_any_element());
         if alias.is_some()
             && let Some(draft) = tunnel_draft(database)
         {
             parts.push(
                 div()
                     .child(
-                        ui::small_button("database-create-tunnel", Some("arrow-left-right"), "Create tunnel…")
+                        ui::small_button("database-create-tunnel", Some("arrow-left-right"), tr("Create tunnel…"))
                             .outline()
                             .disabled(self.busy || !library.editable)
                             .on_click(cx.listener(move |page, _, window, cx| {
@@ -1720,7 +1705,6 @@ impl DatabasesPage {
                     .into_any_element(),
             );
         }
-        parts.push(self.record_buttons(view, library, cx).into_any_element());
         parts
     }
 
@@ -1735,94 +1719,60 @@ impl DatabasesPage {
         });
     }
 
-    /// The details of a Cloud SQL database: its AI access, whether it is started, and what other apps connect to its local port with.
+    /// The port belongs to other applications. Opening the console never requires starting it.
     fn cloud_details(&self, view: &DatabaseView, library: &Library, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let theme = cx.theme();
-        let (primary, muted) = (theme.primary, theme.muted_foreground);
         let database = &view.database;
         let live = &view.live;
         let id = database.id.clone();
         let ports = self.ports.as_ref().map(|ports| ports.read(cx));
         let ports_busy = ports.is_some_and(|ports| ports.busy());
         let has_row = ports.is_some_and(|ports| ports.row(&id).is_some());
-        let mut parts: Vec<AnyElement> = self
-            .grants_section(&id, cx)
-            .map(IntoElement::into_any_element)
-            .into_iter()
-            .collect();
-        parts.push(self.ai_access(view, library, cx).into_any_element());
-        let banner = || {
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(rems(0.75))
-                .p(rems(0.75))
-                .rounded(rems(0.5))
-                .bg(ui::mix(primary, gpui::transparent_black(), 0.05))
-                .text_size(rems(0.875))
-        };
-        if database.local_port.is_some() {
-            match live.phase {
-                DatabasePhase::Stopped | DatabasePhase::Error => {
-                    let failed = live.phase == DatabasePhase::Error;
-                    let target = id.clone();
-                    parts.push(
-                        banner()
-                            .child(div().flex_1().min_w_0().child(if failed {
-                                "The local port did not start. Retry it to let other apps connect; the SQL console works without it."
-                            } else {
-                                "Start the local port to let other apps connect; the SQL console works without it."
-                            }))
-                            .child(
-                                ui::small_button("database-details-start", None, if failed { "Retry local port" } else { "Start local port" })
-                                    .primary()
-                                    .disabled(ports_busy || !has_row)
-                                    .on_click(cx.listener(move |page, _, window, cx| {
-                                        page.port(PortAction::Start, &target, window, cx)
-                                    })),
-                            )
-                            .into_any_element(),
-                    );
-                }
-                DatabasePhase::Running => {
-                    let target = id.clone();
-                    parts.push(
-                        banner()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child("The local port is running. Copy the connection URL and password to use it from other apps."),
-                            )
-                            .child(
-                                ui::small_button("database-details-stop", Some("square"), "Stop local port")
-                                    .outline()
-                                    .disabled(ports_busy || !has_row)
-                                    .on_click(cx.listener(move |page, _, window, cx| {
-                                        page.port(PortAction::Stop, &target, window, cx)
-                                    })),
-                            )
-                            .into_any_element(),
-                    );
-                }
-                _ => {}
-            }
+        let mut parts = Vec::new();
+        if let Some(grants) = self.grants_section(&id, cx) {
+            parts.push(grants.into_any_element());
         }
-        let port = live.port.or(database.local_port);
-        if port.is_none() {
+        if let Some(port) = live.port.or(database.local_port) {
+            let (icon, label, action) = match live.phase {
+                DatabasePhase::Error => ("rotate-cw", tr("Retry local port"), PortAction::Start),
+                DatabasePhase::Stopped => ("play", tr("Start local port"), PortAction::Start),
+                _ => ("square", tr("Stop local port"), PortAction::Stop),
+            };
+            let theme = cx.theme();
+            let status = match live.phase {
+                DatabasePhase::Running => theme.success,
+                DatabasePhase::Error => theme.danger,
+                _ => theme.muted_foreground,
+            };
+            let note = match (live.phase, live.step) {
+                (DatabasePhase::Error, _) => live.error.as_deref().map(shown),
+                (DatabasePhase::Running, _) => Some(connections_line(live.connections)),
+                (DatabasePhase::Starting, Some(step)) => Some(step_sentence(step, route_host(database).and_then(|host| library.alias(host)))),
+                (DatabasePhase::Stopped, _) => Some(tr("Start the local port to let other apps connect; the SQL console works without it.").into()),
+                _ => None,
+            };
+            let control = ui::small_button("database-details-toggle", Some(icon), label)
+                .outline()
+                .disabled(ports_busy || !has_row || live.phase == DatabasePhase::Stopping)
+                .on_click(cx.listener(move |page, _, window, cx| page.port(action, &id, window, cx)));
             parts.push(
-                details_box(cx)
-                    .text_size(rems(0.875))
-                    .text_color(muted)
-                    .child("No local port is shared. Edit this database to let other apps connect.")
+                div().flex_none().flex().flex_col().gap(rems(0.25))
+                    .child(
+                        div().flex().flex_wrap().items_center().justify_between().gap(rems(0.5))
+                            .child(
+                                div().flex().flex_wrap().items_center().gap(rems(0.45))
+                                    .child(ui::dot(status))
+                                    .child(phase_label(live.phase))
+                                    .child(div().font_family(ui::mono(cx)).text_size(rems(0.8)).child(format!("127.0.0.1:{port}"))),
+                            )
+                            .child(control),
+                    )
+                    .children(note.map(|note| ui::hint(note, cx).when(live.phase == DatabasePhase::Error, |hint| hint.text_color(status))))
                     .into_any_element(),
             );
-        } else {
             parts.push(self.access_card(view, library, has_row, ports_busy, cx).into_any_element());
+        } else {
+            parts.push(ui::hint(tr("No local port is shared. Edit this database to let other apps connect."), cx).into_any_element());
         }
-        parts.push(self.record_buttons(view, library, cx).into_any_element());
         parts
     }
 
@@ -1838,7 +1788,6 @@ impl DatabasesPage {
         let disabled = ports_busy || !has_row;
         let ports = self.ports.as_ref().map(|ports| ports.read(cx));
         let url = ports.and_then(|ports| ports.url(&id)).cloned();
-        let notice = ports.and_then(|ports| ports.notice()).filter(|(_, failed)| !failed).map(|(notice, _)| notice.to_owned());
         let mut route = div().text_size(rems(0.75));
         for (index, (label, state)) in route_parts(database, live, alias, self.iap(&id)).into_iter().enumerate() {
             if index > 0 {
@@ -1865,31 +1814,31 @@ impl DatabasesPage {
             None => code("…", cx).text_color(muted),
         };
         let mut card = details_box(cx)
-            .child(group("Route", cx).child(route))
+            .child(group(tr("Route"), cx).child(route))
             .child(
-                group("Connection URL", cx).child(
+                group(tr("Connection URL"), cx).child(
                     div()
                         .flex()
                         .flex_wrap()
                         .items_center()
                         .gap(rems(0.5))
                         .child(address)
-                        .child(act("database-copy-url", Some("copy"), "Copy URL", PortAction::Url, cx))
-                        .child(act("database-copy-jdbc", Some("copy"), "Copy JDBC URL", PortAction::Jdbc, cx)),
+                        .child(act("database-copy-url", Some("copy"), tr("Copy URL"), PortAction::Url, cx))
+                        .child(act("database-copy-jdbc", Some("copy"), tr("Copy JDBC URL"), PortAction::Jdbc, cx)),
                 ),
             )
             .child(
-                group("Password", cx)
+                group(tr("Password"), cx)
                     .child(
                         div()
                             .flex()
                             .flex_wrap()
                             .gap(rems(0.5))
-                            .child(act("database-copy-password", Some("copy"), "Copy password", PortAction::Password, cx))
-                            .child(act("database-rotate-password", Some("rotate-cw"), "Rotate password", PortAction::Rotate, cx)),
+                            .child(act("database-copy-password", Some("copy"), tr("Copy password"), PortAction::Password, cx))
+                            .child(act("database-rotate-password", Some("rotate-cw"), tr("Rotate password"), PortAction::Rotate, cx)),
                     )
                     .child(ui::hint(
-                        "Apps sign in to the local port with it. It stays in the keychain and is never shown.",
+                        tr("Apps sign in to the local port with it. It stays in the keychain and is never shown."),
                         cx,
                     )),
             );
@@ -1897,10 +1846,10 @@ impl DatabasesPage {
             let left = writable_left(live.writable_until_ms);
             let seconds = writable_seconds(live.writable_until_ms);
             let hint = match (&left, live.phase) {
-                (Some(_), _) => Some("Open connections stay read-only until their apps reconnect."),
-                (None, DatabasePhase::Running) => Some("Connections open read-only until you unlock writes."),
+                (Some(_), _) => Some(tr("Open connections stay read-only until their apps reconnect.")),
+                (None, DatabasePhase::Running) => Some(tr("Connections open read-only until you unlock writes.")),
                 (None, DatabasePhase::Stopped | DatabasePhase::Error) => {
-                    Some("Start the database before you unlock writes.")
+                    Some(tr("Start the database before you unlock writes."))
                 }
                 _ => None,
             };
@@ -1908,9 +1857,9 @@ impl DatabasesPage {
                 None => {
                     let target = id.clone();
                     div().child(
-                        ui::small_button("database-unlock", Some("lock"), "Locked")
+                        ui::small_button("database-unlock", Some("lock"), tr("Locked"))
                             .outline()
-                            .tooltip("Unlock writes for 15 minutes")
+                            .tooltip(tr("Unlock writes for 15 minutes"))
                             .disabled(disabled || live.phase != DatabasePhase::Running)
                             .on_click(cx.listener(move |page, _, window, cx| {
                                 page.port(PortAction::Unlock, &target, window, cx)
@@ -1921,19 +1870,19 @@ impl DatabasesPage {
                     let target = id.clone();
                     div()
                         .child(
-                            ui::small_button("database-lock", Some("lock-open"), format!("Writes on · {left}"))
+                            ui::small_button("database-lock", Some("lock-open"), message("Writes on · {0}", &[&left]))
                                 .danger()
-                                .tooltip("Lock writes again")
+                                .tooltip(tr("Lock writes again"))
                                 .disabled(disabled)
                                 .on_click(cx.listener(move |page, _, window, cx| {
                                     page.port(PortAction::Lock, &target, window, cx)
                                 })),
                         )
-                        .child(act("database-reconnect", None, "Reconnect now", PortAction::Reconnect, cx))
+                        .child(act("database-reconnect", None, tr("Reconnect now"), PortAction::Reconnect, cx))
                 }
             };
             card = card.child(
-                group("Write lock", cx)
+                group(tr("Write lock"), cx)
                     .child(buttons.flex().flex_wrap().items_center().gap(rems(0.5)))
                     .when_some(seconds.filter(|seconds| *seconds < LOCKING_SOON_SECONDS), |group, seconds| {
                         group.child(
@@ -1941,120 +1890,164 @@ impl DatabasesPage {
                                 .text_size(rems(0.75))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(danger)
-                                .child(format!("Writes lock again in {seconds} s.")),
+                                .child(message("Writes lock again in {0} s.", &[&seconds])),
                         )
                     })
                     .children(hint.map(|hint| ui::hint(hint, cx))),
             );
         }
-        card.children(notice.map(|notice| {
-            div()
-                .flex()
-                .items_center()
-                .gap(rems(0.375))
-                .text_size(rems(0.75))
-                .text_color(muted)
-                .child(ui::icon("check").size(rems(0.75)).text_color(success))
-                .child(notice)
-        }))
+        card
     }
 
-    /// The details of the shown database, over the page's right edge.
-    fn details(&self, view: &DatabaseView, library: &Library, cx: &mut Context<Self>) -> AnyElement {
+    /// Connection values come from the saved target, never from the password store.
+    fn connection_fields(&self, database: &SavedDatabase, cx: &mut Context<Self>) -> Div {
+        let muted = cx.theme().muted_foreground;
+        let mut fields = vec![(tr("Default database"), Some(database.default_database.as_str()))];
+        let address;
+        if let Some(server) = &database.server {
+            address = server_address(server);
+            fields.push((tr("Server"), Some(address.as_str())));
+            fields.push((tr("Username"), Some(server.user.as_str())));
+        } else {
+            fields.extend([
+                (tr("Instance"), Some(database.instance.as_str())),
+                (tr("Project"), Some(database.project.as_str())),
+                (tr("Region"), Some(database.region.as_str())),
+                (tr("Google account"), database.account.as_deref()),
+            ]);
+        }
+        div().flex_none().flex().flex_col()
+            .children(fields.into_iter().enumerate().map(|(index, (label, text))| {
+                let value = crate::ai_request::reveal(text.unwrap_or(tr("System default account")));
+                let copyable = text.is_some_and(|raw| !raw.is_empty() && value == raw);
+                div().flex().items_center().min_h(rems(1.6)).gap(rems(0.5))
+                    .text_size(rems(0.8))
+                    .child(div().w(relative(0.34)).flex_none().text_color(muted).child(label))
+                    .child(div().flex_1().min_w_0().font_weight(FontWeight::MEDIUM).child(value.clone()))
+                    .when(copyable, |field| {
+                        field.child(
+                            ui::icon_button(ElementId::named_usize("database-field", index), "copy", tr("Copy value"))
+                                .size(rems(1.5)).text_color(muted)
+                                .tooltip(message("Copy {0}", &[&label]))
+                                .on_click(cx.listener(move |page, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
+                                    page.notice = Some(tr("Copied").into());
+                                    cx.notify();
+                                })),
+                        )
+                    })
+            }))
+    }
+
+    /// The heading stays visible when scrolling through a long URL or switching between databases.
+    fn details(&self, view: &DatabaseView, library: &Library, full: bool, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        let (border, card, muted) = (theme.border, theme.group_box, theme.muted_foreground);
+        let (border, card, muted, success) = (theme.border, theme.group_box, theme.muted_foreground, theme.success);
         let database = &view.database;
-        let alias = route_host(database).and_then(|host| library.alias(host));
-        let title = div()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap(rems(0.25))
-            .child(
-                div()
-                    .text_size(rems(1.066667))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(shown(&database.name)),
-            )
-            .child(
-                div()
-                    .text_size(rems(0.75))
-                    .text_color(muted)
-                    .child(if supported(database.kind()) {
-                        shown(&route_line(database, alias))
-                    } else {
-                        kind_label(database.kind()).to_owned()
-                    }),
+        let supported = supported(database.kind());
+        let reason = crate::databases::change_block(library.editable, view.blocked, active(&view.live));
+        let mut header = div().flex_none().flex().flex_col().gap(rems(0.625))
+            .p(rems(1.)).border_b_1().border_color(border);
+        let close = if full {
+            ui::icon_button("database-details-close", "arrow-left", tr("Back to databases"))
+        } else {
+            ui::icon_button("database-details-close", "close", tr("Close details"))
+        }.on_click(cx.listener(|page, _, _, cx| page.select(None, cx)));
+        let (back, close) = if full { (Some(close), None) } else { (None, Some(close)) };
+        let name = shown(&database.name);
+        header = header.child(
+            div().flex().items_center().gap(rems(0.5))
+                .children(back)
+                .child(
+                    div().id("database-title").flex_1().min_w_0().truncate()
+                        .text_size(rems(1.125)).font_weight(FontWeight::SEMIBOLD)
+                        .child(name.clone())
+                        .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(name.clone()).build(window, cx)),
+                )
+                .child(environment_badge(view.environment, cx))
+                .child(kind_badge(database.kind(), cx))
+                .children(close),
+        );
+        if supported {
+            let open = database.id.clone();
+            let edit = database.id.clone();
+            let page = cx.weak_entity();
+            let tabs = ui::tabs(
+                "database-details-tab", &[tr("Connection"), tr("Management")], usize::from(self.managing),
+                move |index, _, cx| {
+                    let _ = page.update(cx, |page, cx| {
+                        page.managing = index == 1;
+                        cx.notify();
+                    });
+                }, cx,
             );
-        let parts = match database.kind() {
-            DatabaseKind::CloudSql => self.cloud_details(view, library, cx),
-            DatabaseKind::Postgres => self.server_details(view, library, cx),
-            _ => self.unsupported_details(view, cx),
-        };
-        // The details lie over the row's own buttons, so they open the console themselves.
-        let console = !view.removed && supported(database.kind()) && library.console(&database.id);
-        let open = console.then(|| {
-            let target = database.id.clone();
-            div().flex().child(
-                ui::small_button("database-details-open", Some("square-terminal"), "Open console")
-                    .primary()
-                    .on_click(cx.listener(move |page, _, window, cx| {
-                        page.launch(Open::Database(target.clone()), window, cx)
-                    })),
-            )
+            header = header.child(
+                div().flex().flex_wrap().items_center().justify_between().gap(rems(0.625))
+                    .child(tabs)
+                    .child(
+                        div().flex().flex_wrap().items_center().gap(rems(0.5))
+                            .child(
+                                ui::small_button("database-edit", Some("pencil"), tr("Edit"))
+                                    .outline()
+                                    .disabled(self.busy || reason.is_some())
+                                    .on_click(cx.listener(move |page, _, window, cx| {
+                                        page.launch(Open::EditDatabase(edit.clone()), window, cx)
+                                    })),
+                            )
+                            .when(!view.removed && library.console(&open), |actions| {
+                                actions.child(
+                                    ui::small_button("database-details-open", Some("square-terminal"), tr("Open console"))
+                                        .primary()
+                                        .on_click(cx.listener(move |page, _, window, cx| {
+                                            page.launch(Open::Database(open.clone()), window, cx)
+                                        })),
+                                )
+                            }),
+                    ),
+            );
+        }
+        let notice = self.notice.clone().or_else(|| {
+            self.ports.as_ref()?.read(cx).notice().filter(|(_, failed)| !failed).map(|(text, _)| text.to_owned())
         });
+        let parts = if self.managing || !supported {
+            self.management(view, library, cx)
+        } else {
+            let mut parts = vec![self.connection_fields(database, cx).into_any_element()];
+            parts.extend(if database.kind() == DatabaseKind::CloudSql {
+                self.cloud_details(view, library, cx)
+            } else {
+                self.server_details(view, library, cx)
+            });
+            parts
+        };
         div()
             .id("database-details")
-            .absolute()
-            .top_0()
-            .bottom_0()
-            .right_0()
-            .w(px(DETAILS_WIDTH))
-            .max_w_full()
+            .h_full()
+            .when(full, |pane| pane.w_full())
+            .when(!full, |pane| pane.w(relative(0.55)).min_w(rems(DETAILS_MIN)).max_w(rems(42.)).border_l_1().border_color(border))
+            .flex_none()
             .flex()
             .flex_col()
-            .border_l_1()
-            .border_color(border)
             .bg(card)
-            .shadow(vec![gpui::BoxShadow {
-                color: gpui::hsla(0., 0., 0., 0.18),
-                offset: gpui::point(px(-12.), px(0.)),
-                blur_radius: px(32.),
-                spread_radius: px(0.),
-            }])
-            // A press inside the details is not a press on the rows under them.
-            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(header.children(reason.map(|reason| ui::hint(reason, cx))))
+            .children(notice.map(|text| {
+                div().flex_none().flex().items_center().gap(rems(0.375))
+                    .px(rems(1.)).py(rems(0.4)).bg(ui::mix(success, card, 0.08))
+                    .text_size(rems(0.8)).text_color(muted)
+                    .child(ui::icon("check").size(rems(0.875)).text_color(success))
+                    .child(div().min_w_0().child(text))
+            }))
             .child(
                 div()
-                    .flex_none()
-                    .px(rems(1.))
-                    .py(rems(0.9))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .border_b_1()
-                    .border_color(border)
-                    .text_size(rems(0.78))
-                    .text_color(muted)
-                    .child("Database details")
-                    .child(
-                        ui::icon_button("database-details-close", "close", "Close details")
-                            .on_click(cx.listener(|page, _, _, cx| page.select(None, cx))),
-                    ),
-            )
-            .child(
-                div()
-                    .id("database-details-scroll")
+                    .id(SharedString::from(format!("database-details-{}-{}", database.id, self.managing)))
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .p(rems(1.25))
+                    .p(rems(1.))
                     .flex()
                     .flex_col()
-                    .gap(rems(1.))
+                    .gap(rems(0.875))
                     .text_size(rems(0.875))
-                    .child(title)
-                    .children(open)
                     .children(parts),
             )
             .into_any_element()
@@ -2077,9 +2070,23 @@ impl Render for DatabasesPage {
             None if self.core.is_none() => Some(library.catalog.len()),
             _ => None,
         };
+        let shown_view = self.selected.as_ref().and_then(|id| {
+            views.as_ref()?.as_ref().ok()?.iter()
+                .find(|view| !view.removed && view.database.id == *id && search_text(view).contains(&needle))
+                .cloned()
+        });
+        let compact = shown_view.is_some();
+        let collapsed = self.connections.upgrade().is_some_and(|c| c.read(cx).navigation_collapsed);
+        let rem = window.rem_size();
+        let width = window.viewport_size().width - rem * if collapsed { ui::NAVIGATION_RAIL } else { ui::NAVIGATION_WIDTH };
+        let full = compact && !split_fits(width, rem);
         let mut page = ui::page("databases-page")
-            .child(self.header(count, &library, cx))
-            .child(self.search_row(cx))
+            .flex_1()
+            .min_w_0()
+            .when(compact, |page| page.p(rems(1.)).gap(rems(0.875)))
+            .child(self.header(count, compact, &library, cx))
+            .when(compact, |page| page.child(ui::search_field(&self.search, cx)))
+            .when(!compact, |page| page.child(self.search_row(cx)))
             .children(self.earlier_notice().map(|notice| {
                 details_box(cx)
                     .p(rems(0.75))
@@ -2092,11 +2099,11 @@ impl Render for DatabasesPage {
             .clone()
             .or(failed)
             .or_else(|| views.as_ref().and_then(|views| views.as_ref().err()).cloned());
-        if let Some(problem) = problem {
-            page = page.child(ui::alert(
+        let alert = problem.map(|problem| {
+            ui::alert(
                 shown(&problem),
                 Some(
-                    ui::small_button("databases-refresh", None, "Refresh")
+                    ui::small_button("databases-refresh", None, tr("Refresh"))
                         .ghost()
                         .on_click(cx.listener(|page, _, _, cx| {
                             page.error = None;
@@ -2111,16 +2118,15 @@ impl Render for DatabasesPage {
                         .into_any_element(),
                 ),
                 cx,
-            ));
-        }
-        let mut shown_view = None;
+            )
+        });
         let body = match views {
             None if self.core.is_some() => div()
                 .py(rems(3.))
                 .text_center()
                 .text_size(rems(0.875))
                 .text_color(muted)
-                .child("Loading databases…"),
+                .child(tr("Loading databases…")),
             None => {
                 let rows: Vec<_> = library
                     .catalog
@@ -2150,25 +2156,23 @@ impl Render for DatabasesPage {
                     .iter()
                     .filter(|view| search_text(view).contains(&needle))
                     .collect();
-                shown_view = self
-                    .selected
-                    .as_ref()
-                    .and_then(|id| visible.iter().find(|view| !view.removed && &view.database.id == id))
-                    .map(|view| (*view).clone());
                 let count = visible.len();
                 let rows = visible
                     .iter()
                     .enumerate()
                     .map(|(index, view)| {
                         let open = shown_view.as_ref().is_some_and(|shown| shown.database.id == view.database.id);
-                        self.row(index, view, &library, open, ports_busy, index + 1 == count, cx)
+                        self.row(index, view, &library, open, compact, ports_busy, index + 1 == count, cx)
                     })
                     .collect();
-                self.table(rows, count > 0, cx)
+                if compact { ui::table(cx).children(rows) } else { self.table(rows, count > 0, cx) }
             }
         };
         page = page.child(body);
-        let details = shown_view.map(|view| self.details(&view, &library, cx));
+        let can_open = shown_view.as_ref().is_some_and(|view| {
+            supported(view.database.kind()) && library.console(&view.database.id)
+        });
+        let details = shown_view.map(|view| self.details(&view, &library, full, cx));
         let drawer = self.drawer.as_ref().map(|drawer| {
             let editor = drawer.editor.clone();
             let dismiss = editor.clone();
@@ -2183,6 +2187,21 @@ impl Render for DatabasesPage {
             .id("databases")
             .relative()
             .size_full()
+            // Capture the second press before a button that moved under the pointer can receive it.
+            .capture_any_mouse_down(cx.listener(move |page, event: &gpui::MouseDownEvent, window, cx| {
+                if let Some(id) = page.clicked_row.take()
+                    && event.button == gpui::MouseButton::Left
+                    && event.click_count == 2
+                    && page.drawer.is_none()
+                    && page.selected.as_ref() == Some(&id)
+                {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    if can_open {
+                        page.launch(Open::Database(id), window, cx);
+                    }
+                }
+            }))
             .on_action(cx.listener(|page, _: &DismissEditor, window, cx| {
                 if let Some(drawer) = &page.drawer {
                     drawer
@@ -2195,8 +2214,14 @@ impl Render for DatabasesPage {
                     cx.propagate();
                 }
             }))
-            .child(page)
-            .children(details)
+            .flex()
+            .flex_col()
+            .children(alert.map(|alert| div().id("databases-alert").max_h(relative(0.3)).overflow_y_scroll().child(alert)))
+            .child(
+                div().flex_1().min_h_0().flex()
+                    .when(!full, |split| split.child(page))
+                    .children(details),
+            )
             .children(drawer)
     }
 }
@@ -2205,8 +2230,33 @@ impl Render for DatabasesPage {
 fn empty(cx: &App) -> Div {
     ui::placeholder(
         "database",
-        "Your databases, within reach",
-        "Save a PostgreSQL server to query it in Lunport's console, or a Cloud SQL instance that Lunport offers to your other apps on a local port, signed in with your Google account.",
+        tr("Your databases, within reach"),
+        tr("Save a PostgreSQL server to query it in Lunport's console, or a Cloud SQL instance that Lunport offers to your other apps on a local port, signed in with your Google account."),
         cx,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn both_panes_have_room_at_the_current_text_size() {
+        assert!(!split_fits(px(590.), px(15.)));
+        assert!(split_fits(px(880.), px(15.)));
+        assert!(!split_fits(px(880.), px(19.)));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn database_search_matches_the_named_account_and_default_database() {
+        let mut view = preview_mysql();
+        view.database = lunport_service::desktop_core::database_editor::new_database(DatabaseKind::CloudSql);
+        view.database.account = Some("frank@example.com".into());
+        view.database.default_database = "Orders".into();
+        assert!(search_text(&view).contains("frank@example.com"));
+        assert!(search_text(&view).contains("orders"));
+        view.database.account = None;
+        assert!(!search_text(&view).contains("frank@example.com"));
+    }
 }

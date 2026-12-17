@@ -1,6 +1,7 @@
 //! The Google Cloud IAP side of a host's Connect via, as the web interface's route fields draw it: the instance beside the host's
 //! own port, the project and zone under them, and the rest folded into Google Cloud options. The host editor and the Google Cloud
 //! page's route both hold one; the view that holds it reaches it again through `Get`, and hears of every change through `Changed`.
+use crate::i18n::{message, tr};
 use super::form::{AccountPick, input, placeholder, text};
 use super::words::ACTIVE_ACCOUNT;
 use crate::ui;
@@ -296,13 +297,13 @@ impl IapFields {
     fn summary(&self, cx: &App) -> String {
         let entitlements = self.entitlement_list(cx);
         [
-            Some(self.account.value(cx).unwrap_or_else(|| ACTIVE_ACCOUNT.into())),
-            self.os_login.then(|| "OS Login".to_owned()),
+            Some(self.account.value(cx).unwrap_or_else(|| tr(ACTIVE_ACCOUNT).into())),
+            self.os_login.then(|| tr("OS Login").to_owned()),
             self.pam.then(|| {
                 format!(
                     "PAM: {}",
                     if entitlements.is_empty() {
-                        "no entitlement yet".to_owned()
+                        tr("no entitlement yet").to_owned()
                     } else {
                         entitlements.join(", ")
                     }
@@ -347,7 +348,7 @@ impl IapFields {
                     .text_size(rems(0.875))
                     .font_weight(FontWeight::MEDIUM)
                     .child(ui::icon(if self.options { "chevron-down" } else { "chevron-right" }).size(rems(0.75)))
-                    .child("Google Cloud options"),
+                    .child(tr("Google Cloud options")),
             )
             .child(small(self.summary(cx), cx).min_w_0().truncate())
             .on_click(cx.listener(move |v, _, _, cx| {
@@ -400,29 +401,29 @@ impl IapFields {
                 .flex_col()
                 .gap(rems(1.))
                 .child(
-                    ui::field("Google account", account_control)
-                        .child(ui::hint("Accounts come from gcloud on this computer; each computer signs in on its own.", cx)),
+                    ui::field(tr("Google account"), account_control)
+                        .child(ui::hint(tr("Accounts come from gcloud on this computer; each computer signs in on its own."), cx)),
                 )
                 .child(switch(
                     "os-login",
                     self.os_login,
-                    "OS Login",
-                    "Register this host's key with OS Login and check the username before connecting.",
+                    tr("OS Login"),
+                    tr("Register this host's key with OS Login and check the username before connecting."),
                     |f, on| f.os_login = on,
                     cx,
                 ))
                 .child(switch(
                     "pam",
                     self.pam,
-                    "Require a Privileged Access Manager grant",
-                    "When no grant is active, connecting asks for one first.",
+                    tr("Require a Privileged Access Manager grant"),
+                    tr("When no grant is active, connecting asks for one first."),
                     |f, on| f.pam = on,
                     cx,
                 ));
             if self.pam {
                 // The entitlements the account may request, offered as they are found: one press adds one.
                 let offered = self.offered(cx);
-                let mut entitlements = ui::field("Entitlements", field(&self.entitlements));
+                let mut entitlements = ui::field(tr("Entitlements"), field(&self.entitlements));
                 if !offered.is_empty() {
                     entitlements = entitlements.child(
                         div()
@@ -434,7 +435,7 @@ impl IapFields {
                             .text_size(rems(0.75))
                             .line_height(relative(1.5))
                             .text_color(quiet)
-                            .child("You may request:")
+                            .child(tr("You may request:"))
                             .children(offered.into_iter().enumerate().map(|(index, entitlement)| {
                                 Button::new(ElementId::NamedInteger(format!("{id}-suggestion").into(), index as u64))
                                     .outline()
@@ -442,7 +443,7 @@ impl IapFields {
                                     .h(rems(1.5))
                                     .px(rems(0.5))
                                     .child(div().text_size(rems(0.75)).child(entitlement.clone()))
-                                    .tooltip(format!("Add {entitlement}"))
+                                    .tooltip(message("Add {0}", &[&entitlement]))
                                     .disabled(locked)
                                     .on_click(cx.listener(move |v, _, window, cx| {
                                         if let Some(f) = get(v) {
@@ -456,16 +457,16 @@ impl IapFields {
                 }
                 inner = inner.child(entitlements).child(
                     ui::field_row()
-                        .child(ui::field("Location", field(&self.location)))
-                        .child(ui::field("Default grant (minutes)", field(&self.duration))),
+                        .child(ui::field(tr("Location"), field(&self.location)))
+                        .child(ui::field(tr("Default grant (minutes)"), field(&self.duration))),
                 );
             }
             inner = inner
                 .child(ui::field(
-                    "Network interface",
+                    tr("Network interface"),
                     div().max_w(rems(8.)).child(field(&self.interface)),
                 ))
-                .child(ui::hint("The instance's firewall must allow 35.235.240.0/20 to this port.", cx));
+                .child(ui::hint(tr("The instance's firewall must allow 35.235.240.0/20 to this port."), cx));
             options = options.child(inner);
         }
         vec![
@@ -475,12 +476,12 @@ impl IapFields {
                 .grid()
                 .grid_cols(3)
                 .gap(rems(1.))
-                .child(ui::field("Instance", field(&self.instance)).col_span(2))
+                .child(ui::field(tr("Instance"), field(&self.instance)).col_span(2))
                 .child(port),
             ui::field_row()
                 .flex_none()
-                .child(ui::field("Project", field(&self.project)))
-                .child(ui::field("Zone", field(&self.zone))),
+                .child(ui::field(tr("Project"), field(&self.project)))
+                .child(ui::field(tr("Zone"), field(&self.zone))),
             options,
         ]
     }

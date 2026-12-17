@@ -1,6 +1,7 @@
 //! The console's toolbar and what it says above the editor: Run, Run all and Cancel, the button that names the connection's
 //! environment and read-only mode and opens its details, the notice of the last Run or Export, and the banner of a session that is
 //! not open.
+use crate::i18n::{message, tr};
 use super::{format, *};
 use crate::ui;
 use gpui::{AnyElement, App, Corner, Div, FontWeight, Hsla, SharedString, px};
@@ -33,17 +34,17 @@ const ALL_KEY: &str = if cfg!(target_os = "macos") {
 
 fn read_only_label(mode: ReadOnlyMode) -> &'static str {
     if mode == ReadOnlyMode::Locked {
-        "Read-only (locked)"
+        tr("Read-only (locked)")
     } else {
-        "Read-only (not locked)"
+        tr("Read-only (not locked)")
     }
 }
 
 fn tls_label(tls: TlsState) -> &'static str {
     match tls {
-        TlsState::Verified => "TLS · verified",
-        TlsState::Unverified => "TLS · not verified",
-        TlsState::Plain => "Not encrypted",
+        TlsState::Verified => tr("TLS · verified"),
+        TlsState::Unverified => tr("TLS · not verified"),
+        TlsState::Plain => tr("Not encrypted"),
     }
 }
 
@@ -51,13 +52,13 @@ fn tls_look(tls: TlsState) -> (&'static str, &'static str) {
     match tls {
         TlsState::Verified => (
             "lock",
-            "The connection is encrypted and the server's certificate was checked.",
+            tr("The connection is encrypted and the server's certificate was checked."),
         ),
         TlsState::Unverified => (
             "lock-open",
-            "The connection is encrypted, but the server's certificate was not checked.",
+            tr("The connection is encrypted, but the server's certificate was not checked."),
         ),
-        TlsState::Plain => ("triangle-alert", "The connection is not encrypted."),
+        TlsState::Plain => ("triangle-alert", tr("The connection is not encrypted.")),
     }
 }
 
@@ -188,17 +189,17 @@ impl SqlConsole {
                 .flex()
                 .items_center()
                 .gap(px(2.))
-                .child(view("table-data", "Data", false))
-                .child(view("table-columns", "Columns", true)),
+                .child(view("table-data", tr("Data"), false))
+                .child(view("table-columns", tr("Columns"), true)),
         )
         .child(
-            table_button("refresh-table", Some("rotate-cw"), "Refresh data")
+            table_button("refresh-table", Some("rotate-cw"), tr("Refresh data"))
                 .ghost()
                 .disabled(self.phase != Phase::Ready)
                 .on_click(cx.listener(|this, _, window, cx| this.refresh_table(window, cx))),
         )
         .child(
-            table_button("show-sql-editor", Some("code"), "SQL editor")
+            table_button("show-sql-editor", Some("code"), tr("SQL editor"))
                 .custom(outlined(cx))
                 .on_click(cx.listener(|_, _, _, cx| cx.emit(ExplorerRequest::Query))),
         )
@@ -226,7 +227,7 @@ impl SqlConsole {
                 tool_button(
                     "run-sql",
                     Some("play"),
-                    "Run",
+                    tr("Run"),
                     Some((RUN_KEY, primary_foreground)),
                 )
                 .primary()
@@ -234,7 +235,7 @@ impl SqlConsole {
                 .on_click(cx.listener(|this, _, window, cx| this.run(false, window, cx))),
             )
             .child(
-                tool_button("run-all-sql", None, "Run all", Some((ALL_KEY, foreground)))
+                tool_button("run-all-sql", None, tr("Run all"), Some((ALL_KEY, foreground)))
                     .custom(outlined(cx))
                     .disabled(!can_run)
                     .on_click(cx.listener(|this, _, window, cx| this.run(true, window, cx))),
@@ -242,7 +243,7 @@ impl SqlConsole {
         };
         if self.running_here() {
             bar = bar.child(
-                tool_button("cancel-sql", Some("square"), "Cancel", None)
+                tool_button("cancel-sql", Some("square"), tr("Cancel"), None)
                     .custom(outlined(cx))
                     .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
             );
@@ -267,8 +268,8 @@ impl SqlConsole {
         let record = self.record.as_ref();
         let through = record.filter(|r| r.database.network == DatabaseNetwork::Private && r.database.via_host.is_some());
         let route = |record: &Record| match &record.via {
-            Some(alias) => format!("via {}", format::line(alias, 200)),
-            None => HOST_UNAVAILABLE.to_owned(),
+            Some(alias) => message("via {0}", &[&format::line(alias, 200)]),
+            None => tr(HOST_UNAVAILABLE).to_owned(),
         };
         let mut rows = Vec::new();
         let server = record.and_then(|r| r.database.server.as_ref());
@@ -279,48 +280,39 @@ impl SqlConsole {
                 } else {
                     server.host.clone()
                 };
-                rows.push((
-                    "Server",
-                    format::line(
-                        &format!(
-                            "{}@{host}:{} · {}",
-                            user.unwrap_or(&server.user),
-                            server.port,
-                            record.database.default_database
-                        ),
-                        400,
-                    )
-                    .into(),
-                    None,
-                ));
+                rows.push((tr("Server"), format::line(&format!("{host}:{}", server.port), 400).into(), None));
+                rows.push((tr("Default database"), format::line(&record.database.default_database, 200).into(), None));
+                rows.push((tr("Username"), format::line(user.unwrap_or(&server.user), 200).into(), None));
             }
             if let Some(record) = through {
-                rows.push(("Route", route(record).into(), None));
+                rows.push((tr("Route"), route(record).into(), None));
             }
             if let Some(tls) = tls {
-                rows.push(("Encryption", tls_label(tls).into(), Some(tls_look(tls).0)));
+                rows.push((tr("Encryption"), tls_label(tls).into(), Some(tls_look(tls).0)));
             }
             if let Some(mode) = mode {
-                rows.push(("Mode", read_only_label(mode).into(), None));
+                rows.push((tr("Mode"), read_only_label(mode).into(), None));
             }
             return rows;
         }
         if let Some(record) = record {
-            rows.push(("Instance", format::line(&record.database.instance, 200).into(), None));
-            rows.push(("Project", format::line(&record.database.project, 200).into(), None));
+            rows.push((tr("Instance"), format::line(&record.database.instance, 200).into(), None));
+            rows.push((tr("Project"), format::line(&record.database.project, 200).into(), None));
+            rows.push((tr("Region"), format::line(&record.database.region, 200).into(), None));
+            rows.push((tr("Default database"), format::line(&record.database.default_database, 200).into(), None));
         }
         rows.push((
-            "IAM account",
-            user.map_or("Not signed in".into(), |user| format::line(user, 200)).into(),
+            tr("IAM account"),
+            user.map_or(tr("Not signed in").into(), |user| format::line(user, 200)).into(),
             None,
         ));
         if let Some(record) = record {
             let label = if record.database.network == DatabaseNetwork::Public {
-                "Public IP".to_owned()
+                tr("Public IP").to_owned()
             } else {
                 route(record)
             };
-            rows.push(("Route", label.into(), None));
+            rows.push((tr("Route"), label.into(), None));
         }
         rows
     }
@@ -378,7 +370,7 @@ impl SqlConsole {
             trigger = trigger.border_color(theme.warning);
         }
         if mode == Some(ReadOnlyMode::Transaction) {
-            trigger = trigger.tooltip(TRANSACTION_TITLE);
+            trigger = trigger.tooltip(tr(TRANSACTION_TITLE));
         }
         let rows = self.connection_details();
         let open = !matches!(self.phase, Phase::Closed | Phase::LockConfirmation);
@@ -391,38 +383,24 @@ impl SqlConsole {
                 let popover = cx.entity();
                 let view = view.clone();
                 div()
-                    .w(rems(22.))
+                    .w(rems(26.))
                     .flex()
                     .flex_col()
                     .gap(rems(0.666667))
                     .text_size(rems(0.8))
                     .child(
-                        div()
-                            .grid()
-                            .grid_cols(2)
-                            .gap_x(rems(0.8))
-                            .gap_y(rems(0.4))
-                            .children(rows.iter().flat_map(|(label, value, symbol)| {
-                                [
-                                    div()
-                                        .text_color(theme.muted_foreground)
-                                        .child(*label)
-                                        .into_any_element(),
-                                    div()
-                                        .min_w_0()
-                                        .flex()
-                                        .items_center()
-                                        .gap(rems(0.266667))
-                                        .children(symbol.map(|name| ui::icon(name).size(rems(0.75))))
-                                        .child(value.clone())
-                                        .into_any_element(),
-                                ]
+                        div().flex().flex_col().gap(rems(0.5))
+                            .children(rows.iter().map(|(label, value, symbol)| {
+                                div().flex().items_start().gap(rems(0.75))
+                                    .child(div().w(relative(0.34)).flex_none().text_color(theme.muted_foreground).child(*label))
+                                    .children(symbol.map(|name| ui::icon(name).size(rems(0.75))))
+                                    .child(div().min_w_0().flex_1().child(value.clone()))
                             })),
                     )
                     .when(open, |details| {
                         details.child(
                             div().flex().justify_end().child(
-                                ui::small_button("close-sql", None, "Disconnect")
+                                ui::small_button("close-sql", None, tr("Disconnect"))
                                     .custom(outlined(cx))
                                     .on_click(move |_, window, cx| {
                                         popover.update(cx, |popover, cx| popover.dismiss(window, cx));
@@ -462,9 +440,9 @@ impl SqlConsole {
         let message = (!self.status.is_empty()).then(|| format::block(&self.status, None));
         let (paragraphs, actions): (Vec<SharedString>, Vec<AnyElement>) = match self.phase {
             Phase::LockConfirmation => (
-                message.into_iter().map(Into::into).chain([LOCK_OFFER.into()]).collect(),
+                message.into_iter().map(Into::into).chain([tr(LOCK_OFFER).into()]).collect(),
                 vec![
-                    ui::small_button("confirm-unlocked-sql", None, "Open read-only (not locked)")
+                    ui::small_button("confirm-unlocked-sql", None, tr("Open read-only (not locked)"))
                         .primary()
                         .on_click(cx.listener(|this, _, _, cx| {
                             if this.phase == Phase::LockConfirmation {
@@ -472,7 +450,7 @@ impl SqlConsole {
                             }
                         }))
                         .into_any_element(),
-                    ui::small_button("decline-unlocked-sql", None, "Close")
+                    ui::small_button("decline-unlocked-sql", None, tr("Close"))
                         .custom(outlined(cx))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.disconnect(window, cx);
@@ -488,7 +466,7 @@ impl SqlConsole {
                         .w(rems(16.666667))
                         .child(crate::approval::secret_input(&self.password))
                         .into_any_element(),
-                    ui::small_button("submit-password", None, "Connect")
+                    ui::small_button("submit-password", None, tr("Connect"))
                         .primary()
                         .on_click(cx.listener(|this, _, w, cx| this.submit_password(w, cx)))
                         .into_any_element(),
@@ -497,7 +475,7 @@ impl SqlConsole {
             Phase::Closed => (
                 message.into_iter().map(Into::into).collect(),
                 vec![
-                    ui::small_button("reopen-sql", None, "Reconnect")
+                    ui::small_button("reopen-sql", None, tr("Reconnect"))
                         .primary()
                         .on_click(cx.listener(|this, _, _, cx| this.connect(SqlRequest::Connect, cx)))
                         .into_any_element(),

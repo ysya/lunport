@@ -1,4 +1,5 @@
 //! A pasted PostgreSQL connection URL that fills in the server's fields.
+use crate::i18n::tr;
 use super::{DatabaseEditor, PasswordAction, shown};
 use crate::ui;
 use gpui::{AnyElement, App, Context, Entity, Focusable, Subscription, Window, div, prelude::*};
@@ -159,15 +160,15 @@ impl DatabaseEditor {
                     .disabled(self.busy)
                     .font_family(ui::mono(cx)),
             ));
-        let mut view = ui::field("Connection URL", field);
+        let mut view = ui::field(tr("Connection URL"), field);
         view = match &url.read {
             Read::Idle => view.child(note(
-                "Optional. Paste a postgresql:// URL to fill in the fields below.".into(),
+                tr("Optional. Paste a postgresql:// URL to fill in the fields below.").into(),
                 cx,
             )),
-            Read::Reading { .. } => view.child(note("Reading the URL…".into(), cx)),
+            Read::Reading { .. } => view.child(note(tr("Reading the URL…").into(), cx)),
             Read::Filled(notes) => view
-                .child(note("Filled in from the URL.".into(), cx))
+                .child(note(tr("Filled in from the URL.").into(), cx))
                 .children(notes.iter().map(|line| note(format!("• {}", shown(line)), cx))),
             Read::Failed { message, .. } => {
                 view.child(note(shown(message), cx).text_color(danger))

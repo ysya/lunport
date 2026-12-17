@@ -1,3 +1,4 @@
+use crate::i18n::{message, tr};
 use crate::ui;
 use gpui::{
     Animation, AnimationExt, App, Context, Div, Entity, FontWeight, Global, Hsla, SharedString,
@@ -82,7 +83,7 @@ pub(crate) fn begin_workspace_change(cx: &mut App) -> Result<(), String> {
             )
         {
             return Err(
-                "Finish the pending update before restarting for another workspace.".into(),
+                tr("Finish the pending update before restarting for another workspace.").into(),
             );
         }
         controller.changing_workspace = true;
@@ -279,7 +280,7 @@ pub(crate) fn preferences_ready(cx: &mut App) {
         if std::env::var_os("LUNPORT_NATIVE_UPDATE_FAILED").is_some() {
             this.state = State::Failed(
                 Stage::Install,
-                "Installation did not complete. Check for updates to try again.".into(),
+                tr("Installation did not complete. Check for updates to try again.").into(),
             );
             this.last_checked = Some(Instant::now());
             cx.notify();
@@ -361,39 +362,36 @@ impl UpdatePanel {
             _ => ("rotate-cw", primary),
         };
         let title: SharedString = if !allowed {
-            "Updates are unavailable in development builds".into()
+            tr("Updates are unavailable in development builds").into()
         } else {
             match state {
-                State::Checking(_) => "Checking for updates…".into(),
-                State::Current(_) => "You’re up to date".into(),
-                State::Available(_, offer) => format!("Version {} is available", offer.version).into(),
+                State::Checking(_) => tr("Checking for updates…").into(),
+                State::Current(_) => tr("You’re up to date").into(),
+                State::Available(_, offer) => message("Version {0} is available", &[&offer.version]).into(),
                 State::Downloading(c) => {
-                    format!("Downloading and verifying the {} update…", channel_label(*c)).into()
+                    message("Downloading and verifying the {0} update…", &[&channel_label(*c)]).into()
                 }
-                State::OnQuit(..) => "Ready to install when you quit".into(),
-                State::Failed(Stage::Install, _) => "Couldn’t install the update".into(),
-                State::Failed(Stage::Check, _) => "Couldn’t check for updates".into(),
-                State::Idle => "Check for a new version".into(),
+                State::OnQuit(..) => tr("Ready to install when you quit").into(),
+                State::Failed(Stage::Install, _) => tr("Couldn’t install the update").into(),
+                State::Failed(Stage::Check, _) => tr("Couldn’t check for updates").into(),
+                State::Idle => tr("Check for a new version").into(),
             }
         };
         let description: Option<SharedString> = allowed.then(|| match state {
             State::Available(..) => {
-                "The update installs when you quit Lunport, which ends active SSH sessions.".into()
+                tr("The update installs when you quit Lunport, which ends active SSH sessions.").into()
             }
-            State::Downloading(_) => "Lunport keeps working while the update downloads.".into(),
-            State::OnQuit(c, _) => format!(
-                "The verified {} update will install and reopen Lunport when you quit.",
-                channel_label(*c)
-            )
+            State::Downloading(_) => tr("Lunport keeps working while the update downloads.").into(),
+            State::OnQuit(c, _) => message("The verified {0} update will install and reopen Lunport when you quit.", &[&channel_label(*c)])
             .into(),
-            State::Failed(..) => "Check your connection and try again.".into(),
+            State::Failed(..) => tr("Check your connection and try again.").into(),
             State::Current(c) => {
-                format!("No newer release is available on the {} channel.", channel_name(*c)).into()
+                message("No newer release is available on the {0} channel.", &[&channel_name(*c)]).into()
             }
             State::Checking(c) => {
-                format!("Looking for releases on the {} channel.", channel_name(*c)).into()
+                message("Looking for releases on the {0} channel.", &[&channel_name(*c)]).into()
             }
-            _ => format!("Looking for releases on the {selected_channel} channel.").into(),
+            _ => message("Looking for releases on the {0} channel.", &[&selected_channel]).into(),
         });
         let symbol = ui::icon(icon).size(rems(1.)).text_color(color);
         let symbol = div().mt(rems(0.125)).flex_none().child(if spinning {
@@ -480,7 +478,7 @@ impl UpdatePanel {
             match state {
                 State::OnQuit(..) => {
                     buttons = buttons.child(
-                        ui::small_button("cancel-update", None, "Cancel installation")
+                        ui::small_button("cancel-update", None, tr("Cancel installation"))
                             .outline()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.controller.update(cx, |manager, cx| {
@@ -495,7 +493,7 @@ impl UpdatePanel {
                     let available = matches!(state, State::Available(..));
                     if available {
                         buttons = buttons.child(
-                            ui::small_button("prepare-update", None, "Download and install on quit")
+                            ui::small_button("prepare-update", None, tr("Download and install on quit"))
                                 .primary()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.controller.update(cx, |manager, cx| manager.download(cx))
@@ -507,11 +505,11 @@ impl UpdatePanel {
                         "check-updates",
                         None,
                         if checking {
-                            "Checking…"
+                            tr("Checking…")
                         } else if matches!(state, State::Failed(..)) {
-                            "Try again"
+                            tr("Try again")
                         } else {
-                            "Check for updates"
+                            tr("Check for updates")
                         },
                     )
                     .disabled(checking)
@@ -563,7 +561,7 @@ impl UpdatePanel {
                                 ui::icon(if show_notes { "chevron-down" } else { "chevron-right" })
                                     .size(rems(0.75)),
                             )
-                            .child(format!("What’s new in {version}"))
+                            .child(message("What’s new in {0}", &[&version]))
                             .on_click(move |_, _, cx| {
                                 let _ = view.update(cx, |view, cx| {
                                     view.show_notes = !view.show_notes;
@@ -636,16 +634,16 @@ impl Render for UpdatePanel {
                         div()
                             .text_size(rems(0.75))
                             .text_color(muted)
-                            .child(format!("Installed version {version}")),
+                            .child(message("Installed version {0}", &[&version])),
                     ),
             );
         let status = self.status(allowed, cx).relative().children(crate::settings::search_marker("Software update", false, cx));
         let controller = self.controller.clone();
-        let preferences = crate::settings::section("Update preferences", None, false, cx)
+        let preferences = crate::settings::section(tr("Update preferences"), None, false, cx)
             .child(crate::settings::group(
                 [
                     crate::settings::row(
-                        "Release channel",
+                        tr("Release channel"),
                         None,
                         Select::new(&self.channel)
                             .w(rems(6.))
@@ -655,8 +653,8 @@ impl Render for UpdatePanel {
                         cx,
                     ),
                     crate::settings::row(
-                        "Check automatically",
-                        Some("Check at launch and while Lunport is running.".into()),
+                        tr("Check automatically"),
+                        Some(tr("Check at launch and while Lunport is running.").into()),
                         crate::settings::switch(
                             "set-auto-update",
                             allowed && automatic,
@@ -679,7 +677,7 @@ impl Render for UpdatePanel {
             ))
             .child(
                 crate::settings::footnote(
-                    "Beta includes preview releases. Switching to Stable keeps your installed version until a newer stable release is available.",
+                    tr("Beta includes preview releases. Switching to Stable keeps your installed version until a newer stable release is available."),
                     cx,
                 )
                 .mt(rems(0.5)),

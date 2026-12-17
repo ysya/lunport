@@ -1,5 +1,6 @@
 //! The dialog that installs a key's public half on a saved host, as the web interface lays it out: the steps, the host, the
 //! reviewed destination, and what the installation answered. Questions the host asks while it connects are answered in the dialog.
+use crate::i18n::{message, tr};
 use super::*;
 use crate::approval::ApprovalView;
 use gpui::Subscription;
@@ -74,37 +75,37 @@ impl Deploy {
 /// What the installation answered, in the web interface's words, and whether the key is now installed.
 fn deployment_message(result: &DeploymentResult) -> (String, bool) {
     let message = match result.outcome {
-        DeployOutcome::Added => "Public key added to the remote account.",
+        DeployOutcome::Added => tr("Public key added to the remote account."),
         DeployOutcome::AlreadyPresent => {
-            "This public key is already present. Existing restrictions were preserved."
+            tr("This public key is already present. Existing restrictions were preserved.")
         }
         DeployOutcome::StalePreview => {
-            "The reviewed destination, route, key, or workspace changed, or the preview expired. Refresh the preview and review it again."
+            tr("The reviewed destination, route, key, or workspace changed, or the preview expired. Refresh the preview and review it again.")
         }
-        DeployOutcome::Denied => "Deployment was not authorized. Nothing was installed.",
+        DeployOutcome::Denied => tr("Deployment was not authorized. Nothing was installed."),
         DeployOutcome::Canceled => {
-            "Deployment canceled. If installation had started, the remote result may be unknown; review the account before trying again."
+            tr("Deployment canceled. If installation had started, the remote result may be unknown; review the account before trying again.")
         }
         DeployOutcome::TimedOut => {
-            "Deployment timed out. The remote result may be unknown; review the account before trying again."
+            tr("Deployment timed out. The remote result may be unknown; review the account before trying again.")
         }
         DeployOutcome::AuthAbandoned => {
-            "Authentication was not completed. No installation command was sent."
+            tr("Authentication was not completed. No installation command was sent.")
         }
         DeployOutcome::HostKeyRefused => {
-            "The server identity was not trusted or its confirmation expired. No installation command was sent."
+            tr("The server identity was not trusted or its confirmation expired. No installation command was sent.")
         }
         DeployOutcome::UnsupportedShell => {
-            "A compatible POSIX shell and utilities are required. Remote Windows installation is not supported."
+            tr("A compatible POSIX shell and utilities are required. Remote Windows installation is not supported.")
         }
         DeployOutcome::RemoteFailed => {
-            "The remote installer failed. Check the account's .ssh paths, permissions, and deployment lock before trying again."
+            tr("The remote installer failed. Check the account's .ssh paths, permissions, and deployment lock before trying again.")
         }
         DeployOutcome::ConnectionFailed => {
-            "The SSH connection could not be completed. No installation command was sent."
+            tr("The SSH connection could not be completed. No installation command was sent.")
         }
         DeployOutcome::Unknown => {
-            "Installation could not be confirmed. Do not assume the key was installed; review the remote account before trying again."
+            tr("Installation could not be confirmed. Do not assume the key was installed; review the remote account before trying again.")
         }
     };
     let installed = matches!(
@@ -112,7 +113,7 @@ fn deployment_message(result: &DeploymentResult) -> (String, bool) {
         DeployOutcome::Added | DeployOutcome::AlreadyPresent
     ) && result.audit_error.is_none();
     let suffix = if result.audit_error.is_some() {
-        " The session log could not be saved; this operation was not retried."
+        tr(" The session log could not be saved; this operation was not retried.")
     } else {
         ""
     };
@@ -323,7 +324,7 @@ impl Connections {
                     Ok(result) => deploy.result = Some(deployment_message(&result)),
                     Err(_) => {
                         deploy.error = Some(
-                            "The deployment result could not be received. Installation may have started; inspect the remote account before trying again."
+                            tr("The deployment result could not be received. Installation may have started; inspect the remote account before trying again.")
                                 .into(),
                         )
                     }
@@ -379,14 +380,14 @@ impl Connections {
         let small = |text: SharedString| div().text_size(rems(0.75)).text_color(muted).child(text);
         let mut body = ui::dialog_body("key-deploy-body")
             .child(steps(
-                &["Target", "Review", "Result"],
+                &[tr("Target"), tr("Review"), tr("Result")],
                 step,
                 deploy.result.is_some(),
                 cx,
             ))
             .child(ui::field(
-                "Saved target",
-                ui::field_size(Select::new(&deploy.hosts).placeholder("Choose a saved host"))
+                tr("Saved target"),
+                ui::field_size(Select::new(&deploy.hosts).placeholder(tr("Choose a saved host")))
                     .disabled(busy),
             ))
             .child(
@@ -395,11 +396,11 @@ impl Connections {
                         "preview-key-deployment",
                         None,
                         if deploy.phase == Phase::Previewing {
-                            "Loading preview…"
+                            tr("Loading preview…")
                         } else if preview.is_some() {
-                            "Refresh preview"
+                            tr("Refresh preview")
                         } else {
-                            "Preview deployment"
+                            tr("Preview deployment")
                         },
                     )
                     .outline()
@@ -418,7 +419,7 @@ impl Connections {
                     .border_1()
                     .border_color(border)
                     .rounded(rems(0.4))
-                    .child(div().child(small("Effective destination".into())).child(
+                    .child(div().child(small(tr("Effective destination").into())).child(
                         div().font_family(family.clone()).text_size(rems(0.875)).child(format!(
                             "{}@{}:{}",
                             preview.user, preview.hostname, preview.port
@@ -426,7 +427,7 @@ impl Connections {
                     ))
                     .child(
                         div()
-                            .child(small(format!("{} · Public-key fingerprint", preview.key_name).into()))
+                            .child(small(message("{0} · Public-key fingerprint", &[&preview.key_name]).into()))
                             .child(
                                 div()
                                     .font_family(family.clone())
@@ -435,7 +436,7 @@ impl Connections {
                             ),
                     )
                     .child(
-                        div().child(small("Connection route".into())).child(
+                        div().child(small(tr("Connection route").into())).child(
                             div().flex().flex_col().gap(rems(0.25)).text_size(rems(0.75)).children(
                                 preview
                                     .route
@@ -446,7 +447,7 @@ impl Connections {
                         ),
                     )
                     .child(small(
-                        "Writes only this public key to ~/.ssh/authorized_keys. Existing entries and key restrictions are preserved. Saved host authentication settings and AI Access permissions remain unchanged."
+                        tr("Writes only this public key to ~/.ssh/authorized_keys. Existing entries and key restrictions are preserved. Saved host authentication settings and AI Access permissions remain unchanged.")
                             .into(),
                     )),
             );
@@ -489,16 +490,16 @@ impl Connections {
                             .mt(rems(0.15)),
                     )
                     .child(text(
-                        "I am authorized to install this public key on the account and destination shown above.".into(),
+                        tr("I am authorized to install this public key on the account and destination shown above.").into(),
                     )),
             );
         }
         if running {
             footer = footer.child(text(
                 if deploy.phase == Phase::Canceling {
-                    "Canceling the connection and remote operation…"
+                    tr("Canceling the connection and remote operation…")
                 } else {
-                    "Connecting and installing… Authentication or server identity questions appear here."
+                    tr("Connecting and installing… Authentication or server identity questions appear here.")
                 }
                 .into(),
             ));
@@ -521,9 +522,9 @@ impl Connections {
                     "cancel-key-deployment",
                     None,
                     if deploy.phase == Phase::Canceling {
-                        "Canceling…"
+                        tr("Canceling…")
                     } else {
-                        "Cancel deployment"
+                        tr("Cancel deployment")
                     },
                 )
                 .outline()
@@ -533,7 +534,7 @@ impl Connections {
         } else {
             buttons = buttons
                 .child(
-                    ui::button("close-key-deployment", None, "Close")
+                    ui::button("close-key-deployment", None, tr("Close"))
                         .outline()
                         .disabled(busy)
                         .on_click(
@@ -541,7 +542,7 @@ impl Connections {
                         ),
                 )
                 .child(
-                    ui::button("confirm-key-deployment", None, "Confirm deployment")
+                    ui::button("confirm-key-deployment", None, tr("Confirm deployment"))
                         .primary()
                         .disabled(
                             busy || preview.is_none()
@@ -555,8 +556,8 @@ impl Connections {
         footer = footer.child(buttons);
         vec![
             ui::dialog_header(
-                "Deploy public key",
-                Some("Install a public key in a saved host's remote account. The account must have a POSIX shell and standard POSIX utilities. Remote Windows installation is unsupported; Windows clients can deploy to POSIX hosts.".into()),
+                tr("Deploy public key"),
+                Some(tr("Install a public key in a saved host's remote account. The account must have a POSIX shell and standard POSIX utilities. Remote Windows installation is unsupported; Windows clients can deploy to POSIX hosts.").into()),
                 cx,
             )
             .into_any_element(),

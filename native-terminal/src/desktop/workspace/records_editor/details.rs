@@ -1,4 +1,5 @@
 //! Tags, notes, jump hosts and the settings a host leaves to its Group.
+use crate::i18n::{message, tr};
 use super::*;
 use gpui_component::{checkbox::Checkbox, select::SelectEvent};
 use lunport_service::desktop_core::{
@@ -216,7 +217,7 @@ impl DetailFields {
             .iter()
             .find(|(host, ..)| host == id)
             .map_or_else(
-                || format!("Missing or conflicting host ({id})"),
+                || message("Missing or conflicting host ({0})", &[&id]),
                 |(_, alias, _)| alias.clone(),
             )
     }
@@ -225,7 +226,7 @@ impl DetailFields {
     fn group_value(&self, field: InheritedField) -> Option<String> {
         let settings = self.inherited.as_ref()?;
         Some(match field {
-            InheritedField::User if settings.user.is_empty() => "OS username".into(),
+            InheritedField::User if settings.user.is_empty() => tr("OS username").into(),
             InheritedField::User => settings.user.clone(),
             InheritedField::Port => settings.port.to_string(),
             InheritedField::Authentication => {
@@ -260,9 +261,9 @@ impl RecordsEditor {
         let choice = Checkbox::new(SharedString::from(format!("inherit-{}", field.as_str())))
             .xsmall()
             .label(if details.grouped {
-                "Use group default"
+                tr("Use group default")
             } else {
-                "Use app default"
+                tr("Use app default")
             })
             .checked(inherits)
             .disabled(self.saving)
@@ -284,7 +285,7 @@ impl RecordsEditor {
         let Some(settings) = &details.inherited else {
             return column
                 .child(choice)
-                .child(ui::hint("Effective value unavailable", cx));
+                .child(ui::hint(tr("Effective value unavailable"), cx));
         };
         let theme = cx.theme();
         // The Group's value stands where the host's own control would, as a field that cannot be edited.
@@ -302,7 +303,7 @@ impl RecordsEditor {
             .text_size(rems(0.85))
             .text_color(theme.muted_foreground);
         let value = match field {
-            InheritedField::Jump if settings.jump.is_empty() => value.child("None"),
+            InheritedField::Jump if settings.jump.is_empty() => value.child(tr("None")),
             InheritedField::Jump => {
                 settings
                     .jump
@@ -315,10 +316,7 @@ impl RecordsEditor {
             _ => value.child(details.group_value(field).unwrap_or_default()),
         };
         column.child(value).child(choice).child(ui::hint(
-            format!(
-                "Source: {}",
-                settings.source(field).unwrap_or("App default")
-            ),
+            message("Source: {0}", &[&settings.source(field).unwrap_or("App default")]),
             cx,
         ))
     }
@@ -347,7 +345,7 @@ impl RecordsEditor {
                         Button::new(("remove-jump-host", index))
                             .outline()
                             .small()
-                            .label("Remove")
+                            .label(tr("Remove"))
                             .disabled(self.saving)
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 if let Some(details) = &mut view.details {
@@ -363,10 +361,10 @@ impl RecordsEditor {
         }
         own = own.child(
             ui::field_size(Select::new(&details.next_jump))
-                .placeholder("Add jump host…")
+                .placeholder(tr("Add jump host…"))
                 .disabled(self.saving || details.jump.len() >= MAX_JUMPS),
         );
-        form.child(self.inheritable(InheritedField::Jump, "Jump hosts (in order)", own, cx))
+        form.child(self.inheritable(InheritedField::Jump, tr("Jump hosts (in order)"), own, cx))
     }
 
     /// Searchable tags and free-form notes.
@@ -374,16 +372,16 @@ impl RecordsEditor {
         let details = self.details.as_ref()?;
         Some(
             ui::form_section(
-                "Organization",
-                "Add searchable tags and notes for this host.",
+                tr("Organization"),
+                tr("Add searchable tags and notes for this host."),
                 cx,
             )
             .child(ui::field(
-                "Tags",
+                tr("Tags"),
                 ui::field_size(Input::new(&details.tags)).disabled(self.saving),
             ))
             .child(ui::field(
-                "Notes",
+                tr("Notes"),
                 Input::new(&details.notes)
                     .h(rems(4.))
                     .text_size(rems(0.85))

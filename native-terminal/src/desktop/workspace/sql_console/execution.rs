@@ -1,3 +1,4 @@
+use crate::i18n::{message, tr};
 use super::*;
 use gpui::{App, EntityInputHandler, Focusable, Global, KeyBinding, KeyDownEvent, Pixels, actions, px};
 use gpui_component::{
@@ -135,25 +136,14 @@ impl ResultTab {
                 truncated,
                 elapsed_ms,
             }) => {
-                self.grid = Some(Grid {
-                    columns,
-                    page_size: first_page.len() as u32,
-                    first_column: 0,
-                    selected_row: None,
-                    details: false,
-                    expanded: None,
-                    rows: first_page,
-                    result_id,
-                    count: row_count,
-                    offset: 0,
-                });
+                self.grid = Some(Grid::new(columns, first_page, result_id, row_count));
                 let limit = match truncated {
-                    Some(Truncation::Rows) => " · Row limit reached",
-                    Some(Truncation::Bytes) => " · Result size limit reached",
-                    Some(Truncation::Kept) => " · Console result storage limit reached",
+                    Some(Truncation::Rows) => tr(" · Row limit reached"),
+                    Some(Truncation::Bytes) => tr(" · Result size limit reached"),
+                    Some(Truncation::Kept) => tr(" · Console result storage limit reached"),
                     None => "",
                 };
-                format!("{row_count} rows · {elapsed_ms} ms{limit}")
+                message("{0} rows · {1} ms{2}", &[&row_count, &elapsed_ms, &limit])
             }
             Ok(ConsoleRun::Done {
                 command_tag,
@@ -171,7 +161,7 @@ impl ResultTab {
                     None => message,
                 }
             }
-            Ok(ConsoleRun::Canceled { elapsed_ms }) => format!("Canceled · {elapsed_ms} ms"),
+            Ok(ConsoleRun::Canceled { elapsed_ms }) => message("Canceled · {0} ms", &[&elapsed_ms]),
             Err(message) => message,
         });
         stopped
@@ -343,7 +333,6 @@ impl SqlConsole {
         }
         self.phase = Phase::Running;
         self.selected = 0;
-        self.reset_grid_scroll();
         // A run says how it goes in its result tabs and the spinner; the notice of the last Run goes, as the web console's does.
         self.status.clear();
         self.results = statements

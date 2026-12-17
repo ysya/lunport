@@ -1,6 +1,7 @@
 //! The Hosts page, as the web interface lays it out: the column that narrows the hosts by collection, Group and tag; the page's
 //! header with its actions; the search and the switch that chooses several hosts; the cards and their menu; and the bar and
 //! dialogs that move, tag or delete hosts.
+use crate::i18n::{message, tr};
 use super::*;
 use crate::ui;
 use gpui::{AnyElement, ClickEvent, Div, ElementId, FontWeight, WeakEntity, relative, rems};
@@ -80,11 +81,11 @@ impl Connections {
         let check = self.host_check.as_ref();
         let busy = check.is_some_and(|check| check.busy);
         let label = if busy {
-            "Checking…"
+            tr("Checking…")
         } else if host.route.is_some() {
-            "Check through IAP"
+            tr("Check through IAP")
         } else {
-            "Check port"
+            tr("Check port")
         };
         let mut section = section
             .child(ui::hint(host.check_description(), cx))
@@ -102,7 +103,7 @@ impl Connections {
                     .child(ui::hint(crate::ai_request::reveal(&found.label), cx).text_color(tone))
                     .child(ui::hint(found.summary(), cx))
                     .children(found.via_jump.then(|| ui::hint(
-                        "Use “Verify server fingerprint…” in the host's editor to check through the configured jump route.",
+                        tr("Use “Verify server fingerprint…” in the host's editor to check through the configured jump route."),
                         cx,
                     ))));
             }
@@ -140,7 +141,7 @@ impl Connections {
             #[cfg(debug_assertions)]
             if std::env::args_os().nth(1).is_some_and(|flag| flag == "--preview") {
                 return Ok(ConnectionCheck {
-                    label: if host.route.is_some() { "Reachable through IAP · 12 ms" } else { "Port reachable · 12 ms" }.into(),
+                    label: if host.route.is_some() { tr("Reachable through IAP · 12 ms") } else { tr("Port reachable · 12 ms") }.into(),
                     reachable: true,
                     checked_at_ms: 0,
                     elapsed_ms: 12,
@@ -188,18 +189,18 @@ impl Connections {
             .pt(rems(0.25))
             .pb(rems(1.))
             .child(
-                ui::collection_item("scope-all", "server", "All hosts", entries.hosts.len(), self.scope == Scope::All, cx)
+                ui::collection_item("scope-all", "server", tr("All hosts"), entries.hosts.len(), self.scope == Scope::All, cx)
                     .on_click(cx.listener(|this, _, window, cx| this.browse(Scope::All, window, cx))),
             )
             .child(
-                uncounted_item("scope-recent", "clock-3", "Recent", self.scope == Scope::Recent, cx)
+                uncounted_item("scope-recent", "clock-3", tr("Recent"), self.scope == Scope::Recent, cx)
                     .on_click(cx.listener(|this, _, window, cx| this.browse(Scope::Recent, window, cx))),
             )
             .child(
                 ui::collection_item(
                     "scope-attention",
                     "circle-alert",
-                    "Needs attention",
+                    tr("Needs attention"),
                     attention,
                     self.scope == Scope::NeedsAttention,
                     cx,
@@ -211,7 +212,7 @@ impl Connections {
         let mut group_actions: Vec<AnyElement> = Vec::new();
         if entries.editable {
             group_actions.push(
-                heading_button("new-group", "plus", "New group")
+                heading_button("new-group", "plus", tr("New group"))
                     .on_click(cx.listener(|this, _, window, cx| this.launch(Open::NewGroup(None), window, cx)))
                     .into_any_element(),
             );
@@ -220,12 +221,12 @@ impl Connections {
             let sortable = snapshot.groups.custom_order() && !snapshot.groups.order_paused() && find.is_empty();
             let view = cx.entity().downgrade();
             group_actions.push(
-                heading_button("group-sorting", "ellipsis", "Group sorting")
+                heading_button("group-sorting", "ellipsis", tr("Group sorting"))
                     .disabled(snapshot.groups.order_paused() || !find.is_empty())
                     .dropdown_menu_with_anchor(gpui::Corner::TopRight, move |menu: PopupMenu, _, _| {
                         let view = view.clone();
                         menu.item(
-                            PopupMenuItem::new("Sort groups by name")
+                            PopupMenuItem::new(tr("Sort groups by name"))
                                 .icon(ui::icon("arrow-down-a-z"))
                                 .disabled(!sortable)
                                 .on_click(move |_, _, cx| sort_groups(&view, cx)),
@@ -236,7 +237,7 @@ impl Connections {
         }
         list = list.child(self.collection_heading(
             "collection-groups",
-            "Groups",
+            tr("Groups"),
             self.groups_open,
             |this| this.groups_open = !this.groups_open,
             group_actions,
@@ -256,7 +257,7 @@ impl Connections {
                     ui::collection_item(
                         "scope-ungrouped",
                         "folder-open",
-                        "Ungrouped",
+                        tr("Ungrouped"),
                         ungrouped,
                         self.scope == Scope::Ungrouped,
                         cx,
@@ -266,13 +267,13 @@ impl Connections {
                     .on_click(cx.listener(|this, _, window, cx| this.browse(Scope::Ungrouped, window, cx))),
                 );
             } else if shown.is_empty() {
-                list = list.child(collection_empty("No matching groups", cx));
+                list = list.child(collection_empty(tr("No matching groups"), cx));
             }
         }
 
         list = list.child(self.collection_heading(
             "collection-tags",
-            "Tags",
+            tr("Tags"),
             self.tags_open,
             |this| this.tags_open = !this.tags_open,
             Vec::new(),
@@ -282,7 +283,7 @@ impl Connections {
             let tags: Vec<_> = entries.tags().into_iter().filter(|(tag, _)| found(tag)).collect();
             if tags.is_empty() {
                 list = list.child(collection_empty(
-                    if find.is_empty() { "No tags yet" } else { "No matching tags" },
+                    if find.is_empty() { tr("No tags yet") } else { tr("No matching tags") },
                     cx,
                 ));
             }
@@ -323,14 +324,14 @@ impl Connections {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child("Browse")
+                    .child(tr("Browse"))
                     .when(compact, |heading| {
                         heading.child(
                             Button::new("close-browse")
                                 .ghost()
                                 .xsmall()
                                 .icon(ui::icon("close"))
-                                .tooltip("Close Browse")
+                                .tooltip(tr("Close Browse"))
                                 .on_click(cx.listener(|this, _, window, cx| this.close_browse(window, cx))),
                         )
                     }),
@@ -457,11 +458,7 @@ impl Connections {
                                         .font_weight(FontWeight::BOLD)
                                         .child(group.name.clone()),
                                 )
-                                .child(div().text_size(rems(0.7)).text_color(muted).child(format!(
-                                    "{} {}",
-                                    group.hosts,
-                                    if group.hosts == 1 { "host" } else { "hosts" }
-                                )))
+                                .child(div().text_size(rems(0.7)).text_color(muted).child(crate::i18n::host_count(group.hosts)))
                                 .when(searching && group.parent.is_some(), |text| {
                                     text.child(div().truncate().text_size(rems(0.7)).text_color(muted).child(group.path.clone()))
                                 }),
@@ -499,7 +496,7 @@ impl Connections {
                         .cursor_pointer()
                         .text_color(muted)
                         .group(ui::HOVER)
-                        .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Edit group").build(window, cx))
+                        .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new(tr("Edit group")).build(window, cx))
                         .on_click(cx.listener(move |this, _, window, cx| this.launch(Open::EditGroup(id.clone()), window, cx)))
                         .child(ui::hover_tint(Some(primary), || ui::icon("pencil").size(rems(0.875)))),
                 );
@@ -582,16 +579,16 @@ impl Connections {
 
     fn scope_title(&self, entries: &Entries) -> String {
         match &self.scope {
-            Scope::All => "All hosts".into(),
-            Scope::Recent => "Recent".into(),
-            Scope::NeedsAttention => "Needs attention".into(),
-            Scope::Ungrouped => "Ungrouped".into(),
+            Scope::All => tr("All hosts").into(),
+            Scope::Recent => tr("Recent").into(),
+            Scope::NeedsAttention => tr("Needs attention").into(),
+            Scope::Ungrouped => tr("Ungrouped").into(),
             Scope::Tag(tag) => format!("# {tag}"),
             Scope::Group(id) => entries
                 .groups
                 .iter()
                 .find(|group| &group.id == id)
-                .map_or_else(|| "Unavailable group".into(), |group| group.name.clone()),
+                .map_or_else(|| tr("Unavailable group").into(), |group| group.name.clone()),
         }
     }
 
@@ -608,15 +605,15 @@ impl Connections {
                 .child(ui::hover_tint(Some(primary), move || label.clone()))
                 .into_any_element()
         };
-        let mut parts: Vec<AnyElement> = vec![link("crumb-hosts".into(), "Hosts".into(), Scope::All, cx)];
+        let mut parts: Vec<AnyElement> = vec![link("crumb-hosts".into(), tr("Hosts").into(), Scope::All, cx)];
         match &self.scope {
             Scope::Tag(_) => {
                 parts.push(div().child("/").into_any_element());
-                parts.push(div().child("Tags").into_any_element());
+                parts.push(div().child(tr("Tags")).into_any_element());
             }
             Scope::Group(id) => {
                 parts.push(div().child("/").into_any_element());
-                parts.push(div().child("Groups").into_any_element());
+                parts.push(div().child(tr("Groups")).into_any_element());
                 // The Groups from the outermost down to this one.
                 let mut trail = Vec::new();
                 let mut next = Some(id.clone());
@@ -673,19 +670,19 @@ impl Connections {
         };
         let connection = format!(
             "{}{}",
-            if host.iap { "IAP" } else { "SSH" },
+            if host.iap.is_some() { "IAP" } else { "SSH" },
             if host.user.is_empty() { String::new() } else { format!(" · {}", host.user) }
         );
-        let path = if host.path.is_empty() { "Ungrouped".to_owned() } else { host.path.clone() };
+        let path = if host.path.is_empty() { tr("Ungrouped").to_owned() } else { host.path.clone() };
         let mut actions = div().flex_none().flex().items_center().pr(rems(0.4));
         if !selecting {
             let view = cx.weak_entity();
-            let (id, address, ready, iap) = (host.id.clone(), host.address.clone(), host.ready, host.iap);
+            let (id, address, ready, iap) = (host.id.clone(), host.address.clone(), host.ready, host.iap.is_some());
             let connect = id.clone();
             actions = actions
                 .child(
                     ui::icon_button(("host-connect", index), if ready { "arrow-up-right" } else { "pencil" },
-                        if ready { "Connect" } else { "Edit host…" })
+                        if ready { tr("Connect") } else { tr("Edit host…") })
                         .disabled(!ready && !editable)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
@@ -693,7 +690,7 @@ impl Connections {
                         })),
                 )
                 .child(
-                    ui::icon_button(("host-actions", index), "ellipsis", "Host actions")
+                    ui::icon_button(("host-actions", index), "ellipsis", tr("Host actions"))
                         .dropdown_menu_with_anchor(gpui::Corner::TopRight, move |menu, _, cx| {
                             host_menu(menu, &view, &id, &address, ready, iap, editable, cx)
                         }),
@@ -731,7 +728,7 @@ impl Connections {
             .anchor_scroll(anchor)
             .group(CARD)
             .relative()
-            .h(rems(if show_path { 5.2 } else { 4.25 }))
+            .min_h(rems(if show_path { 5.2 } else { 4.25 }))
             .min_w_0()
             .flex()
             .rounded(rems(0.4))
@@ -805,7 +802,6 @@ impl Connections {
                                     .text_size(rems(0.75))
                                     .line_height(relative(1.4))
                                     .text_color(muted)
-                                    .when(host.iap, |line| line.child(ui::icon("cloud").size(rems(0.75))))
                                     .child(div().truncate().child(connection)),
                             )
                             .when(!host.ready, |line| {
@@ -819,17 +815,34 @@ impl Connections {
                                         .line_height(relative(1.4))
                                         .text_color(danger)
                                         .child(ui::icon("triangle-alert").size(rems(0.75)).text_color(danger))
-                                        .child(host.readiness),
+                                        .child(tr(host.readiness)),
                                 )
                             }),
-                    ),
+                    )
+                    .when_some(host.iap.as_ref(), |content, route| {
+                        let account = crate::ai_request::reveal(route.label());
+                        content.child(
+                            div()
+                                .id(ElementId::NamedInteger("host-google-account".into(), index as u64))
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(rems(0.3))
+                                .text_size(rems(0.75))
+                                .line_height(relative(1.4))
+                                .text_color(muted)
+                                .child(ui::icon("cloud").size(rems(0.8)))
+                                .child(div().min_w_0().truncate().child(account.clone()))
+                                .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(account.clone()).build(window, cx)),
+                        )
+                    }),
             )
             .child(actions);
         if selecting {
             return surface.into_any_element();
         }
         let view = cx.entity().downgrade();
-        let (id, address, iap) = (host.id.clone(), host.address.clone(), host.iap);
+        let (id, address, iap) = (host.id.clone(), host.address.clone(), host.iap.is_some());
         surface
             .context_menu(move |menu, _, cx| host_menu(menu, &view, &id, &address, ready, iap, editable, cx))
             .into_any_element()
@@ -851,7 +864,7 @@ impl Connections {
                 .ghost()
                 .xsmall()
                 .icon(ui::icon("close").size(rems(0.875)))
-                .tooltip("Clear search")
+                .tooltip(tr("Clear search"))
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.search.update(cx, |input, cx| input.set_value("", window, cx));
                 }))
@@ -882,7 +895,7 @@ impl Connections {
             );
         if compact {
             bar = bar.child(
-                ui::small_button("browse-hosts", Some("panel-left-open"), "Browse")
+                ui::small_button("browse-hosts", Some("panel-left-open"), tr("Browse"))
                     .outline()
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.compact_browse_open = true;
@@ -892,19 +905,19 @@ impl Connections {
             );
             if self.scope != Scope::All {
                 bar = bar.child(
-                    ui::small_button("clear-scope", None, "Clear scope")
+                    ui::small_button("clear-scope", None, tr("Clear scope"))
                         .ghost()
-                        .tooltip("Show all hosts")
+                        .tooltip(tr("Show all hosts"))
                         .on_click(cx.listener(|this, _, window, cx| this.browse(Scope::All, window, cx))),
                 );
             }
         }
         if entries.editable {
             let selecting = self.selecting;
-            let mut toggle = ui::small_button("select-hosts", None, if selecting { "Done" } else { "Select" })
+            let mut toggle = ui::small_button("select-hosts", None, if selecting { tr("Done") } else { tr("Select") })
                 .selected(selecting)
                 .disabled(!selecting && entries.hosts.is_empty())
-                .tooltip("Select multiple hosts")
+                .tooltip(tr("Select multiple hosts"))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.selecting = !this.selecting;
                     this.checked.clear();
@@ -934,14 +947,14 @@ impl Connections {
             let (edit, inside) = (id.clone(), id.clone());
             actions = actions
                 .child(
-                    ui::small_button("group-settings", Some("sliders-horizontal"), "Group settings")
+                    ui::small_button("group-settings", Some("sliders-horizontal"), tr("Group settings"))
                         .outline()
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.launch(Open::EditGroup(edit.clone()), window, cx)
                         })),
                 )
                 .child(
-                    ui::small_button("new-subgroup", Some("plus"), "New subgroup")
+                    ui::small_button("new-subgroup", Some("plus"), tr("New subgroup"))
                         .outline()
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.launch(Open::NewGroup(Some(inside.clone())), window, cx)
@@ -952,7 +965,7 @@ impl Connections {
         Some(
             actions
                 .child(
-                    ui::button("new-host", Some("plus"), "New host")
+                    ui::button("new-host", Some("plus"), tr("New host"))
                         .primary()
                         .on_click(cx.listener(|this, _, window, cx| this.launch(this.new_host_action(), window, cx))),
                 )
@@ -961,7 +974,7 @@ impl Connections {
                         .outline()
                         .size(rems(2.))
                         .icon(ui::icon("ellipsis").size(rems(1.)))
-                        .tooltip("More library actions")
+                        .tooltip(tr("More library actions"))
                         .dropdown_menu_with_anchor(gpui::Corner::TopRight, move |menu: PopupMenu, _, _| {
                             let item = |label: &'static str, icon: &str, open: Open| {
                                 let view = view.clone();
@@ -969,10 +982,10 @@ impl Connections {
                                     .icon(ui::icon(icon))
                                     .on_click(move |_, window, cx| launch(&view, open.clone(), window, cx))
                             };
-                            menu.item(item("Import hosts and Groups", "upload", Open::LibraryFiles))
-                                .item(item("Export hosts and Groups…", "download", Open::ExportLibrary))
-                                .item(item("Choose a saved workspace…", "download", Open::SavedWorkspaces))
-                                .item(item("New group", "folder-plus", Open::NewGroup(None)))
+                            menu.item(item(tr("Import hosts and Groups"), "upload", Open::LibraryFiles))
+                                .item(item(tr("Export hosts and Groups…"), "download", Open::ExportLibrary))
+                                .item(item(tr("Choose a saved workspace…"), "download", Open::SavedWorkspaces))
+                                .item(item(tr("New group"), "folder-plus", Open::NewGroup(None)))
                         }),
                 ),
         )
@@ -990,8 +1003,8 @@ impl Connections {
         let shown = entries.visible_hosts(&self.scope, query);
         let visible: Vec<String> = shown.iter().map(|(_, host)| host.id.clone()).collect();
         let description = match &self.scope {
-            Scope::NeedsAttention => Some("Review connection settings and keys before connecting.".into()),
-            Scope::Group(_) => Some("Hosts directly in this group.".into()),
+            Scope::NeedsAttention => Some(tr("Review connection settings and keys before connecting.").into()),
+            Scope::Group(_) => Some(tr("Hosts directly in this group.").into()),
             _ => None,
         };
         let header = div().flex_none().px(rems(ui::PAGE_INSET)).pt(rems(1.1)).pb(rems(0.85)).child(ui::page_header_under(
@@ -1043,7 +1056,7 @@ impl Connections {
             ui::alert(
                 error,
                 Some(
-                    ui::small_button("dismiss-organize-error", None, "Dismiss")
+                    ui::small_button("dismiss-organize-error", None, tr("Dismiss"))
                         .ghost()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.organize_error = None;
@@ -1081,24 +1094,24 @@ impl Connections {
     /// What the page says when it has no host to show, and what to do next.
     fn hosts_empty(&self, entries: &Entries, searched: bool, cx: &mut Context<Self>) -> Div {
         let (title, hint) = if searched {
-            ("No matching hosts", "Try another name, address, username or tag.")
+            (tr("No matching hosts"), tr("Try another name, address, user, account or tag."))
         } else {
             match self.scope {
                 Scope::Recent => (
-                    "Your next connection starts here",
-                    "Open a connection and it will appear here for quick access.",
+                    tr("Your next connection starts here"),
+                    tr("Open a connection and it will appear here for quick access."),
                 ),
-                Scope::NeedsAttention => ("All hosts are ready", "There are no connection settings or keys to review."),
+                Scope::NeedsAttention => (tr("All hosts are ready"), tr("There are no connection settings or keys to review.")),
                 Scope::Group(_) => (
-                    "No hosts directly in this group",
-                    "Add a host here or move one from All hosts.",
+                    tr("No hosts directly in this group"),
+                    tr("Add a host here or move one from All hosts."),
                 ),
-                _ => ("No hosts here yet", "Add a server or bring your connections from an SSH config."),
+                _ => (tr("No hosts here yet"), tr("Add a server or bring your connections from an SSH config.")),
             }
         };
         let buttons = if searched {
             div().child(
-                ui::button("empty-clear", None, "Clear search")
+                ui::button("empty-clear", None, tr("Clear search"))
                     .outline()
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.search.update(cx, |input, cx| input.set_value("", window, cx));
@@ -1106,7 +1119,7 @@ impl Connections {
             )
         } else if matches!(self.scope, Scope::Recent | Scope::NeedsAttention) {
             div().child(
-                ui::button("empty-browse", None, "Browse all hosts")
+                ui::button("empty-browse", None, tr("Browse all hosts"))
                     .outline()
                     .on_click(cx.listener(|this, _, window, cx| this.browse(Scope::All, window, cx))),
             )
@@ -1115,12 +1128,12 @@ impl Connections {
             if entries.editable {
                 row = row
                     .child(
-                        ui::button("empty-new-host", Some("plus"), "New host")
+                        ui::button("empty-new-host", Some("plus"), tr("New host"))
                             .primary()
                             .on_click(cx.listener(|this, _, window, cx| this.launch(this.new_host_action(), window, cx))),
                     )
                     .child(
-                        ui::button("empty-import", None, "Import hosts and Groups")
+                        ui::button("empty-import", None, tr("Import hosts and Groups"))
                             .outline()
                             .on_click(cx.listener(|this, _, window, cx| this.launch(Open::LibraryFiles, window, cx))),
                     );
@@ -1153,18 +1166,18 @@ impl Connections {
                 div()
                     .mr_auto()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(format!("{} selected", self.checked.len())),
+                    .child(message("{0} selected", &[&self.checked.len()])),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(rems(0.8))
-                    .child(link("select-visible", "Select visible").on_click(cx.listener(move |this, _, _, cx| {
+                    .child(link("select-visible", tr("Select visible")).on_click(cx.listener(move |this, _, _, cx| {
                         this.checked = visible.iter().cloned().collect();
                         cx.notify();
                     })))
-                    .child(link("select-clear", "Clear").on_click(cx.listener(|this, _, _, cx| {
+                    .child(link("select-clear", tr("Clear")).on_click(cx.listener(|this, _, _, cx| {
                         this.checked.clear();
                         cx.notify();
                     }))),
@@ -1196,10 +1209,10 @@ impl Connections {
                             .mr_auto()
                             .text_size(rems(0.875))
                             .font_weight(FontWeight::MEDIUM)
-                            .child(format!("{} selected", self.checked.len())),
+                            .child(message("{0} selected", &[&self.checked.len()])),
                     )
                     .child(
-                        ui::small_button("selected-move", None, "Move to group…")
+                        ui::small_button("selected-move", None, tr("Move to group…"))
                             .outline()
                             .disabled(none)
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -1208,7 +1221,7 @@ impl Connections {
                             })),
                     )
                     .child(
-                        ui::small_button("selected-tag", None, "Add tag…")
+                        ui::small_button("selected-tag", None, tr("Add tag…"))
                             .outline()
                             .disabled(none)
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -1216,7 +1229,7 @@ impl Connections {
                                 this.open_organize(ids, Kind::Tag, window, cx)
                             })),
                     )
-                    .child(ui::small_button("selected-clear", None, "Clear").ghost().on_click(cx.listener(
+                    .child(ui::small_button("selected-clear", None, tr("Clear")).ghost().on_click(cx.listener(
                         |this, _, _, cx| {
                             this.checked.clear();
                             cx.notify();
@@ -1232,7 +1245,7 @@ impl Connections {
         };
         let change = match kind {
             Kind::Move | Kind::MoveTo(_) => {
-                let mut choices = vec![Destination { id: None, path: "Ungrouped".into() }];
+                let mut choices = vec![Destination { id: None, path: tr("Ungrouped").into() }];
                 choices.extend(entries.groups.iter().map(|group| Destination {
                     id: Some(group.id.clone()),
                     path: group.path.clone().into(),
@@ -1315,7 +1328,7 @@ impl Connections {
                     .hosts
                     .iter()
                     .find(|host| &host.id == id)
-                    .ok_or("The selected hosts changed or are unavailable. Refresh and review the selection.")?;
+                    .ok_or(tr("The selected hosts changed or are unavailable. Refresh and review the selection."))?;
                 let result = match &plan {
                     Plan::Move(group) => {
                         if &host.group_id == group {
@@ -1328,7 +1341,7 @@ impl Connections {
                                     .entries
                                     .iter()
                                     .find(|entry| &entry.group.id == id)
-                                    .ok_or("The destination Group changed. Refresh the editor.")?,
+                                    .ok_or(tr("The destination Group changed. Refresh the editor."))?,
                             ),
                             None => None,
                         };
@@ -1347,7 +1360,7 @@ impl Connections {
                 if let Err(error) = result {
                     let refusal = super::organize_refusal(&error);
                     return Err::<Vec<String>, String>(if several {
-                        format!("{} changed, then {} could not be. {refusal}", changed, host.draft.alias)
+                        message("{0} changed, then {1} could not be. {2}", &[&changed, &host.draft.alias, &refusal])
                     } else {
                         refusal
                     });
@@ -1386,23 +1399,23 @@ impl Connections {
         let name = host.map_or("", |host| host.name.as_str());
         let several = dialog.ids.len() > 1;
         let (title, action) = match (&dialog.change, several) {
-            (Change::Move(_), true) => ("Move selected hosts", "Move hosts"),
-            (Change::Move(_), false) => ("Move host", "Move host"),
-            (Change::Tag(_), true) => ("Add a tag to selected hosts", "Apply"),
-            (Change::Tag(_), false) => ("Add a tag", "Apply"),
-            (Change::Delete, _) => ("Delete host?", "Delete host"),
+            (Change::Move(_), true) => (tr("Move selected hosts"), tr("Move hosts")),
+            (Change::Move(_), false) => (tr("Move host"), tr("Move host")),
+            (Change::Tag(_), true) => (tr("Add a tag to selected hosts"), tr("Apply")),
+            (Change::Tag(_), false) => (tr("Add a tag"), tr("Apply")),
+            (Change::Delete, _) => (tr("Delete host?"), tr("Delete host")),
         };
         let moving = matches!(dialog.change, Change::Move(_));
         let description: AnyElement = if several {
             div()
-                .child(format!("{} hosts selected. Changes stop at the first error.", dialog.ids.len()))
+                .child(message("{0} hosts selected. Changes stop at the first error.", &[&dialog.ids.len()]))
                 .into_any_element()
         } else if moving {
-            let from = host.map_or("Unavailable", |h| if h.path.is_empty() { "Ungrouped" } else { &h.path });
+            let from = host.map_or(tr("Unavailable"), |h| if h.path.is_empty() { tr("Ungrouped") } else { &h.path });
             div()
                 .child(div().truncate().font_weight(FontWeight::BOLD).text_color(theme.foreground)
                     .child(name.to_owned()))
-                .child(div().truncate().child(format!("From {from}")))
+                .child(div().truncate().child(message("From {0}", &[&from])))
                 .into_any_element()
         } else {
             // Deleting asks what the host's editor asks, in the same words.
@@ -1415,7 +1428,7 @@ impl Connections {
                     .is_some_and(|host| host.shared);
                 super::delete_host_question(name, synced).1
             } else {
-                format!("{name} — add a tag to this saved host.")
+                message("{0} — add a tag to this saved host.", &[&name])
             };
             div()
                 .child(
@@ -1439,14 +1452,14 @@ impl Connections {
                     .flex_col()
                     .gap(rems(0.5))
                     .text_size(rems(0.875))
-                    .child("Destination")
+                    .child(tr("Destination"))
                     .child(ui::field_size(
                         Select::new(select)
-                            .placeholder("Choose a group…")
-                            .search_placeholder("Search group paths…")
+                            .placeholder(tr("Choose a group…"))
+                            .search_placeholder(tr("Search group paths…"))
                             .disabled(dialog.busy),
                     ))
-                    .child(ui::hint("Current connection settings are kept as host overrides.", cx))
+                    .child(ui::hint(tr("Current connection settings are kept as host overrides."), cx))
                     .into_any_element(),
             ),
             Change::Tag(input) => Some(ui::field_size(Input::new(input).disabled(dialog.busy)).into_any_element()),
@@ -1460,7 +1473,7 @@ impl Connections {
             Change::Delete => false,
         };
         let busy = dialog.busy;
-        let apply = ui::button("organize-apply", None, if busy { "Applying…" } else { action })
+        let apply = ui::button("organize-apply", None, if busy { tr("Applying…") } else { action })
             .disabled(busy || incomplete)
             .on_click(cx.listener(|this, _, _, cx| this.apply_organize(cx)));
         let apply = if matches!(dialog.change, Change::Delete) { apply.danger() } else { apply.primary() };
@@ -1471,7 +1484,7 @@ impl Connections {
             control,
             div()
                 .child(
-                    ui::button("organize-cancel", None, "Cancel")
+                    ui::button("organize-cancel", None, tr("Cancel"))
                         .outline()
                         .disabled(busy)
                         .on_click(cx.listener(|this, _, _, cx| this.close_organize(cx))),
@@ -1518,30 +1531,30 @@ fn host_menu(
     };
     let mut menu = menu
         .item(
-            PopupMenuItem::new("Connect")
+            PopupMenuItem::new(tr("Connect"))
                 .icon(ui::icon("arrow-up-right"))
                 .disabled(!ready)
                 .on_click(on(|this, id, window, cx| this.connect(id, true, false, window, cx))),
         )
         .item(
-            PopupMenuItem::new("Connect with tmux…")
+            PopupMenuItem::new(tr("Connect with tmux…"))
                 .icon(ui::icon("square-terminal"))
                 .disabled(!ready)
                 .on_click(on(|this, id, window, cx| this.connect(id, true, true, window, cx))),
         )
         .item(
-            PopupMenuItem::new("Edit host…")
+            PopupMenuItem::new(tr("Edit host…"))
                 .icon(ui::icon("pencil"))
                 .disabled(!editable)
                 .on_click(on(|this, id, window, cx| this.launch(Open::EditHost(id.to_owned()), window, cx))),
         )
         .item(
-            PopupMenuItem::new("Duplicate host…")
+            PopupMenuItem::new(tr("Duplicate host…"))
                 .icon(ui::icon("copy-plus"))
                 .disabled(!editable)
                 .on_click(on(|this, id, window, cx| this.launch(Open::DuplicateHost(id.to_owned()), window, cx))),
         )
-        .item(PopupMenuItem::new("Connection details").icon(ui::icon("info")).on_click(on(|this, id, _, cx| {
+        .item(PopupMenuItem::new(tr("Connection details")).icon(ui::icon("info")).on_click(on(|this, id, _, cx| {
             this.selected = Some(id.to_owned());
             this.inspected = Some(id.to_owned());
             cx.notify();
@@ -1550,27 +1563,27 @@ fn host_menu(
     if !iap {
         let address = address.to_owned();
         menu = menu.item(
-            PopupMenuItem::new("Copy address")
+            PopupMenuItem::new(tr("Copy address"))
                 .icon(ui::icon("copy"))
                 .on_click(move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(address.clone()))),
         );
     }
     menu.separator()
         .item(
-            PopupMenuItem::new("Move to group…")
+            PopupMenuItem::new(tr("Move to group…"))
                 .icon(ui::icon("folder-input"))
                 .disabled(!editable)
                 .on_click(on(|this, id, window, cx| this.open_organize(vec![id.to_owned()], Kind::Move, window, cx))),
         )
         .item(
-            PopupMenuItem::new("Add tag…")
+            PopupMenuItem::new(tr("Add tag…"))
                 .icon(ui::icon("tag"))
                 .disabled(!editable)
                 .on_click(on(|this, id, window, cx| this.open_organize(vec![id.to_owned()], Kind::Tag, window, cx))),
         )
         .separator()
         .item(
-            ui::danger_item("Delete host…", Some("trash-2"), !editable, cx)
+            ui::danger_item(tr("Delete host…"), Some("trash-2"), !editable, cx)
                 .on_click(on(|this, id, window, cx| this.open_organize(vec![id.to_owned()], Kind::Delete, window, cx))),
         )
 }

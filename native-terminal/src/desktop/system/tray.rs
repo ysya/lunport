@@ -1,3 +1,4 @@
+use crate::i18n::tr;
 use lunport_service::desktop_core::system::{RecordTrayItem, tray_image};
 use tray_icon::{
     Icon, TrayIcon, TrayIconBuilder,
@@ -6,6 +7,7 @@ use tray_icon::{
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Model {
+    pub language: crate::i18n::Language,
     pub visible: bool,
     pub hosts: Vec<RecordTrayItem>,
 }
@@ -41,12 +43,12 @@ impl NativeTray {
         }
         append(&MenuItem::with_id(
             "connections",
-            "Open Lunport",
+            tr("Open Lunport"),
             true,
             None,
         ))?;
-        append(&MenuItem::with_id("settings", "Settings…", true, None))?;
-        append(&MenuItem::with_id("quit", "Quit", true, None))?;
+        append(&MenuItem::with_id("settings", tr("Settings…"), true, None))?;
+        append(&MenuItem::with_id("quit", tr("Quit"), true, None))?;
         if let Some(icon) = &self.icon {
             icon.set_menu(Some(Box::new(menu)));
         } else {
@@ -88,7 +90,7 @@ impl Tray {
                 .spawn(move || {
                     if gtk::init().is_err() {
                         let _ = events.try_send(super::Event::TrayState(Err(
-                            "Could not initialize the system tray.".into(),
+                            tr("Could not initialize the system tray.").into(),
                         )));
                         return;
                     }
@@ -139,7 +141,7 @@ impl Tray {
         #[cfg(target_os = "linux")]
         if self.channel.try_send(model).is_err() {
             let _ = self.report.try_send(super::Event::TrayState(Err(
-                "The system tray is unavailable.".into(),
+                tr("The system tray is unavailable.").into(),
             )));
         }
         #[cfg(not(target_os = "linux"))]

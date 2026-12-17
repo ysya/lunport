@@ -1,3 +1,4 @@
+use crate::i18n::tr;
 use super::super::choices::{Choices, choices};
 use crate::ui;
 use gpui::{App, Entity, Window, div, prelude::*, rems};
@@ -76,7 +77,7 @@ impl Form {
         if let Some(id) = &selected
             && !items.iter().any(|(_, source)| source == id)
         {
-            items.push(("Saved host unavailable".into(), id.clone()));
+            items.push((tr("Saved host unavailable").into(), id.clone()));
         }
         let host = choices(items, selected.as_ref(), window, cx);
         if let Some(id) = &selected {
@@ -85,17 +86,16 @@ impl Form {
         let baseline = rule.clone();
         let kind = choices(
             [
-                ("Local — access a remote service", ForwardKind::Local),
-                ("Remote — access a service on this computer", ForwardKind::Remote),
-                ("SOCKS5 — proxy through the SSH host", ForwardKind::Dynamic),
+                (tr("Local — access a remote service"), ForwardKind::Local),
+                (tr("Remote — access a service on this computer"), ForwardKind::Remote),
+                (tr("SOCKS5 — proxy through the SSH host"), ForwardKind::Dynamic),
             ],
             Some(&rule.forward.kind),
             window,
             cx,
         );
         let name = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Production database")
+            crate::i18n::input("Production database", window, cx)
                 .default_value(rule.name)
         });
         name.update(cx, |field, cx| field.focus(window, cx));
@@ -120,7 +120,7 @@ impl Form {
             .kind
             .read(cx)
             .selected_value()
-            .ok_or("Choose a forwarding type.")?;
+            .ok_or(tr("Choose a forwarding type."))?;
         let dynamic = kind == ForwardKind::Dynamic;
         Ok(TunnelRule {
             id: self
@@ -134,13 +134,13 @@ impl Form {
                 .read(cx)
                 .selected_value()
                 .cloned()
-                .ok_or("Choose a saved SSH host.")?,
+                .ok_or(tr("Choose a saved SSH host."))?,
             forward: ForwardSpec {
                 kind,
                 bind_address: value(&self.bind),
                 port: value(&self.port)
                     .parse()
-                    .map_err(|_| "Enter a listening port from 0 to 65535.")?,
+                    .map_err(|_| tr("Enter a listening port from 0 to 65535."))?,
                 target_host: if dynamic {
                     String::new()
                 } else {
@@ -151,7 +151,7 @@ impl Form {
                 } else {
                     value(&self.target_port)
                         .parse()
-                        .map_err(|_| "Enter a destination port from 1 to 65535.")?
+                        .map_err(|_| tr("Enter a destination port from 1 to 65535."))?
                 },
             },
         })
@@ -178,28 +178,28 @@ impl Form {
         let kind = self.kind.read(cx).selected_value().copied();
         let remote = kind == Some(ForwardKind::Remote);
         let mut fields = vec![
-            text("Name", &self.name).into_any_element(),
-            ui::field("SSH host", ui::field_size(Select::new(&self.host)).disabled(busy))
+            text(tr("Name"), &self.name).into_any_element(),
+            ui::field(tr("SSH host"), ui::field_size(Select::new(&self.host)).disabled(busy))
                 .into_any_element(),
-            ui::field("Type", ui::field_size(Select::new(&self.kind)).disabled(busy))
+            ui::field(tr("Type"), ui::field_size(Select::new(&self.kind)).disabled(busy))
                 .into_any_element(),
             pair(
                 text(
                     if remote {
-                        "Listen address on SSH host"
+                        tr("Listen address on SSH host")
                     } else {
-                        "Listen address on this computer"
+                        tr("Listen address on this computer")
                     },
                     &self.bind,
                 ),
-                text("Listen port", &self.port),
+                text(tr("Listen port"), &self.port),
             )
             .into_any_element(),
             ui::hint(
                 if remote {
-                    "127.0.0.1 listens on loopback. Port 0 chooses an available port. The SSH server must permit remote forwarding."
+                    tr("127.0.0.1 listens on loopback. Port 0 chooses an available port. The SSH server must permit remote forwarding.")
                 } else {
-                    "127.0.0.1 listens on loopback. Port 0 chooses an available port."
+                    tr("127.0.0.1 listens on loopback. Port 0 chooses an available port.")
                 },
                 cx,
             )
@@ -213,19 +213,19 @@ impl Form {
                 .text_size(rems(0.875))
                 .line_height(gpui::relative(1.45))
                 .text_color(theme.muted_foreground)
-                .child("Set your browser or tool to use this SOCKS5 address. Destination names are resolved through the SSH host.")
+                .child(tr("Set your browser or tool to use this SOCKS5 address. Destination names are resolved through the SSH host."))
                 .into_any_element()
         } else {
             pair(
                 text(
                     if remote {
-                        "Destination from this computer"
+                        tr("Destination from this computer")
                     } else {
-                        "Destination from SSH host"
+                        tr("Destination from SSH host")
                     },
                     &self.destination,
                 ),
-                text("Destination port", &self.target_port),
+                text(tr("Destination port"), &self.target_port),
             )
             .into_any_element()
         });

@@ -1,4 +1,5 @@
 //! Actions bound to a pane in the original attached window.
+use crate::i18n::tr;
 use super::{TmuxView, window_actions::SessionTarget};
 use crate::ui;
 use gpui::{App, Context, WeakEntity, Window};
@@ -41,11 +42,11 @@ impl PaneAction {
 
     fn label(self) -> &'static str {
         match self {
-            Self::ToggleZoom { zoomed: false } => "Zoom pane",
-            Self::ToggleZoom { zoomed: true } => "Restore pane layout",
-            Self::Break => "Move pane to a new window",
-            Self::Restart => "Restart pane",
-            Self::Close => "Close pane…",
+            Self::ToggleZoom { zoomed: false } => tr("Zoom pane"),
+            Self::ToggleZoom { zoomed: true } => tr("Restore pane layout"),
+            Self::Break => tr("Move pane to a new window"),
+            Self::Restart => tr("Restart pane"),
+            Self::Close => tr("Close pane…"),
         }
     }
 }

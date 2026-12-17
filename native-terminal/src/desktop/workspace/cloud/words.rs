@@ -1,9 +1,10 @@
 //! What the page says of Google accounts, search scopes and grants, in the web interface's words.
+use crate::i18n::{message, tr};
 use super::*;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// What a route or a scope that names no account signs in as.
-pub(super) const ACTIVE_ACCOUNT: &str = "gcloud's active account";
+pub(super) const ACTIVE_ACCOUNT: &str = "System default account";
 
 /// Now, in milliseconds after the epoch, as grants give their ends.
 pub(super) fn now_ms() -> u64 {
@@ -24,10 +25,10 @@ pub(super) enum SignIn {
 impl SignIn {
     pub(super) fn label(self) -> &'static str {
         match self {
-            SignIn::SignedIn => "Signed in",
-            SignIn::Expired => "Sign-in expired",
-            SignIn::Unknown => "Could not be checked",
-            SignIn::Missing => "Not signed in on this computer",
+            SignIn::SignedIn => tr("Signed in"),
+            SignIn::Expired => tr("Sign-in expired"),
+            SignIn::Unknown => tr("Could not be checked"),
+            SignIn::Missing => tr("Not signed in on this computer"),
         }
     }
 
@@ -106,9 +107,9 @@ pub(super) fn sign_in_rows(gcloud: &GcloudAccountsView, routes: &[Option<String>
 /// How many routes use an account, in words.
 pub(super) fn route_count(count: usize) -> String {
     match count {
-        0 => "No routes".into(),
-        1 => "1 route".into(),
-        _ => format!("{count} routes"),
+        0 => tr("No routes").into(),
+        1 => tr("1 route").into(),
+        _ => message("{0} routes", &[&count]),
     }
 }
 
@@ -121,29 +122,31 @@ pub(super) fn confirmation(
 ) -> Option<(String, Vec<String>, &'static str, bool)> {
     match action {
         AccountAction::Activate { account } => Some((
-            format!("Make {account} gcloud's active account?"),
-            vec![format!(
-                "gcloud, kubectl, Terraform and every other tool on this computer that uses gcloud's active account will use {account}. Routes that name no account connect as it too."
+            message("Set {0} as the default gcloud account?", &[&account]),
+            vec![message(
+                "Tools that use the gcloud default on this computer will use {0}. Connections with a specific account keep using it.",
+                &[&account],
             )],
-            "Make active",
+            tr("Set as default"),
             false,
         )),
         AccountAction::Remove { account } => {
             let using = if routes == 0 {
                 String::new()
             } else {
-                format!(", and the routes that use it ({routes}) cannot connect until you sign in again")
+                message(", and the routes that use it ({0}) cannot connect until you sign in again", &[&routes])
             };
-            let mut body = vec![format!(
-                "gcloud revokes this sign-in at Google and deletes its credentials here. Every tool on this computer that uses gcloud loses this account{using}. Google may also end this account's gcloud sign-in on your other computers."
+            let mut body = vec![message(
+                "gcloud revokes this sign-in at Google and deletes its credentials here. Every tool on this computer that uses gcloud loses this account{0}. Google may also end this account's gcloud sign-in on your other computers.",
+                &[&using],
             )];
             if active {
-                body.push("gcloud will have no active account until you choose one.".into());
+                body.push(tr("gcloud will have no default account until you choose one.").into());
             }
             Some((
-                format!("Remove {account} from gcloud on this computer?"),
+                message("Remove {0} from gcloud on this computer?", &[&account]),
                 body,
-                "Remove account",
+                tr("Remove account"),
                 true,
             ))
         }
@@ -154,20 +157,20 @@ pub(super) fn confirmation(
 /// The title of the dialog an account action runs in.
 pub(super) fn running_title(action: &AccountAction) -> &'static str {
     match action {
-        AccountAction::SignIn { .. } => "Sign in to Google",
-        AccountAction::Add => "Add a Google account",
-        AccountAction::Activate { .. } => "Change gcloud's active account",
-        AccountAction::Remove { .. } => "Remove a Google account",
+        AccountAction::SignIn { .. } => tr("Sign in to Google"),
+        AccountAction::Add => tr("Add a Google account"),
+        AccountAction::Activate { .. } => tr("Change the default gcloud account"),
+        AccountAction::Remove { .. } => tr("Remove a Google account"),
     }
 }
 
 /// What the running dialog says while gcloud works.
 pub(super) fn running_line(action: &AccountAction) -> String {
     match action {
-        AccountAction::SignIn { account } => format!("Finish signing in to {account} in your browser."),
-        AccountAction::Add => "Finish signing in to the new account in your browser.".into(),
-        AccountAction::Activate { account } => format!("Making {account} gcloud's active account…"),
-        AccountAction::Remove { account } => format!("Removing {account} from gcloud…"),
+        AccountAction::SignIn { account } => message("Finish signing in to {0} in your browser.", &[&account]),
+        AccountAction::Add => tr("Finish signing in to the new account in your browser.").into(),
+        AccountAction::Activate { account } => message("Setting {0} as the default gcloud account…", &[&account]),
+        AccountAction::Remove { account } => message("Removing {0} from gcloud…", &[&account]),
     }
 }
 
@@ -192,9 +195,9 @@ pub(super) fn up_to(seconds: u32) -> String {
     let minutes = seconds / 60;
     if minutes >= 60 && minutes % 60 == 0 {
         let hours = minutes / 60;
-        format!("Up to {hours} hour{}", if hours == 1 { "" } else { "s" })
+        message(if hours == 1 { "Up to {0} hour" } else { "Up to {0} hours" }, &[&hours])
     } else {
-        format!("Up to {minutes} minute{}", if minutes == 1 { "" } else { "s" })
+        message(if minutes == 1 { "Up to {0} minute" } else { "Up to {0} minutes" }, &[&minutes])
     }
 }
 
@@ -214,18 +217,18 @@ pub(super) fn grant_busy(state: &str, until: Option<u64>, now: u64) -> bool {
 }
 
 /// What a row says of its grant, or the API's sentence when the grant could not be checked.
-pub(super) fn grant_state(state: &str, until: Option<u64>, message: Option<&str>, now: u64) -> String {
+pub(super) fn grant_state(state: &str, until: Option<u64>, error: Option<&str>, now: u64) -> String {
     if state == "error" {
-        return message.unwrap_or("The grant could not be checked.").to_owned();
+        return error.unwrap_or(tr("The grant could not be checked.")).to_owned();
     }
     if expired(state, until, now) {
-        return "Expired".into();
+        return tr("Expired").into();
     }
     match state {
-        "active" => until.map_or_else(|| "Active".into(), |until| format!("Active until {}", clock_time(until))),
-        "activating" => "Activating…".into(),
-        "approval_awaited" => "Awaiting approval".into(),
-        _ => "No active grant".into(),
+        "active" => until.map_or_else(|| tr("Active").into(), |until| message("Active until {0}", &[&clock_time(until)])),
+        "activating" => tr("Activating…").into(),
+        "approval_awaited" => tr("Awaiting approval").into(),
+        _ => tr("No active grant").into(),
     }
 }
 
@@ -233,17 +236,17 @@ pub(super) fn grant_state(state: &str, until: Option<u64>, message: Option<&str>
 pub(super) fn answer_line(view: &PamStatusView, now: u64) -> String {
     let what = view.entitlement.as_deref().unwrap_or("grant");
     if expired(&view.state, view.active_until_ms, now) {
-        return format!("{what} · expired");
+        return message("{0} · expired", &[&what]);
     }
     match view.state.as_str() {
-        "approval_awaited" => "Requested. The grant becomes active once an approver approves it.".into(),
+        "approval_awaited" => tr("Requested. The grant becomes active once an approver approves it.").into(),
         "active" => match view.active_until_ms {
-            Some(until) => format!("{what} · active until {}", clock_time(until)),
-            None => format!("{what} · active"),
+            Some(until) => message("{0} · active until {1}", &[&what, &clock_time(until)]),
+            None => message("{0} · active", &[&what]),
         },
-        "activating" => format!("{what} · activating…"),
-        "error" => view.message.clone().unwrap_or_else(|| "The grant could not be checked.".into()),
-        _ => "no active grant".into(),
+        "activating" => message("{0} · activating…", &[&what]),
+        "error" => view.message.clone().unwrap_or_else(|| tr("The grant could not be checked.").into()),
+        _ => tr("no active grant").into(),
     }
 }
 

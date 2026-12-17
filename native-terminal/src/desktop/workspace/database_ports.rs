@@ -1,5 +1,6 @@
 //! The desktop owns Cloud SQL listeners. The panel owns its outstanding human prompts, and reads what the Databases page lists:
 //! every saved database with what its port is doing here.
+use crate::i18n::{message, tr};
 use gpui::{AnyWindowHandle, App, ClipboardItem, Context, PromptLevel, Task, Window};
 use lunport_service::desktop_core::{
     DesktopCore,
@@ -331,12 +332,9 @@ impl PortsDocument {
                     // Closing the open connections is asked first, as the web interface does; the answer comes back here.
                     let answer = window.prompt(
                         PromptLevel::Warning,
-                        &format!("Stop {name}?"),
-                        Some(&format!(
-                            "{connections} active connection{} will close.",
-                            if connections == 1 { "" } else { "s" }
-                        )),
-                        &["Cancel", "Stop database"],
+                        &message("Stop {0}?", &[&name]),
+                        Some(&message(if connections == 1 { "{0} active connection will close." } else { "{0} active connections will close." }, &[&connections])),
+                        &[tr("Cancel"), tr("Stop database")],
                         cx,
                     );
                     let id = db.id.clone();
@@ -369,9 +367,9 @@ impl PortsDocument {
             Action::Rotate => (
                 Work::Plain(action),
                 Some((
-                    format!("Rotate the password of {name}?"),
-                    "New connections need the new password. Open connections keep running.",
-                    "Rotate password",
+                    message("Rotate the password of {0}?", &[&name]),
+                    tr("New connections need the new password. Open connections keep running."),
+                    tr("Rotate password"),
                 )),
             ),
             _ => (Work::Plain(action), None),
@@ -381,7 +379,7 @@ impl PortsDocument {
                 PromptLevel::Warning,
                 &title,
                 Some(detail),
-                &["Cancel", accept],
+                &[tr("Cancel"), accept],
                 cx,
             );
             self.busy += 1;
@@ -427,15 +425,12 @@ impl PortsDocument {
             if review.needs_dialog() {
                 let question = cx.update(|window, cx| {
                     view.upgrade()?;
-                    let title = format!(
-                        "Unlock writes on {}?",
-                        row.view.database.name.escape_debug()
-                    );
+                    let title = message("Unlock writes on {0}?", &[&row.view.database.name.escape_debug()]);
                     Some(window.prompt(
                         PromptLevel::Warning,
                         &title,
-                        Some("Writes stay on for 15 minutes or until you lock again."),
-                        &["Cancel", "Unlock writes"],
+                        Some(tr("Writes stay on for 15 minutes or until you lock again.")),
+                        &[tr("Cancel"), tr("Unlock writes")],
                         cx,
                     ))
                 });
@@ -460,7 +455,7 @@ impl PortsDocument {
         let panel = self.panel.clone();
         let job = cx.background_executor().spawn(async move {
             if !panel.is_open() {
-                return Err("The port panel closed.".into());
+                return Err(tr("The port panel closed.").into());
             }
             let sql = core.sql();
             // Starting, stopping, locking and unlocking show in the row itself, so only copies and closed clients say more.
@@ -483,27 +478,27 @@ impl PortsDocument {
                         None
                     }
                     Action::Reconnect => Some(match sql.reconnect_locked_port(&row)? {
-                        0 => "No idle read-only connections to close.".to_owned(),
-                        1 => "Closed 1 idle read-only connection.".to_owned(),
-                        n => format!("Closed {n} idle read-only connections."),
+                        0 => tr("No idle read-only connections to close.").to_owned(),
+                        1 => tr("Closed 1 idle read-only connection.").to_owned(),
+                        n => message("Closed {0} idle read-only connections.", &[&n]),
                     }),
                     Action::Url | Action::Jdbc => {
                         let jdbc = action == Action::Jdbc;
                         return Ok(Outcome::Copy(
                             row.connection_url(jdbc)?,
-                            if jdbc { "JDBC URL copied." } else { "URL copied." }.into(),
+                            if jdbc { tr("JDBC URL copied.") } else { tr("URL copied.") }.into(),
                         ));
                     }
                     Action::Password => {
                         return Ok(Outcome::Copy(
                             core.copy_database_port_password(&row)?,
-                            format!("Password copied — {CLEAR_CLIPBOARD}"),
+                            message("Password copied — {0}", &[&tr(CLEAR_CLIPBOARD)]),
                         ));
                     }
                     Action::Rotate => {
                         return Ok(Outcome::Copy(
                             core.rotate_database_port_password(&row)?,
-                            format!("New password copied — {CLEAR_CLIPBOARD}"),
+                            message("New password copied — {0}", &[&tr(CLEAR_CLIPBOARD)]),
                         ));
                     }
                     Action::Start | Action::Unlock => unreachable!(),

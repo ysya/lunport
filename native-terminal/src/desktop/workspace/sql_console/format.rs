@@ -68,7 +68,7 @@ pub(super) fn block(text: &str, limit: Option<usize>) -> String {
 /// A JSON value indented two spaces a level, its numbers and duplicate keys as they were written; none when it is not JSON or too
 /// long to indent.
 pub(super) fn json(value: &str) -> Option<String> {
-    if value.chars().count() > JSON_FORMAT_CHARS
+    if value.chars().nth(JSON_FORMAT_CHARS).is_some()
         || serde_json::from_str::<serde_json::Value>(value).is_err()
     {
         return None;

@@ -1,6 +1,7 @@
 //! An AI client's request that waits for the person, reviewed as it was when its window opened. Only this window answers it.
 //! The window is laid out as the web interface's approval dialog: its heading, the request in a column that scrolls, and the
 //! buttons in a bar under it.
+use crate::i18n::{message, tr};
 use crate::ui;
 use gpui::{
     AnyWindowHandle, App, Context, Div, FontWeight, Global, Hsla, SharedString, Window, div,
@@ -62,130 +63,130 @@ fn words(kind: Option<&str>) -> Words {
         subject: Subject::Database,
     };
     match kind {
-        None => COMMAND,
-        Some("update_host") => host("Change this SSH host?", EDIT_DESCRIPTION, "Save changes", SAVE_NOTE),
-        Some("set_transport") => host("Change this host's transport?", EDIT_DESCRIPTION, "Save transport", SAVE_NOTE),
-        Some("remove_transport") => host("Remove this host's transport?", EDIT_DESCRIPTION, "Remove transport", SAVE_NOTE),
+        None => host(tr(COMMAND.title), tr(COMMAND.description), tr(COMMAND.button), tr(COMMAND.note)),
+        Some("update_host") => host(tr("Change this SSH host?"), tr(EDIT_DESCRIPTION), tr("Save changes"), tr(SAVE_NOTE)),
+        Some("set_transport") => host(tr("Change this host's transport?"), tr(EDIT_DESCRIPTION), tr("Save transport"), tr(SAVE_NOTE)),
+        Some("remove_transport") => host(tr("Remove this host's transport?"), tr(EDIT_DESCRIPTION), tr("Remove transport"), tr(SAVE_NOTE)),
         Some("create_tunnel") => host(
-            "Add this tunnel?",
-            "Review this tunnel and who could reach it before saving. Saving does not start it or connect. The AI client cannot approve this request.",
-            "Add tunnel",
-            TUNNEL_SAVE_NOTE,
+            tr("Add this tunnel?"),
+            tr("Review this tunnel and who could reach it before saving. Saving does not start it or connect. The AI client cannot approve this request."),
+            tr("Add tunnel"),
+            tr(TUNNEL_SAVE_NOTE),
         ),
         Some("update_tunnel") => host(
-            "Change this tunnel?",
-            "Review what would change before saving. Saving does not start the tunnel or connect. The AI client cannot approve this request.",
-            "Save tunnel",
-            TUNNEL_SAVE_NOTE,
+            tr("Change this tunnel?"),
+            tr("Review what would change before saving. Saving does not start the tunnel or connect. The AI client cannot approve this request."),
+            tr("Save tunnel"),
+            tr(TUNNEL_SAVE_NOTE),
         ),
         Some("delete_tunnel") => host(
-            "Delete this tunnel?",
-            "The saved tunnel is removed from this library. The AI client cannot approve this request.",
-            "Delete tunnel",
-            "Devices that run this tunnel keep it running until it is stopped there. Requests expire after 120 seconds.",
+            tr("Delete this tunnel?"),
+            tr("The saved tunnel is removed from this library. The AI client cannot approve this request."),
+            tr("Delete tunnel"),
+            tr("Devices that run this tunnel keep it running until it is stopped there. Requests expire after 120 seconds."),
         ),
         Some("start_tunnel") => host(
-            "Start this tunnel?",
-            "Lunport will open this port forward through the host below. It keeps running until you or the client stop it, or AI access to the host ends. The AI client cannot approve this request.",
-            "Start tunnel",
-            "Check who can reach the listener before starting. Requests expire after 120 seconds; a changed route requires fresh approval.",
+            tr("Start this tunnel?"),
+            tr("Lunport will open this port forward through the host below. It keeps running until you or the client stop it, or AI access to the host ends. The AI client cannot approve this request."),
+            tr("Start tunnel"),
+            tr("Check who can reach the listener before starting. Requests expire after 120 seconds; a changed route requires fresh approval."),
         ),
         Some("create_database") => database(
-            "Add this database?",
-            "Review this database before saving. Saving does not start it, request a grant or connect. The AI client cannot approve this request.",
-            "Add database",
-            DATABASE_SAVE_NOTE,
+            tr("Add this database?"),
+            tr("Review this database before saving. Saving does not start it, request a grant or connect. The AI client cannot approve this request."),
+            tr("Add database"),
+            tr(DATABASE_SAVE_NOTE),
         ),
         Some("update_database") => database(
-            "Change this database?",
-            "Review what would change before saving. Saving does not start the database or connect. The AI client cannot approve this request.",
-            "Save database",
-            DATABASE_SAVE_NOTE,
+            tr("Change this database?"),
+            tr("Review what would change before saving. Saving does not start the database or connect. The AI client cannot approve this request."),
+            tr("Save database"),
+            tr(DATABASE_SAVE_NOTE),
         ),
         Some("delete_database") => database(
-            "Delete this database?",
-            "The saved database is removed from this library, with its port password on this computer. The AI client cannot approve this request.",
-            "Delete database",
-            "Devices that run this database keep it running until it is stopped there. Requests expire after 120 seconds.",
+            tr("Delete this database?"),
+            tr("The saved database is removed from this library, with its port password on this computer. The AI client cannot approve this request."),
+            tr("Delete database"),
+            tr("Devices that run this database keep it running until it is stopped there. Requests expire after 120 seconds."),
         ),
         Some("delete_server_database") => database(
-            "Delete this database?",
-            "The saved connection is removed from this library, with its saved sign-in password. The AI client cannot approve this request.",
-            "Delete database",
-            "Requests expire after 120 seconds.",
+            tr("Delete this database?"),
+            tr("The saved connection is removed from this library, with its saved sign-in password. The AI client cannot approve this request."),
+            tr("Delete database"),
+            tr("Requests expire after 120 seconds."),
         ),
         Some("start_database") => database(
-            "Start this database?",
-            "Lunport will open this database's local port, requesting the grants it needs and connecting through its host. Apps still need the port password, which the AI client never gets. The AI client cannot approve this request.",
-            "Start database",
-            "Requests expire after 120 seconds; a changed database requires fresh approval.",
+            tr("Start this database?"),
+            tr("Lunport will open this database's local port, requesting the grants it needs and connecting through its host. Apps still need the port password, which the AI client never gets. The AI client cannot approve this request."),
+            tr("Start database"),
+            tr("Requests expire after 120 seconds; a changed database requires fresh approval."),
         ),
         Some("query_database") => database(
-            "Run this SQL query?",
-            "Lunport will run this SQL once, read-only, on the database. Review the full statement and database. The AI client cannot approve it.",
-            "Run query",
-            "SQL text is saved in AI activity. Query results are not logged. Requests expire after 120 seconds.",
+            tr("Run this SQL query?"),
+            tr("Lunport will run this SQL once, read-only, on the database. Review the full statement and database. The AI client cannot approve it."),
+            tr("Run query"),
+            tr("SQL text is saved in AI activity. Query results are not logged. Requests expire after 120 seconds."),
         ),
         Some("execute_database") => database(
-            "Execute this database write?",
-            "Lunport will execute this SQL once on the database. Review the full statement and database. This confirmation is required in Ask and Auto-log modes.",
-            "Execute SQL",
-            "SQL text and outcome are saved in AI activity. A lost response may leave the write outcome uncertain; Lunport will not retry it.",
+            tr("Execute this database write?"),
+            tr("Lunport will execute this SQL once on the database. Review the full statement and database. This confirmation is required in Ask and Auto-log modes."),
+            tr("Execute SQL"),
+            tr("SQL text and outcome are saved in AI activity. A lost response may leave the write outcome uncertain; Lunport will not retry it."),
         ),
         Some("scp_upload") => host(
-            "Upload this file?",
-            "Lunport will copy the local file to this host. Review both paths; an existing remote file may be replaced.",
-            "Upload file",
-            "The AI client cannot approve this request. Requests expire after 120 seconds.",
+            tr("Upload this file?"),
+            tr("Lunport will copy the local file to this host. Review both paths; an existing remote file may be replaced."),
+            tr("Upload file"),
+            tr("The AI client cannot approve this request. Requests expire after 120 seconds."),
         ),
         Some("scp_download") => host(
-            "Download this file?",
-            "Lunport will copy the remote file to this computer. Review both paths; an existing local file will not be replaced.",
-            "Download file",
-            "The AI client cannot approve this request. Requests expire after 120 seconds.",
+            tr("Download this file?"),
+            tr("Lunport will copy the remote file to this computer. Review both paths; an existing local file will not be replaced."),
+            tr("Download file"),
+            tr("The AI client cannot approve this request. Requests expire after 120 seconds."),
         ),
         Some("list_tmux_sessions") => host(
-            "List remote tmux sessions?",
-            "Lunport will list sessions on the SSH account's default tmux server.",
-            "List sessions",
-            "The MCP client cannot approve this request.",
+            tr("List remote tmux sessions?"),
+            tr("Lunport will list sessions on the SSH account's default tmux server."),
+            tr("List sessions"),
+            tr("The MCP client cannot approve this request."),
         ),
         Some("list_tmux_panes") => host(
-            "List panes in this tmux session?",
-            "Lunport will list windows and panes in the session below.",
-            "List panes",
-            "The MCP client cannot approve this request.",
+            tr("List panes in this tmux session?"),
+            tr("Lunport will list windows and panes in the session below."),
+            tr("List panes"),
+            tr("The MCP client cannot approve this request."),
         ),
         Some("read_tmux_pane") => host(
-            "Read this tmux pane?",
-            "Lunport will capture recent plain text from the pane below.",
-            "Read pane",
-            "The capture is returned to the client. AI activity records only the operation and target.",
+            tr("Read this tmux pane?"),
+            tr("Lunport will capture recent plain text from the pane below."),
+            tr("Read pane"),
+            tr("The capture is returned to the client. AI activity records only the operation and target."),
         ),
         Some("create_tmux_session") => host(
-            "Create this remote tmux session?",
-            "Lunport will start a named, detached session on the SSH account's default tmux server.",
-            "Create session",
-            "Creating a session always requires approval, including in Auto-log.",
+            tr("Create this remote tmux session?"),
+            tr("Lunport will start a named, detached session on the SSH account's default tmux server."),
+            tr("Create session"),
+            tr("Creating a session always requires approval, including in Auto-log."),
         ),
         Some("send_tmux_input") => host(
-            "Send input to this tmux pane?",
-            "Review the pane ID, exact text and whether Enter will be sent.",
-            "Send input",
-            "Sending input always requires approval, including in Auto-log. AI activity records only the operation and target.",
+            tr("Send input to this tmux pane?"),
+            tr("Review the pane ID, exact text and whether Enter will be sent."),
+            tr("Send input"),
+            tr("Sending input always requires approval, including in Auto-log. AI activity records only the operation and target."),
         ),
         Some("sudo_exec") => host(
-            "Run this sudo command?",
-            "Lunport will run this shell text once as root with sudo after you approve it. If sudo asks for a password, enter it in Lunport's separate authorization window. The AI client cannot answer for you.",
-            "Run with sudo",
-            "Review the full command and target. Requests expire after 120 seconds; a changed route requires fresh approval.",
+            tr("Run this sudo command?"),
+            tr("Lunport will run this shell text once as root with sudo after you approve it. If sudo asks for a password, enter it in Lunport's separate authorization window. The AI client cannot answer for you."),
+            tr("Run with sudo"),
+            tr("Review the full command and target. Requests expire after 120 seconds; a changed route requires fresh approval."),
         ),
         // A kind this version does not know is worded as the most cautious record change.
         Some(_) => Words {
-            title: "Add this SSH host?",
-            description: "Review these connection settings before saving. A host in an already allowed Group inherits AI access. Saving does not connect or trust a server key. The AI client cannot approve this request.",
-            button: "Add host",
-            note: SAVE_NOTE,
+            title: tr("Add this SSH host?"),
+            description: tr("Review these connection settings before saving. A host in an already allowed Group inherits AI access. Saving does not connect or trust a server key. The AI client cannot approve this request."),
+            button: tr("Add host"),
+            note: tr(SAVE_NOTE),
             subject: Subject::NewHost,
         },
     }
@@ -215,7 +216,7 @@ fn command_lines(command: &str) -> Vec<String> {
         match std::mem::take(blank) {
             0 => {}
             1 => shown.push(String::new()),
-            run => shown.push(format!("⟨{run} blank lines⟩")),
+            run => shown.push(message("⟨{0} blank lines⟩", &[&run])),
         }
     };
     for line in command.split('\n') {
@@ -234,10 +235,7 @@ fn command_lines(command: &str) -> Vec<String> {
 fn length_notice(command: &str) -> Option<String> {
     let (lines, characters) = (command.split('\n').count(), command.chars().count());
     (lines > 8 || characters > 600).then(|| {
-        format!(
-            "{lines} {}, {characters} characters. Scroll the box to read all of it before you allow it.",
-            if lines == 1 { "line" } else { "lines" }
-        )
+        message(if lines == 1 { "{0} line, {1} characters. Scroll the box to read all of it before you allow it." } else { "{0} lines, {1} characters. Scroll the box to read all of it before you allow it." }, &[&lines, &characters])
     })
 }
 
@@ -351,35 +349,32 @@ impl Render for RequestView {
             .rounded(rems(0.5))
             .bg(theme.muted.opacity(0.3));
         if words.subject == Subject::Database {
-            target = target.child(line(format!("Database: {}", reveal(&request.alias)), foreground));
+            target = target.child(line(message("Database: {0}", &[&reveal(&request.alias)]), foreground));
         } else {
             let id = if words.subject == Subject::NewHost {
-                "New record · AI access remains off".to_owned()
+                tr("New record · AI access remains off").to_owned()
             } else {
-                format!("ID: {}", request.host_id.as_deref().map(reveal).unwrap_or_else(|| "Legacy alias".into()))
+                format!("ID: {}", request.host_id.as_deref().map(reveal).unwrap_or_else(|| tr("Legacy alias").into()))
             };
             let user = request.user.as_deref().map(|user| format!("{}@", reveal(user))).unwrap_or_default();
             let port = request.port.as_deref().map(|port| format!(":{}", reveal(port))).unwrap_or_default();
             target = target
-                .child(line(format!("Host: {} · {id}", reveal(&request.alias)), foreground))
+                .child(line(message("Host: {0} · {1}", &[&reveal(&request.alias), &id]), foreground))
                 .child(line(
-                    format!(
-                        "Resolved: {user}{}{port}",
-                        reveal(request.hostname.as_deref().unwrap_or(&request.alias))
-                    ),
+                    message("Resolved: {0}{1}{2}", &[&user, &reveal(request.hostname.as_deref().unwrap_or(&request.alias)), &port]),
                     foreground,
                 ));
         }
         if proposal.is_none() || transfer || sudo || tmux {
             let route = if request.route.is_empty() {
-                "Direct".to_owned()
+                tr("Direct").to_owned()
             } else {
                 request.route.iter().map(|hop| reveal(hop)).collect::<Vec<_>>().join(" → ")
             };
-            target = target.child(line(format!("Route: {route}"), foreground));
+            target = target.child(line(message("Route: {0}", &[&route]), foreground));
         }
         let requester = if request.requested_by.is_empty() {
-            "Unknown".to_owned()
+            tr("Unknown").to_owned()
         } else {
             request.requested_by.iter().map(|name| reveal(name)).collect::<Vec<_>>().join(" → ")
         };
@@ -395,12 +390,9 @@ impl Render for RequestView {
                 .flex()
                 .flex_col()
                 .gap(rems(0.25))
-                .child(line(format!("Observed requester: {requester}{requester_id}"), muted))
+                .child(line(message("Observed requester: {0}{1}", &[&requester, &requester_id]), muted))
                 .child(line(
-                    format!(
-                        "Self-reported client: {}",
-                        if reported.is_empty() { "Unknown".to_owned() } else { reported.join(" · ") }
-                    ),
+                    message("Self-reported client: {0}", &[&(if reported.is_empty() { tr("Unknown").to_owned() } else { reported.join(" · ") })]),
                     muted,
                 )),
         );
@@ -433,7 +425,7 @@ impl Render for RequestView {
                     .text_size(rems(0.75))
                     .line_height(rems(1.))
                     .children(settings.iter().map(|(label, value)| {
-                        let value = if value.is_empty() { "None".to_owned() } else { reveal(value) };
+                        let value = if value.is_empty() { tr("None").to_owned() } else { reveal(value) };
                         div()
                             .flex()
                             .gap(rems(0.75))
@@ -467,7 +459,7 @@ impl Render for RequestView {
             body = body.child(
                 command
                     .child(
-                        line(if sql { "SQL statement" } else if tmux_input { "Exact tmux input" } else { "Remote command" }, muted)
+                        line(if sql { tr("SQL statement") } else if tmux_input { tr("Exact tmux input") } else { tr("Remote command") }, muted)
                             .font_weight(FontWeight::MEDIUM),
                     )
                     .when_some(length_notice(&request.command), |command, notice| command.child(line(notice, warning)))
@@ -493,7 +485,7 @@ impl Render for RequestView {
         body = body.child(line(words.note, muted));
         let expired = self.expired();
         if expired && !self.sent {
-            body = body.child(line("This request expired. Ask the client to start a fresh request.", danger));
+            body = body.child(line(tr("This request expired. Ask the client to start a fresh request."), danger));
         }
         body = body.when_some(self.error.clone(), |body, error| body.child(line(error, danger)));
 
@@ -524,13 +516,13 @@ impl Render for RequestView {
         let footer = ui::dialog_footer(
             div()
                 .child(
-                    ui::button("deny-ai-request", None, "Deny")
+                    ui::button("deny-ai-request", None, tr("Deny"))
                         .outline()
                         .disabled(self.sent)
                         .on_click(cx.listener(|this, _, _, cx| this.answer(false, cx))),
                 )
                 .child(
-                    ui::button("allow-ai-request", None, if self.sent { "Sending…" } else { words.button })
+                    ui::button("allow-ai-request", None, if self.sent { tr("Sending…") } else { words.button })
                         .primary()
                         .disabled(self.sent || !self.armed || expired)
                         .on_click(cx.listener(|this, _, _, cx| this.answer(true, cx))),
@@ -599,13 +591,13 @@ fn open(
             window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
             window_min_size: Some(gpui::size(gpui::px(420.), gpui::px(320.))),
             titlebar: Some(gpui::TitlebarOptions {
-                title: Some("AI request".into()),
+                title: Some(tr("AI request").into()),
                 ..Default::default()
             }),
             ..crate::window_options()
         },
         move |window, cx| {
-            window.set_window_title("AI request");
+            window.set_window_title(tr("AI request"));
             crate::settings::watch_window(window);
             window.on_window_should_close(cx, move |_, cx| {
                 if let Some((core, id)) = &closing {

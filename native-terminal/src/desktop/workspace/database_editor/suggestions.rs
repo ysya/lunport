@@ -1,5 +1,6 @@
 //! The entitlements the Google account may request in the project's PAM location, offered under a Cloud SQL grant check's
 //! entitlements field: one press adds one.
+use crate::i18n::tr;
 use super::DatabaseEditor;
 use gpui::{AnyElement, Context, ElementId, div, prelude::*, rems};
 use gpui_component::{ActiveTheme, Disableable, Sizable, button::Button};
@@ -82,7 +83,7 @@ impl DatabaseEditor {
                 .pt(rems(0.25))
                 .text_size(rems(0.75))
                 .text_color(cx.theme().muted_foreground)
-                .child("You may request:")
+                .child(tr("You may request:"))
                 .children(offered.into_iter().enumerate().map(|(index, id)| {
                     Button::new(ElementId::NamedInteger("database-suggested-entitlement".into(), index as u64))
                         .xsmall()

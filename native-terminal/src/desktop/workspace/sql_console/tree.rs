@@ -1,5 +1,6 @@
 //! A console's schema tree as the explorer lists it: the schema, its Tables, Views and Functions, and a relation's columns. Only open
 //! branches are listed, one row each.
+use crate::i18n::tr;
 use super::{explorer::ExplorerRequest, format, *};
 use crate::ui;
 use gpui::{AnyElement, App, Div, ElementId, FontWeight, Stateful, WeakEntity, px};
@@ -24,9 +25,9 @@ impl Group {
 
     fn name(self) -> &'static str {
         match self {
-            Group::Tables => "Tables",
-            Group::Views => "Views",
-            Group::Functions => "Functions",
+            Group::Tables => tr("Tables"),
+            Group::Views => tr("Views"),
+            Group::Functions => tr("Functions"),
         }
     }
 

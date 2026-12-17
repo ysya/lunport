@@ -1,5 +1,6 @@
 //! The Group editor: a dialog over the library window, laid out as the web interface lays out its own. It works from the
 //! library snapshot the person opened, and a save checks that snapshot is still the saved one.
+use crate::i18n::{message, tr};
 use super::{
     Closed, Saved,
     choices::{Choices, choices},
@@ -135,7 +136,7 @@ fn number<T: std::str::FromStr + PartialOrd + std::fmt::Display>(
     if value.is_empty() {
         return Ok(None);
     }
-    let problem = || format!("{label} must be a whole number between {} and {}.", range.0, range.1);
+    let problem = || message("{0} must be a whole number between {1} and {2}.", &[&label, &range.0, &range.1]);
     let parsed: T = value.parse().map_err(|_| problem())?;
     if parsed < range.0 || parsed > range.1 {
         return Err(problem());
@@ -163,7 +164,7 @@ impl GroupEditor {
         );
         let own = original.as_ref().map(|g| g.group.id.as_str());
         // A Group can go anywhere in its library but inside itself.
-        let mut parents = vec![("Library root".to_string(), None)];
+        let mut parents = vec![(tr("Library root").to_string(), None)];
         parents.extend(
             groups
                 .entries
@@ -182,39 +183,39 @@ impl GroupEditor {
         if let Some(id) = &baseline.parent_id
             && !parents.iter().any(|(_, v)| v.as_ref() == Some(id))
         {
-            parents.push((format!("Unavailable parent ({id})"), Some(id.clone())));
+            parents.push((message("Unavailable parent ({0})", &[&id]), Some(id.clone())));
         }
         let parent = choices(parents, Some(&baseline.parent_id), window, cx);
         let defaults = baseline.defaults.clone();
         let auth = choices(
             [
-                ("Use parent/app default", None),
-                ("Password", Some(AuthKind::Password)),
-                ("Keyboard interactive", Some(AuthKind::Interactive)),
-                ("SSH key", Some(AuthKind::Key)),
+                (tr("Use parent/app default"), None),
+                (tr("Password"), Some(AuthKind::Password)),
+                (tr("Keyboard interactive"), Some(AuthKind::Interactive)),
+                (tr("SSH key"), Some(AuthKind::Key)),
             ],
             Some(&defaults.authentication.as_ref().map(|a| a.auth)),
             window,
             cx,
         );
         let saved_key = defaults.authentication.as_ref().and_then(|a| a.key_id.clone());
-        let mut keys = vec![("Choose a key…".to_string(), None)];
+        let mut keys = vec![(tr("Choose a key…").to_string(), None)];
         keys.extend(
             snapshot
                 .keys
                 .iter()
-                .map(|k| (format!("{} · {}", k.name, if k.available { "available" } else { "unavailable" }), Some(k.id.clone()))),
+                .map(|k| (format!("{} · {}", k.name, if k.available { tr("available") } else { tr("unavailable") }), Some(k.id.clone()))),
         );
         if let Some(id) = &saved_key
             && !keys.iter().any(|(_, v)| v.as_ref() == Some(id))
         {
-            keys.push((format!("Missing key ({id})"), Some(id.clone())));
+            keys.push((message("Missing key ({0})", &[&id]), Some(id.clone())));
         }
         let key = choices(keys, Some(&saved_key), window, cx);
         let jump_mode = choices(
             [
-                ("Use parent/app default", false),
-                ("Custom route (empty connects directly)", true),
+                (tr("Use parent/app default"), false),
+                (tr("Custom route (empty connects directly)"), true),
             ],
             Some(&defaults.jump.is_some()),
             window,
@@ -225,7 +226,7 @@ impl GroupEditor {
             .iter()
             .map(|h| (h.id.clone(), h.draft.alias.clone()))
             .collect();
-        let mut jump_options = vec![("Add jump host…".to_owned(), None)];
+        let mut jump_options = vec![(tr("Add jump host…").to_owned(), None)];
         jump_options.extend(host_names.iter().map(|(id, name)| (name.clone(), Some(id.clone()))));
         let next_jump = choices(jump_options, Some(&None), window, cx);
         let mut input = |value: String, placeholder: &'static str| {
@@ -350,7 +351,7 @@ impl GroupEditor {
     fn draft(&self, cx: &App) -> Result<GroupPayload, String> {
         let name = self.name.read(cx).value().trim().to_owned();
         if name.is_empty() || name.chars().count() > 128 || name.chars().any(char::is_control) {
-            return Err("Enter a Group name of 1–128 characters without controls.".into());
+            return Err(tr("Enter a Group name of 1–128 characters without controls.").into());
         }
         let parent_id = self
             .parent
@@ -360,14 +361,14 @@ impl GroupEditor {
             .unwrap_or(None);
         let own = self.original.as_ref().map(|g| g.group.id.as_str());
         if own.is_some() && parent_id.as_deref() == own {
-            return Err("A Group cannot parent itself.".into());
+            return Err(tr("A Group cannot parent itself.").into());
         }
         let chain = ancestors(&self.reviewed, parent_id.as_deref());
         if own.is_some_and(|own| chain.iter().any(|g| g.group.id == own)) {
-            return Err("A Group cannot move into its own subtree.".into());
+            return Err(tr("A Group cannot move into its own subtree.").into());
         }
         if chain.len() >= 32 {
-            return Err("Group ancestry exceeds 32 levels.".into());
+            return Err(tr("Group ancestry exceeds 32 levels.").into());
         }
         if self.reviewed.entries.iter().any(|g| {
             Some(g.group.id.as_str()) != own
@@ -375,14 +376,14 @@ impl GroupEditor {
                 && g.group.payload.parent_id == parent_id
                 && g.group.payload.name == name
         }) {
-            return Err("A Group with this name already exists under this parent.".into());
+            return Err(tr("A Group with this name already exists under this parent.").into());
         }
         let user = if self.os_user {
             Some(String::new())
         } else {
             let user = self.user.read(cx).value().trim().to_owned();
             if user.chars().any(|c| c.is_whitespace() || c.is_control()) {
-                return Err("Username cannot contain spaces or controls.".into());
+                return Err(tr("Username cannot contain spaces or controls.").into());
             }
             (!user.is_empty()).then_some(user)
         };
@@ -391,7 +392,7 @@ impl GroupEditor {
             Some(AuthKind::Key) => {
                 let key_id = self.key.read(cx).selected_value().cloned().flatten();
                 if key_id.is_none() {
-                    return Err("Choose a valid key reference.".into());
+                    return Err(tr("Choose a valid key reference.").into());
                 }
                 Some(GroupAuthentication { auth: AuthKind::Key, key_id })
             }
@@ -403,12 +404,12 @@ impl GroupEditor {
             parent_id,
             defaults: GroupDefaults {
                 user,
-                port: number(&self.port, "Port", (1, u16::MAX), cx)?,
+                port: number(&self.port, tr("Port"), (1, u16::MAX), cx)?,
                 authentication,
                 jump: self.jumps.clone(),
-                keepalive_secs: number(&self.keepalive, "Keepalive interval", (0, u32::MAX), cx)?,
-                keepalive_max_missed: number(&self.missed, "Missed keepalives", (0, u32::MAX), cx)?,
-                connect_timeout_secs: number(&self.timeout, "Connect timeout", (1, u32::MAX), cx)?,
+                keepalive_secs: number(&self.keepalive, tr("Keepalive interval"), (0, u32::MAX), cx)?,
+                keepalive_max_missed: number(&self.missed, tr("Missed keepalives"), (0, u32::MAX), cx)?,
+                connect_timeout_secs: number(&self.timeout, tr("Connect timeout"), (1, u32::MAX), cx)?,
             },
         })
     }
@@ -480,7 +481,7 @@ impl GroupEditor {
         self.run(cx, move || {
             owner
                 .remove_group(&group, &reviewed)
-                .map_err(|error| format!("{error} Refresh the records and review the deletion again."))
+                .map_err(|error| message("{0} Refresh the records and review the deletion again.", &[&error]))
         });
     }
 
@@ -531,20 +532,20 @@ impl GroupEditor {
                 .map_or_else(|| id.clone(), |(_, name)| name.clone())
         };
         let fields: [(&'static str, Option<(String, String)>, String); 7] = [
-            ("Port", pick(|d| d.port.map(|v| v.to_string())), DEFAULT_PORT.to_string()),
+            (tr("Port"), pick(|d| d.port.map(|v| v.to_string())), DEFAULT_PORT.to_string()),
             (
-                "Username",
-                pick(|d| d.user.clone().map(|u| if u.is_empty() { "OS username".into() } else { u })),
-                "OS username".into(),
+                tr("Username"),
+                pick(|d| d.user.clone().map(|u| if u.is_empty() { tr("OS username").into() } else { u })),
+                tr("OS username").into(),
             ),
             (
-                "Authentication",
+                tr("Authentication"),
                 pick(|d| {
                     d.authentication.as_ref().map(|a| {
                         let kind = match a.auth {
-                            AuthKind::Password => "password",
-                            AuthKind::Interactive => "interactive",
-                            AuthKind::Key => "key",
+                            AuthKind::Password => tr("password"),
+                            AuthKind::Interactive => tr("interactive"),
+                            AuthKind::Key => tr("key"),
                         };
                         match &a.key_id {
                             Some(key) => format!("{kind} · {key}"),
@@ -552,25 +553,25 @@ impl GroupEditor {
                         }
                     })
                 }),
-                "password".into(),
+                tr("password").into(),
             ),
             (
-                "Jump hosts",
+                tr("Jump hosts"),
                 pick(|d| d.jump.as_ref().map(|j| j.join("\u{0}"))).map(|(value, from)| {
                     let names: Vec<String> = value.split('\u{0}').filter(|id| !id.is_empty()).map(|id| host(&id.to_owned())).collect();
-                    (if names.is_empty() { "None".into() } else { names.join(" → ") }, from)
+                    (if names.is_empty() { tr("None").into() } else { names.join(" → ") }, from)
                 }),
-                "None".into(),
+                tr("None").into(),
             ),
-            ("Keepalive interval", pick(|d| d.keepalive_secs.map(|v| v.to_string())), DEFAULT_KEEPALIVE.to_string()),
-            ("Missed keepalives", pick(|d| d.keepalive_max_missed.map(|v| v.to_string())), DEFAULT_MISSED.to_string()),
-            ("Connect timeout", pick(|d| d.connect_timeout_secs.map(|v| v.to_string())), DEFAULT_TIMEOUT.to_string()),
+            (tr("Keepalive interval"), pick(|d| d.keepalive_secs.map(|v| v.to_string())), DEFAULT_KEEPALIVE.to_string()),
+            (tr("Missed keepalives"), pick(|d| d.keepalive_max_missed.map(|v| v.to_string())), DEFAULT_MISSED.to_string()),
+            (tr("Connect timeout"), pick(|d| d.connect_timeout_secs.map(|v| v.to_string())), DEFAULT_TIMEOUT.to_string()),
         ];
         fields
             .into_iter()
             .map(|(label, found, default)| match found {
                 Some((value, from)) => (label, value, from),
-                None => (label, default, "App default".into()),
+                None => (label, default, tr("App default").into()),
             })
             .collect()
     }
@@ -594,9 +595,9 @@ impl GroupEditor {
         self.hinted = Some(key);
         let parent = parent.as_deref();
         let user = if self.os_user {
-            SharedString::from("OS username")
+            SharedString::from(tr("OS username"))
         } else {
-            self.parent_value(parent, |d| d.user.clone().filter(|u| !u.is_empty()), "Use OS username")
+            self.parent_value(parent, |d| d.user.clone().filter(|u| !u.is_empty()), tr("Use OS username"))
         };
         let hints = [
             (self.user.clone(), user),
@@ -674,7 +675,7 @@ impl GroupEditor {
                     .bg(muted)
                     .text_size(rems(0.65))
                     .text_color(muted_foreground)
-                    .child(if set > 0 { format!("{set} set") } else { "Optional".into() }),
+                    .child(if set > 0 { message("{0} set", &[&set]) } else { tr("Optional").into() }),
             )
             .child(
                 ui::icon(if open { "chevron-up" } else { "chevron-down" })
@@ -729,13 +730,13 @@ impl GroupEditor {
         if let Some(error) = &self.error {
             body = body.child(div().text_size(rems(0.875)).text_color(danger).child(error.clone()));
         }
-        let organization = ui::form_section("Organization", "Name this group and choose where it belongs.", cx)
+        let organization = ui::form_section(tr("Organization"), tr("Name this group and choose where it belongs."), cx)
             .border_t_0()
             .pt_0()
-            .child(ui::field("Group name", self.input(&self.name)))
+            .child(ui::field(tr("Group name"), self.input(&self.name)))
             .child(
-                ui::field("Parent group", self.select(&self.parent))
-                    .child(ui::hint("Choose where this group belongs.", cx)),
+                ui::field(tr("Parent group"), self.select(&self.parent))
+                    .child(ui::hint(tr("Choose where this group belongs."), cx)),
             );
         let defaults = draft.as_ref().map(|d| d.defaults.clone()).unwrap_or_default();
         let auth = self.auth.read(cx).selected_value().cloned().flatten();
@@ -754,10 +755,10 @@ impl GroupEditor {
         .count();
         let os_user = self.os_user;
         let busy = self.busy;
-        let user_field = ui::field("Username", self.input(&self.user).disabled(busy || os_user)).child(
+        let user_field = ui::field(tr("Username"), self.input(&self.user).disabled(busy || os_user)).child(
             Checkbox::new("group-os-user")
                 .xsmall()
-                .label("Use OS username")
+                .label(tr("Use OS username"))
                 .checked(os_user)
                 .disabled(busy)
                 .on_click(cx.listener(|this, checked: &bool, _, cx| {
@@ -765,32 +766,32 @@ impl GroupEditor {
                     cx.notify();
                 })),
         );
-        let key_field = (auth == Some(AuthKind::Key)).then(|| ui::field("SSH key", self.select(&self.key)));
+        let key_field = (auth == Some(AuthKind::Key)).then(|| ui::field(tr("SSH key"), self.select(&self.key)));
         let connection = self.settings_section(
             Part::Connection,
-            "Connection defaults",
-            "Username, port and authentication",
+            tr("Connection defaults"),
+            tr("Username, port and authentication"),
             connection_set,
             {
                 div()
                     .child(ui::hint(
-                        "Optional. Leave fields empty to use parent or app defaults. Hosts use these values only for fields set to inherit.",
+                        tr("Optional. Leave fields empty to use parent or app defaults. Hosts use these values only for fields set to inherit."),
                         cx,
                     ))
-                    .child(ui::field_row().child(user_field).child(ui::field("Port", self.input(&self.port))))
-                    .child(ui::field("Authentication", self.select(&self.auth)))
+                    .child(ui::field_row().child(user_field).child(ui::field(tr("Port"), self.input(&self.port))))
+                    .child(ui::field(tr("Authentication"), self.select(&self.auth)))
                     .children(key_field)
             },
             cx,
         );
-        let mut jump = ui::field("Jump hosts", self.select(&self.jump_mode));
+        let mut jump = ui::field(tr("Jump hosts"), self.select(&self.jump_mode));
         if let Some(jumps) = &self.jumps {
             for (index, id) in jumps.iter().enumerate() {
                 let name = self
                     .host_names
                     .iter()
                     .find(|(key, _)| key == id)
-                    .map_or_else(|| format!("Missing or conflicting host ({id})"), |(_, name)| name.clone());
+                    .map_or_else(|| message("Missing or conflicting host ({0})", &[&id]), |(_, name)| name.clone());
                 jump = jump.child(
                     div()
                         .flex()
@@ -801,7 +802,7 @@ impl GroupEditor {
                             Button::new(("remove-jump", index))
                                 .outline()
                                 .small()
-                                .label("Remove")
+                                .label(tr("Remove"))
                                 .disabled(busy)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if let Some(items) = &mut this.jumps
@@ -818,15 +819,15 @@ impl GroupEditor {
         }
         let advanced = self.settings_section(
             Part::Advanced,
-            "Advanced SSH options",
-            "Jump hosts, keepalive and timeout",
+            tr("Advanced SSH options"),
+            tr("Jump hosts, keepalive and timeout"),
             advanced_set,
             {
                 div().child(jump).child(
                     ui::field_row()
-                        .child(ui::field("Keepalive interval (seconds)", self.input(&self.keepalive)))
-                        .child(ui::field("Missed keepalives", self.input(&self.missed)))
-                        .child(ui::field("Connect timeout (seconds)", self.input(&self.timeout))),
+                        .child(ui::field(tr("Keepalive interval (seconds)"), self.input(&self.keepalive)))
+                        .child(ui::field(tr("Missed keepalives"), self.input(&self.missed)))
+                        .child(ui::field(tr("Connect timeout (seconds)"), self.input(&self.timeout))),
                 )
             },
             cx,
@@ -850,12 +851,14 @@ impl GroupEditor {
             let subgroups = groups.saturating_sub(1);
             let settings_changed = draft.defaults != self.baseline.defaults || draft.parent_id != self.baseline.parent_id;
             if settings_changed && (hosts > 0 || subgroups > 0) {
-                let plural = |n: usize, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
-                let mut text = format!("These settings may affect {}", plural(hosts, "host"));
+                let mut affected = crate::i18n::host_count(hosts);
                 if subgroups > 0 {
-                    text.push_str(&format!(" and {}", plural(subgroups, "subgroup")));
+                    affected.push_str(&message(
+                        if subgroups == 1 { " and {0} subgroup" } else { " and {0} subgroups" },
+                        &[&subgroups],
+                    ));
                 }
-                text.push_str(". Only inherited fields will change.");
+                let text = message("These settings may affect {0}. Only inherited fields will change.", &[&affected]);
                 let port_may_change = defaults.port != self.baseline.defaults.port || draft.parent_id != self.baseline.parent_id;
                 body = body.child(
                     Self::notice(
@@ -865,7 +868,7 @@ impl GroupEditor {
                                     .mt(rems(0.25))
                                     .text_size(rems(0.75))
                                     .text_color(muted_foreground)
-                                    .child("If a host’s inherited port changes, its saved host-key pin will be cleared."),
+                                    .child(tr("If a host’s inherited port changes, its saved host-key pin will be cleared.")),
                             )
                         }),
                         cx,
@@ -875,7 +878,7 @@ impl GroupEditor {
             }
         }
         // What a host in this Group would get.
-        let mut effective = div().flex().flex_col().gap(rems(0.75)).child(self.disclosure(Part::Effective, "View effective defaults", cx));
+        let mut effective = div().flex().flex_col().gap(rems(0.75)).child(self.disclosure(Part::Effective, tr("View effective defaults"), cx));
         if self.open.contains(&Part::Effective) {
             let rows = match draft {
                 Ok(draft) => self.effective(draft),
@@ -909,9 +912,8 @@ impl GroupEditor {
         // Deleting the Group lives apart from its settings.
         if let Some(group) = &self.original {
             let (groups, hosts) = self.reviewed.subtree_size(group);
-            let mut manage = div().flex().flex_col().gap(rems(0.75)).child(self.disclosure(Part::Manage, "Manage group", cx));
+            let mut manage = div().flex().flex_col().gap(rems(0.75)).child(self.disclosure(Part::Manage, tr("Manage group"), cx));
             if self.open.contains(&Part::Manage) {
-                let plural = if groups.saturating_sub(1) == 1 { "" } else { "s" };
                 manage = manage.child(
                     div()
                         .flex()
@@ -921,19 +923,17 @@ impl GroupEditor {
                         .border_1()
                         .border_color(border)
                         .rounded(rems(0.5))
-                        .child(div().text_size(rems(0.875)).font_weight(FontWeight::MEDIUM).child("Delete group and subgroups"))
-                        .child(ui::hint(format!("Includes {} descendant Group{plural}.", groups.saturating_sub(1)), cx))
+                        .child(div().text_size(rems(0.875)).font_weight(FontWeight::MEDIUM).child(tr("Delete group and subgroups")))
+                        .child(ui::hint(message(if groups == 2 { "Includes {0} descendant Group." } else { "Includes {0} descendant Groups." }, &[&groups.saturating_sub(1)]), cx))
                         .child(ui::hint(
-                            format!(
-                                "All {hosts} hosts are preserved with their current effective settings, IDs and credential references. Membership and inheritance are removed."
-                            ),
+                            message("All {0} hosts are preserved with their current effective settings, IDs and credential references. Membership and inheritance are removed.", &[&hosts]),
                             cx,
                         ))
                         .child(
                             div().child(
                                 Button::new("delete-group")
                                     .outline()
-                                    .child(ui::button_label("Delete group…"))
+                                    .child(ui::button_label(tr("Delete group…")))
                                     .disabled(busy)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.error = None;
@@ -947,7 +947,7 @@ impl GroupEditor {
                                 .text_size(rems(0.75))
                                 .font_family(ui::mono(cx))
                                 .text_color(muted_foreground)
-                                .child(format!("Group ID: {}", group.group.id)),
+                                .child(message("Group ID: {0}", &[&group.group.id])),
                         ),
                 );
             }
@@ -962,27 +962,24 @@ impl GroupEditor {
         let busy = self.busy;
         let (title, description, keep, go): (_, String, _, _) = match confirm {
             Confirm::Upgrade => (
-                "Enable Groups and inheritance",
-                "This upgrades the saved format and creates a local backup. Other devices must use a compatible version before shared changes sync. Confirm all other clients are updated or stopped.".into(),
-                "Keep editing",
+                tr("Enable Groups and inheritance"),
+                tr("This upgrades the saved format and creates a local backup. Other devices must use a compatible version before shared changes sync. Confirm all other clients are updated or stopped.").into(),
+                tr("Keep editing"),
                 Button::new("confirm-upgrade")
                     .primary()
-                    .child(ui::button_label("Clients updated — save"))
+                    .child(ui::button_label(tr("Clients updated — save")))
                     .disabled(busy)
                     .on_click(cx.listener(|this, _, window, cx| this.save(true, window, cx))),
             ),
             Confirm::Delete => {
                 let (groups, hosts) = self.original.as_ref().map_or((1, 0), |g| self.reviewed.subtree_size(g));
                 (
-                    "Delete Group subtree?",
-                    format!(
-                        "Delete this Group and {} descendant Groups. Keep all {hosts} hosts with their effective settings. Unsaved Group edits will be discarded.",
-                        groups.saturating_sub(1)
-                    ),
-                    "Keep editing",
+                    tr("Delete Group subtree?"),
+                    message("Delete this Group and {0} descendant Groups. Keep all {1} hosts with their effective settings. Unsaved Group edits will be discarded.", &[&groups.saturating_sub(1), &hosts]),
+                    tr("Keep editing"),
                     Button::new("confirm-delete")
                         .danger()
-                        .child(ui::button_label("Confirm delete"))
+                        .child(ui::button_label(tr("Confirm delete")))
                         .disabled(busy)
                         .on_click(cx.listener(|this, _, _, cx| this.delete(cx))),
                 )
@@ -1069,20 +1066,20 @@ impl Render for GroupEditor {
         let description: SharedString = match &self.original {
             Some(group) => {
                 let (_, hosts) = self.reviewed.subtree_size(group);
-                format!("{hosts} host{} · Library", if hosts == 1 { "" } else { "s" }).into()
+                message(if hosts == 1 { "{0} host · Library" } else { "{0} hosts · Library" }, &[&hosts]).into()
             }
-            None => "Keep related hosts together in your library.".into(),
+            None => tr("Keep related hosts together in your library.").into(),
         };
         let close = Button::new("close-group-editor")
             .ghost()
             .small()
             .icon(ui::icon("close"))
-            .tooltip("Close editor")
+            .tooltip(tr("Close editor"))
             .disabled(self.busy)
             .on_click(cx.listener(|this, _, window, cx| this.close(window, cx)));
         let header = ui::editor_header(
             "folder",
-            if editing { "Edit group" } else { "New group" },
+            if editing { tr("Edit group") } else { tr("New group") },
             description,
             Some(close.into_any_element()),
             cx,
@@ -1090,16 +1087,16 @@ impl Render for GroupEditor {
         let problem = draft.as_ref().err().filter(|_| dirty).cloned();
         let state: SharedString = match (&problem, editing, dirty) {
             (Some(problem), _, _) => problem.clone().into(),
-            (None, true, true) => "Unsaved changes".into(),
-            (None, true, false) => "All changes saved".into(),
-            (None, false, _) => "Only a name is required".into(),
+            (None, true, true) => tr("Unsaved changes").into(),
+            (None, true, false) => tr("All changes saved").into(),
+            (None, false, _) => tr("Only a name is required").into(),
         };
         let can_save = !self.busy && draft.is_ok() && (!editing || dirty);
         let buttons = div()
             .child(
                 Button::new("cancel-group")
                     .outline()
-                    .child(ui::button_label("Cancel"))
+                    .child(ui::button_label(tr("Cancel")))
                     .disabled(self.busy)
                     .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
             )
@@ -1107,11 +1104,11 @@ impl Render for GroupEditor {
                 Button::new("save-group")
                     .primary()
                     .child(ui::button_label(if self.busy {
-                        "Saving…"
+                        tr("Saving…")
                     } else if editing {
-                        "Save changes"
+                        tr("Save changes")
                     } else {
-                        "Create group"
+                        tr("Create group")
                     }))
                     .disabled(!can_save)
                     .on_click(cx.listener(|this, _, window, cx| this.save(false, window, cx))),

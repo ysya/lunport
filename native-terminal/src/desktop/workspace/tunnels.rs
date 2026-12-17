@@ -1,4 +1,5 @@
 //! The human-operated SSH tunnels document. Dropping the page leaves its running tunnels in the owner.
+use crate::i18n::{message, tr};
 use crate::approval::ApprovalView;
 use gpui::{AnyView, App, Context, Entity, PromptLevel, Task, Window, prelude::*};
 use gpui_component::input::InputState;
@@ -269,9 +270,9 @@ impl TunnelDocument {
         self.busy = true;
         let answer=window.prompt(
             PromptLevel::Warning,
-            &format!("Delete {}?", rule.name),
-            Some("This removes the saved tunnel rule. Already-running tunnels on other devices can be stopped there."),
-            &["Cancel", "Delete tunnel"],
+            &message("Delete {0}?", &[&rule.name]),
+            Some(tr("This removes the saved tunnel rule. Already-running tunnels on other devices can be stopped there.")),
+            &[tr("Cancel"), tr("Delete tunnel")],
             cx,
         );
         cx.spawn_in(window, async move |view, cx| {
@@ -321,7 +322,7 @@ fn endpoint(host: &str, port: u16) -> String {
 /// first.
 fn rule_action_tip(active: bool, action: &'static str) -> &'static str {
     if active {
-        "Stop the tunnel before editing or deleting it."
+        tr("Stop the tunnel before editing or deleting it.")
     } else {
         action
     }

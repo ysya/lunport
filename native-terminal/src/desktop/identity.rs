@@ -1,6 +1,7 @@
 //! A blocked profile opens only its migration window, before creating a Records owner. The window is laid out as the web
 //! interface's page for a move that has not finished: the product's mark over the title, what happened, and the ways on.
 //! Saved credentials that wait for the person's permission once the app is open (macOS only) are asked for in a sheet of their own.
+use crate::i18n::{message, tr};
 #[cfg(target_os = "macos")]
 mod permission;
 pub(crate) mod mcp_notice;
@@ -32,7 +33,7 @@ pub(crate) fn preflight(hidden: bool) -> Result<bool, String> {
     }
     if hidden {
         return Err(
-            "Open Lunport to review the pending library migration before connecting.".into(),
+            tr("Open Lunport to review the pending library migration before connecting.").into(),
         );
     }
     let status = migration::identity_migration_status();
@@ -94,14 +95,14 @@ struct Folders {
 /// What failed to move, and, for a folder the app can start without, what starting without it means.
 fn folder(step: Step) -> Option<(&'static str, Option<&'static str>)> {
     match step {
-        Step::DataRoot => Some(("Lunport could not move its data folder.", None)),
+        Step::DataRoot => Some((tr("Lunport could not move its data folder."), None)),
         Step::BackupsRoot => Some((
-            "Lunport could not move the folder with its backups of your SSH configuration.",
-            Some("Earlier backups of your SSH configuration stay in the old folder."),
+            tr("Lunport could not move the folder with its backups of your SSH configuration."),
+            Some(tr("Earlier backups of your SSH configuration stay in the old folder.")),
         )),
         Step::WebKitStore => Some((
-            "Lunport could not move the folder with its interface settings (theme, update channel and sidebar).",
-            Some("The theme, update channel and sidebar start from their defaults."),
+            tr("Lunport could not move the folder with its interface settings (theme, update channel and sidebar)."),
+            Some(tr("The theme, update channel and sidebar start from their defaults.")),
         )),
         _ => None,
     }
@@ -121,19 +122,19 @@ impl Folders {
         let confirm = match action {
             FolderAction::Retry => None,
             FolderAction::Choose(ConflictChoice::UseOldData) => Some((
-                "Use the data from the earlier version?".to_owned(),
-                "The new folders are moved aside next to them first, so nothing is deleted.".to_owned(),
-                "Use earlier data",
+                tr("Use the data from the earlier version?").to_owned(),
+                tr("The new folders are moved aside next to them first, so nothing is deleted.").to_owned(),
+                tr("Use earlier data"),
             )),
             FolderAction::Choose(ConflictChoice::KeepNew) => Some((
-                "Keep the data in the new folder?".to_owned(),
-                "The earlier folder stays where it is, unchanged, and Lunport stops asking.".to_owned(),
-                "Keep new data",
+                tr("Keep the data in the new folder?").to_owned(),
+                tr("The earlier folder stays where it is, unchanged, and Lunport stops asking.").to_owned(),
+                tr("Keep new data"),
             )),
             FolderAction::LeaveFolder => Some((
-                "Continue without moving this folder?".to_owned(),
-                format!("The folder stays where it is, unchanged, so nothing is deleted. {without}"),
-                "Continue without moving",
+                tr("Continue without moving this folder?").to_owned(),
+                message("The folder stays where it is, unchanged, so nothing is deleted. {0}", &[&without]),
+                tr("Continue without moving"),
             )),
         };
         self.busy = true;
@@ -144,7 +145,7 @@ impl Folders {
                 PromptLevel::Warning,
                 &title,
                 Some(detail.trim_end()),
-                &["Cancel", action],
+                &[tr("Cancel"), action],
                 cx,
             )
         });
@@ -193,7 +194,7 @@ impl Folders {
             Ok(_) => cx.quit(),
             Err(_) => {
                 self.error = Some(
-                    "Could not reopen Lunport. Close this window and open the app again.".into(),
+                    tr("Could not reopen Lunport. Close this window and open the app again.").into(),
                 );
                 cx.notify();
             }
@@ -247,9 +248,9 @@ impl Render for Folders {
         let (muted, danger) = (theme.muted_foreground, theme.danger);
         let failed = self.status.failed_step.and_then(folder);
         let title = match self.status.state {
-            MigrationState::Conflict => "Choose which Lunport data to keep",
-            MigrationState::Deferred => "Finish moving your Lunport data",
-            _ => "Your library folders are ready.",
+            MigrationState::Conflict => tr("Choose which Lunport data to keep"),
+            MigrationState::Deferred => tr("Finish moving your Lunport data"),
+            _ => tr("Your library folders are ready."),
         };
         let mut column = div()
             .w_full()
@@ -280,7 +281,7 @@ impl Render for Folders {
             MigrationState::Conflict => {
                 column = column
                     .child(paragraph(
-                        "Lunport found data both in the folder an earlier version used and in its new folder. Nothing was merged or changed.",
+                        tr("Lunport found data both in the folder an earlier version used and in its new folder. Nothing was merged or changed."),
                         cx,
                     ))
                     .child(
@@ -288,8 +289,8 @@ impl Render for Folders {
                             .flex()
                             .flex_col()
                             .gap(rems(0.5))
-                            .child(path("Earlier version", self.status.old_path.as_deref(), cx))
-                            .child(path("New folder", self.status.new_path.as_deref(), cx)),
+                            .child(path(tr("Earlier version"), self.status.old_path.as_deref(), cx))
+                            .child(path(tr("New folder"), self.status.new_path.as_deref(), cx)),
                     )
                     .child(
                         div()
@@ -299,7 +300,7 @@ impl Render for Folders {
                             .child(
                                 self.button(
                                     "use-earlier-data",
-                                    "Use the earlier data…",
+                                    tr("Use the earlier data…"),
                                     FolderAction::Choose(ConflictChoice::UseOldData),
                                     cx,
                                 )
@@ -308,7 +309,7 @@ impl Render for Folders {
                             .child(
                                 self.button(
                                     "keep-new-data",
-                                    "Keep the new data…",
+                                    tr("Keep the new data…"),
                                     FolderAction::Choose(ConflictChoice::KeepNew),
                                     cx,
                                 )
@@ -319,26 +320,26 @@ impl Render for Folders {
             MigrationState::Deferred => {
                 column = match (self.status.failed_step, failed) {
                     (Some(_), None) => column.child(paragraph(
-                        "Lunport could not finish moving its data. Nothing has been deleted or merged.",
+                        tr("Lunport could not finish moving its data. Nothing has been deleted or merged."),
                         cx,
                     )),
                     (None, _) => column
                         .child(paragraph(
-                            "This version of Lunport keeps your hosts, keys and settings in a new folder. Another Lunport window, or an AI client connected to an earlier Lunport, is still using the old folder, so the move could not finish.",
+                            tr("This version of Lunport keeps your hosts, keys and settings in a new folder. Another Lunport window, or an AI client connected to an earlier Lunport, is still using the old folder, so the move could not finish."),
                             cx,
                         ))
                         .child(paragraph(
-                            "Quit other Lunport windows and AI client connections, then retry. Nothing has been deleted or merged.",
+                            tr("Quit other Lunport windows and AI client connections, then retry. Nothing has been deleted or merged."),
                             cx,
                         )),
                     (Some(_), Some((what, without))) => column
                         .child(paragraph(
-                            format!("{what} Nothing has been deleted or merged."),
+                            message("{0} Nothing has been deleted or merged.", &[&what]),
                             cx,
                         ))
                         .when(without.is_some(), |column| {
                             column.child(paragraph(
-                                "Retry, or continue without moving it: the folder stays where it is, unchanged.",
+                                tr("Retry, or continue without moving it: the folder stays where it is, unchanged."),
                                 cx,
                             ))
                         }),
@@ -356,7 +357,7 @@ impl Render for Folders {
                         .child(
                             self.button(
                                 "retry",
-                                if self.retrying { "Retrying…" } else { "Retry" },
+                                if self.retrying { tr("Retrying…") } else { tr("Retry") },
                                 FolderAction::Retry,
                                 cx,
                             )
@@ -366,7 +367,7 @@ impl Render for Folders {
                             buttons.child(
                                 self.button(
                                     "leave-folder",
-                                    "Continue without moving…",
+                                    tr("Continue without moving…"),
                                     FolderAction::LeaveFolder,
                                     cx,
                                 )
@@ -378,7 +379,7 @@ impl Render for Folders {
             _ => {
                 column = column.child(
                     div().flex().child(
-                        ui::button("open", None, "Open Lunport")
+                        ui::button("open", None, tr("Open Lunport"))
                             .primary()
                             .on_click(cx.listener(|this, _, _, cx| this.start(cx))),
                     ),

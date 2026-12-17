@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+use crate::i18n::tr;
 #[cfg(feature = "owned-core")]
 mod ai_request;
 #[cfg(feature = "owned-core")]
@@ -16,6 +17,7 @@ mod human_cli;
 mod identity;
 #[cfg(all(feature = "owned-core", target_os = "macos"))]
 mod installation;
+mod i18n;
 mod layout;
 mod link;
 mod network;
@@ -297,7 +299,7 @@ fn open_workspace(
             window_min_size: Some(size(px(720.), px(450.))),
             // The header takes the title bar's place on macOS, under the window's own buttons.
             titlebar: Some(TitlebarOptions {
-                title: Some("Workspace".into()),
+                title: Some(tr("Workspace").into()),
                 appears_transparent: cfg!(target_os = "macos"),
                 traffic_light_position: cfg!(target_os = "macos")
                     .then(|| gpui::point(px(14.), px(17.))),
@@ -305,7 +307,7 @@ fn open_workspace(
             ..crate::window_options()
         },
         move |window, cx| {
-            window.set_window_title("Workspace");
+            window.set_window_title(tr("Workspace"));
             settings::watch_window(window);
             let workspace = cx.new(|cx| Workspace::new(source, window, cx));
             let weak = workspace.downgrade();

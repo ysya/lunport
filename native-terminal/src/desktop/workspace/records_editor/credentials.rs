@@ -1,3 +1,4 @@
+use crate::i18n::tr;
 use super::layout::{action, actions};
 use super::*;
 use lunport_service::desktop_core::AuthKind;
@@ -70,7 +71,7 @@ impl PasswordEditor {
         if let Some(input) = &self.input {
             let value = input.read(cx).value();
             if value.is_empty() {
-                return Err("Enter a password or cancel the change.");
+                return Err(tr("Enter a password or cancel the change."));
             }
             return Ok(PasswordChange::Set(HostPasswordValue::new(
                 value.to_string(),
@@ -102,29 +103,29 @@ impl RecordsEditor {
             .flex()
             .flex_col()
             .gap(rems(0.5))
-            .child(ui::field_label("Host password"))
+            .child(ui::field_label(tr("Host password")))
             .child(ui::hint(
                 match &self.password.saved {
-                    Some(Ok(true)) => "A password is saved for this host.",
-                    Some(Ok(false)) => "Lunport will ask for a password on connection.",
-                    Some(Err(_)) => "Saved password status is unavailable.",
-                    None => "Checking saved password…",
+                    Some(Ok(true)) => tr("A password is saved for this host."),
+                    Some(Ok(false)) => tr("Lunport will ask for a password on connection."),
+                    Some(Err(_)) => tr("Saved password status is unavailable."),
+                    None => tr("Checking saved password…"),
                 },
                 cx,
             ));
         let column = if let Some(input) = &self.password.input {
             column.child(ui::field(
-                "New password",
+                tr("New password"),
                 ui::field_size(Input::new(input)).disabled(self.saving),
             ))
         } else if self.password.remove {
             column.child(ui::hint(
-                "The saved password will be removed when you save.",
+                tr("The saved password will be removed when you save."),
                 cx,
             ))
         } else {
             let mut choices = actions().child(
-                action("set-host-password", "Save or replace password")
+                action("set-host-password", tr("Save or replace password"))
                     .disabled(self.saving)
                     .on_click(cx.listener(|v, _, w, cx| {
                         v.password.input = Some(cx.new(|cx| InputState::new(w, cx).masked(true)));
@@ -133,13 +134,13 @@ impl RecordsEditor {
             );
             if matches!(self.password.saved, Some(Ok(true))) {
                 choices = choices.child(
-                    action("clear-host-password", "Remove saved password…")
+                    action("clear-host-password", tr("Remove saved password…"))
                         .disabled(self.saving)
                         .on_click(cx.listener(|view, _, window, cx| {
                             view.ask(
-                                "Remove the saved password?",
-                                "Saving the host clears its stored password. An encrypted library syncs the removal to your other devices.",
-                                "Remove on save",
+                                tr("Remove the saved password?"),
+                                tr("Saving the host clears its stored password. An encrypted library syncs the removal to your other devices."),
+                                tr("Remove on save"),
                                 window,
                                 cx,
                                 |view, cx| {
@@ -158,7 +159,7 @@ impl RecordsEditor {
                     Button::new("keep-host-password")
                         .ghost()
                         .small()
-                        .label("Cancel password change")
+                        .label(tr("Cancel password change"))
                         .disabled(self.saving)
                         .on_click(cx.listener(|v, _, _, cx| {
                             v.password.input = None;
@@ -172,8 +173,8 @@ impl RecordsEditor {
 
     /// What is left to decide once the host is saved and its password change failed.
     pub(super) fn password_recovery(&self, cx: &mut Context<Self>) -> Div {
-        let mut body = ui::form_box("Host saved", cx).child(ui::hint(
-            "The password change could not be applied.",
+        let mut body = ui::form_box(tr("Host saved"), cx).child(ui::hint(
+            tr("The password change could not be applied."),
             cx,
         ));
         if let Some(input) = &self.password.input {
@@ -185,12 +186,12 @@ impl RecordsEditor {
                     Button::new("retry-password")
                         .primary()
                         .small()
-                        .label("Retry password change")
+                        .label(tr("Retry password change"))
                         .disabled(self.saving)
                         .on_click(cx.listener(|v, _, _, cx| v.submit(false, cx))),
                 )
                 .child(
-                    action("discard-password", "Discard password change")
+                    action("discard-password", tr("Discard password change"))
                         .disabled(self.saving)
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(Saved))),
                 ),

@@ -1,4 +1,5 @@
 //! The editor's layout: the header that names the record, its sections in the order the web interface gives them, and the action bar.
+use crate::i18n::{message, tr};
 use super::*;
 
 /// A button for one of the record's own actions.
@@ -31,29 +32,29 @@ impl RecordsEditor {
             _ => None,
         };
         let connection = ui::form_section(
-            "Connection",
-            "Name this host and choose how to reach it. Inherited values follow the selected group.",
+            tr("Connection"),
+            tr("Name this host and choose how to reach it. Inherited values follow the selected group."),
             cx,
         );
-        let username = self.inheritable(InheritedField::User, "Username", self.input(user, 1), cx);
+        let username = self.inheritable(InheritedField::User, tr("Username"), self.input(user, 1), cx);
         let connection = self.group_control(connection, cx).child(
             ui::field_row()
-                .child(ui::field("Alias", self.input(alias, 0)))
+                .child(ui::field(tr("Alias"), self.input(alias, 0)))
                 .child(self.os_login_username(username, cx)),
         );
         let reach = self.connect_via(
-            ui::field("Hostname or IP", self.input(hostname, 2)),
-            self.inheritable(InheritedField::Port, "Port", self.input(port, 3), cx),
+            ui::field(tr("Hostname or IP"), self.input(hostname, 2)),
+            self.inheritable(InheritedField::Port, tr("Port"), self.input(port, 3), cx),
             cx,
         );
         let mut authentication = ui::form_section(
-            "Authentication",
-            "Choose how this device signs in to the server.",
+            tr("Authentication"),
+            tr("Choose how this device signs in to the server."),
             cx,
         )
         .child(self.inheritable(
             InheritedField::Authentication,
-            "Authentication",
+            tr("Authentication"),
             ui::field_size(Select::new(key)).disabled(self.saving),
             cx,
         ));
@@ -63,15 +64,11 @@ impl RecordsEditor {
         // A copy says where its settings came from, and that a password is not copied with them.
         let copied = match &self.edit {
             Edit::Duplicate(source) => Some(
-                div().flex_none().text_size(rems(0.75)).text_color(cx.theme().muted_foreground).child(format!(
-                    "Copied settings from {}.{}",
-                    source.draft.alias,
-                    if source.own_auth == lunport_service::desktop_core::AuthKind::Password {
+                div().flex_none().text_size(rems(0.75)).text_color(cx.theme().muted_foreground).child(message("Copied settings from {0}.{1}", &[&source.draft.alias, &(if source.own_auth == lunport_service::desktop_core::AuthKind::Password {
                         " Enter a password again when connecting or save one below."
                     } else {
                         ""
-                    }
-                )),
+                    })])),
             ),
             _ => None,
         };
@@ -84,12 +81,12 @@ impl RecordsEditor {
             .children(self.route_notice(cx))
             .child(connection.child(reach))
             .child(authentication)
-            .child(self.jump_controls(ui::form_box("Advanced SSH settings", cx), cx))
+            .child(self.jump_controls(ui::form_box(tr("Advanced SSH settings"), cx), cx))
             .children(self.organization(cx));
         if saved.is_some() {
             body = body
                 .child(self.identity_box(cx))
-                .child(self.connection_check_controls(ui::form_box("Connection check", cx), cx))
+                .child(self.connection_check_controls(ui::form_box(tr("Connection check"), cx), cx))
                 .children(self.manage_box(cx));
         }
         body
@@ -106,24 +103,24 @@ impl Render for RecordsEditor {
             Edit::NewHost(_) | Edit::Duplicate(_) => None,
         };
         let title: SharedString = match &self.edit {
-            Edit::NewHost(_) => "New host".into(),
-            Edit::Duplicate(_) => "Duplicate host".into(),
+            Edit::NewHost(_) => tr("New host").into(),
+            Edit::Duplicate(_) => tr("Duplicate host").into(),
             Edit::Host(host) => host.draft.alias.clone().into(),
         };
         let close = Button::new("close-editor")
             .ghost()
             .small()
             .icon(ui::icon("close"))
-            .tooltip("Close editor")
+            .tooltip(tr("Close editor"))
             .disabled(self.saving)
             .on_click(cx.listener(|this, _, window, cx| this.request_close(window, cx)));
         let header = ui::editor_header(
             "server",
             title,
             match saved {
-                None => "Library · Not saved yet",
-                Some(true) => "Library · Saved",
-                Some(false) => "Library · Unsaved changes",
+                None => tr("Library · Not saved yet"),
+                Some(true) => tr("Library · Saved"),
+                Some(false) => tr("Library · Unsaved changes"),
             },
             Some(close.into_any_element()),
             cx,
@@ -158,31 +155,31 @@ impl Render for RecordsEditor {
             return editor;
         }
         let state = match (&self.edit, saved) {
-            (_, Some(true)) => "Saved to your library",
-            (_, Some(false)) => "Unsaved changes",
-            _ => "Save this host before connecting.",
+            (_, Some(true)) => tr("Saved to your library"),
+            (_, Some(false)) => tr("Unsaved changes"),
+            _ => tr("Save this host before connecting."),
         };
         let can_save = !self.saving && saved != Some(true) && !self.route_blocks_save(cx);
-        let save = if self.saving { "Saving…" } else { "Save host" };
+        let save = if self.saving { tr("Saving…") } else { tr("Save host") };
         editor = editor.key_context("LibraryEditor")
             .on_action(cx.listener(move |this, _: &crate::connections::SaveEditor, _, cx| {
                 if can_save { this.submit(false, cx); }
             }));
         let mut buttons = div()
             .child(
-                ui::button("cancel-record", None, "Cancel").outline()
+                ui::button("cancel-record", None, tr("Cancel")).outline()
                     .disabled(self.saving)
                     .on_click(cx.listener(|this, _, window, cx| this.request_close(window, cx))),
             )
             .child(
                 ui::button("save-record", None, save).primary()
-                    .tooltip(crate::connections::SAVE_TOOLTIP)
+                    .tooltip(tr(crate::connections::SAVE_TOOLTIP))
                     .disabled(!can_save)
                     .on_click(cx.listener(|this, _, _, cx| this.submit(false, cx))),
             );
         if matches!(&self.edit, Edit::NewHost(_)) {
             buttons = buttons.child(
-                ui::button("create-and-connect-record", None, "Save and connect")
+                ui::button("create-and-connect-record", None, tr("Save and connect"))
                     .outline()
                     .disabled(self.saving || self.route_blocks_save(cx))
                     .on_click(cx.listener(|this, _, _, cx| this.submit(true, cx))),
@@ -192,7 +189,7 @@ impl Render for RecordsEditor {
         if let Edit::Host(host) = &self.edit {
             let id = host.id.clone();
             buttons = buttons.child(
-                ui::button("connect-record", None, "Connect")
+                ui::button("connect-record", None, tr("Connect"))
                     .outline()
                     .disabled(self.saving || saved != Some(true) || !host.ready)
                     .on_click(cx.listener(move |_, _, _, cx| cx.emit(Connect(id.clone())))),
