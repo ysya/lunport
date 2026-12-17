@@ -155,6 +155,7 @@ impl Workspace {
                         entry(".bashrc", EntryKind::File, 3771),
                         entry("deploy.log", EntryKind::File, 148_224),
                         entry("dump-2026-12-01.sql.gz", EntryKind::File, 52_428_800),
+                        entry("archive.tar", EntryKind::File, 2_u64 << 30),
                         entry("current", EntryKind::Link, 0),
                     ],
                 };

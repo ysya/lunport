@@ -61,12 +61,17 @@ pub(in super::super) fn smoke(window: &mut Window, cx: &mut App) {
         };
         assert_eq!(details.tags, ["prod", "web"]);
         assert_eq!(details.notes, "Primary web host");
+        alias.update(cx, |field, cx| field.set_value("", window, cx));
     });
     window.replace_root(cx, |window, cx| {
         gpui_component::Root::new(editor.clone(), window, cx)
     });
+    editor.read(cx).focus_handle(cx).focus(window);
     window.on_next_frame(move |window, cx| {
-        println!("Rendered native SSH password authentication on an isolated library.");
+        let save = if cfg!(target_os = "macos") { "cmd-s" } else { "ctrl-s" };
+        assert!(window.dispatch_keystroke(gpui::Keystroke::parse(save).unwrap(), cx));
+        assert_eq!(editor.read(cx).error.as_deref(), Some("Enter a valid alias without spaces."));
+        println!("Verified the host save shortcut validates the form from a focused text field.");
         saved_host(handle, window, cx, move |window, cx| {
             crate::workspace::database_editor::smoke(window, cx);
             drop((dir, runtime));

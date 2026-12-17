@@ -7,8 +7,9 @@ use gpui::{
 };
 use gpui_component::{
     ActiveTheme, Disableable,
-    button::ButtonVariants,
-    input::{Input, InputEvent, InputState},
+    button::Button,
+    input::{InputEvent, InputState},
+    tooltip::Tooltip,
 };
 use lunport_service::desktop_core::{
     EditableHost,
@@ -27,7 +28,9 @@ pub(super) struct KnownHosts {
     busy: bool,
     page: usize,
     error: Option<String>,
-    /// Whether the OpenSSH tab shows made-up entries instead of this computer's file.
+    copied: Option<ElementId>,
+    copy_timer: Option<gpui::Task<()>>,
+    /// The preview never reads or changes the computer’s known_hosts file.
     synthetic: bool,
 }
 
@@ -86,8 +89,11 @@ impl KnownHosts {
             busy: false,
             page: 0,
             error: None,
+            copied: None,
+            copy_timer: None,
             synthetic,
         };
+        panel.hosts_search.update(cx, |input, cx| input.focus(window, cx));
         panel.reload_hosts(cx);
         panel.reload(cx);
         panel
@@ -111,7 +117,7 @@ impl KnownHosts {
                         let mut hosts: Vec<_> = snapshot
                             .hosts
                             .into_iter()
-                            .filter(|host| host.fingerprint().is_some())
+                            .filter(|host| view.synthetic || host.fingerprint().is_some())
                             .collect();
                         hosts.sort_by(|a, b| a.draft.alias.cmp(&b.draft.alias));
                         view.hosts = hosts;
@@ -130,7 +136,7 @@ impl KnownHosts {
         let Some(core) = cx.global::<Settings>().owner.clone() else {
             return;
         };
-        if self.hosts_busy {
+        if self.hosts_busy || self.synthetic {
             return;
         }
         let fingerprint = host.fingerprint().map(|(_, f)| f.to_owned()).unwrap_or_default();
@@ -212,7 +218,7 @@ impl KnownHosts {
     }
 
     fn forget(&mut self, entry: KnownHostEntry, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.busy || self.synthetic {
             return;
         }
         let title = format!(
@@ -268,15 +274,35 @@ impl KnownHosts {
         cx.notify();
     }
 
+    fn copy_button(&self, id: ElementId, fingerprint: String, cx: &Context<Self>) -> Button {
+        let copied = self.copied.as_ref() == Some(&id);
+        ui::icon_button(
+            id.clone(),
+            if copied { "check" } else { "copy" },
+            if copied { "Copied" } else { "Copy fingerprint" },
+        )
+        .on_click(cx.listener(move |this, _, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(fingerprint.clone()));
+            this.copied = Some(id.clone());
+            this.copy_timer = Some(cx.spawn(async move |view, cx| {
+                cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
+                let _ = view.update(cx, |this, cx| {
+                    this.copied = None;
+                    cx.notify();
+                });
+            }));
+            cx.notify();
+        }))
+    }
+
     fn lunport_tab(&mut self, cx: &mut Context<Self>) -> Div {
-        let theme = cx.theme();
-        let (muted, danger) = (theme.muted_foreground, theme.danger);
+        let danger = cx.theme().danger;
         let query = self.hosts_search.read(cx).value().trim().to_lowercase();
-        let hosts: Vec<EditableHost> = self
+        let hosts: Vec<_> = self
             .hosts
             .iter()
             .filter(|host| {
-                let (algorithm, fingerprint) = host.fingerprint().unwrap_or_default();
+                let (algorithm, fingerprint) = self.display_key(host);
                 query.is_empty()
                     || format!(
                         "{} {} {} {algorithm} {fingerprint}",
@@ -285,17 +311,25 @@ impl KnownHosts {
                     .to_lowercase()
                     .contains(&query)
             })
-            .cloned()
             .collect();
-        let mut tab = div()
+        let tab = div()
             .flex()
             .flex_col()
-            .gap(rems(1.))
+            .gap(rems(0.75))
             .child(frame::footnote(
-                "Saved server fingerprints used by Lunport’s SSH client. Identities for shared hosts sync to your computers; local hosts stay on this computer.",
+                "Shared hosts sync across your computers. Local identities stay on this device.",
                 cx,
             ))
-            .child(field(&self.hosts_search))
+            .child(
+                div().flex().items_center().gap(rems(0.5))
+                    .child(div().flex_1().min_w_0().child(ui::search_field(&self.hosts_search, cx)))
+                    .child(
+                        ui::small_button("reload-lunport", None, "Reload")
+                            .outline()
+                            .disabled(self.hosts_busy)
+                            .on_click(cx.listener(|v, _, _, cx| v.reload_hosts(cx))),
+                    ),
+            )
             .when_some(self.hosts_error.clone(), |tab, error| {
                 tab.child(div().text_size(rems(0.875)).text_color(danger).child(error))
             });
@@ -311,133 +345,79 @@ impl KnownHosts {
                 cx,
             ));
         }
-        let busy = self.hosts_busy;
-        let rows: Vec<AnyElement> = hosts
-            .into_iter()
-            .enumerate()
-            .map(|(index, host)| {
-                let (algorithm, fingerprint) = host
-                    .fingerprint()
-                    .map(|(a, f)| (a.to_owned(), f.to_owned()))
-                    .unwrap_or_default();
-                let address = if host.effective_address.contains(':') {
-                    format!("[{}]", host.effective_address)
-                } else {
-                    host.effective_address.clone()
-                };
-                let copied = fingerprint.clone();
-                let forgotten = host.clone();
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(rems(0.75))
-                    .px(rems(1.))
-                    .py(rems(0.75))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex()
-                            .items_start()
-                            .justify_between()
-                            .gap(rems(0.75))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .child(host.draft.alias.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .font_family(ui::mono(cx))
-                                            .text_size(rems(0.75))
-                                            .text_color(muted)
-                                            .child(format!("{address}:{}", host.effective_port)),
-                                    ),
-                            )
-                            .child(ui::badge(
-                                if host.shared { "Synced host" } else { "Local host" },
-                                ui::Tone::Outline,
-                                cx,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(rems(0.75))
-                            .font_family(ui::mono(cx))
-                            .text_size(rems(0.75))
-                            .child(div().text_color(muted).child(algorithm))
-                            .child(fingerprint),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(rems(0.5))
-                            .child(
-                                ui::small_button(
-                                    ElementId::NamedInteger("copy-identity".into(), index as u64),
-                                    Some("copy"),
-                                    "Copy",
-                                )
-                                .ghost()
-                                .on_click(move |_, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()))
-                                }),
-                            )
-                            .child(
-                                ui::small_button(
-                                    ElementId::NamedInteger("forget-identity".into(), index as u64),
-                                    Some("trash-2"),
-                                    "Forget identity…",
-                                )
-                                .ghost()
-                                .text_color(danger)
-                                .disabled(busy)
-                                .on_click(cx.listener(move |v, _, w, cx| {
-                                    v.forget_host(forgotten.clone(), w, cx)
-                                })),
-                            ),
-                    )
-                    .into_any_element()
-            })
-            .collect();
-        tab = tab.child(frame::group(rows, cx));
-        tab
+        let rows = hosts.into_iter().map(|host| {
+            let (algorithm, fingerprint) = self.display_key(host);
+            let address = endpoint(&host.effective_address, host.effective_port);
+            let id = |action: &str| ElementId::Name(format!("{action}-{}", host.id).into());
+            let tags = div().flex().items_center().gap(rems(0.4))
+                .child(key_type(algorithm, cx))
+                .child(ui::badge(
+                    if host.shared { "Synced host" } else { "Local host" },
+                    ui::Tone::Outline,
+                    cx,
+                ));
+            let actions = div().flex().items_center()
+                .child(self.copy_button(id("copy-identity"), fingerprint.into(), cx))
+                .child(
+                    ui::icon_button(id("forget-identity"), "trash-2", "Forget identity…")
+                        .text_color(cx.theme().muted_foreground)
+                        .disabled(self.hosts_busy || self.synthetic)
+                        .on_click(cx.listener({
+                            let host = host.clone();
+                            move |v, _, w, cx| v.forget_host(host.clone(), w, cx)
+                        })),
+                );
+            identity_row(
+                id("lunport-row"),
+                host.draft.alias.escape_debug().to_string(),
+                Some(address),
+                tags,
+                Some(fingerprint),
+                actions,
+                cx,
+            )
+        });
+        tab.child(frame::group(rows, cx))
+    }
+
+    fn display_key<'a>(&self, host: &'a EditableHost) -> (&'a str, &'a str) {
+        if self.synthetic {
+            return if host.draft.alias == "web-1" {
+                ("ssh-ed25519", "SHA256:Fr4nkL4pt0pPr3v13wK3yW3b1Ed25519Example0000")
+            } else {
+                ("ecdsa-sha2-nistp256", "SHA256:Ex4mpleEcdsaK3yForTh3Pr3v13wOnly00000000000")
+            };
+        }
+        host.fingerprint().unwrap_or_default()
     }
 
     fn openssh_tab(&mut self, cx: &mut Context<Self>) -> Div {
         let query = self.search.read(cx).value().trim().to_lowercase();
-        let matches: Vec<KnownHostEntry> = self
+        let matches: Vec<_> = self
             .entries
             .iter()
             .filter(|row| {
                 query.is_empty()
                     || format!(
-                        "{} {} {}",
-                        row.hosts,
+                        "{} {} {} {}",
+                        if row.hashed { "Hashed host" } else { &row.hosts },
+                        row.marker.as_deref().unwrap_or_default(),
                         row.key_type,
                         row.fingerprint_sha256.as_deref().unwrap_or_default()
                     )
                     .to_lowercase()
                     .contains(&query)
             })
-            .cloned()
             .collect();
         self.page = self.page.min(matches.len().saturating_sub(1) / PAGE_SIZE);
         let theme = cx.theme();
         let (muted, danger) = (theme.muted_foreground, theme.danger);
-        let mono = ui::mono(cx);
         let mut tab = div()
             .flex()
             .flex_col()
-            .gap(rems(1.))
+            .gap(rems(0.75))
             .child(frame::footnote(
-                "Entries in ~/.ssh/known_hosts on this computer. Removing an entry creates a backup first. Hashed hostnames remain hidden.",
+                "Lunport backs up ~/.ssh/known_hosts before removal. Hashed hostnames stay hidden.",
                 cx,
             ))
             .child(
@@ -445,7 +425,7 @@ impl KnownHosts {
                     .flex()
                     .items_center()
                     .gap(rems(0.5))
-                    .child(div().flex_1().min_w_0().child(field(&self.search)))
+                    .child(div().flex_1().min_w_0().child(ui::search_field(&self.search, cx)))
                     .child(
                         ui::small_button("reload-openssh", None, "Reload")
                             .outline()
@@ -477,116 +457,39 @@ impl KnownHosts {
         if matches.is_empty() {
             return tab.child(frame::task_state("No matching entries.", cx));
         }
-        let busy = self.busy;
-        let tag = |label: String, tone: ui::Tone, mono_text: bool, cx: &App| {
-            ui::badge(label, tone, cx)
-                .h(rems(1.))
-                .px(rems(0.375))
-                .text_size(rems(0.625))
-                .when(mono_text, |badge| badge.font_family(ui::mono(cx)))
-        };
-        let rows: Vec<AnyElement> = matches
-            .iter()
+        let rows = matches
+            .iter().copied()
             .skip(self.page * PAGE_SIZE)
             .take(PAGE_SIZE)
             .map(|entry| {
-                let item = entry.clone();
-                let index = item.line_index as usize;
-                let fingerprint = item.fingerprint_sha256.clone();
-                let group = gpui::SharedString::from(format!("known-host-{index}"));
-                let revoked = item.marker.as_deref() == Some("@revoked");
-                div()
-                    .id(ElementId::NamedInteger("openssh-row".into(), index as u64))
-                    .group(group.clone())
-                    .min_h(rems(2.25))
-                    .flex()
-                    .items_center()
-                    .gap(rems(0.75))
-                    .px(rems(0.75))
-                    .py(rems(0.5))
+                let id = |action: &'static str| ElementId::NamedInteger(action.into(), entry.line_index.into());
+                let fingerprint = entry.fingerprint_sha256.as_deref();
+                let tags = div().flex().items_center().gap(rems(0.4))
+                    .child(key_type(&entry.key_type, cx))
+                    .when_some(entry.marker.as_ref(), |tags, marker| {
+                        tags.child(ui::badge(
+                            marker.escape_debug().to_string(),
+                            if marker == "@revoked" { ui::Tone::Danger } else { ui::Tone::Secondary },
+                            cx,
+                        ))
+                    });
+                let actions = div().flex().items_center()
+                    .children(fingerprint.map(|fp| self.copy_button(id("copy-openssh"), fp.into(), cx)))
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(rems(0.125))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(rems(0.5))
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .font_family(mono.clone())
-                                            .text_size(rems(0.875))
-                                            .when(item.hashed, |hosts| hosts.text_color(muted))
-                                            .child(item.hosts.escape_debug().to_string()),
-                                    )
-                                    .when(item.hashed, |line| {
-                                        line.child(
-                                            tag("hashed".into(), ui::Tone::Outline, false, cx)
-                                                .text_color(muted),
-                                        )
-                                    })
-                                    .child(tag(
-                                        item.key_type.escape_debug().to_string(),
-                                        ui::Tone::Secondary,
-                                        true,
-                                        cx,
-                                    ))
-                                    .children(item.marker.as_ref().map(|marker| {
-                                        tag(
-                                            marker.escape_debug().to_string(),
-                                            if revoked { ui::Tone::Danger } else { ui::Tone::Secondary },
-                                            true,
-                                            cx,
-                                        )
-                                    })),
-                            )
-                            .children(fingerprint.clone().map(|fingerprint| {
-                                div()
-                                    .truncate()
-                                    .font_family(mono.clone())
-                                    .text_size(rems(0.75))
-                                    .text_color(muted)
-                                    .child(fingerprint)
+                        ui::icon_button(id("forget-openssh"), "trash-2", "Remove entry…")
+                            .text_color(muted)
+                            .disabled(self.busy || self.synthetic)
+                            .on_click(cx.listener({
+                                let item = entry.clone();
+                                move |v, _, w, cx| v.forget(item.clone(), w, cx)
                             })),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .opacity(0.)
-                            .group_hover(group, |actions| actions.opacity(1.))
-                            .children(fingerprint.map(|fingerprint| {
-                                ui::icon_button(
-                                    ElementId::NamedInteger("copy-openssh".into(), index as u64),
-                                    "copy",
-                                    "Copy fingerprint",
-                                )
-                                .on_click(move |_, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(fingerprint.clone()))
-                                })
-                            }))
-                            .child(
-                                ui::icon_button(
-                                    ElementId::NamedInteger("forget-openssh".into(), index as u64),
-                                    "trash-2",
-                                    "Remove entry",
-                                )
-                                .size(rems(1.5))
-                                .text_color(muted)
-                                .disabled(busy)
-                                .on_click(cx.listener(move |v, _, w, cx| v.forget(item.clone(), w, cx))),
-                            ),
-                    )
-                    .into_any_element()
-            })
-            .collect();
+                    );
+                identity_row(
+                    id("openssh-row"),
+                    if entry.hashed { "Hashed host".into() } else { entry.hosts.escape_debug().to_string() },
+                    None, tags, fingerprint, actions, cx,
+                )
+            });
         tab = tab.child(frame::group(rows, cx));
         let last = (self.page + 1) * PAGE_SIZE >= matches.len();
         if self.page > 0 || !last {
@@ -619,9 +522,69 @@ impl KnownHosts {
     }
 }
 
-/// A search field of the dialog, at the height of the web interface's plain inputs.
-fn field(state: &Entity<InputState>) -> impl IntoElement {
-    Input::new(state).h(rems(2.)).text_size(rems(0.875))
+fn endpoint(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{}]:{port}", host.escape_debug())
+    } else {
+        format!("{}:{port}", host.escape_debug())
+    }
+}
+
+fn key_type(algorithm: &str, cx: &App) -> impl IntoElement {
+    let name = algorithm.escape_debug().to_string();
+    div()
+        .id("key-type")
+        .max_w(rems(12.))
+        .truncate()
+        .font_family(ui::mono(cx))
+        .text_size(rems(0.75))
+        .text_color(cx.theme().muted_foreground)
+        .child(name.clone())
+        .tooltip(move |window, cx| Tooltip::new(name.clone()).build(window, cx))
+}
+
+/// Reserve space for the actions and let the fingerprint use the full row width.
+fn identity_row(
+    id: ElementId,
+    title: String,
+    address: Option<String>,
+    tags: Div,
+    fingerprint: Option<&str>,
+    actions: Div,
+    cx: &App,
+) -> AnyElement {
+    let muted = cx.theme().muted_foreground;
+    div()
+        .id(id)
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(rems(0.3))
+        .px(rems(0.9))
+        .py(rems(0.65))
+        .child(
+            div().w_full().flex().items_center().gap(rems(0.5))
+                .child(
+                    div().id("identity-name").flex_1().min_w_0()
+                        .truncate()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title.clone())
+                        .tooltip(move |window, cx| Tooltip::new(title.clone()).build(window, cx)),
+                )
+                .child(tags.flex_none())
+                .child(actions.flex_none()),
+        )
+        .children(address.map(|address| {
+            div().w_full().min_w_0()
+                .font_family(ui::mono(cx)).text_size(rems(0.75)).text_color(muted)
+                .child(address)
+        }))
+        .child(
+            div().w_full().font_family(ui::mono(cx)).text_size(rems(0.78))
+                .child(fingerprint.unwrap_or("Fingerprint unavailable").to_owned()),
+        )
+        .into_any_element()
 }
 
 impl Render for KnownHosts {
@@ -631,9 +594,11 @@ impl Render for KnownHosts {
             "known-hosts-tabs",
             &["Lunport identities", "OpenSSH known_hosts"],
             self.tab,
-            move |index, _, cx| {
+            move |index, window, cx| {
                 let _ = view.update(cx, |view, cx| {
                     view.tab = index;
+                    let field = if index == 0 { &view.hosts_search } else { &view.search };
+                    field.update(cx, |input, cx| input.focus(window, cx));
                     cx.notify();
                 });
             },
@@ -645,12 +610,26 @@ impl Render for KnownHosts {
             self.openssh_tab(cx)
         };
         div()
+            .w_full()
+            .flex_none()
             .min_w_0()
             .flex()
             .flex_col()
-            .gap(rems(1.))
+            .gap(rems(0.75))
             .line_height(relative(1.5))
             .child(tabs)
-            .child(content)
+            .child(content.w_full())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn endpoints_keep_the_port_separate_and_escape_control_characters() {
+        assert_eq!(endpoint("web-1", 22), "web-1:22");
+        assert_eq!(endpoint("::1", 2222), "[::1]:2222");
+        assert_eq!(endpoint("web-1\n", 22), r"web-1\n:22");
     }
 }

@@ -62,7 +62,7 @@ const FORMATS: [(SetupFormat, &str); 3] = [
     (SetupFormat::Toml, "TOML · Codex"),
     (SetupFormat::Vscode, "JSON · VS Code"),
 ];
-const ACCESS: [&str; 3] = ["All access", "Allowed", "Not allowed"];
+const ACCESS: [&str; 3] = ["All resources", "With rules", "Without rules"];
 
 /// What a PostgreSQL connection's row says about its password, whether or not AI tools may run SQL on it.
 const NO_PASSWORD: &str =
@@ -780,7 +780,10 @@ impl AiAccess {
         self.limit_note = Some(match transfer_limit(&text) {
             None => ("Choose a transfer limit from 1 to 10240 MiB.".into(), true),
             Some(limit) => match self.core.set_ai_transfer_limit(limit) {
-                Ok(()) => (format!("Transfer limit saved: {limit} MiB."), false),
+                Ok(()) => {
+                    cx.refresh_windows();
+                    (format!("Transfer limit saved: {limit} MiB."), false)
+                }
                 Err(error) => (error, true),
             },
         });
@@ -845,6 +848,24 @@ impl AiAccess {
         cx.notify();
     }
 
+    pub(super) fn show_section(&mut self, section: &str, cx: &mut Context<Self>) {
+        self.tab = match section {
+            "AI operation approval" => Tab::Approvals,
+            "Connect an AI tool" => Tab::Clients,
+            _ => Tab::Resources,
+        };
+        if section == "Database access" {
+            self.view = View::Databases;
+        } else if section == "Resource access" {
+            self.view = View::Groups;
+        }
+        cx.notify();
+    }
+
+    fn editing_rules(&self) -> bool {
+        self.status.as_ref().is_some_and(|status| !status.enabled)
+    }
+
     /// The line tabs that choose a part of the settings.
     fn tabs(&self, cx: &mut Context<Self>) -> Div {
         let theme = cx.theme();
@@ -892,7 +913,8 @@ impl AiAccess {
     fn resources(&self, cx: &mut Context<Self>) -> Div {
         let section = settings_section(
             "Resource access",
-            "Group access includes subgroups and future members.",
+            if self.editing_rules() { "Saved rules apply when you enable AI access." }
+            else { "Manage the resources available to local AI tools." },
             true,
             cx,
         );
@@ -900,16 +922,9 @@ impl AiAccess {
             return section.child(hint("The connection library is unavailable.", cx));
         };
         let theme = cx.theme();
-        let (muted, border, primary) = (theme.muted_foreground, theme.border, theme.primary);
+        let (muted, border) = (theme.muted_foreground, theme.border);
         let card_ground = ui::mix(theme.group_box, gpui::transparent_black(), 0.3);
-        let header_ground = ui::mix(theme.muted, gpui::transparent_black(), 0.2);
         let footer_ground = ui::mix(theme.muted, gpui::transparent_black(), 0.1);
-        let status = self.status.as_ref();
-        let allowed_hosts = rows
-            .hosts
-            .iter()
-            .filter(|host| host.allowed || host.inherited)
-            .count();
         let mut card = div()
             .flex()
             .flex_col()
@@ -918,58 +933,14 @@ impl AiAccess {
             .border_color(border)
             .rounded(rems(0.7))
             .bg(card_ground);
-        if self.view != View::Databases {
-            card = card.child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(rems(0.75))
-                    .px(rems(1.))
-                    .py(rems(0.75))
-                    .border_b_1()
-                    .border_color(border)
-                    .bg(header_ground)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(rems(0.625))
-                            .child(
-                                ui::icon("shield-check")
-                                    .size(rems(1.25))
-                                    .text_color(primary),
-                            )
-                            .child(
-                                div()
-                                    .text_size(rems(0.875))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(match status {
-                                        None => "Permissions unavailable".to_owned(),
-                                        Some(_) => format!(
-                                            "{allowed_hosts} of {} hosts allowed",
-                                            rows.hosts.len()
-                                        ),
-                                    }),
-                            ),
-                    )
-                    .child(div().text_size(rems(0.75)).text_color(muted).child(
-                        if status.is_some_and(|status| !status.enabled) {
-                            "AI access is off · Rules are saved"
-                        } else {
-                            "On this device"
-                        },
-                    )),
-            );
-        }
         let mut views = vec![(View::Groups, "folder", "Groups", Some(rows.groups.len()))];
         views.push((View::Hosts, "server", "Hosts", Some(rows.hosts.len())));
         views.push((View::Databases, "database", "Databases", None));
         let mut pills = div()
-            .h(rems(2.))
+            .min_h(rems(2.))
             .p(gpui::px(3.))
             .flex()
+            .flex_wrap()
             .items_center()
             .rounded(rems(0.5))
             .bg(theme.muted);
@@ -1207,7 +1178,7 @@ impl AiAccess {
                 (true, None) => "Direct Group grant".to_owned(),
                 (false, Some(source)) => format!("Via {source}"),
                 (false, None) if partial => "Individual or subgroup grants".to_owned(),
-                (false, None) => "Includes subgroups".to_owned(),
+                (false, None) => String::new(),
             };
             let synced = library
                 .groups
@@ -1215,33 +1186,38 @@ impl AiAccess {
                 .is_some_and(|place| place.synced);
             let (row, generation, own) = (group.clone(), rows.generation.clone(), group.allowed);
             let name = shown(&group.name);
+            let editing = self.editing_rules();
             let action = if own {
                 ui::small_button(
                     ElementId::NamedInteger("ai-group-remove".into(), index as u64),
                     None,
-                    "Remove grant",
+                    if editing { "Remove rule" } else { "Remove grant" },
                 )
                 .ghost()
             } else if inherited.is_some() {
                 ui::small_button(
                     ElementId::NamedInteger("ai-group-separately".into(), index as u64),
                     None,
-                    "Allow separately",
+                    if editing { "Add direct rule" } else { "Allow separately" },
                 )
                 .ghost()
             } else {
                 ui::small_button(
                     ElementId::NamedInteger("ai-group-allow".into(), index as u64),
                     None,
-                    "Allow Group",
+                    if editing { "Add rule" } else { "Allow Group" },
                 )
                 .outline()
             }
             .disabled(unknown)
             .on_click(cx.listener(move |this, _, window, cx| {
                 let (row, generation) = (row.clone(), generation.clone());
-                let done = if own {
+                let done = if own && editing {
+                    format!("Removed the direct rule for {name}. AI access is off.")
+                } else if own {
                     format!("Removed the direct grant for {name}. Other grants still apply.")
+                } else if editing {
+                    format!("Saved the rule for {name} and its subgroups. AI access is off.")
                 } else {
                     format!("Allowed {name}, including its subgroups.")
                 };
@@ -1298,7 +1274,8 @@ impl AiAccess {
                                     .child("·")
                                     .child(if synced { "Synced" } else { "Local" })
                                     .child("·")
-                                    .child(grant),
+                                    .child("Includes subgroups and future members")
+                                    .when(!grant.is_empty(), |line| line.child("·").child(grant)),
                             ),
                     )
                     .child(
@@ -1373,33 +1350,38 @@ impl AiAccess {
                 (false, None) => group_path.clone().unwrap_or_else(|| "Ungrouped".into()),
             };
             let (id, own, name) = (host.id.clone(), host.allowed, shown(&host.name));
+            let editing = self.editing_rules();
             let action = if own {
                 ui::small_button(
                     ElementId::NamedInteger("ai-host-remove".into(), index as u64),
                     None,
-                    "Remove direct grant",
+                    if editing { "Remove rule" } else { "Remove direct grant" },
                 )
                 .ghost()
             } else if host.inherited {
                 ui::small_button(
                     ElementId::NamedInteger("ai-host-separately".into(), index as u64),
                     None,
-                    "Allow separately",
+                    if editing { "Add direct rule" } else { "Allow separately" },
                 )
                 .ghost()
             } else {
                 ui::small_button(
                     ElementId::NamedInteger("ai-host-allow".into(), index as u64),
                     None,
-                    "Allow host",
+                    if editing { "Add rule" } else { "Allow host" },
                 )
                 .outline()
             }
             .disabled(unknown)
             .on_click(cx.listener(move |this, _, window, cx| {
                 let id = id.clone();
-                let done = if own {
+                let done = if own && editing {
+                    format!("Removed the direct rule for {name}. AI access is off.")
+                } else if own {
                     format!("Removed the individual grant for {name}. Other grants still apply.")
+                } else if editing {
+                    format!("Saved the rule for {name}. AI access is off.")
                 } else {
                     format!("Allowed {name}.")
                 };
@@ -1602,7 +1584,7 @@ impl AiAccess {
                             .items_center()
                             .gap(rems(0.5))
                             .text_size(rems(0.75))
-                            .child("Direct SQL grant")
+                            .child(if self.editing_rules() { "Saved SQL rule" } else { "Direct SQL grant" })
                             .child(
                                 Switch::new(ElementId::NamedInteger(
                                     "ai-database".into(),
@@ -2278,9 +2260,9 @@ impl AiAccess {
             false,
             cx,
         )
-        .child(settings_group(cx).child(settings_row(
+        .child(settings_group(cx).child(super::frame::row(
             "Single-file transfer limit",
-            Some("1–10,240 MiB. The default is 1,024 MiB; changing the limit cancels active AI transfers and applies to new Files transfers."),
+            Some("1–10,240 MiB. The default is 1,024 MiB; changing the limit cancels active AI transfers and applies to new Files transfers.".into()),
             div()
                 .flex()
                 .items_center()
@@ -2311,37 +2293,7 @@ fn transfer_limit(text: &str) -> Option<u32> {
 
 /// A section of the settings: a heading over what it is for, under a rule unless it is the first.
 fn settings_section(title: &'static str, description: &'static str, first: bool, cx: &App) -> Div {
-    let theme = cx.theme();
-    div()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .when(!first, |section| {
-            section
-                .pt(rems(1.1))
-                .border_t_1()
-                .border_color(theme.border)
-        })
-        .child(
-            div()
-                .mb(rems(0.7))
-                .child(
-                    div()
-                        .text_size(rems(0.95))
-                        .line_height(relative(1.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .max_w(rems(42.))
-                        .mt(rems(0.35))
-                        .text_size(rems(0.8))
-                        .line_height(relative(1.6))
-                        .text_color(theme.muted_foreground)
-                        .child(description),
-                ),
-        )
+    super::frame::section(title, Some(description), first, cx)
 }
 
 /// Settings rows in a rounded card, each under a hairline.
@@ -2355,42 +2307,6 @@ fn settings_group(cx: &App) -> Div {
         .border_color(theme.border)
         .rounded(rems(0.5))
         .bg(theme.group_box)
-}
-
-/// A setting: its label over what it does, and its control at the right.
-fn settings_row(
-    label: &'static str,
-    description: Option<&'static str>,
-    control: AnyElement,
-    cx: &App,
-) -> Div {
-    div()
-        .min_h(rems(3.4))
-        .p(rems(0.8))
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(rems(1.))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .child(
-                    div()
-                        .text_size(rems(0.875))
-                        .line_height(relative(1.5))
-                        .child(label),
-                )
-                .children(description.map(|description| {
-                    div()
-                        .mt(rems(0.25))
-                        .text_size(rems(0.75))
-                        .line_height(relative(1.6))
-                        .text_color(cx.theme().muted_foreground)
-                        .child(description)
-                })),
-        )
-        .child(div().flex_none().flex().items_center().child(control))
 }
 
 fn hint(text: impl Into<SharedString>, cx: &App) -> Div {
@@ -2455,11 +2371,12 @@ pub(crate) fn sql_status(on: Option<bool>, granted: bool, route: RouteAccess) ->
     }
 }
 
-/// What a host's or a Group's badge says. A grant does nothing while AI access is off, so it reads as paused, as a database's does.
+/// Distinguish a saved rule from a live permission while AI access is off.
 fn access_label(on: Option<bool>, allowed: bool, partial: bool) -> &'static str {
     match on {
         None => "Unavailable",
-        Some(false) if allowed || partial => "Paused",
+        Some(false) if allowed || partial => "Rule saved",
+        Some(false) => "No rule",
         Some(_) if allowed => "Allowed",
         Some(true) if partial => "Partial",
         Some(_) => "Not allowed",
@@ -2551,9 +2468,9 @@ impl Render for AiAccess {
         let theme = cx.theme();
         let (warning, danger) = (theme.warning, theme.danger);
         let enabled = status.as_ref().is_some_and(|status| status.enabled);
-        let mut access = settings_group(cx).child(settings_row(
+        let mut access = settings_group(cx).child(super::frame::row(
             "Enable AI access",
-            Some("Controls local MCP requests on this device. Turning it off cancels pending requests and keeps your saved rules."),
+            Some("Controls local MCP requests on this device. Turning it off cancels pending requests and keeps your saved rules.".into()),
             Switch::new("ai-enabled")
                 .checked(enabled)
                 .disabled(status.is_none())
@@ -2599,6 +2516,31 @@ impl Render for AiAccess {
                     .child(
                         "The local AI service is unavailable. Restart Lunport to connect tools.",
                     ),
+            );
+        }
+        if let (Some(state), Some(rows)) = (&status, &self.rows) {
+            let hosts = rows.hosts.iter().filter(|host| host.allowed || host.inherited).count();
+            let databases = rows.databases.iter().filter(|db| db.allowed).count();
+            let summary = format!(
+                "{} · {hosts} {} · {databases} {}",
+                if !state.enabled { "AI access is off. Saved rules" }
+                else if !state.bridge_active { "AI service unavailable. Configured" }
+                else { "AI access is on. Configured" },
+                if hosts == 1 { "host" } else { "hosts" },
+                if databases == 1 { "database grant" } else { "database grants" },
+            );
+            access = access.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(rems(0.5))
+                    .px(rems(0.8))
+                    .py(rems(0.6))
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .text_size(rems(0.8))
+                    .child(ui::icon("shield-check").size(rems(1.)).text_color(theme.muted_foreground))
+                    .child(div().flex_1().min_w_0().child(summary)),
             );
         }
         let content = match self.tab {
@@ -2912,14 +2854,14 @@ mod tests {
     }
 
     #[test]
-    fn a_grant_reads_as_paused_while_ai_access_is_off() {
+    fn inactive_grants_are_saved_rules_while_sql_is_paused() {
         assert_eq!(access_label(None, true, false), "Unavailable");
         assert_eq!(access_label(Some(true), true, false), "Allowed");
         assert_eq!(access_label(Some(true), false, true), "Partial");
         assert_eq!(access_label(Some(true), false, false), "Not allowed");
-        assert_eq!(access_label(Some(false), true, false), "Paused");
-        assert_eq!(access_label(Some(false), false, true), "Paused");
-        assert_eq!(access_label(Some(false), false, false), "Not allowed");
+        assert_eq!(access_label(Some(false), true, false), "Rule saved");
+        assert_eq!(access_label(Some(false), false, true), "Rule saved");
+        assert_eq!(access_label(Some(false), false, false), "No rule");
     }
 
     #[test]

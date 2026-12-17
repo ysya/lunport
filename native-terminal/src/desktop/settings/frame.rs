@@ -17,6 +17,41 @@ pub(super) const PANE_GAP: f32 = 1.6;
 /// What a press or the keyboard does to one of the window's own controls.
 pub(super) type Activate = Rc<dyn Fn(&mut Window, &mut App)>;
 
+/// A temporary non-tab-stop at the start of the match. Once layout is known,
+/// move to its first control (or the enclosing palette card) without activating it.
+pub(crate) fn search_marker(name: &str, card: bool, cx: &App) -> Option<Div> {
+    let jump = cx.global::<super::Settings>().jump.as_ref().filter(|jump| jump.target == name)?;
+    let marker = jump.marker.clone();
+    let tint = ui::mix(cx.theme().primary, gpui::transparent_black(), 0.12);
+    Some(div().absolute().inset_0().bg(tint).when(jump.pending, |layer| {
+        let handle = marker.clone();
+        layer.child(div().track_focus(&handle).size_full().child(gpui::canvas(
+            move |bounds, window, _| {
+                let marker = marker.clone();
+                window.on_next_frame(move |window, cx| {
+                    let settings = cx.global_mut::<super::Settings>();
+                    if settings.window != Some(window.window_handle()) { return }
+                    let Some(jump) = settings.jump.as_mut().filter(|j| j.pending && j.marker == marker) else { return };
+                    jump.pending = false;
+                    let scroll = &jump.scroll;
+                    let y = scroll.offset().y + scroll.bounds().origin.y - bounds.origin.y + px(16.);
+                    scroll.set_offset(gpui::point(px(0.), y.clamp(-scroll.max_offset().height, px(0.))));
+                    if jump.target != "Language" {
+                        marker.focus(window);
+                        if card {
+                            window.focus_prev();
+                        } else {
+                            window.focus_next();
+                        }
+                    }
+                    window.refresh();
+                });
+            },
+            |_, _, _, _| {},
+        ).size_full()))
+    }))
+}
+
 /// The column a category's sections stand in, a little apart.
 pub(super) fn pane() -> Div {
     div().w_full().min_w_0().flex().flex_col().gap(rems(PANE_GAP))
@@ -30,7 +65,8 @@ pub(crate) fn section(
     cx: &App,
 ) -> Div {
     let theme = cx.theme();
-    div()
+    let title = title.into();
+    div().relative().children(search_marker(&title, false, cx))
         .flex_none()
         .min_w_0()
         .flex()
@@ -47,7 +83,7 @@ pub(crate) fn section(
                         .text_size(rems(0.95))
                         .line_height(relative(1.5))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(title.into()),
+                        .child(title),
                 )
                 .children(description.map(|description| {
                     div()
@@ -82,7 +118,7 @@ pub(crate) fn group(rows: impl IntoIterator<Item = AnyElement>, cx: &App) -> Div
         }))
 }
 
-/// A preference: its label over what it does, and its control at the right.
+/// Let wide controls move below the label before the description gets squeezed.
 pub(crate) fn row(
     label: impl Into<SharedString>,
     description: Option<SharedString>,
@@ -90,9 +126,11 @@ pub(crate) fn row(
     cx: &App,
 ) -> AnyElement {
     let muted = cx.theme().muted_foreground;
-    div()
+    let label = label.into();
+    div().relative().children(search_marker(&label, false, cx))
         .min_h(rems(3.4))
         .flex()
+        .flex_wrap()
         .items_center()
         .justify_between()
         .gap(rems(1.))
@@ -100,12 +138,12 @@ pub(crate) fn row(
         .child(
             div()
                 .flex_1()
-                .min_w_0()
+                .min_w(rems(10.))
                 .child(
                     div()
                         .text_size(rems(0.875))
                         .line_height(relative(1.5))
-                        .child(label.into()),
+                        .child(label),
                 )
                 .children(description.map(|description| {
                     div()

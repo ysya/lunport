@@ -518,7 +518,7 @@ impl UpdatePanel {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.controller.update(cx, |manager, cx| manager.check(cx))
                     }));
-                    buttons = buttons.child(if available { check.outline() } else { check });
+                    buttons = buttons.child(check.outline());
                 }
             }
             inner = inner.child(buttons);
@@ -639,7 +639,7 @@ impl Render for UpdatePanel {
                             .child(format!("Installed version {version}")),
                     ),
             );
-        let status = self.status(allowed, cx);
+        let status = self.status(allowed, cx).relative().children(crate::settings::search_marker("Software update", false, cx));
         let controller = self.controller.clone();
         let preferences = crate::settings::section("Update preferences", None, false, cx)
             .child(crate::settings::group(

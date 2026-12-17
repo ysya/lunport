@@ -8,6 +8,7 @@ use gpui::{AnyElement, Div, ElementId, FontWeight, Stateful, relative, rems};
 use gpui_component::{
     ActiveTheme, Disableable,
     button::ButtonVariants,
+    menu::{DropdownMenu, PopupMenu, PopupMenuItem},
     input::Input,
     select::Select,
 };
@@ -158,11 +159,10 @@ impl CloudDocument {
     /// The Accounts tab: gcloud on this computer, and its Google accounts.
     fn accounts_panel(&self, cx: &mut Context<Self>) -> Div {
         let theme = cx.theme();
-        let (success, warning, muted, danger) = (
+        let (success, warning, muted) = (
             theme.success,
             theme.warning,
             theme.muted_foreground,
-            theme.danger,
         );
         let data = self.accounts.as_ref();
         let gcloud = data.and_then(|data| data.cli.clone());
@@ -321,33 +321,28 @@ impl CloudDocument {
                                 .items_center()
                                 .gap(rems(0.5))
                                 .child(sign_in);
-                            if !row.active && row.sign_in != SignIn::Missing {
-                                let account = row.account.clone();
-                                buttons = buttons.child(
-                                    ui::small_button(id("cloud-activate"), None, "Make active")
-                                        .outline()
-                                        .disabled(!usable)
-                                        .on_click(cx.listener(move |v, _, w, cx| {
-                                            let action = AccountAction::Activate { account: account.clone() };
-                                            v.account_action(action, routes, active, w, cx)
-                                        })),
-                                );
-                            }
                             if row.sign_in != SignIn::Missing {
                                 let account = row.account.clone();
+                                let view = cx.weak_entity();
                                 buttons = buttons.child(
-                                    ui::small_button(id("cloud-remove"), None, "Remove…")
-                                        .ghost()
-                                        .text_color(if usable {
-                                            danger
-                                        } else {
-                                            ui::mix(danger, gpui::transparent_black(), 0.5)
-                                        })
+                                    ui::icon_button(id("cloud-actions"), "ellipsis", "Account actions")
                                         .disabled(!usable)
-                                        .on_click(cx.listener(move |v, _, w, cx| {
-                                            let action = AccountAction::Remove { account: account.clone() };
-                                            v.account_action(action, routes, active, w, cx)
-                                        })),
+                                        .dropdown_menu_with_anchor(gpui::Corner::TopRight, move |mut menu: PopupMenu, _, cx| {
+                                            if !active {
+                                                let (account, view) = (account.clone(), view.clone());
+                                                menu = menu.item(PopupMenuItem::new("Make active").icon(ui::icon("check"))
+                                                    .on_click(move |_, window, cx| {
+                                                        let action = AccountAction::Activate { account: account.clone() };
+                                                        let _ = view.update(cx, |v, cx| v.account_action(action, routes, active, window, cx));
+                                                    })).separator();
+                                            }
+                                            let (account, view) = (account.clone(), view.clone());
+                                            menu.item(ui::danger_item("Remove from gcloud…", Some("trash-2"), false, cx)
+                                                .on_click(move |_, window, cx| {
+                                                    let action = AccountAction::Remove { account: account.clone() };
+                                                    let _ = view.update(cx, |v, cx| v.account_action(action, routes, active, window, cx));
+                                                }))
+                                        }),
                                 );
                             }
                             review_row().child(about).child(buttons).into_any_element()

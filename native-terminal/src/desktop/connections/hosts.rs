@@ -677,59 +677,27 @@ impl Connections {
             if host.user.is_empty() { String::new() } else { format!(" · {}", host.user) }
         );
         let path = if host.path.is_empty() { "Ungrouped".to_owned() } else { host.path.clone() };
-        let mut actions = div()
-            .w(rems(if chosen && !selecting && editable { 5.75 } else { 2.25 }))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center();
-        if chosen && !selecting && editable {
-            let id = host.id.clone();
-            actions = actions.child(
-                Button::new(ElementId::NamedInteger("host-move".into(), index as u64))
-                    .ghost()
-                    .size(rems(1.75))
-                    .icon(ui::icon("folder-input").size(rems(0.875)))
-                    .tooltip("Move to group…")
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.open_organize(vec![id.clone()], Kind::Move, window, cx);
-                    })),
-            );
-        }
-        if chosen && !selecting {
-            let id = host.id.clone();
-            actions = actions.child(
-                Button::new(ElementId::NamedInteger("host-details".into(), index as u64))
-                    .ghost()
-                    .size(rems(1.75))
-                    .icon(ui::icon("info").size(rems(0.875)))
-                    .tooltip("Connection details")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        if !this.selecting && this.selected.as_deref() == Some(id.as_str()) {
-                            this.inspected = Some(id.clone());
-                            cx.notify();
-                        }
-                    })),
-            );
-        }
-        if editable && !selecting {
-            let id = host.id.clone();
-            actions = actions.child(
-                div().when(!chosen, |edit| edit.invisible().group_hover(CARD, |edit| edit.visible())).child(
-                    Button::new(ElementId::NamedInteger("host-edit".into(), index as u64))
-                        .ghost()
-                        .size(rems(1.75))
-                        .icon(ui::icon("pencil").size(rems(0.875)))
-                        .tooltip(SharedString::from(format!("Edit {}", host.name)))
+        let mut actions = div().flex_none().flex().items_center().pr(rems(0.4));
+        if !selecting {
+            let view = cx.weak_entity();
+            let (id, address, ready, iap) = (host.id.clone(), host.address.clone(), host.ready, host.iap);
+            let connect = id.clone();
+            actions = actions
+                .child(
+                    ui::icon_button(("host-connect", index), if ready { "arrow-up-right" } else { "pencil" },
+                        if ready { "Connect" } else { "Edit host…" })
+                        .disabled(!ready && !editable)
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            // The card under the button has its own press.
                             cx.stop_propagation();
-                            this.launch(Open::EditHost(id.clone()), window, cx)
+                            this.connect(&connect, ready, false, window, cx);
                         })),
-                ),
-            );
+                )
+                .child(
+                    ui::icon_button(("host-actions", index), "ellipsis", "Host actions")
+                        .dropdown_menu_with_anchor(gpui::Corner::TopRight, move |menu, _, cx| {
+                            host_menu(menu, &view, &id, &address, ready, iap, editable, cx)
+                        }),
+                );
         }
         let checkbox = selecting.then(|| {
             div()

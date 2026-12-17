@@ -29,6 +29,7 @@ pub(in super::super) fn smoke(window: &mut Window, cx: &mut App) {
         workspace.open_shell("web-1", window, cx);
         let second = workspace.layout.active;
         assert_ne!(first, second);
+        workspace.smoke_open_shells(window, cx);
         workspace.smoke_key_repair(first, second, window, cx);
 
         // The owned profile is empty, so its Files operation cannot reach a real server.

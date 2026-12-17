@@ -53,7 +53,6 @@ enum Choice {
 enum Trailing {
     None,
     Text(String),
-    Arrow,
     Environment(DatabaseEnvironment),
 }
 
@@ -264,15 +263,18 @@ impl Workspace {
             icon: Some("server"),
             title: host.name.clone(),
             detail: Some(host.address.clone()),
-            trailing: if host.ready { Trailing::Arrow } else { Trailing::Text(host.readiness.clone()) },
+            trailing: Trailing::Text(if host.ready { "Connect".into() } else { format!("Edit · {}", host.readiness) }),
             text: host.text.clone(),
         };
         let mut sessions = Vec::new();
+        // Connect reuses a live shell. A tmux tab on the same host is a different destination.
+        let mut open_shells = HashSet::new();
         let mut consoles = Vec::new();
         let mut console_ids = HashSet::new();
         for tab in &self.tabs {
             match &tab.content {
                 Content::Shell(shell) if !shell.ended => {
+                    open_shells.insert(shell.host_id.as_str());
                     let address = self.address(Some(&shell.host_id));
                     let host_text = hosts.iter().find(|h| h.id == shell.host_id).map(|h| h.text.clone()).unwrap_or_default();
                     sessions.push(Row {
@@ -281,7 +283,7 @@ impl Workspace {
                         title: tab.name.clone(),
                         text: format!("{} {address} SSH {host_text}", tab.name),
                         detail: Some(address),
-                        trailing: Trailing::Text(if shell.port.ready.get() { "Connected" } else { "Connecting…" }.into()),
+                        trailing: Trailing::Text(if shell.port.ready.get() { "Switch" } else { "Switch · Connecting…" }.into()),
                     });
                 }
                 Content::Tmux(view) if !view.read(cx).ended() => {
@@ -300,7 +302,7 @@ impl Workspace {
                         title: label.clone(),
                         text: format!("{label} {address} SSH tmux {host_text}"),
                         detail: Some(address),
-                        trailing: Trailing::Text(if read.connecting() { "Connecting…" } else { "Connected" }.into()),
+                        trailing: Trailing::Text(if read.connecting() { "Switch · Connecting…" } else { "Switch" }.into()),
                     });
                 }
                 Content::Database(_) | Content::Console(_) => {
@@ -317,7 +319,7 @@ impl Workspace {
                         choice: Choice::Database(tab.id),
                         icon: Some("database"),
                         title: tab.name.clone(),
-                        detail: None,
+                        detail: Some("Switch".into()),
                         trailing: environment.map_or(Trailing::None, Trailing::Environment),
                         text: format!("{} {target} {} {database_id}", tab.name, environment_word(environment)),
                     });
@@ -325,9 +327,11 @@ impl Workspace {
                 _ => {}
             }
         }
+        // An incomplete host still offers Edit alongside its existing sessions.
+        let show_host = |host: &HostRow| !host.ready || !open_shells.contains(host.id.as_str());
         let recent_ids = lunport_service::desktop_core::recent::ordered(
             &palette.recent,
-            hosts.iter().map(|host| host.id.as_str()),
+            hosts.iter().filter(|host| show_host(host)).map(|host| host.id.as_str()),
         );
         let recent: Vec<Row> = recent_ids
             .iter()
@@ -337,6 +341,9 @@ impl Workspace {
             .collect();
         let mut workspaces: Vec<_> = hosts.iter().filter(|host| host.ready)
             .filter_map(|host| palette.recent_tmux.get(&host.id).map(|workspace| (host, workspace)))
+            .filter(|(host, saved)| !self.tabs.iter().any(|tab| {
+                matches!(&tab.content, Content::Tmux(view) if view.read(cx).matches_workspace(&host.id, saved))
+            }))
             .collect();
         workspaces.sort_by(|a, b| b.1.updated_at.cmp(&a.1.updated_at));
         let recent_tmux = workspaces.into_iter().map(|(host, workspace)| {
@@ -347,11 +354,13 @@ impl Workspace {
                 text: format!("{title} tmux {}", host.text),
                 title,
                 detail: None,
-                trailing: Trailing::Arrow,
+                trailing: Trailing::Text("Resume".into()),
             }
         }).collect();
         let shown: Vec<&str> = recent_ids.iter().take(RECENT).copied().collect();
-        let others: Vec<Row> = hosts.iter().filter(|host| !shown.contains(&host.id.as_str())).map(host_row).collect();
+        let others: Vec<Row> = hosts.iter()
+            .filter(|host| show_host(host) && !shown.contains(&host.id.as_str()))
+            .map(host_row).collect();
         let saved: Vec<Row> = self
             .library
             .databases()
@@ -361,7 +370,7 @@ impl Workspace {
                 choice: Choice::SavedDatabase(db.id.clone()),
                 icon: Some("database"),
                 title: db.name.clone(),
-                detail: None,
+                detail: Some("Open console".into()),
                 trailing: db.environment.map_or(Trailing::None, Trailing::Environment),
                 text: format!("{} {} {} {}", db.name, db.target, environment_word(db.environment), db.id),
             })
@@ -401,7 +410,7 @@ impl Workspace {
             ("Open databases", consoles),
             ("Recent", recent),
             ("Recent tmux workspaces", recent_tmux),
-            ("All hosts", others),
+            ("Hosts", others),
             ("Saved databases", saved),
             ("Open below the database", below),
             ("Workspace", commands),
@@ -435,6 +444,18 @@ impl Workspace {
         };
         let query = palette.input.read(cx).value();
         self.palette_groups(palette, &query, cx).into_iter().flat_map(|(_, rows)| rows).collect()
+    }
+
+    /// Two open tabs are distinct destinations, even when both reuse one saved host.
+    pub(super) fn smoke_open_shells(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_palette(window, cx);
+        assert!(self.palette_hosts().iter().any(|host| host.id == "web-1" && host.ready));
+        self.palette.as_mut().unwrap().recent.insert("web-1".into(), 1);
+        let rows = self.palette_rows(cx);
+        let sessions = rows.iter().filter(|row| matches!(&row.choice, Choice::Session(_, Some(id)) if id == "web-1"));
+        assert_eq!(sessions.count(), 2);
+        assert!(!rows.iter().any(|row| matches!(&row.choice, Choice::Host(id, _) if id == "web-1")));
+        self.close_palette(window, cx);
     }
 
     /// The keys the palette answers before its search field sees them.
@@ -633,9 +654,6 @@ impl Workspace {
                     ),
                     Trailing::Environment(environment) => Some(
                         crate::connections::environment_badge(environment, cx).flex_none().into_any_element(),
-                    ),
-                    Trailing::Arrow => Some(
-                        ui::icon("arrow-up-right").size(rems(0.875)).text_color(theme.muted_foreground).into_any_element(),
                     ),
                 };
                 let title = div().truncate().font_weight(FontWeight::MEDIUM).child(row.title);
