@@ -23,12 +23,13 @@ pub struct Reply {
     pub retry_after: Option<Duration>,
     /// The service's own clock when it answered, from the reply's `Date`.
     served_at_ms: Option<u64>,
+    notifications: bool,
     body: Zeroizing<Vec<u8>>,
 }
 impl Reply {
     #[cfg(test)]
     pub(super) fn for_test(status:u16, body:&impl Serialize)->Self {
-        Self { status, retry_after:None, served_at_ms:None, body:Zeroizing::new(serde_json::to_vec(body).unwrap()) }
+        Self { status, retry_after:None, served_at_ms:None, notifications:false, body:Zeroizing::new(serde_json::to_vec(body).unwrap()) }
     }
     pub fn decode<T: DeserializeOwned>(&self) -> Result<T, AppError> {
         serde_json::from_slice(&self.body)
@@ -254,13 +255,41 @@ pub struct DeviceSession {
     pub device_state: DeviceState,
     pub auth_epoch: u64,
     bearer: Zeroizing<String>,
+    pub(super) notifications: bool,
     started: Instant,
     lifetime: Duration,
 }
 impl DeviceSession {
     #[cfg(test)]
     pub(crate) fn synthetic_for_test(account_id:String,device_state:DeviceState,auth_epoch:u64,lifetime:Duration)->Self {
-        Self{account_id,device_state,auth_epoch,bearer:Zeroizing::new("synthetic device grant".into()),started:Instant::now(),lifetime}
+        Self{account_id,device_state,auth_epoch,notifications:false,bearer:Zeroizing::new("synthetic device grant".into()),started:Instant::now(),lifetime}
+    }
+    pub(super) fn notification_request(
+        &self,
+        origin: &str,
+    ) -> Option<tokio_tungstenite::tungstenite::handshake::client::Request> {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        if !self.notifications
+            || self.expired()
+            || self.device_state != DeviceState::Active
+            || !super::wire::origin(origin)
+        {
+            return None;
+        }
+        let host = origin.strip_prefix("https://")?;
+        let mut request = format!("wss://{host}/v1/changes").into_client_request().ok()?;
+        let mut header = HeaderValue::from_str(&format!("Bearer {}", self.bearer.as_str())).ok()?;
+        header.set_sensitive(true);
+        request.headers_mut().insert(AUTHORIZATION, header);
+        request.headers_mut().insert(
+            reqwest::header::SEC_WEBSOCKET_PROTOCOL,
+            HeaderValue::from_static("lunport-changes-v1"),
+        );
+        request.headers_mut().insert(
+            reqwest::header::USER_AGENT,
+            HeaderValue::from_static(concat!("Lunport/", env!("CARGO_PKG_VERSION"))),
+        );
+        Some(request)
     }
     pub fn expired(&self) -> bool {
         self.started.elapsed() >= self.lifetime
@@ -384,6 +413,9 @@ impl Api {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| chrono::DateTime::parse_from_rfc2822(v).ok())
             .and_then(|served| u64::try_from(served.timestamp_millis()).ok());
+        let notifications = response.headers()
+            .get("x-lunport-notifications")
+            .is_some_and(|v| v == "1");
         let cap = cap.min(RESPONSE_CAP);
         if response
             .content_length()
@@ -402,6 +434,7 @@ impl Api {
             status,
             retry_after,
             served_at_ms,
+            notifications,
             body,
         })
     }
@@ -510,6 +543,7 @@ impl Api {
             ));
         };
         Ok(RegistrationOutcome::Accepted(DeviceSession {
+            notifications: reply.notifications,
             account_id: registered.account_id,
             device_state: registered.device_state,
             auth_epoch: registered.auth_epoch,

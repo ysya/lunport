@@ -550,6 +550,7 @@ it("serves built-in login through the private ingress without an OIDC provider",
     { authorization: "Bearer " + tokens.access_token },
   );
   expect(registered.status).toBe(200);
+  expect(registered.headers.get("x-lunport-notifications")).toBe("1");
   expect(await registered.json()).toMatchObject({
     account_locator: expect.stringMatching(/^[0-9a-f]{64}$/),
   });

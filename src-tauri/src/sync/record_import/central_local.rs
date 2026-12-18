@@ -568,6 +568,7 @@ pub(super) fn publish(env: &SyncEnv, j: &Journal, context: &Context) -> Result<(
     step(PublishStep::BeforeStateSave)?;
     context.verify(env, &authority.before)?;
     record_runtime::publish_local_material(env, &authority)?;
+    env.events.wake_after_edit();
     step(PublishStep::StateSaved)
 }
 
@@ -604,7 +605,7 @@ pub(crate) fn rename(
     drop(_life);
     let result = crate::sync::record_commands::overview(env)?;
     env.events.status();
-    env.events.wake();
+    env.events.wake_after_edit();
     Ok(result)
 }
 pub(crate) fn delete(
@@ -647,7 +648,7 @@ pub(crate) fn delete(
     drop(life);
     let result = crate::sync::record_commands::overview(env)?;
     env.events.status();
-    env.events.wake();
+    env.events.wake_after_edit();
     Ok(result)
 }
 

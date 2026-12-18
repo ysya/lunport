@@ -7,7 +7,7 @@
 //! reads again, so a pump that waited on the engine's reader while the engine waited on the pump's would stop both for good.
 
 use std::fmt;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
@@ -176,27 +176,8 @@ async fn fetch_token(tokens: &Arc<dyn TokenSource>, account: Option<&str>) -> Re
     }
 }
 
-/// The TLS side of the relay's WebSocket, built once: rustls with its provider named (this build has both of rustls's providers,
-/// reqwest's aws-lc-rs and the updater's ring, so rustls cannot choose a process default by itself and panics when asked to) and the
-/// system's root certificates; there is no way to skip verification.
 fn tls_connector() -> Result<Connector, IapError> {
-    static CONFIG: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
-    let config = CONFIG.get_or_init(|| {
-        let loaded = rustls_native_certs::load_native_certs();
-        let mut roots = rustls::RootCertStore::empty();
-        for certificate in loaded.certs {
-            let _ = roots.add(certificate);
-        }
-        if roots.is_empty() {
-            let why = loaded.errors.first().map_or_else(|| "none were found".to_string(), |error| error.to_string());
-            return Err(format!("no system root certificates could be loaded ({why})"));
-        }
-        rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
-            .with_safe_default_protocol_versions()
-            .map(|builder| Arc::new(builder.with_root_certificates(roots).with_no_client_auth()))
-            .map_err(|error| error.to_string())
-    });
-    config.clone().map(Connector::Rustls).map_err(IapError::Io)
+    crate::websocket_tls::connector().map_err(IapError::Io)
 }
 
 /// The WebSocket's own limits: a message a little over the codec's frame cap is refused before it is buffered whole (the default is 64 MiB).

@@ -76,6 +76,9 @@ impl SyncEvents for DesktopCore {
     fn wake(&self) {
         let _ = self.wake.send(Wake::Now);
     }
+    fn wake_after_edit(&self) {
+        let _ = self.wake.send(Wake::Edit);
+    }
     fn wake_implicit(&self) {
         let _ = self.wake.send(Wake::Implicit);
     }
@@ -131,7 +134,17 @@ impl DesktopCore {
             let owner = weak.upgrade()?;
             let credentials =
                 crate::sync::central::credentials::Background(owner.credentials.as_ref());
-            engine::background_round(&owner.env(&credentials))
+            let listener = weak.clone();
+            engine::background_round(&owner.env(&credentials), move |id, event| {
+                let Some(owner) = listener.upgrade() else { return };
+                let wake = crate::sync::central::changes::Changes::event(
+                    &mut owner.runtime.core.lock().unwrap().central_poll,
+                    id, event, std::time::Instant::now(),
+                );
+                if let Some(wake) = wake {
+                    let _ = owner.wake.send(wake);
+                }
+            })
         })
         .map_err(|e| e.to_string())?;
         Ok(())
@@ -145,7 +158,9 @@ impl DesktopCore {
         self.runtime.set_focused(focused, SystemClock.now_ms());
         if focused {
             earlier_connections::shown();
-            self.wake_implicit();
+            if self.runtime.core.try_lock().is_ok_and(|core| core.central_poll.needs_focus_pull()) {
+                self.wake_implicit();
+            }
         }
     }
 

@@ -1,8 +1,10 @@
 import { AUTHORITY_HEADER, authorityWitness } from "../src/security/authority";
 import { env } from "cloudflare:workers";
+import gateway from "../src/security/gateway";
 import {
   createExecutionContext,
   evictDurableObject,
+  runDurableObjectAlarm,
   runInDurableObject,
 } from "cloudflare:test";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -404,6 +406,137 @@ async function add(s: Awaited<ReturnType<typeof setup>>) {
     firstActor: (await s.renew()).actor!,
   };
 }
+describe("hibernating change subscriptions", () => {
+  async function ingress() {
+    const installation = random(16);
+    await env.SECURITY_FLOOR.getByName("floor:" + installation).provision(
+      installation, 2, env.LEGACY_RETIREMENT.idFromName(REGISTRY_WITNESS).toString(),
+    );
+    return (bearer: string, extra: Record<string, string> = {}) =>
+      gateway.fetch(new Request(origin + "/v1/changes", {
+        headers: {
+          upgrade: "websocket",
+          "sec-websocket-protocol": "lunport-changes-v1",
+          authorization: "Bearer " + bearer,
+          ...extra,
+        },
+      }), { ...env, CENTRAL_ORIGIN: origin, CENTRAL_ENABLED: "1", SECURITY_INSTALLATION: installation });
+  }
+  function accept(response: Response) {
+    expect(response.status).toBe(101);
+    expect(response.headers.get("sec-websocket-protocol")).toBe("lunport-changes-v1");
+    const socket = response.webSocket!;
+    socket.accept();
+    return socket;
+  }
+  function closed(socket: WebSocket) {
+    return new Promise<number>((resolve) =>
+      socket.addEventListener("close", (event) => resolve(event.code), { once: true }));
+  }
+
+  it("signals the other device only after a new version, without sending records", async () => {
+    const connect = await ingress(), s = await setup(), peer = await add(s);
+    const first = await s.renew(), second = await s.renew(peer.added, peer.credential);
+    const writer = accept(await connect(first.bearer));
+    const reader = accept(await connect(second.bearer));
+    const received: unknown[] = [];
+    writer.addEventListener("message", () => { received.push("echo"); });
+    reader.addEventListener("message", (event) => { received.push(event.data); });
+    await evictDurableObject(s.account, { webSockets: "hibernate" });
+    const vault = env.VAULT.getByName(s.actor.account + ":" + s.vault);
+    const entry = await record(peer.trusted, s.vault);
+    expect((await vault.push(first.actor!, [entry])).status).toBe(200);
+    await vi.waitFor(() => expect(received).toEqual(["changed"]));
+    expect((await vault.push(first.actor!, [entry])).status).toBe(200);
+    const stale = await record(peer.trusted, s.vault, "0", entry.header.record_id);
+    expect((await vault.push(first.actor!, [stale])).status).toBe(409);
+    const logout = closed(reader);
+    expect((await s.account.logout(second.actor!)).status).toBe(204);
+    expect(await logout).toBe(4001);
+    expect((await connect(second.bearer)).status).toBe(403);
+    expect(received).toEqual(["changed"]);
+    writer.close();
+  });
+
+  it("keeps only the hint lease when the short-lived data session expires", async () => {
+    const connect = await ingress(), s = await setup(), peer = await add(s);
+    const session = await s.renew(peer.added, peer.credential);
+    const reader = accept(await connect(session.bearer));
+    const message = new Promise<unknown>((resolve) =>
+      reader.addEventListener("message", (event) => resolve(event.data), { once: true }));
+    await runInDurableObject(s.account, (_, state) => {
+      state.storage.sql.exec("UPDATE sessions SET expires=0 WHERE id=?", session.proof.session.id);
+    });
+    const pull = (bearer: string) => centralPrivateFetch(
+      new Request(origin + "/v1/vaults/" + s.vault + "/records?since=0", {
+        headers: { authorization: "Bearer " + bearer },
+      }),
+      { ...env, CENTRAL_ENABLED: "1", CENTRAL_ORIGIN: origin },
+    );
+    expect((await connect(session.bearer)).status).toBe(403);
+    const vault = env.VAULT.getByName(s.actor.account + ":" + s.vault);
+    const entry = await record(peer.trusted, s.vault);
+    expect((await vault.push(peer.firstActor, [entry])).status).toBe(200);
+    expect(await message).toBe("changed");
+    expect((await pull(session.bearer)).status).toBe(403);
+    const fresh = await s.renew(peer.added, peer.credential);
+    expect(await (await pull(fresh.bearer)).json()).toMatchObject({ sequence: "1" });
+    const end = closed(reader);
+    expect((await s.account.logout(fresh.actor!)).status).toBe(204);
+    expect(await end).toBe(4001);
+  });
+
+  it("requires an active device, refuses browser access and drops revoked subscriptions", async () => {
+    const connect = await ingress(), s = await setup();
+    const pending = await s.renew(device(), random());
+    expect((await connect(pending.bearer)).status).toBe(403);
+    const active = await s.renew();
+    expect((await connect(active.bearer, { origin })).status).toBe(400);
+    expect((await connect(active.bearer, { "sec-websocket-protocol": "other" })).status).toBe(400);
+    expect((await connect(active.bearer, { upgrade: "" })).status).toBe(400);
+    const reader = accept(await connect(active.bearer));
+    const revoked = closed(reader);
+    await s.account.revokeAccess(s.identity, s.first.id);
+    expect(await revoked).toBe(4001);
+    expect((await connect(active.bearer)).status).toBe(403);
+  });
+
+  it("replaces a device connection and expires a quiet subscriber without another write", async () => {
+    const connect = await ingress(), s = await setup(), active = await s.renew();
+    const old = accept(await connect(active.bearer));
+    const replaced = closed(old);
+    const current = accept(await connect(active.bearer));
+    expect(await replaced).toBe(4001);
+    const ended = closed(current);
+    await runInDurableObject(s.account, (_, state) => {
+      const open = state.getWebSockets().filter((ws) => ws.readyState === WebSocket.OPEN);
+      expect(open).toHaveLength(1);
+      open[0].serializeAttachment({ ...open[0].deserializeAttachment(), expires: Date.now() - 1 });
+    });
+    expect(await runDurableObjectAlarm(s.account)).toBe(true);
+    expect(await ended).toBe(4001);
+  });
+
+  it("rejects application frames and enforces the lease independently of session renewal", async () => {
+    const connect = await ingress(), s = await setup(), active = await s.renew();
+    const socket = accept(await connect(active.bearer));
+    const refused = closed(socket);
+    socket.send("changed");
+    expect(await refused).toBe(1008);
+    const subscriber = accept(await connect(active.bearer));
+    const expired = closed(subscriber);
+    await runInDurableObject(s.account, async (_, state) => {
+      const ws = state.getWebSockets().find((ws) => ws.readyState === WebSocket.OPEN)!;
+      const grant = ws.deserializeAttachment();
+      expect(grant).toEqual({ device: s.first.id, epoch: s.actor.epoch, expires: expect.any(Number) });
+      expect(await state.storage.getAlarm()).not.toBeNull();
+      ws.serializeAttachment({ ...grant, expires: Date.now() - 1 });
+    });
+    await s.account.changed(random(16));
+    expect(await expired).toBe(4001);
+  });
+});
+
 describe("central device authorization and durable data", () => {
   it("retains a renewed pending device and a live enrollment when cleaning old pending identities", async () => {
     for (const liveRequest of [false, true]) {

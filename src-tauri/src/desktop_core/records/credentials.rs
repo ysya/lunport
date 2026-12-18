@@ -307,7 +307,7 @@ impl DesktopCore {
                 Ok(next)
             })?;
             env.events.status();
-            env.events.wake();
+            env.events.wake_after_edit();
             let (revision, invocation) = review
                 .into_inner()
                 .expect("successful host edit supplied its revision");

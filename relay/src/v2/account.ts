@@ -5,7 +5,7 @@ import {
   type RecoveryReadGrant,
 } from "./recovery";
 import { validConfirmation, type PairingConfirmation } from "./pairing";
-import type { DeviceProof, Identity, Principal, SessionProof } from "./auth";
+import { parseSession, sessionProof, type DeviceProof, type Identity, type Principal, type SessionProof } from "./auth";
 import {
   applyMembership,
   enrollmentCanonical,
@@ -81,6 +81,10 @@ type Session = {
   expires: number;
   revoked: number;
 };
+// A subscription can receive only a wake-up hint. It never authorizes a data request.
+const CHANGE_PROTOCOL = "lunport-changes-v1";
+const SUBSCRIPTION_MS = 12 * 60 * 60 * 1000;
+type Subscription = { device: string; epoch: number; expires: number };
 const SESSION_MS = 5 * 60 * 1000;
 const SCHEMA = `CREATE TABLE IF NOT EXISTS account_state (id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, secret_hash TEXT NOT NULL, device TEXT NOT NULL, epoch INTEGER NOT NULL, expires INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0);
@@ -102,6 +106,80 @@ function requestId(request: Enrollment): string {
 }
 /** Permanent account/security metadata has no idle-TTL deletion. OIDC is verified before RPC. */
 export class AccountStore extends DurableObject<Env> {
+  async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    if (
+      request.method !== "GET" || url.pathname !== "/v1/changes" || url.search ||
+      request.headers.get("upgrade")?.toLowerCase() !== "websocket" ||
+      request.headers.get("sec-websocket-protocol") !== CHANGE_PROTOCOL ||
+      request.headers.has("origin")
+    ) return new Response(null, { status: 400 });
+    const header = request.headers.get("authorization");
+    const token = header?.startsWith("Bearer ") && parseSession(header.slice(7));
+    if (!token) return new Response(null, { status: 401 });
+    const proof = await sessionProof(token.id, token.secret);
+    const actor = proof && this.authorize(proof, true);
+    if (!actor || actor.locator !== token.locator)
+      return new Response(null, { status: 403 });
+
+    // The attachment outlives hibernation. Never retain a bearer or any vault contents.
+    const expires = Date.now() + SUBSCRIPTION_MS;
+    const { 0: client, 1: server } = new WebSocketPair();
+    this.closeSubscriptions(actor.device);
+    this.ctx.acceptWebSocket(server, [actor.device]);
+    server.serializeAttachment({ device: actor.device, epoch: actor.epoch, expires });
+    if ((await this.ctx.storage.getAlarm()) === null)
+      await this.ctx.storage.setAlarm(expires);
+    return new Response(null, {
+      status: 101,
+      headers: { "sec-websocket-protocol": CHANGE_PROTOCOL },
+      webSocket: client,
+    });
+  }
+
+  private closeSubscriptions(device?: string): void {
+    for (const ws of this.ctx.getWebSockets(device))
+      if (ws.readyState === WebSocket.OPEN) ws.close(4001, "Resubscribe");
+  }
+
+  // No application messages from clients. Protocol pings are handled by the runtime.
+  webSocketMessage(ws: WebSocket): void {
+    ws.close(1008, "Receive only");
+  }
+
+  webSocketClose(ws: WebSocket): void {
+    if (ws.readyState !== WebSocket.CLOSED) ws.close();
+  }
+
+  async alarm(): Promise<void> {
+    let next = Infinity;
+    for (const ws of this.ctx.getWebSockets()) {
+      if (ws.readyState !== WebSocket.OPEN) continue;
+      const sub = ws.deserializeAttachment() as Subscription;
+      if (sub.expires <= Date.now()) ws.close(4001, "Resubscribe");
+      else next = Math.min(next, sub.expires);
+    }
+    if (Number.isFinite(next)) await this.ctx.storage.setAlarm(next);
+  }
+
+  /** Internal hint after a commit. A lost hint cannot advance a replica's checkpoint. */
+  changed(writer: string): void {
+    const sockets = this.ctx.getWebSockets();
+    if (!sockets.length) return;
+    const state = this.load();
+    for (const ws of sockets) {
+      if (ws.readyState !== WebSocket.OPEN) continue;
+      const sub = ws.deserializeAttachment() as Subscription;
+      if (!state || state.pending || sub.epoch !== state.epoch ||
+          sub.expires <= Date.now() || state.denied.includes(sub.device) ||
+          !state.trusted?.devices[sub.device]) {
+        ws.close(4001, "Resubscribe");
+      } else if (sub.device !== writer) {
+        ws.send("changed");
+      }
+    }
+  }
+
   register(
     identity: Identity,
     origin: string,
@@ -237,7 +315,8 @@ export class AccountStore extends DurableObject<Env> {
       !["ready", "rekey_pending"].includes(metadata.phase)
     )
       return { status: 409 };
-    return this.ctx.storage.transactionSync(() => {
+    let updated = false;
+    const result = this.ctx.storage.transactionSync(() => {
       const state = this.load();
       if (!this.allowed(state, actor)) return { status: 403 };
       if (state.version !== observed.version || state.pending)
@@ -252,6 +331,7 @@ export class AccountStore extends DurableObject<Env> {
         state.vaults[vault].epoch !== next.epoch ||
         state.vaults[vault].rekey !== next.rekey
       ) {
+        updated = true;
         state.vaults[vault] = next;
         state.version += 1;
         this.save(state);
@@ -261,6 +341,8 @@ export class AccountStore extends DurableObject<Env> {
         body: { epoch: next.epoch, rekey_pending: next.rekey },
       };
     });
+    if (updated) this.changed(actor.device);
+    return result;
   }
   private load(): Account | null {
     if (
@@ -530,6 +612,7 @@ export class AccountStore extends DurableObject<Env> {
       "UPDATE sessions SET revoked=1 WHERE id=?",
       actor.session,
     );
+    this.closeSubscriptions(actor.device);
     return { status: 204 };
   }
   private async enrollmentResult(
@@ -1259,6 +1342,8 @@ export class AccountStore extends DurableObject<Env> {
   }
   private async resumeBarrier(): Promise<Result> {
     let state = this.load();
+    // Membership, revocation and vault barriers invalidate the old subscription grants.
+    if (state?.pending) this.closeSubscriptions();
     if (!state?.pending)
       return {
         status: 200,

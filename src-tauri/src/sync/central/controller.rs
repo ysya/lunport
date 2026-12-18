@@ -666,6 +666,11 @@ fn establish_locked(
         } else {
             None
         };
+        if new_login || session.device_access_denied
+            || session.device.as_ref().is_none_or(|d| !d.notifications || d.device_state != DeviceState::Active)
+        {
+            core.central_poll.changes = Default::default();
+        }
         if new_login {
             // A verified fresh sign-in repairs local retry state. A server's
             // separate Retry-After deadline is never cleared by signing in.
@@ -720,7 +725,10 @@ fn resume_with_budget(
             Ok(true) => poll.access = Access::Open,
             Err(error) if error.may_pass() => poll.unavailable(),
             Err(error) if !super::request_budget::Budget::exhausted(error)
-                && error.to_string() != crate::sync::runtime::SUPERSEDED => poll.access = Access::SignIn,
+                && error.to_string() != crate::sync::runtime::SUPERSEDED => {
+                    poll.access = Access::SignIn;
+                    poll.changes = Default::default();
+                }
             _ => {}
         }
     }
@@ -911,6 +919,7 @@ pub fn sign_out(env: &SyncEnv) -> Result<Status, AppError> {
     {
         let mut core = env.runtime.core.lock().unwrap();
         core.central_session = None;
+        core.central_poll.changes = Default::default();
         core.adoption_read = None;
         core.migration_plan = None;
         core.migration_verifier = None;

@@ -864,7 +864,7 @@ export class VaultStore extends DurableObject<Env> {
         !(await this.migrationSources(journal.manifest))
       )
         return { status: 503 };
-      return this.ctx.storage.transactionSync(() => {
+      const result = this.ctx.storage.transactionSync(() => {
         const current = this.load(),
           latest = this.migrationJournal();
         if (!this.allowed(current, actor)) return { status: 403 };
@@ -949,6 +949,8 @@ export class VaultStore extends DurableObject<Env> {
         this.ctx.storage.sql.exec("DELETE FROM migration_versions");
         return this.migrationStatusResult(actor);
       });
+      if (result.status === 200) this.notifyPeers(observed.locator, actor.device);
+      return result;
     });
   }
   /** Internal callback: registry accepts a durable target commit, never a claimed hash. */
@@ -1840,7 +1842,7 @@ export class VaultStore extends DurableObject<Env> {
       receipts.push(receipt);
     }
     // Async signature/hash checks may yield to an install/revocation; final ACL is authoritative.
-    return this.ctx.storage.transactionSync(() => {
+    const result = this.ctx.storage.transactionSync(() => {
       const current = this.load();
       if (!this.allowed(current, actor)) return { status: 403 };
       if (this.migrationPending())
@@ -1911,5 +1913,17 @@ export class VaultStore extends DurableObject<Env> {
         },
       };
     });
+    // Notify only for newly committed versions. Replays and conflicts never wake peers.
+    if (result.status === 200 && accepted.length)
+      this.notifyPeers(observed.locator, actor.device);
+    return result;
+  }
+
+  private notifyPeers(locator: string, writer: string): void {
+    this.ctx.waitUntil(
+      this.env.ACCOUNT.getByName(locator).changed(writer).catch(() => {
+        // Delivery is best effort. The next authenticated pull repairs a missed hint.
+      }),
+    );
   }
 }

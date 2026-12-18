@@ -249,6 +249,7 @@ pub(in crate::sync::record_import) fn publish_vault_image(
             let mut core = env.runtime.core.lock().unwrap();
             core.save_blocked=Some("Cannot confirm central vault durability. Restart to reload; sources and stages are retained.".into());
             core.central_session = None;
+            core.central_poll.changes = Default::default();
         }
         return result;
     }
@@ -324,6 +325,7 @@ pub(in crate::sync::record_import) fn publish_vault_image(
         let mut core = env.runtime.core.lock().unwrap();
         core.save_blocked=Some("Central vault reached disk but durability is uncertain. Restart to reload; all sources and stages are retained.".into());
         core.central_session = None;
+        core.central_poll.changes = Default::default();
     }
     result
 }

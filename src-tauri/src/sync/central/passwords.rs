@@ -590,7 +590,7 @@ pub(crate) fn change(
     drop(_publication);
     drop(_life);
     env.events.status();
-    env.events.wake();
+    env.events.wake_after_edit();
     Ok(())
 }
 /// Signing out of the account puts the passwords the library holds out of reach on this device, even those saved since: they can
@@ -778,7 +778,7 @@ pub(crate) fn change_database(
     drop(_publication);
     drop(_life);
     env.events.status();
-    env.events.wake();
+    env.events.wake_after_edit();
     Ok(())
 }
 

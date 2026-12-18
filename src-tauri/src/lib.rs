@@ -29,6 +29,7 @@ mod session;
 mod settings_io;
 mod ssh;
 mod tray;
+mod websocket_tls;
 pub mod vault;
 
 /// Set to `1` by a client on the Lunport it starts (host_start.rs `host_command`).

@@ -140,6 +140,7 @@ pub(super) fn with_budget(
         round::require_success(env, &reply)?;
         let claims: PushReply = reply.decode()?;
         operation.claims(env, &claims)?;
+        report.pushed = true;
         env.runtime
             .core
             .lock()

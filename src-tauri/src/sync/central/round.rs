@@ -30,12 +30,48 @@ pub struct Polling {
     pub service_retry_at: Option<Instant>,
     pub failures: u32,
     pub requests: usize,
+    pub(crate) changes: super::changes::Changes,
+    last_completed: Option<Instant>,
+    unchanged: u32,
     pub(super) dispatch_cursor: Option<String>,
     /// The encryption key another device is making, as its rotation and how much of it the service holds, and since when it has stood
     /// there.
     pub(super) key_under_way: Option<((String, String), u64)>,
 }
 impl Polling {
+    pub(super) fn limit(&mut self, now: Instant, after: Duration) {
+        let deadline = now + after.max(Duration::from_secs(90));
+        self.service_retry_at = Some(self.service_retry_at.map_or(deadline, |known| known.max(deadline)));
+    }
+
+    pub(crate) fn needs_focus_pull(&self) -> bool {
+        !self.changes.online() && self.last_completed.is_none_or(|at| at.elapsed() >= Duration::from_secs(60))
+    }
+
+    fn record_round(&mut self, report: &Report) {
+        self.last_completed = report.completed.then(Instant::now);
+        self.unchanged = if report.completed && report.staged == 0 && !report.pushed {
+            self.unchanged.saturating_add(1)
+        } else {
+            0
+        };
+    }
+
+    fn idle_delay(&self) -> Duration {
+        if self.last_completed.is_none() || self.failures != 0 {
+            return Duration::ZERO;
+        }
+        if self.changes.online() {
+            return super::changes::SAFETY_POLL;
+        }
+        Duration::from_secs(match self.unchanged {
+            0 | 1 => 90,
+            2 => 300,
+            3 => 900,
+            _ => 1800,
+        })
+    }
+
     /// Notes that the service could not be used for now. One that asks for a pause is there, and is not asked again before its end.
     pub(super) fn unavailable(&mut self) {
         if self.service_retry_at.is_none_or(|deadline| deadline <= Instant::now()) {
@@ -61,6 +97,8 @@ pub struct Report {
     pub requests: usize,
     pub more: bool,
     pub staged: usize,
+    pub(super) pushed: bool,
+    pub(crate) deferred: bool,
     /// The round pulled every version the library holds, read them into this device's rows, and had nothing left to push: what the
     /// other devices have saved is in this device's library now.
     pub completed: bool,
@@ -117,10 +155,11 @@ pub fn next_delay(env: &SyncEnv) -> Duration {
         core.central_poll.failures,
     )
     .max(Duration::from_secs(90));
-    base.max(Duration::from_secs(
-        40 * core.central_poll.requests.min(64) as u64,
-    ))
-    .max(core.central_poll.retry_at.map_or(Duration::ZERO, |t| {
+    let poll = &core.central_poll;
+    let normal = base.max(poll.idle_delay())
+        .max(Duration::from_secs(40 * poll.requests.min(64) as u64));
+    let delay = poll.changes.reconnect_in().map_or(normal, |retry| normal.min(retry));
+    delay.max(core.central_poll.retry_at.map_or(Duration::ZERO, |t| {
         t.saturating_duration_since(Instant::now())
     }))
     .max(core.central_poll.service_retry_at.map_or(Duration::ZERO, |t| {
@@ -129,16 +168,8 @@ pub fn next_delay(env: &SyncEnv) -> Duration {
 }
 pub(crate) fn require_success(env: &SyncEnv, reply: &Reply) -> Result<(), AppError> {
     if reply.status == 429 {
-        let duration = reply
-            .retry_after
-            .unwrap_or(Duration::from_secs(90))
-            .max(Duration::from_secs(90));
-        let mut core = env.runtime.core.lock().unwrap();
-        let deadline = Instant::now() + duration;
-        core.central_poll.service_retry_at = Some(
-            core.central_poll
-                .service_retry_at
-                .map_or(deadline, |known| known.max(deadline)),
+        env.runtime.core.lock().unwrap().central_poll.limit(
+            Instant::now(), reply.retry_after.unwrap_or(Duration::from_secs(90)),
         );
     }
     reply.success()
@@ -160,23 +191,23 @@ pub(super) fn sync_now(env: &SyncEnv) -> Result<Report, AppError> {
 }
 pub fn sync_once(env: &SyncEnv) -> Result<Report, AppError> {
     if !configured(env) || !cooldown(env).is_zero() {
-        return Ok(Report::default());
+        return Ok(Report { deferred: true, ..Report::default() });
     }
     if env
         .runtime
         .syncing
         .swap(true, std::sync::atomic::Ordering::SeqCst)
     {
-        return Ok(Report::default());
+        return Ok(Report { deferred: true, ..Report::default() });
     }
     let running = Running(&env.runtime.syncing);
     let mut report = Report::default();
     let outcome = stage(env, &mut report);
-    drop(running);
     match &outcome {
         Ok(()) => {
             let mut core = env.runtime.core.lock().unwrap();
             core.central_poll.failures = 0;
+            core.central_poll.record_round(&report);
             core.central_poll.requests = report.requests;
             if core
                 .central_poll
@@ -194,15 +225,19 @@ pub fn sync_once(env: &SyncEnv) -> Result<Report, AppError> {
             }
         }
         Err(error) if error.to_string() == crate::sync::runtime::SUPERSEDED => {
-            env.runtime.core.lock().unwrap().central_poll.requests = report.requests;
+            let mut core = env.runtime.core.lock().unwrap();
+            core.central_poll.requests = report.requests;
+            core.central_poll.record_round(&Report::default());
         }
         Err(error) => {
             let mut core = env.runtime.core.lock().unwrap();
             core.central_poll.requests = report.requests.saturating_add(1).min(32);
+            core.central_poll.record_round(&Report::default());
             core.central_poll.failed(error);
             core.central_user_action = Some(error.to_string());
         }
     }
+    drop(running);
     env.events.status();
     if outcome.is_ok() && report.more {
         env.events.wake();
@@ -365,6 +400,33 @@ fn stage(env: &SyncEnv, report: &mut Report) -> Result<(), AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn idle_polls_grow_only_after_empty_completed_rounds_and_a_live_listener_supersedes_them() {
+        let mut poll = Polling::default();
+        assert!(poll.needs_focus_pull());
+        let empty = Report { completed: true, ..Report::default() };
+        for delay in [90, 300, 900, 1800, 1800] {
+            poll.record_round(&empty);
+            assert_eq!(poll.idle_delay(), Duration::from_secs(delay));
+            assert!(!poll.needs_focus_pull());
+        }
+        poll.last_completed = Some(Instant::now() - Duration::from_secs(61));
+        assert!(poll.needs_focus_pull());
+        let socket = super::super::changes::tests::connected(&mut poll);
+        assert!(!poll.needs_focus_pull());
+        assert_eq!(poll.idle_delay(), Duration::from_secs(21600));
+        drop(socket);
+        assert!(poll.needs_focus_pull());
+        poll.record_round(&Report { completed: true, staged: 1, ..Report::default() });
+        assert_eq!(poll.idle_delay(), Duration::from_secs(90));
+        poll.record_round(&empty);
+        poll.record_round(&empty);
+        poll.record_round(&Report { completed: true, pushed: true, ..Report::default() });
+        assert_eq!(poll.idle_delay(), Duration::from_secs(90));
+        poll.record_round(&Report { more: true, ..Report::default() });
+        assert_eq!(poll.idle_delay(), Duration::ZERO);
+    }
+
     #[test]
     fn a_network_that_is_away_is_tried_again_soon_and_a_failing_service_is_left_alone_for_longer() {
         let mut poll = Polling::default();

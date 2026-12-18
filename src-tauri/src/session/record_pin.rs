@@ -148,7 +148,7 @@ pub(crate) fn confirm(
             })
         })?;
     }
-    env.events.wake();
+    env.events.wake_after_edit();
     receipt.ok_or_else(|| failed("The confirmed key was not saved."))
 }
 

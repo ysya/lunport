@@ -187,7 +187,7 @@ pub fn delete_scoped(
     drop(life);
     let result = super::record_commands::overview(env)?;
     env.events.status();
-    env.events.wake();
+    env.events.wake_after_edit();
     Ok(result)
 }
 pub(crate) fn delete_error(error: super::record_repository::RepositoryError) -> AppError {

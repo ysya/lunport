@@ -218,7 +218,7 @@ pub(crate) fn remember_grant(env: &crate::sync::env::SyncEnv, name: &str, justif
         Ok(crate::sync::pam_records::remember(state, name, justification, duration_secs, None, now)
             .unwrap_or_else(|| state.clone()))
     })?;
-    env.events.wake();
+    env.events.wake_after_edit();
     Ok(())
 }
 
