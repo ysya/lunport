@@ -45,7 +45,7 @@ import { REGISTRY_WITNESS } from "../src/security/floor";
 import { freezeCanonical, type SignedFreeze } from "../src/v2/migration-freeze";
 import { migrationCanonical, type SignedMigration } from "../src/v2/migration";
 import { envelopeDigest } from "../src/v2/store";
-import { expectHistoryUsage } from "./helpers/history-usage";
+import { expectHistoryUsage, measureVaultSql } from "./helpers/history-usage";
 import { canonical } from "../src/v2/protocol";
 import { unlockCanonical, unlockDigest, type SignedUnlock } from "../src/v2/unlock";
 const origin = "https://relay.test";
@@ -297,6 +297,39 @@ it("stores only signed unlock ciphertext with current-device authorization, dura
   expect(observed).not.toContain("password_value");
   expect(observed).toContain('"revision":"2"');
 });
+async function retainedHistory(total: number, distinct: number) {
+  const s = await setup();
+  const vault = env.VAULT.getByName(s.actor.account + ":" + s.vault);
+  const first = await record(s.trusted, s.vault);
+  const initial = await vault.push(s.actor, [first]);
+  expect(initial.status).toBe(200);
+  await initial.arrayBuffer();
+  // Retain the signed first row and model the rest of a vault from an older Worker.
+  await runInDurableObject(vault, (_, ctx) => {
+    const sql = ctx.storage.sql;
+    sql.exec(
+      `WITH RECURSIVE hist(i) AS (VALUES(2) UNION ALL SELECT i+1 FROM hist WHERE i<?)
+       INSERT INTO versions SELECT i,printf('%064x',(i-2)%?),1+(i-2)/?,envelope,digest,history_hash
+       FROM hist,versions WHERE seq=1`,
+      total,
+      distinct - 1,
+      distinct - 1,
+    );
+    sql.exec(
+      "INSERT INTO operations SELECT printf('%032x',seq),digest,'{}' FROM versions WHERE seq>1",
+    );
+    sql.exec(
+      `INSERT INTO current_records SELECT record_id,revision,seq,envelope,digest,history_hash
+       FROM versions WHERE seq>?`,
+      total - distinct + 1,
+    );
+    sql.exec(
+      "UPDATE vault_state SET value=json_set(value,'$.sequence',?)",
+      total,
+    );
+  });
+  return { s, vault, first };
+}
 async function add(s: Awaited<ReturnType<typeof setup>>) {
   const added = device(),
     credential = random(),
@@ -756,6 +789,48 @@ describe("central device authorization and durable data", () => {
       first.header.operation_id,
     );
     expect((await vault.push(s.actor, [reused])).status).toBe(409);
+    await expectHistoryUsage(vault);
+  });
+  it("bounds push and replay reads after upgrading a large vault", async () => {
+    const { s, vault } = await retainedHistory(6000, 1000);
+    const next = await record(s.trusted, s.vault);
+    const backfill = await vault.push(s.actor, [next]);
+    expect(backfill.status).toBe(200);
+    await backfill.arrayBuffer();
+    await evictDurableObject(vault);
+    const entry = await record(s.trusted, s.vault);
+    const push = () => measureVaultSql(vault, (v) => v.push(s.actor, [entry]));
+    const written = await push();
+    expect(written.status).toBe(200);
+    expect(written.reads).toBeLessThan(300);
+    await evictDurableObject(vault);
+    const replay = await push();
+    expect(replay.body).toEqual(written.body);
+    expect(replay.reads).toBeLessThan(300);
+    expect(replay.writes).toBe(0);
+    const counts = await runInDurableObject(vault, (_, ctx) =>
+      ctx.storage.sql
+        .exec("SELECT sequence,records,receipts FROM record_counts")
+        .one(),
+    );
+    expect(counts).toEqual({ sequence: 6002, records: 1002, receipts: 6002 });
+    await expectHistoryUsage(vault);
+  });
+  it("caches a full vault even when its first upgraded push is rejected", async () => {
+    const { s, vault, first } = await retainedHistory(4096, 4096);
+    await runInDurableObject(vault, (_, ctx) => {
+      ctx.storage.sql.exec("DROP TABLE record_counts");
+    });
+    const extra = await record(s.trusted, s.vault);
+    const push = () => measureVaultSql(vault, (v) => v.push(s.actor, [extra]));
+    expect((await push()).status).toBe(413);
+    await evictDurableObject(vault);
+    const retry = await push();
+    expect(retry.status).toBe(413);
+    expect(retry.reads).toBeLessThan(300);
+    expect(retry.writes).toBe(0);
+    const edit = await record(s.trusted, s.vault, "1", first.header.record_id);
+    expect((await vault.push(s.actor, [edit])).status).toBe(200);
     await expectHistoryUsage(vault);
   });
   it("backfills retained history and admits a push up to the exact byte limit after upgrade", async () => {

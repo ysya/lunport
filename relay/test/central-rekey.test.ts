@@ -18,7 +18,7 @@ import {
 import { rekeyCanonical, verifyRekey, wrapsDigest } from "../src/v2/rekey";
 import { verifyControl, type ControlProof } from "../src/v2/store";
 import type { Principal } from "../src/v2/auth";
-import { expectHistoryUsage } from "./helpers/history-usage";
+import { expectHistoryUsage, measureVaultSql } from "./helpers/history-usage";
 const random = () =>
   Array.from(crypto.getRandomValues(new Uint8Array(32)), (v) =>
     v.toString(16).padStart(2, "0"),
@@ -268,10 +268,33 @@ describe("signed full-history rekey", () => {
         )
       ).status,
     ).toBe(200);
+    const usage = await runInDurableObject(s.child, (_, ctx) =>
+      ctx.storage.sql
+        .exec(
+          "SELECT staged,bytes FROM stage_usage WHERE name='rekey_versions'",
+        )
+        .one(),
+    );
+    expect(usage).toEqual({
+      staged: 2,
+      bytes: fixture.target_rows.reduce(
+        (sum, row) => sum + JSON.stringify(row.envelope).length,
+        0,
+      ),
+    });
     expect(
       (await s.child.commitRekey(s.actor, fixture.manifest.body.rotation_id))
         .status,
     ).toBe(200);
+    const latest = await runInDurableObject(s.child, (_, ctx) =>
+      ctx.storage.sql
+        .exec<{ envelope: string }>("SELECT envelope FROM current_records")
+        .one(),
+    );
+    expect(JSON.parse(latest.envelope)).toEqual(
+      fixture.target_rows[1].envelope,
+    );
+    await expectHistoryUsage(s.child);
     const recoverySource = await s.child.recoverySourceForGrant(grant, 2, 0);
     expect(recoverySource.status).toBe(200);
     expect(await recoverySource.json()).toEqual({
@@ -449,6 +472,40 @@ describe("signed full-history rekey", () => {
       ((await (await s.child.pull(fresh, 0)).json()) as any).records,
     ).toEqual(fixture.source_rows);
   });
+  it.each([false, true])(
+    "bounds the atomic switch cost for a full staged history (legacy schema: %s)",
+    async (legacy) => {
+      const s = await setup();
+      await begin(s);
+      await runInDurableObject(s.child, (_, ctx) => {
+        const sql = ctx.storage.sql;
+        if (legacy) {
+          sql.exec(`DROP TABLE rekey_source_digests;
+            CREATE TABLE rekey_source_digests (epoch INTEGER NOT NULL,seq INTEGER NOT NULL,
+              digest TEXT NOT NULL,PRIMARY KEY(epoch,seq));
+            CREATE INDEX versions_record ON versions(record_id,revision);`);
+        }
+        // Model already verified staging, retaining the original two revisions.
+        sql.exec(`WITH RECURSIVE hist(i) AS (VALUES(3) UNION ALL SELECT i+1 FROM hist WHERE i<16384)
+          INSERT INTO versions SELECT i,printf('%064x',(i-3)%4095),1+(i-3)/4095,'{}','old','source' FROM hist`);
+        sql.exec(`INSERT INTO current_records SELECT record_id,revision,seq,envelope,digest,history_hash
+          FROM versions WHERE seq>16384-4095`);
+        sql.exec(`INSERT INTO rekey_versions SELECT seq,record_id,revision,'{"updated":true}','new','target'
+          FROM versions`);
+        sql.exec(`UPDATE vault_state SET value=json_set(value,'$.sequence',16384,
+          '$.rekey.staged',16384,'$.rekey.historyHash','target',
+          '$.rekey.manifest.body.target_history_hash','target')`);
+      });
+      const result = await measureVaultSql(s.child, (v) =>
+        v.commitRekey(s.actor, fixture.manifest.body.rotation_id),
+      );
+      expect(result.status).toBe(200);
+      // Leave room for 16,384 staging inserts and both progress writes per page.
+      expect(result.writes).toBeLessThan(72_000);
+      expect(result.reads).toBeLessThan(100_000);
+      await expectHistoryUsage(s.child);
+    },
+  );
   it("rolls back replacement if the final durable write fails and permits an exact retry", async () => {
     const s = await setup();
     await begin(s);
