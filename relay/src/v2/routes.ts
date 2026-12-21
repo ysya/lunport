@@ -106,6 +106,7 @@ async function body(request: Request): Promise<Record<string, any> | Response> {
 }
 const paths = new Set([
   "/v1/info",
+  "/v1/changes",
   "/v1/register",
   "/v1/session",
   "/v1/account",
@@ -153,7 +154,7 @@ async function route(
   )
     return response({ status: 404 });
   const migration = !!match && match[2].startsWith("migration");
-  if (migration && !checkedIngress)
+  if ((migration || url.pathname === "/v1/changes") && !checkedIngress)
     return response({ status: 404 });
 
   const limiter = env.IP_LIMIT.getByName(
@@ -177,6 +178,7 @@ async function route(
             protocol: 2,
             features: [
               "central-accounts",
+              ...(checkedIngress ? ["change-notifications-v1"] : []),
               "account-unlock-v1",
               "ssh-password-sync-v1",
               "anchored-membership",
@@ -253,21 +255,25 @@ async function route(
       parsed.session_secret,
     );
     if (!proof) return response({ status: 400 });
-    return response(
-      await account.register(
-        identity,
-        config.origin,
-        proof,
-        parsed.device as any,
-        parsed.name as string,
-      ),
+    const registered = await account.register(
+      identity,
+      config.origin,
+      proof,
+      parsed.device as any,
+      parsed.name as string,
     );
+    if (!checkedIngress || !registered.ok) return registered;
+    // Advertise on session establishment so a returning device needs no discovery poll.
+    const result = new Response(registered.body, registered);
+    result.headers.set("x-lunport-notifications", "1");
+    return result;
   }
   const parsedSession = parseSession(token);
   if (!parsedSession) return response({ status: 401 });
+  const account = env.ACCOUNT.getByName(parsedSession.locator);
+  if (url.pathname === "/v1/changes") return account.fetch(request);
   const proof = await sessionProof(parsedSession.id, parsedSession.secret);
   if (!proof) return response({ status: 401 });
-  const account = env.ACCOUNT.getByName(parsedSession.locator);
   const data = !!match || url.pathname === "/v1/pull";
   const actor = await account.authorize(proof, data);
   if (!actor) return response({ status: 403 });

@@ -205,6 +205,25 @@ fn offline_import_preserves_original_container_and_atomically_installs_protected
     }
 }
 #[test]
+fn a_new_managed_key_wakes_the_worker_after_local_publication() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct Edits(AtomicBool);
+    impl crate::sync::env::SyncEvents for Edits {
+        fn status(&self) {}
+        fn wake(&self) { panic!("local imports should coalesce"); }
+        fn wake_after_edit(&self) { self.0.store(true, Ordering::SeqCst); }
+    }
+    let d = fixture();
+    let edits = Edits(AtomicBool::new(false));
+    let mut env = d.env();
+    env.events = &edits;
+    record_keys::import_local_scoped(
+        &env, "work", Zeroizing::new(test_keys::plain()), EntryOrigin::Imported, Some(&scope(&d)),
+    ).unwrap();
+    assert!(edits.0.load(Ordering::SeqCst));
+}
+
+#[test]
 fn expired_oauth_and_device_grants_do_not_prevent_offline_encrypted_local_creation() {
     let d = fixture();
     let session = expired_session(&d);

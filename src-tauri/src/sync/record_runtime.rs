@@ -786,6 +786,7 @@ fn persist_candidate(
         })
     }) {
         core.central_session = None;
+        core.central_poll.changes = Default::default();
         core.adoption_read = None;
         core.migration_plan = None;
         core.migration_verifier = None;
@@ -814,6 +815,7 @@ pub(crate) fn publish_replacement(
         if context.published.get(){
             core.save_blocked=Some("Device replacement reached disk but durability could not be confirmed. Restart Lunport to reload the saved owner; all identities and archives are retained.".into());
             core.central_session=None;
+            core.central_poll.changes = Default::default();
         }
         return Err(error);
     }
@@ -870,6 +872,7 @@ fn publish_central_material(
         if context.published.get() {
             core.save_blocked=Some("Central library reached disk but durability is uncertain. Restart to reload; all source material and stages are retained.".into());
             core.central_session = None;
+            core.central_poll.changes = Default::default();
             core.adoption_read = None;
             core.migration_plan = None;
             core.migration_verifier = None;

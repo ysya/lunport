@@ -70,7 +70,17 @@ CREATE TABLE IF NOT EXISTS flows(id TEXT PRIMARY KEY,value TEXT NOT NULL,expires
 CREATE TABLE IF NOT EXISTS codes(id TEXT PRIMARY KEY,secret_hash TEXT NOT NULL,subject TEXT NOT NULL,challenge TEXT NOT NULL,redirect TEXT NOT NULL,expires INTEGER NOT NULL,authenticated_at INTEGER NOT NULL,credential TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS auth_families(id TEXT PRIMARY KEY,subject TEXT NOT NULL,refresh_hash TEXT NOT NULL,access_hash TEXT NOT NULL,access_expires INTEGER NOT NULL,expires INTEGER NOT NULL,revoked INTEGER NOT NULL,authenticated_at INTEGER,renewed INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS spent_refresh(family TEXT NOT NULL,secret_hash TEXT NOT NULL,expires INTEGER NOT NULL,PRIMARY KEY(family,secret_hash));
-CREATE TABLE IF NOT EXISTS unconfirmed_refresh(family TEXT PRIMARY KEY,held_hash TEXT NOT NULL,expires INTEGER NOT NULL);`;
+CREATE TABLE IF NOT EXISTS unconfirmed_refresh(family TEXT PRIMARY KEY,held_hash TEXT NOT NULL,expires INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS refresh_counts(family TEXT PRIMARY KEY,n INTEGER NOT NULL CHECK(n>=0));
+CREATE INDEX IF NOT EXISTS flows_expiry ON flows(expires);
+CREATE INDEX IF NOT EXISTS codes_expiry ON codes(expires);
+CREATE INDEX IF NOT EXISTS auth_families_expiry ON auth_families(expires);
+CREATE TRIGGER IF NOT EXISTS expire_refresh_family AFTER DELETE ON auth_families BEGIN
+  UPDATE refresh_counts SET n=n-coalesce((SELECT n FROM refresh_counts WHERE family=OLD.id),0) WHERE family='';
+  DELETE FROM refresh_counts WHERE family=OLD.id;
+  DELETE FROM spent_refresh WHERE family=OLD.id;
+  DELETE FROM unconfirmed_refresh WHERE family=OLD.id;
+END;`;
 function failed(status = 400): Result {
   return { status };
 }
@@ -93,18 +103,30 @@ export class PasskeyStore extends DurableObject<Env> {
   private clean(now: number) {
     this.ctx.storage.sql.exec("DELETE FROM flows WHERE expires<=?", now);
     this.ctx.storage.sql.exec("DELETE FROM codes WHERE expires<=?", now);
-    this.ctx.storage.sql.exec(
-      "DELETE FROM spent_refresh WHERE expires<=?",
-      now,
-    );
-    this.ctx.storage.sql.exec(
-      "DELETE FROM unconfirmed_refresh WHERE expires<=?",
-      now,
-    );
+    // Every refresh record inherits its family's fixed expiry. Delete by family key.
     this.ctx.storage.sql.exec(
       "DELETE FROM auth_families WHERE expires<=?",
       now,
     );
+  }
+  /** Called inside the renewal transaction. The empty key holds the store-wide total. */
+  private hasRefreshCapacity(family: string): boolean {
+    const sql = this.ctx.storage.sql;
+    const count = (key: string) =>
+      sql.exec<{ n: number }>("SELECT n FROM refresh_counts WHERE family=?", key)
+        .toArray()[0]?.n;
+    let total = count("");
+    if (total === undefined) {
+      // Backfill existing families once, then keep both limits in sync even across rollbacks.
+      sql.exec(`INSERT INTO refresh_counts SELECT family,count(*) FROM spent_refresh GROUP BY family;
+        INSERT INTO refresh_counts SELECT '',coalesce(sum(n),0) FROM refresh_counts;
+        CREATE TRIGGER refresh_insert AFTER INSERT ON spent_refresh BEGIN
+          INSERT INTO refresh_counts VALUES(NEW.family,1) ON CONFLICT(family) DO UPDATE SET n=n+1;
+          UPDATE refresh_counts SET n=n+1 WHERE family='';
+        END;`);
+      total = count("");
+    }
+    return total !== undefined && total < 262144 && (count(family) ?? 0) < 10000;
   }
   private count(table: "flows" | "auth_families"): number {
     return this.ctx.storage.sql
@@ -821,18 +843,7 @@ export class PasskeyStore extends DurableObject<Env> {
         return 401;
       }
       if (now - family.renewed < 15_000) return 429;
-      if (
-        this.ctx.storage.sql
-          .exec<{ n: number }>(
-            "SELECT count(*) n FROM spent_refresh WHERE family=?",
-            parsed.family,
-          )
-          .one().n >= 10000 ||
-        this.ctx.storage.sql
-          .exec<{ n: number }>("SELECT count(*) n FROM spent_refresh")
-          .one().n >= 262144
-      )
-        return 401;
+      if (!this.hasRefreshCapacity(parsed.family)) return 401;
       // Either the token presented now, or the one of a pair that never arrived.
       this.ctx.storage.sql.exec(
         "INSERT INTO spent_refresh VALUES(?,?,?)",

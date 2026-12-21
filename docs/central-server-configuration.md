@@ -12,6 +12,14 @@ Each explicit server change creates an empty workspace, including when entering 
 
 Cloudflare stores account/device authority and encrypted Vault records in SQLite-backed Durable Objects. Docker keeps the equivalent storage in persistent volumes. Deployments should retain the independent security service, private core, installation identifier and monotonic security floor across updates. Never reuse a fresh-install migration history to overwrite existing namespaces.
 
+## Change notifications
+
+On servers advertising `change-notifications-v1`, allow WebSocket upgrades on `GET /v1/changes` through the same HTTPS gateway as sync requests. Forward the authorization header and keep it out of access logs. No additional Durable Object namespace or separate notification service is needed.
+
+After the first successful sync, an approved device subscribes to changes. The only message is `changed`. The app fetches and verifies encrypted changes over HTTPS after subscribing, reconnecting or receiving a notification. The subscription lasts up to 12 hours and grants no read or write access. Data requests still use short-lived device sessions. Signing out disconnects the listener. Membership changes require a new subscription.
+
+While connected, Lunport checks for missed changes every six hours. Local edits trigger sync after a short delay to combine nearby saves. If the server or proxy does not support WebSockets, the app keeps syncing over HTTPS and gradually increases the interval between empty checks to 30 minutes. **Sync now** requests an immediate check, subject to the server's retry delay.
+
 ## Account names and sign-in
 
 Lunport syncs through a server you run yourself. On your own server, choose **Create an account**, enter an email as the account name, and create a Passkey. Account names are trimmed and case-insensitive; plus tags and dots are preserved. Email is **not verified** and is **not an account recovery method**. There is no SMTP configuration, verification mail, email login link or email password reset. Keep a backup Passkey using the browser's Passkey management flow.

@@ -27,6 +27,10 @@ pub(crate) enum Wake {
     Now,
     /// 順便的喚醒(視窗取得焦點):退避期間要等到退避結束才跑。
     Implicit,
+    /// Coalesce a burst of local library writes.
+    Edit,
+    /// A live subscription ended. Shorten the safety poll without delaying local work.
+    Reconnect(Duration),
 }
 
 /// 背景執行緒的一次等待(每一輪結束時由 `round::next_delay` 與 `round::backoff_window` 決定):`deadline` 之前不跑下一輪,除非被喚醒(`runs_on`)。
@@ -69,12 +73,27 @@ impl Wait {
 /// 等到該跑下一輪了(回 `Ok`):`deadline` 到了,或收到一個現在就該跑的喚醒(`Wait::runs_on`)。退避期間收到順便的喚醒:收下、記著,退避一結束就跑(不必等到 `deadline`:
 /// 閒置的電腦輪詢間隔比退避長),沒有收到就等到 `deadline`。喚醒的通道斷了(app 結束)→ `Err`。
 fn wait_for_round(rx: &Receiver<Wake>, wait: &Wait) -> Result<(), RecvTimeoutError> {
-    let mut held = false;
+    let mut until = wait.deadline;
+    let mut edits_until = None;
+    let mut first_edit = None;
     loop {
-        let until = if held { wait.hold_until } else { wait.deadline };
-        match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+        let due = edits_until.map_or(until, |edits: Instant| edits.min(until));
+        let now = Instant::now();
+        if due <= now {
+            return Ok(());
+        }
+        match rx.recv_timeout(due - now) {
+            Ok(Wake::Edit) => {
+                let now = Instant::now();
+                let start = *first_edit.get_or_insert(now);
+                let end = (now + Duration::from_millis(500)).min(start + Duration::from_secs(2));
+                edits_until = Some(end.max(wait.hold_until));
+            }
+            Ok(Wake::Reconnect(delay)) => {
+                until = until.min((Instant::now() + delay).max(wait.hold_until));
+            }
             Ok(wake) if wait.runs_on(wake, Instant::now()) => return Ok(()),
-            Ok(_) => held = true,
+            Ok(_) => until = until.min(wait.hold_until),
             Err(RecvTimeoutError::Timeout) => return Ok(()),
             Err(e @ RecvTimeoutError::Disconnected) => return Err(e),
         }
@@ -98,23 +117,32 @@ fn worker_rounds(rx: Receiver<Wake>, mut round: impl FnMut() -> Option<(Duration
         while rx.try_recv().is_ok() {}
         // The desktop client uses central account sync exclusively. Legacy readers remain
         // available to explicit migration, but never run a background push/pull round.
-        wait = Wait::after_central_round(Instant::now(), round());
+        let schedule = round();
+        wait = Wait::after_central_round(Instant::now(), schedule);
     }
 }
 
-pub(crate) fn background_round(env: &SyncEnv) -> Option<(Duration, Duration)> {
+pub(crate) fn background_round(
+    env: &SyncEnv,
+    emit: impl Fn(&std::sync::Arc<()>, crate::sync::central::changes::Event) + Send + 'static,
+) -> Option<(Duration, Duration)> {
     if !crate::sync::central::round::configured(env) {
         return None;
     }
-    let completed = crate::sync::central::round::sync_once(env)
-        .is_ok_and(|report| report.completed);
-    if completed {
+    let result = crate::sync::central::round::sync_once(env);
+    if result.as_ref().is_ok_and(|report| report.completed) {
         crate::session::legacy_postgres_profiles::round_completed();
+        crate::sync::central::changes::Changes::start(&mut env.runtime.core.lock().unwrap(), emit);
     }
-    Some((
-        crate::sync::central::round::next_delay(env),
-        crate::sync::central::round::cooldown(env),
-    ))
+    // A foreground round may already be running when a hint arrives. Retry soon
+    // instead of inheriting the previous connected round's safety deadline.
+    let cooldown = crate::sync::central::round::cooldown(env);
+    let delay = if result.is_ok_and(|report| report.deferred) {
+        Duration::from_secs(2).max(cooldown)
+    } else {
+        crate::sync::central::round::next_delay(env)
+    };
+    Some((delay, cooldown))
 }
 
 /// 取不到同步鎖時要顯示的說明。
@@ -205,6 +233,35 @@ mod tests {
         let normal = Wait::after_round(now, second(45), Duration::ZERO);
         assert!(normal.runs_on(Wake::Implicit, now + second(1)) && normal.runs_on(Wake::Now, now + second(1)));
         assert!(Wait::launch(now).runs_on(Wake::Implicit, now));
+    }
+
+    #[test]
+    fn local_edits_share_a_short_wait_and_explicit_commands_bypass_it() {
+        let (tx, rx) = mpsc::channel();
+        let start = Instant::now();
+        let wait = Wait::after_central_round(start, Some((Duration::from_secs(5), Duration::ZERO)));
+        for _ in 0..50 {
+            tx.send(Wake::Edit).unwrap();
+        }
+        wait_for_round(&rx, &wait).unwrap();
+        assert!(start.elapsed() >= Duration::from_millis(500));
+        assert!(Instant::now() < wait.deadline);
+        assert!(rx.try_recv().is_err());
+        tx.send(Wake::Edit).unwrap();
+        tx.send(Wake::Now).unwrap();
+        let start = Instant::now();
+        wait_for_round(&rx, &wait).unwrap();
+        assert!(start.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn a_disconnect_shortens_a_safety_wait_but_respects_the_service_hold() {
+        let (tx, rx) = mpsc::channel();
+        let start = Instant::now();
+        let wait = Wait::after_central_round(start, Some((Duration::from_secs(5), Duration::from_millis(100))));
+        tx.send(Wake::Reconnect(Duration::from_millis(20))).unwrap();
+        wait_for_round(&rx, &wait).unwrap();
+        assert!(Instant::now() >= wait.hold_until && Instant::now() < wait.deadline);
     }
 
     #[test]

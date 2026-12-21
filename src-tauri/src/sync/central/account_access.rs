@@ -258,24 +258,18 @@ pub fn complete_revoke(
             !confirmed || view.barrier_pending,
         ))
     })();
-    let identity = env
-        .runtime
-        .core
-        .lock()
-        .unwrap()
-        .central_session
-        .as_ref()
-        .and_then(|s| s.identity.clone());
-    let tokens = std::sync::Arc::new(fresh.into_tokens());
-    env.runtime.core.lock().unwrap().central_session =
-        Some(std::sync::Arc::new(controller::Session {
-            profile: prepared.profile,
-            identity,
-            tokens,
-            device: None,
-            device_access_denied: true,
-            tokens_started: std::time::Instant::now(),
-        }));
+    let mut core = env.runtime.core.lock().unwrap();
+    let identity = core.central_session.as_ref().and_then(|s| s.identity.clone());
+    core.central_poll.changes = Default::default();
+    core.central_session = Some(std::sync::Arc::new(controller::Session {
+        profile: prepared.profile,
+        identity,
+        tokens: std::sync::Arc::new(fresh.into_tokens()),
+        device: None,
+        device_access_denied: true,
+        tokens_started: std::time::Instant::now(),
+    }));
+    drop(core);
     drop(lifecycle);
     env.events.status();
     // Independent of the action outcome, retain the fresh account login. A revoked/missing

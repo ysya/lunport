@@ -391,7 +391,7 @@ pub(crate) fn edit_records(
     apply_records(env, transform)?;
     let view = overview(env)?;
     env.events.status();
-    env.events.wake();
+    env.events.wake_after_edit();
     Ok(view)
 }
 /// Generation of this publication, for a subsequent credential update bound to the same host.

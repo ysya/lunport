@@ -369,6 +369,27 @@ fn normal_round_confirms_public_then_private_and_automatically_reuses_the_protec
     assert_eq!(round::sync_once(&f.d.env()).unwrap().requests, 1);
 }
 #[test]
+fn a_live_subscription_defers_empty_pulls_but_reconciles_a_missed_commit_and_stops_on_logout() {
+    use crate::sync::{central::changes, engine, transports};
+    let f = fixture();
+    let env = f.d.env();
+    let run = || engine::background_round(&env, |_, _| panic!("no second subscription")).unwrap();
+    run();
+    let mut stop = changes::tests::connected(&mut env.runtime.core.lock().unwrap().central_poll);
+    assert_eq!(run(), (Duration::from_secs(21600), Duration::ZERO));
+    let host = "0000000000000009";
+    remote_catalog(&f, |catalog| catalog.transports.push(iap_route(host)));
+    env.runtime.syncing.store(true, Ordering::SeqCst);
+    assert_eq!(run().0, Duration::from_secs(2));
+    env.runtime.syncing.store(false, Ordering::SeqCst);
+    assert_eq!(run().0, Duration::from_secs(21600));
+    assert_eq!(transports::get(&state(&f.d), host), Some(iap_route(host)));
+    controller::sign_out(&env).unwrap();
+    assert!(matches!(stop.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Closed)));
+    assert!(round::next_delay(&env) < Duration::from_secs(21600));
+}
+
+#[test]
 fn a_library_is_offline_while_it_retries_by_itself_and_asks_for_a_sign_in_only_once_one_is_needed() {
     let provider = Provider::new();
     let f = fixture_with_service(Service::with_issuer(None, &provider.server.url()));
@@ -401,6 +422,9 @@ fn a_library_is_offline_while_it_retries_by_itself_and_asks_for_a_sign_in_only_o
     round::sync_once(&f.d.env()).unwrap();
     assert_eq!((phase(), provider.renewals.load(Ordering::SeqCst)), ("ready", 1));
 
+    let mut stop = crate::sync::central::changes::tests::connected(
+        &mut f.d.runtime.core.lock().unwrap().central_poll,
+    );
     provider.answer.store(400, Ordering::SeqCst);
     for _ in 0..2 {
         lapse();
@@ -408,6 +432,7 @@ fn a_library_is_offline_while_it_retries_by_itself_and_asks_for_a_sign_in_only_o
         assert_eq!(phase(), "sign_in_required");
     }
     assert_eq!(provider.renewals.load(Ordering::SeqCst), 2, "a refused sign-in is not presented again");
+    assert!(matches!(stop.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Closed)));
 }
 /// Counts how often the interface is told that the state changed.
 #[derive(Default)]

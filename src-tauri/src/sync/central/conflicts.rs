@@ -436,7 +436,7 @@ pub(crate) fn resolve(
     drop(_vault);
     drop(life);
     env.events.status();
-    env.events.wake();
+    env.events.wake_after_edit();
     controller::status(env)
 }
 

@@ -105,7 +105,7 @@ pub(crate) fn record_directory<C: RecordContext>(app:&C, gcp:Arc<dyn crate::gcp:
             let(s,_)=crate::sync::record_runtime::snapshot(env)?;
             crate::sync::record_repository::get_host(&s,id.as_str()).map_err(|e|AppError::Other(e.to_string()))?;
                         crate::sync::record_runtime::mutate_records(env,|s|crate::sync::record_repository::pin_host_key(s,id.as_str(),endpoint,previous,candidate.clone(),now).map_err(|e|AppError::Other(e.to_string())))?;
-            env.events.wake();Ok::<_,AppError>(())
+            env.events.wake_after_edit();Ok::<_,AppError>(())
         }).map_err(|e|super::directory::DirectoryError::Failed(e.to_string()))?.map_err(|e|super::directory::DirectoryError::Failed(e.to_string()))),
     };
     let for_password = app.clone();
@@ -136,7 +136,7 @@ pub(crate) fn record_directory<C: RecordContext>(app:&C, gcp:Arc<dyn crate::gcp:
     .with_grant_memory(Box::new(move |host, name, justification, duration_secs| for_grant.read_env(|env| {
         let now = env.now();
         crate::sync::record_runtime::mutate_records(env, |s| Ok(crate::sync::pam_records::remember(s, name, justification, duration_secs, Some(host.as_str()), now).unwrap_or_else(|| s.clone())))?;
-        env.events.wake();
+        env.events.wake_after_edit();
         Ok::<_, AppError>(())
     }).map_err(|e| super::directory::DirectoryError::Failed(e.to_string()))?.map_err(|e| super::directory::DirectoryError::Failed(e.to_string()))))
 }

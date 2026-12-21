@@ -139,16 +139,21 @@ type VaultState = {
 };
 const ZERO = "0".repeat(64);
 const MAX_HISTORY_BYTES = 32 * 1024 * 1024;
+const MAX_UPLOAD_BYTES = MAX_HISTORY_BYTES - 256 * 1024;
 const MAX_HISTORY = 16384;
+const MAX_RECORDS = 4096;
 const MAX_RECEIPTS = 32768;
+const VERSION_COLUMNS =
+  "(seq INTEGER PRIMARY KEY, record_id TEXT NOT NULL, revision INTEGER NOT NULL, envelope TEXT NOT NULL, digest TEXT NOT NULL, history_hash TEXT NOT NULL)";
+const RECEIPT_COLUMNS =
+  "(operation_id TEXT PRIMARY KEY, digest TEXT NOT NULL, receipt TEXT NOT NULL)";
 const SCHEMA = `CREATE TABLE IF NOT EXISTS vault_state (id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS versions (seq INTEGER PRIMARY KEY, record_id TEXT NOT NULL, revision INTEGER NOT NULL, envelope TEXT NOT NULL, digest TEXT NOT NULL, history_hash TEXT NOT NULL);
-CREATE INDEX IF NOT EXISTS versions_record ON versions(record_id, revision);
+CREATE TABLE IF NOT EXISTS versions ${VERSION_COLUMNS};
 CREATE TABLE IF NOT EXISTS current_records (record_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, seq INTEGER NOT NULL, envelope TEXT NOT NULL, digest TEXT NOT NULL, history_hash TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS operations (operation_id TEXT PRIMARY KEY, digest TEXT NOT NULL, receipt TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS rekey_versions (seq INTEGER PRIMARY KEY,record_id TEXT NOT NULL,revision INTEGER NOT NULL,envelope TEXT NOT NULL,digest TEXT NOT NULL,history_hash TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS operations ${RECEIPT_COLUMNS} WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS rekey_versions ${VERSION_COLUMNS};
 CREATE TABLE IF NOT EXISTS rekey_commits (epoch INTEGER PRIMARY KEY,rotation_id TEXT UNIQUE NOT NULL,manifest TEXT NOT NULL,wraps TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS rekey_source_digests (epoch INTEGER NOT NULL,seq INTEGER NOT NULL,digest TEXT NOT NULL,PRIMARY KEY(epoch,seq));
+CREATE TABLE IF NOT EXISTS rekey_source_digests (epoch INTEGER NOT NULL,seq INTEGER NOT NULL,digest TEXT NOT NULL,PRIMARY KEY(epoch,seq)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS migration_journal (id INTEGER PRIMARY KEY CHECK(id=1),value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS migration_versions (seq INTEGER PRIMARY KEY,record_id TEXT NOT NULL,revision INTEGER NOT NULL,operation_id TEXT UNIQUE NOT NULL,envelope TEXT NOT NULL,digest TEXT NOT NULL,history_hash TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS migration_versions_record ON migration_versions(record_id,seq);
@@ -297,6 +302,76 @@ export class VaultStore extends DurableObject<Env> {
       "INSERT INTO migration_journal VALUES(1,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value",
       metadataJson(journal),
     );
+  }
+  /** Charge only newly accepted pages. This runs in the transaction that advances the journal. */
+  private reserveStage(
+    table: "migration_history" | "rekey_versions",
+    id: string,
+    after: number,
+    rows: number,
+    bytes: number,
+    records = 0,
+  ): boolean {
+    const sql = this.ctx.storage.sql;
+    sql.exec(`CREATE TABLE IF NOT EXISTS stage_usage (
+      name TEXT PRIMARY KEY, operation TEXT NOT NULL, staged INTEGER NOT NULL,
+      bytes INTEGER NOT NULL, records INTEGER NOT NULL) WITHOUT ROWID`);
+    if (after) {
+      type Usage = { bytes: number; records: number };
+      // An older Worker may have staged a prefix without updating this row.
+      const previous =
+        sql
+          .exec<Usage>(
+            "SELECT bytes,records FROM stage_usage WHERE name=? AND operation=? AND staged=?",
+            table,
+            id,
+            after,
+          )
+          .toArray()[0] ??
+        sql
+          .exec<Usage>(
+            `INSERT OR REPLACE INTO stage_usage
+        SELECT ?,?,?,coalesce(sum(length(envelope)),0),count(DISTINCT record_id)
+        FROM ${table} RETURNING bytes,records`,
+            table,
+            id,
+            after,
+          )
+          .one();
+      bytes += previous.bytes;
+      records += previous.records;
+    }
+    const limit =
+      table === "migration_history" ? MAX_UPLOAD_BYTES : MAX_HISTORY_BYTES;
+    if (bytes > limit || records > MAX_RECORDS) return false;
+    sql.exec(
+      "INSERT OR REPLACE INTO stage_usage VALUES(?,?,?,?,?)",
+      table,
+      id,
+      after + rows,
+      bytes,
+      records,
+    );
+    return true;
+  }
+  /** Keep partial history and receipts private until both tables can be published together. */
+  private prepareMigrationTables(): void {
+    const sql = this.ctx.storage.sql;
+    sql.exec(`CREATE TABLE IF NOT EXISTS migration_history ${VERSION_COLUMNS};
+      CREATE INDEX IF NOT EXISTS migration_history_record ON migration_history(record_id,seq);
+      CREATE TABLE IF NOT EXISTS migration_receipts ${RECEIPT_COLUMNS} WITHOUT ROWID;`);
+    // Older journals used a single staging table. Split its verified prefix only once.
+    if (
+      !sql.exec("SELECT seq FROM migration_versions LIMIT 1").toArray().length
+    )
+      return;
+    sql.exec(`INSERT INTO migration_history
+      SELECT seq,record_id,revision,envelope,digest,history_hash FROM migration_versions;
+      INSERT INTO migration_receipts SELECT operation_id,digest,json_object(
+        'operation_id',operation_id,'record_id',record_id,'revision',CAST(revision AS TEXT),
+        'sequence',CAST(seq AS TEXT),'digest',digest,'history_hash',history_hash)
+        FROM migration_versions;
+      DELETE FROM migration_versions;`);
   }
   private migrationObject(state: VaultState): boolean {
     return this.env.VAULT.idFromName(state.account + ":" + state.vault).equals(
@@ -701,14 +776,14 @@ export class VaultStore extends DurableObject<Env> {
         (after < journal.staged && after + envelopes.length > journal.staged)
       )
         return { status: 409 };
+      this.ctx.storage.transactionSync(() => this.prepareMigrationTables());
       let historyHash =
         after === 0
           ? ZERO
           : this.ctx.storage.sql
-              .exec<{ history_hash: string }>(
-                "SELECT history_hash FROM migration_versions WHERE seq=?",
-                after,
-              )
+              .exec<{
+                history_hash: string;
+              }>("SELECT history_hash FROM migration_history WHERE seq=?", after)
               .toArray()[0]?.history_hash;
       if (!historyHash) return { status: 409 };
       const rows: {
@@ -719,8 +794,7 @@ export class VaultStore extends DurableObject<Env> {
         sequence: number;
         revision: number;
       }[] = [];
-      const revisions = new Map<string, number>(),
-        ops = new Set<string>();
+      const ops = new Set<string>();
       for (const envelope of envelopes) {
         if (
           !(await verifyCurrentWrite(
@@ -733,23 +807,9 @@ export class VaultStore extends DurableObject<Env> {
           envelope.header.author !== journal.manifest.body.author
         )
           return { status: 403 };
-        const { record_id, operation_id } = envelope.header;
+        const { operation_id } = envelope.header;
         if (ops.has(operation_id)) return { status: 400 };
         ops.add(operation_id);
-        const previous =
-          revisions.get(record_id) ??
-          this.ctx.storage.sql
-            .exec<{ revision: number }>(
-              "SELECT revision FROM migration_versions WHERE record_id=? AND seq<=? ORDER BY seq DESC LIMIT 1",
-              record_id,
-              after,
-            )
-            .toArray()[0]?.revision ??
-          0;
-        if (safeNumber(envelope.header.expected_revision, true) !== previous)
-          return { status: 409 };
-        const revision = previous + 1;
-        revisions.set(record_id, revision);
         const digest = await envelopeDigest(envelope),
           sequence = after + rows.length + 1;
         historyHash = await hash(
@@ -760,30 +820,13 @@ export class VaultStore extends DurableObject<Env> {
             digest,
           ]),
         );
-        if (after < journal.staged) {
-          const prior = this.ctx.storage.sql
-            .exec<{ digest: string }>(
-              "SELECT digest FROM migration_versions WHERE seq=?",
-              sequence,
-            )
-            .toArray()[0];
-          if (prior?.digest !== digest) return { status: 409 };
-        } else if (
-          this.ctx.storage.sql
-            .exec(
-              "SELECT seq FROM migration_versions WHERE operation_id=?",
-              operation_id,
-            )
-            .toArray().length
-        )
-          return { status: 409 };
         rows.push({
           envelope,
           encoded: JSON.stringify(envelope),
           digest,
           historyHash,
           sequence,
-          revision,
+          revision: safeNumber(envelope.header.expected_revision, true) + 1,
         });
       }
       return this.ctx.storage.transactionSync(() => {
@@ -799,38 +842,80 @@ export class VaultStore extends DurableObject<Env> {
           !this.migrationCurrent(current, latest, actor)
         )
           return { status: 409 };
-        if (after < latest.staged) return this.migrationStatusResult(actor);
-        const bytes = this.ctx.storage.sql
-          .exec<{ bytes: number }>(
-            "SELECT COALESCE(SUM(LENGTH(envelope)),0) AS bytes FROM migration_versions",
+        // A concurrent commit can rename the staging tables during signature verification.
+        // Read them only after rechecking the journal, without yielding again.
+        const sql = this.ctx.storage.sql;
+        if (after < latest.staged) {
+          for (const row of rows) {
+            const prior = sql
+              .exec<{
+                digest: string;
+              }>("SELECT digest FROM migration_history WHERE seq=?", row.sequence)
+              .toArray()[0];
+            if (prior?.digest !== row.digest) return { status: 409 };
+          }
+          return this.migrationStatusResult(actor);
+        }
+        const revisions = new Map<string, number>();
+        for (const row of rows) {
+          const { record_id, operation_id } = row.envelope.header;
+          const previous =
+            revisions.get(record_id) ??
+            sql
+              .exec<{
+                revision: number;
+              }>("SELECT revision FROM migration_history WHERE record_id=? ORDER BY seq DESC LIMIT 1", record_id)
+              .toArray()[0]?.revision ??
+            0;
+          if (row.revision !== previous + 1) return { status: 409 };
+          revisions.set(record_id, row.revision);
+          if (
+            sql
+              .exec(
+                "SELECT operation_id FROM migration_receipts WHERE operation_id=?",
+                operation_id,
+              )
+              .toArray().length
           )
-          .one().bytes;
+            return { status: 409 };
+        }
         if (
-          bytes + rows.reduce((sum, row) => sum + row.encoded.length, 0) >
-          MAX_HISTORY_BYTES - 256 * 1024
+          !this.reserveStage(
+            "migration_history",
+            id,
+            after,
+            rows.length,
+            rows.reduce((sum, row) => sum + row.encoded.length, 0),
+            rows.filter((row) => row.revision === 1).length,
+          )
         )
           return { status: 413 };
-        const ids = new Set(
-          this.ctx.storage.sql
-            .exec<{ record_id: string }>(
-              "SELECT DISTINCT record_id FROM migration_versions",
-            )
-            .toArray()
-            .map((row) => row.record_id),
-        );
-        for (const row of rows) ids.add(row.envelope.header.record_id);
-        if (ids.size > 4096) return { status: 413 };
-        for (const row of rows)
-          this.ctx.storage.sql.exec(
-            "INSERT INTO migration_versions VALUES(?,?,?,?,?,?,?)",
+        for (const row of rows) {
+          const { record_id, operation_id } = row.envelope.header;
+          sql.exec(
+            "INSERT INTO migration_history VALUES(?,?,?,?,?,?)",
             row.sequence,
-            row.envelope.header.record_id,
+            record_id,
             row.revision,
-            row.envelope.header.operation_id,
             row.encoded,
             row.digest,
             row.historyHash,
           );
+          const receipt: Receipt = {
+            operation_id,
+            record_id,
+            revision: String(row.revision),
+            sequence: String(row.sequence),
+            digest: row.digest,
+            history_hash: row.historyHash,
+          };
+          sql.exec(
+            "INSERT INTO migration_receipts VALUES(?,?,?)",
+            operation_id,
+            row.digest,
+            JSON.stringify(receipt),
+          );
+        }
         this.saveMigration({
           ...latest,
           staged: after + rows.length,
@@ -864,7 +949,7 @@ export class VaultStore extends DurableObject<Env> {
         !(await this.migrationSources(journal.manifest))
       )
         return { status: 503 };
-      return this.ctx.storage.transactionSync(() => {
+      const result = this.ctx.storage.transactionSync(() => {
         const current = this.load(),
           latest = this.migrationJournal();
         if (!this.allowed(current, actor)) return { status: 403 };
@@ -877,65 +962,41 @@ export class VaultStore extends DurableObject<Env> {
           !this.migrationCurrent(current, latest, actor)
         )
           return { status: 409 };
-        const rows = this.ctx.storage.sql
-          .exec<{
-            seq: number;
-            record_id: string;
-            revision: number;
-            operation_id: string;
-            envelope: string;
-            digest: string;
-            history_hash: string;
-          }>("SELECT * FROM migration_versions ORDER BY seq")
-          .toArray();
+        this.prepareMigrationTables();
+        const sql = this.ctx.storage.sql;
+        const staged = sql
+          .exec<{ count: number; receipts: number; head: string }>(
+            `
+          SELECT count(*) AS count,
+            (SELECT count(*) FROM migration_receipts) AS receipts,
+            (SELECT history_hash FROM migration_history ORDER BY seq DESC LIMIT 1) AS head
+          FROM migration_history`,
+          )
+          .one();
         if (
-          rows.length !== journal.staged ||
-          rows.at(-1)?.history_hash !== journal.historyHash ||
-          this.ctx.storage.sql
-            .exec("SELECT seq FROM versions LIMIT 1")
-            .toArray().length ||
-          this.ctx.storage.sql
-            .exec("SELECT record_id FROM current_records LIMIT 1")
-            .toArray().length ||
-          this.ctx.storage.sql
-            .exec("SELECT operation_id FROM operations LIMIT 1")
-            .toArray().length
+          staged.count !== journal.staged ||
+          staged.receipts !== journal.staged ||
+          staged.head !== journal.historyHash ||
+          sql.exec("SELECT seq FROM versions LIMIT 1").toArray().length ||
+          sql.exec("SELECT record_id FROM current_records LIMIT 1").toArray()
+            .length ||
+          sql.exec("SELECT operation_id FROM operations LIMIT 1").toArray()
+            .length
         )
           return { status: 409 };
-        for (const row of rows) {
-          this.ctx.storage.sql.exec(
-            "INSERT INTO versions VALUES(?,?,?,?,?,?)",
-            row.seq,
-            row.record_id,
-            row.revision,
-            row.envelope,
-            row.digest,
-            row.history_hash,
-          );
-          this.ctx.storage.sql.exec(
-            "INSERT INTO current_records VALUES(?,?,?,?,?,?) ON CONFLICT(record_id) DO UPDATE SET revision=excluded.revision,seq=excluded.seq,envelope=excluded.envelope,digest=excluded.digest,history_hash=excluded.history_hash",
-            row.record_id,
-            row.revision,
-            row.seq,
-            row.envelope,
-            row.digest,
-            row.history_hash,
-          );
-          const receipt: Receipt = {
-            operation_id: row.operation_id,
-            record_id: row.record_id,
-            revision: String(row.revision),
-            sequence: String(row.seq),
-            digest: row.digest,
-            history_hash: row.history_hash,
-          };
-          this.ctx.storage.sql.exec(
-            "INSERT INTO operations VALUES(?,?,?)",
-            row.operation_id,
-            row.digest,
-            JSON.stringify(receipt),
-          );
-        }
+        // Only replace verified empty tables. A failed publication rolls the renames,
+        // latest records, usage triggers and journal back to the same staged prefix.
+        sql.exec(`INSERT INTO current_records
+          SELECT v.record_id,v.revision,v.seq,v.envelope,v.digest,v.history_hash
+          FROM migration_history v JOIN (
+            SELECT max(seq) AS seq FROM migration_history GROUP BY record_id
+          ) c ON v.seq=c.seq`);
+        sql.exec(`DROP TABLE versions;
+          DROP TABLE operations;
+          DROP INDEX migration_history_record;
+          ALTER TABLE migration_history RENAME TO versions;
+          ALTER TABLE migration_receipts RENAME TO operations;`);
+        this.historyUsage(true);
         this.save({
           ...current,
           version: current.version + 1,
@@ -946,9 +1007,10 @@ export class VaultStore extends DurableObject<Env> {
           ...latest,
           phase: latest.manifest.body.sources.length ? "committed" : "retired",
         });
-        this.ctx.storage.sql.exec("DELETE FROM migration_versions");
         return this.migrationStatusResult(actor);
       });
+      if (result.status === 200) this.notifyPeers(observed.locator, actor.device);
+      return result;
     });
   }
   /** Internal callback: registry accepts a durable target commit, never a claimed hash. */
@@ -1112,8 +1174,8 @@ export class VaultStore extends DurableObject<Env> {
       encoded,
     );
   }
-  /** Called inside the install or push transaction. Existing vaults backfill once. */
-  private historyUsage(): { count: number; bytes: number } {
+  /** Existing vaults backfill once. Publishing a new versions table also replaces its triggers. */
+  private historyUsage(rebuild = false): { count: number; bytes: number } {
     const sql = this.ctx.storage.sql;
     sql.exec(
       "CREATE TABLE IF NOT EXISTS history_usage (id INTEGER PRIMARY KEY CHECK(id=1), count INTEGER NOT NULL, bytes INTEGER NOT NULL)",
@@ -1123,15 +1185,19 @@ export class VaultStore extends DurableObject<Env> {
         "SELECT count,bytes FROM history_usage WHERE id=1",
       )
       .toArray()[0];
-    if (cached) return cached;
+    if (cached && !rebuild) return cached;
 
     const usage = sql
       .exec<{ count: number; bytes: number }>(
         "SELECT COUNT(*) AS count,COALESCE(SUM(LENGTH(envelope)),0) AS bytes FROM versions",
       )
       .one();
-    sql.exec("INSERT INTO history_usage VALUES(1,?,?)", usage.count, usage.bytes);
-    // Version rows are immutable. Migration appends rows and rekey deletes and replaces them.
+    sql.exec(
+      "INSERT OR REPLACE INTO history_usage VALUES(1,?,?)",
+      usage.count,
+      usage.bytes,
+    );
+    // Rotation replaces ciphertext in place and updates the byte total in the same transaction.
     sql.exec(`CREATE TRIGGER IF NOT EXISTS history_usage_insert AFTER INSERT ON versions BEGIN
       UPDATE history_usage SET count=count+1, bytes=bytes+LENGTH(NEW.envelope) WHERE id=1;
     END;
@@ -1139,6 +1205,30 @@ export class VaultStore extends DurableObject<Env> {
       UPDATE history_usage SET count=count-1, bytes=bytes-LENGTH(OLD.envelope) WHERE id=1;
     END;`);
     return usage;
+  }
+  /** A previous Worker can append rows without maintaining these counts. Rebuild once if it did. */
+  private recordCounts(sequence: number) {
+    const sql = this.ctx.storage.sql;
+    sql.exec(`CREATE TABLE IF NOT EXISTS record_counts (
+      id INTEGER PRIMARY KEY CHECK(id=1), sequence INTEGER NOT NULL,
+      records INTEGER NOT NULL, receipts INTEGER NOT NULL)`);
+    type Counts = { records: number; receipts: number };
+    return (
+      sql
+        .exec<Counts>(
+          "SELECT records,receipts FROM record_counts WHERE id=1 AND sequence=?",
+          sequence,
+        )
+        .toArray()[0] ??
+      sql
+        .exec<Counts>(
+          `INSERT OR REPLACE INTO record_counts
+      SELECT 1,?,(SELECT count(*) FROM current_records),(SELECT count(*) FROM operations)
+      RETURNING records,receipts`,
+          sequence,
+        )
+        .one()
+    );
   }
   private allowed(
     state: VaultState | null,
@@ -1302,14 +1392,14 @@ export class VaultStore extends DurableObject<Env> {
               },
             }
           : { status: 409, body: { error: "rekey_in_progress" } };
-      const count = this.ctx.storage.sql
-        .exec<{ count: number }>("SELECT COUNT(*) AS count FROM rekey_commits")
-        .one().count;
-      const proofs = this.ctx.storage.sql
-        .exec<{ count: number }>(
-          "SELECT COUNT(*) AS count FROM rekey_source_digests",
+      // Each committed manifest accounts for exactly one proof per source version.
+      const { count, proofs } = this.ctx.storage.sql
+        .exec<{ count: number; proofs: number }>(
+          `SELECT count(*) AS count,
+          coalesce(sum(json_extract(manifest,'$.body.source_sequence')),0) AS proofs
+          FROM rekey_commits`,
         )
-        .one().count;
+        .one();
       if (count >= 64 || proofs + state.sequence > 1048576)
         return { status: 413, body: { error: "checkpoint_capacity" } };
       this.ctx.storage.sql.exec("DELETE FROM rekey_versions");
@@ -1451,14 +1541,14 @@ export class VaultStore extends DurableObject<Env> {
         historyHash !== journal.manifest.body.target_history_hash
       )
         return { status: 409, body: { error: "target_digest_mismatch" } };
-      const usage = this.ctx.storage.sql
-        .exec<{ bytes: number }>(
-          "SELECT COALESCE(SUM(LENGTH(envelope)),0) AS bytes FROM rekey_versions",
-        )
-        .one().bytes;
       if (
-        usage + staged.reduce((sum, r) => sum + r.encoded.length, 0) >
-        MAX_HISTORY_BYTES
+        !this.reserveStage(
+          "rekey_versions",
+          id,
+          after,
+          staged.length,
+          staged.reduce((sum, r) => sum + r.encoded.length, 0),
+        )
       )
         return { status: 413 };
       for (const { row, encoded } of staged)
@@ -1512,11 +1602,13 @@ export class VaultStore extends DurableObject<Env> {
           journal.historyHash !== journal.manifest.body.target_history_hash
         )
           return { status: 409, body: { error: "staging_incomplete" } };
-        const count = this.ctx.storage.sql
-          .exec<{ count: number }>(
-            "SELECT COUNT(*) AS count FROM rekey_versions",
-          )
-          .one().count;
+        const sql = this.ctx.storage.sql;
+        const { count, bytes } = sql
+          .exec<{
+            count: number;
+            bytes: number;
+          }>("SELECT count(*) AS count,coalesce(sum(length(envelope)),0) AS bytes FROM rekey_versions")
+          .one();
         if (count !== state.sequence) return { status: 409 };
         const epoch = state.keyEpoch + 1;
         // Digests prove to offline clients that their known source prefix extends to the signed
@@ -1525,13 +1617,19 @@ export class VaultStore extends DurableObject<Env> {
           "INSERT INTO rekey_source_digests SELECT ?,seq,digest FROM versions",
           epoch,
         );
-        this.ctx.storage.sql.exec("DELETE FROM versions");
-        this.ctx.storage.sql.exec("DELETE FROM current_records");
-        this.ctx.storage.sql.exec(
-          "INSERT INTO versions SELECT seq,record_id,revision,envelope,digest,history_hash FROM rekey_versions",
-        );
-        this.ctx.storage.sql.exec(
-          "INSERT INTO current_records SELECT v.record_id,v.revision,v.seq,v.envelope,v.digest,v.history_hash FROM versions v JOIN (SELECT record_id,MAX(revision) AS revision FROM versions GROUP BY record_id) c ON c.record_id=v.record_id AND c.revision=v.revision",
+        // Staging checked the immutable sequence, record and revision. Keep their indexes
+        // and the original receipts, replacing only the fields that changed with the key.
+        for (const table of ["versions", "current_records"]) {
+          sql.exec(`UPDATE ${table} SET (envelope,digest,history_hash)=(
+            SELECT r.envelope,r.digest,r.history_hash FROM rekey_versions r
+            WHERE r.seq=${table}.seq AND r.record_id=${table}.record_id
+              AND r.revision=${table}.revision)`);
+        }
+        this.historyUsage();
+        sql.exec(
+          "UPDATE history_usage SET count=?,bytes=? WHERE id=1",
+          count,
+          bytes,
         );
         this.ctx.storage.sql.exec(
           "INSERT INTO rekey_commits VALUES(?,?,?,?)",
@@ -1840,7 +1938,7 @@ export class VaultStore extends DurableObject<Env> {
       receipts.push(receipt);
     }
     // Async signature/hash checks may yield to an install/revocation; final ACL is authoritative.
-    return this.ctx.storage.transactionSync(() => {
+    const result = this.ctx.storage.transactionSync(() => {
       const current = this.load();
       if (!this.allowed(current, actor)) return { status: 403 };
       if (this.migrationPending())
@@ -1851,26 +1949,28 @@ export class VaultStore extends DurableObject<Env> {
         return { status: 409, body: { error: "retry" } };
       if (conflicts.length)
         return { status: 409, body: { error: "revision_conflict", conflicts } };
-      const usage = this.historyUsage();
-      const count = this.ctx.storage.sql
-        .exec<{ count: number }>(
-          "SELECT COUNT(*) AS count FROM current_records",
+      if (accepted.length) {
+        const usage = this.historyUsage();
+        const counts = this.recordCounts(current.sequence);
+        const records =
+          counts.records +
+          accepted.filter((a) => a.receipt.revision === "1").length;
+        const operations = counts.receipts + accepted.length;
+        if (
+          usage.count + accepted.length > MAX_HISTORY ||
+          usage.bytes + accepted.reduce((sum, a) => sum + a.encoded.length, 0) >
+            MAX_UPLOAD_BYTES ||
+          records > MAX_RECORDS ||
+          operations > MAX_RECEIPTS
         )
-        .one().count;
-      const operations = this.ctx.storage.sql
-        .exec<{ count: number }>("SELECT COUNT(*) AS count FROM operations")
-        .one().count;
-      const additional = accepted.filter(
-        (a) => a.receipt.revision === "1",
-      ).length;
-      if (
-        usage.count + accepted.length > MAX_HISTORY ||
-        usage.bytes + accepted.reduce((sum, a) => sum + a.encoded.length, 0) >
-          MAX_HISTORY_BYTES - 256 * 1024 ||
-        count + additional > 4096 ||
-        operations + accepted.length > MAX_RECEIPTS
-      )
-        return { status: 413, body: { error: "vault_capacity" } };
+          return { status: 413, body: { error: "vault_capacity" } };
+        this.ctx.storage.sql.exec(
+          "INSERT OR REPLACE INTO record_counts VALUES(1,?,?,?)",
+          sequence,
+          records,
+          operations,
+        );
+      }
       for (const { envelope, encoded, receipt } of accepted) {
         const args = [
           receipt.record_id,
@@ -1911,5 +2011,17 @@ export class VaultStore extends DurableObject<Env> {
         },
       };
     });
+    // Notify only for newly committed versions. Replays and conflicts never wake peers.
+    if (result.status === 200 && accepted.length)
+      this.notifyPeers(observed.locator, actor.device);
+    return result;
+  }
+
+  private notifyPeers(locator: string, writer: string): void {
+    this.ctx.waitUntil(
+      this.env.ACCOUNT.getByName(locator).changed(writer).catch(() => {
+        // Delivery is best effort. The next authenticated pull repairs a missed hint.
+      }),
+    );
   }
 }

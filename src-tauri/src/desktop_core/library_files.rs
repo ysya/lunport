@@ -333,6 +333,7 @@ impl DesktopCore {
             let receipt =
                 record_import::confirm_generation(env, prepared, Some(review.generation))?;
             env.events.status();
+            env.events.wake_after_edit();
             Ok(receipt)
         })
         .map_err(|e| e.to_string())
@@ -347,6 +348,7 @@ impl DesktopCore {
         self.with_edit_env(|env| {
             let receipt = record_import::resume(env, id)?;
             env.events.status();
+            env.events.wake_after_edit();
             Ok(receipt)
         })
         .map_err(|e| e.to_string())

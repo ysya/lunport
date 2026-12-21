@@ -20,7 +20,7 @@ fn fresh(session: &Session, state: &SyncStateV3) -> Result<(), AppError> {
     }
     signed_in(session, state)
 }
-fn signed_in(session: &Session, state: &SyncStateV3) -> Result<(), AppError> {
+pub(super) fn signed_in(session: &Session, state: &SyncStateV3) -> Result<(), AppError> {
     let owner = state.local.central.as_ref().ok_or_else(invalid)?;
     let device = session.device.as_ref().ok_or_else(invalid)?;
     let identity = session.identity.as_ref().ok_or_else(invalid)?;

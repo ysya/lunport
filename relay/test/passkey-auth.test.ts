@@ -302,6 +302,88 @@ describe("built-in Passkey authentication on actual workerd", () => {
       ).toBe(403);
     }
   });
+  it("bounds renewal reads after upgrading a store with a long refresh history", async () => {
+    const { store, tokens } = await enroll();
+    const now = Date.now() + 20_000;
+    await runInDurableObject(store, (_, state) => {
+      state.storage.sql.exec(`WITH RECURSIVE history(n) AS (
+        VALUES(1) UNION ALL SELECT n+1 FROM history WHERE n<6000
+      ) INSERT INTO spent_refresh SELECT id, printf('%064x', n), expires FROM auth_families, history`);
+    });
+    const first = await store.refresh(origin, tokens.refresh_token, now);
+    expect(first.status).toBe(200);
+    const next = (first.body as any).refresh_token;
+    const measured = await runInDurableObject(store, async (instance, state) => {
+      const sql = state.storage.sql;
+      const original = sql.exec;
+      const exec = original.bind(sql);
+      const cursors: SqlStorageCursor<Record<string, SqlStorageValue>>[] = [];
+      sql.exec = <T extends Record<string, SqlStorageValue>>(
+        query: string,
+        ...args: SqlStorageValue[]
+      ) => {
+        const cursor = exec<T>(query, ...args);
+        cursors.push(cursor);
+        return cursor;
+      };
+      try {
+        const result = await instance.refresh(origin, next, now + 20_000);
+        return {
+          status: result.status,
+          reads: cursors.reduce((n, c) => n + c.rowsRead, 0),
+        };
+      } finally {
+        sql.exec = original;
+      }
+    });
+    expect(measured.status).toBe(200);
+    expect(measured.reads).toBeGreaterThan(0);
+    expect(measured.reads).toBeLessThan(50);
+  });
+  it("backfills refresh limits and releases only the expired family's history", async () => {
+    const { store, tokens } = await enroll();
+    const now = Date.now() + 20_000;
+    const family = tokens.refresh_token.split(".")[1];
+    const other = random(16);
+    await runInDurableObject(store, (_, state) => {
+      const sql = state.storage.sql;
+      sql.exec(`WITH RECURSIVE history(n) AS (
+        VALUES(1) UNION ALL SELECT n+1 FROM history WHERE n<9999
+      ) INSERT INTO spent_refresh SELECT id, printf('%064x', n), expires FROM auth_families, history`);
+      sql.exec(
+        "INSERT INTO auth_families SELECT ?,subject,refresh_hash,access_hash,access_expires,?,0,NULL,renewed FROM auth_families",
+        other,
+        now + 10_000,
+      );
+      sql.exec("INSERT INTO spent_refresh VALUES(?,?,?)", other, random(), now + 10_000);
+      sql.exec("INSERT INTO unconfirmed_refresh VALUES(?,?,?)", other, random(), now + 10_000);
+    });
+    const counts = () => runInDurableObject(store, (_, state) =>
+      Object.fromEntries(state.storage.sql.exec("SELECT family,n FROM refresh_counts").raw()),
+    );
+    const renewed = await store.refresh(origin, tokens.refresh_token, now);
+    expect(renewed.status).toBe(200);
+    expect(await counts()).toEqual({ "": 10001, [family]: 10000, [other]: 1 });
+    const next = (renewed.body as any).refresh_token;
+    expect((await store.refresh(origin, next, now + 20_000)).status).toBe(401);
+    expect(await counts()).toEqual({ "": 10000, [family]: 10000 });
+    await runInDurableObject(store, (_, state) => {
+      const sql = state.storage.sql;
+      expect(sql.exec("SELECT DISTINCT family FROM spent_refresh").toArray()).toEqual([{ family }]);
+      expect(sql.exec("SELECT family FROM unconfirmed_refresh").toArray()).toEqual([{ family }]);
+    });
+  });
+  it("enforces the global refresh limit even for a small family", async () => {
+    const { store, tokens } = await enroll();
+    const now = Date.now() + 20_000;
+    const first = await store.refresh(origin, tokens.refresh_token, now);
+    expect(first.status).toBe(200);
+    await runInDurableObject(store, (_, state) => {
+      state.storage.sql.exec("UPDATE refresh_counts SET n=262144 WHERE family=''");
+    });
+    const next = (first.body as any).refresh_token;
+    expect((await store.refresh(origin, next, now + 20_000)).status).toBe(401);
+  });
   it("rotates refresh families, treats refresh as non-fresh and revokes on actual spent-token replay only", async () => {
     const { store, tokens } = await enroll(),
       now = Date.now() + 20_000;
@@ -550,6 +632,7 @@ it("serves built-in login through the private ingress without an OIDC provider",
     { authorization: "Bearer " + tokens.access_token },
   );
   expect(registered.status).toBe(200);
+  expect(registered.headers.get("x-lunport-notifications")).toBe("1");
   expect(await registered.json()).toMatchObject({
     account_locator: expect.stringMatching(/^[0-9a-f]{64}$/),
   });

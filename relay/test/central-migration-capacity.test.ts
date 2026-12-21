@@ -1,6 +1,7 @@
 import { expect, it } from "vitest";
 import { evictDurableObject } from "cloudflare:test";
 import { setup } from "./helpers/migration";
+import { measureVaultSql } from "./helpers/history-usage";
 import { migrationCanonical } from "../src/v2/migration";
 const json = async (response: Response) => {
   expect(response.status).toBe(200);
@@ -15,12 +16,17 @@ it("migrates and reads all 16384 signed history rows across cold restarts", asyn
   expect(invalid.status).toBe(403);
   await invalid.body?.cancel();
   await json(await s.child.beginMigration(s.actor, s.manifest));
+  let reads = 0,
+    writes = 0;
   for (let after = 0; after < s.records.length; after += 32) {
     const batch = s.records.slice(after, after + 32);
-    const staged = await json(
-      await s.child.stageMigration(s.actor, s.operation, String(after), batch),
+    const staged = await measureVaultSql(s.child, (vault) =>
+      vault.stageMigration(s.actor, s.operation, String(after), batch),
     );
-    expect(staged.staged).toBe(String(after + batch.length));
+    expect(staged.status).toBe(200);
+    expect(staged.body).toMatchObject({ staged: String(after + batch.length) });
+    reads += staged.reads;
+    writes += staged.writes;
     if (after === 8192) {
       await evictDurableObject(s.child);
       expect((await json(await s.child.migrationStatus(s.actor))).staged).toBe(
@@ -28,9 +34,13 @@ it("migrates and reads all 16384 signed history rows across cold restarts", asyn
       );
     }
   }
-  expect(
-    (await json(await s.child.commitMigration(s.actor, s.operation))).phase,
-  ).toBe("retired");
+  const committed = await measureVaultSql(s.child, (vault) =>
+    vault.commitMigration(s.actor, s.operation),
+  );
+  expect(committed.status).toBe(200);
+  expect(committed.body).toMatchObject({ phase: "retired" });
+  expect(reads + committed.reads).toBeLessThan(500_000);
+  expect(writes + committed.writes).toBeLessThan(90_000);
   await evictDurableObject(s.child);
   let after = 0;
   while (after < s.records.length) {
