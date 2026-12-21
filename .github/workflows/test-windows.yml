@@ -130,7 +130,8 @@ jobs:
         run: cargo build --locked --profile ci
 
       - name: Native Windows workspace and tray
-        timeout-minutes: 12
+        # Mostly the desktop build, which this job does not cache; a slow runner needs over 12 minutes for it.
+        timeout-minutes: 20
         working-directory: .
         shell: pwsh
         run: |
