@@ -117,9 +117,14 @@ fn snapshot(env: &SyncEnv) -> Result<SyncStateV3, String> {
     Ok(record_runtime::snapshot(env).map_err(|e| e.to_string())?.0)
 }
 
-/// Whether `database` is the client's: one on its public IP is, and one reached through a host is when the client may use that host.
+/// An AWS profile is never granted by a database ID. In particular, Session Manager forwarding has no library host to authorize.
+pub(super) fn supported_route(database: &SavedDatabase) -> bool {
+    !database.rds().is_some_and(databases::RdsTarget::needs_profile)
+}
+
+/// A saved host on the route must also be usable by this client.
 fn visible(usable: &Usable, database: &SavedDatabase) -> bool {
-    database.route_host().is_none_or(|host| usable.has(host))
+    supported_route(database) && database.route_host().is_none_or(|host| usable.has(host))
 }
 
 /// The row `key` names among `rows`: by id, or else by exact name, which must name one row. Only the client's databases are searched,
@@ -480,7 +485,7 @@ fn save(
         commit(&record)?;
         let state = snapshot(env)?;
         let usable = Usable::of(&runtime.policy.lock().unwrap().clone(), &state)?;
-        let view = after.as_ref().and_then(|after| views(&state, ports).into_iter().find(|view| view.database.id == after.id));
+        let view = after.as_ref().and_then(|after| client_views(&usable, &state, ports).into_iter().find(|view| view.database.id == after.id));
         Ok(json!({"database": view.map(|view| view_json(&usable, &view)), "message": words.done}))
     })();
     runtime.record(McpAuditEntry {
@@ -575,6 +580,10 @@ pub(super) fn update(
     let state = snapshot(env)?;
     // A database the library cannot write now (paused) is refused by the save's dry run, in its sentence.
     let before = find_saved(&Usable::of(&policy, &state)?, &state, &changes.database)?.database;
+    // Replacing a server from a PostgreSQL URL would discard the saved RDS target and its TLS requirements.
+    if before.rds().is_some() {
+        return Err("Edit Amazon RDS connections in Lunport.".into());
+    }
     kinds::check_update(input, before.kind())?;
     // A running database is not changed: refused before the window, in the sentence the Databases page gets.
     ports.edit(&before.id, || Ok(()))?;
@@ -650,7 +659,10 @@ pub(super) fn start(
     let usable = Usable::of(&policy, &state)?;
     let saved = find_saved(&usable, &state, &key)?;
     let database = saved.database;
-    // Only a Cloud SQL instance has a local port to start.
+    // MCP can start local ports only for Cloud SQL.
+    if database.rds().is_some() {
+        return Err("MCP controls local ports for Cloud SQL only.".into());
+    }
     if !database.is_cloud_sql() {
         return Err(NO_LOCAL_PORT.into());
     }
@@ -736,7 +748,7 @@ pub(super) fn start(
             None => "The database is still starting; read list_databases for its state.".into(),
         };
         let current = snapshot(env)?;
-        let mut view = views(&current, ports).into_iter().find(|view| view.database.id == database.id).ok_or("The saved database no longer exists.")?;
+        let mut view = client_views(&usable, &current, ports).into_iter().find(|view| view.database.id == database.id).ok_or("The saved database no longer exists.")?;
         view.live = seen;
         Ok(json!({"database": view_json(&usable, &view), "message": message}))
     })();
@@ -789,6 +801,9 @@ pub(super) fn stop(env: &SyncEnv, runtime: &McpRuntime, ports: &DatabasePorts, i
     let state = snapshot(env)?;
     let usable = Usable::of(&policy, &state)?;
     let mut view = pick(client_views(&usable, &state, ports), &key, |view: &DatabaseView| &view.database)?;
+    if view.database.rds().is_some() {
+        return Err("MCP controls local ports for Cloud SQL only.".into());
+    }
     if !view.database.is_cloud_sql() {
         return Err(NO_LOCAL_PORT.into());
     }
@@ -856,7 +871,7 @@ pub(super) fn tool_definitions() -> Vec<Value> {
         json!({"name":"create_database","title":"Propose a new database","description":"Propose a new saved database: name, environment (dev, staging or prod) and, to connect through an allowed host, via_host. kind cloud_sql (the default) takes connection_name (project:region:instance), default_database, account, pam and local_port; kind postgres takes either url or host and user, with port, database, tls, ca_pem and options. Never send a password: Lunport asks the person for it when they connect. Lunport always asks the user before saving, including in Auto-log mode. Does not start the database or connect.","inputSchema":{"type":"object","properties":{"kind":kind,"name":name,"environment":environment,"connection_name":connection_name,"default_database":new_default_database,"account":account,"pam":pam,"local_port":new_local_port,"url":url,"host":server_host,"port":new_server_port,"user":user,"database":new_database,"tls":new_tls,"ca_pem":ca_pem,"options":options,"via_host":{"type":"string","description":"AI-approved stable host ID or exact unambiguous alias of the host to connect through (a Cloud SQL instance's private IP); omit it to connect directly (a Cloud SQL instance's public IP)."}},"required":["name","environment"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}}),
         json!({"name":"update_database","title":"Change a database","description":"Propose changes to a saved database this client may use, with the fields of its kind as create_database takes them; default_database is the database to open for either kind. A field given replaces that field only: via_host null connects directly, pam, ca_pem or options null removes it. A url replaces the server's host, port, user, database and tls with what it says, a part it leaves out taking its default (port 5432, the database named after the user, tls prefer); it keeps ca_pem, and keeps options unless it gives some, and it cannot come with those fields. The kind cannot change. Lunport always asks the user before saving and shows each change as old → new. A running database must be stopped first.","inputSchema":{"type":"object","properties":{"database":database,"name":name,"environment":environment,"connection_name":connection_name,"default_database":default_database,"account":account,"pam":pam,"local_port":local_port,"url":url,"host":server_host,"port":server_port,"user":user,"tls":tls,"ca_pem":ca_pem_or_null,"options":options_or_null,"via_host":{"type":["string","null"],"description":"AI-approved stable host ID or exact unambiguous alias of the host to connect through; null to connect directly."}},"required":["database"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}}),
         json!({"name":"delete_database","title":"Delete a database","description":"Propose deleting a saved database this client may use, with its port password on this computer and its saved sign-in password. Lunport always asks the user. A running database must be stopped first.","inputSchema":only_database.clone(),"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":true,"openWorldHint":false}}),
-        json!({"name":"start_database","title":"Start a database","description":"Start a saved Cloud SQL database's local port; a PostgreSQL server has none. Lunport requests the grants it needs, connects through its host and gets the Cloud SQL certificate, asking the user in its own windows. Follows Ask or Auto-log like start_tunnel. Answers when the port runs or fails, or after 90 seconds while it is still starting. Apps connect with the port password, which no tool returns.","inputSchema":only_database.clone(),"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":true}}),
+        json!({"name":"start_database","title":"Start a database","description":"Start a saved Cloud SQL database's local port. MCP controls local ports for Cloud SQL only. Lunport requests the grants it needs, connects through its host and gets the Cloud SQL certificate, asking the user in its own windows. Follows Ask or Auto-log like start_tunnel. Answers when the port runs or fails, or after 90 seconds while it is still starting. Apps connect with the port password, which no tool returns.","inputSchema":only_database.clone(),"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":true}}),
         json!({"name":"stop_database","title":"Stop a database","description":"Stop a saved Cloud SQL database's local port and close its connections. Never asks.","inputSchema":only_database,"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":true,"openWorldHint":false}}),
     ]
 }

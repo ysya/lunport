@@ -117,7 +117,8 @@ impl SqlService {
             .into_iter()
             .filter(|v| {
                 v.live.phase.busy()
-                    || (v.database.is_cloud_sql() && v.database.local_port.is_some())
+                    || ((v.database.is_cloud_sql() || v.database.rds().is_some())
+                        && v.database.local_port.is_some())
             })
             .map(|view| PortRow {
                 library_error: library_error.clone(),
@@ -261,6 +262,20 @@ impl DesktopCore {
         if sql.ports.running(id) {
             return Err("The database already has an active port.".into());
         }
+        if let Some(target) = db.rds() {
+            use crate::session::database_secrets::PasswordState;
+            if !target.iam
+                && !matches!(
+                    sql.secrets.state((sql.logins)(&db).as_ref(), &db),
+                    PasswordState::Saved | PasswordState::Remembered
+                )
+            {
+                return Err(
+                    "Save or remember the RDS database password before starting the local port."
+                        .into(),
+                );
+            }
+        }
         let attempt = RouteAttempt::new(Target::read(&state, id)?);
         let cancel = CancelToken::default();
         *routes.target.lock().unwrap() = Some(ApprovalTarget {
@@ -339,6 +354,9 @@ impl DesktopCore {
             return Err("The workspace is closing.".into());
         }
         let state = (sql.library)()?;
+        if !database.is_cloud_sql() {
+            return Err("AI clients can only start Cloud SQL ports.".into());
+        }
         let id = &database.id;
         let db = databases::startable(&state, id, Some(database))?;
         if sql.ports.running(id) {
@@ -416,7 +434,7 @@ impl PortRow {
     pub fn connection_url(&self, jdbc: bool) -> Result<String, String> {
         let db = &self.view.database;
         let port = self.address().ok_or("This database has no local port.")?;
-        let active = if db.account.is_none() {
+        let active = if db.is_cloud_sql() && db.account.is_none() {
             let dir = crate::gcp::auth::config_dir(
                 &|key| std::env::var(key).ok(),
                 dirs::home_dir().as_deref(),
@@ -426,12 +444,15 @@ impl PortRow {
         } else {
             None
         };
-        let user = crate::session::database_access::iam_user(
-            db.account
-                .as_deref()
-                .or(active.as_deref())
-                .unwrap_or("your-google-account"),
-        );
+        let user = match &db.server {
+            Some(server) => server.user.clone(),
+            None => crate::session::database_access::iam_user(
+                db.account
+                    .as_deref()
+                    .or(active.as_deref())
+                    .unwrap_or("your-google-account"),
+            ),
+        };
         let mut url = url::Url::parse(&format!("postgresql://127.0.0.1:{port}"))
             .map_err(|e| e.to_string())?;
         url.path_segments_mut()

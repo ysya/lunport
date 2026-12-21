@@ -1,8 +1,6 @@
 import { queryOptions } from "@tanstack/react-query";
 import { referenceInvoke } from "./ipc";
 import type { RecordOverview } from "./records";
-import type { HostTransport } from "@/bindings/HostTransport";
-import type { TransportKind } from "@/bindings/TransportKind";
 import type { PamCheck } from "@/bindings/PamCheck";
 import type { OsLoginProfileView } from "@/bindings/OsLoginProfileView";
 import type { PamStatusView } from "@/bindings/PamStatusView";
@@ -19,6 +17,9 @@ import type { PamScopeView } from "@/bindings/PamScopeView";
 import type { PamRoleView } from "@/bindings/PamRoleView";
 import type { PamScope } from "@/bindings/PamScope";
 import type { GrantRequestMemory } from "@/bindings/GrantRequestMemory";
+// The browser reference models Google Cloud only. The desktop supports both routes.
+type TransportKind = Extract<import("@/bindings/TransportKind").TransportKind, { type: "gcp_iap" }>;
+type HostTransport = Omit<import("@/bindings/HostTransport").HostTransport, "kind"> & { kind: TransportKind };
 export type {
   HostTransport,
   TransportKind,

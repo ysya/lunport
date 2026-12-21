@@ -57,7 +57,8 @@ pub(crate) async fn dial(endpoint: &Endpoint, tls: TlsMode, ca_pem: Option<&str>
     // A name the handshake cannot use is refused before anything is sent, too.
     server_name(endpoint, tls, first_ip(endpoint))?;
     let socket = connect(endpoint).await?;
-    negotiated(socket, endpoint, tls, encrypted).await
+    let ip = socket.peer_addr().map_or_else(|_| first_ip(endpoint), |addr| addr.ip());
+    negotiated(socket, endpoint, tls, encrypted, ip).await
 }
 
 /// Opens TCP to the first of `endpoint.addrs`, tried in order, that connects: the first step of `dial`. Each attempt but the last is
@@ -98,7 +99,8 @@ where
 /// Negotiates TLS on `socket`, opened by `connect`, as `tls` asks: the rest of `dial`, with the configuration built here.
 pub(crate) async fn negotiate(socket: TcpStream, endpoint: &Endpoint, tls: TlsMode, ca_pem: Option<&str>) -> io::Result<(BoxStream, TlsState)> {
     let encrypted = encryption(tls, ca_pem)?;
-    negotiated(socket, endpoint, tls, encrypted).await
+    let ip = socket.peer_addr().map_or_else(|_| first_ip(endpoint), |addr| addr.ip());
+    negotiated(socket, endpoint, tls, encrypted, ip).await
 }
 
 /// The TLS configuration `tls` needs; none for `Disable`.
@@ -109,13 +111,19 @@ fn encryption(tls: TlsMode, ca_pem: Option<&str>) -> io::Result<Option<Arc<Clien
     }
 }
 
+/// SSM provides a byte stream without a TCP peer address. Verify the RDS hostname.
+pub(super) async fn negotiate_rds(stream: BoxStream, endpoint: &Endpoint, pem: &str) -> io::Result<(BoxStream, TlsState)> {
+    let tls = TlsMode::VerifyFull;
+    negotiated(stream, endpoint, tls, encryption(tls, Some(pem))?, first_ip(endpoint)).await
+}
+
 /// The SSLRequest and the handshake on `socket`, with the configuration built already. A server named by a name the handshake cannot
 /// take is named by the address `socket` went to.
-async fn negotiated(mut socket: TcpStream, endpoint: &Endpoint, tls: TlsMode, encrypted: Option<Arc<ClientConfig>>) -> io::Result<(BoxStream, TlsState)> {
+async fn negotiated(mut socket: impl super::database_ports::Duplex + 'static, endpoint: &Endpoint, tls: TlsMode, encrypted: Option<Arc<ClientConfig>>, peer_ip: IpAddr) -> io::Result<(BoxStream, TlsState)> {
     let Some(config) = encrypted else {
         return Ok((Box::new(socket), TlsState::Plain));
     };
-    let name = server_name(endpoint, tls, socket.peer_addr().map_or_else(|_| first_ip(endpoint), |addr| addr.ip()))?;
+    let name = server_name(endpoint, tls, peer_ip)?;
     let mut request = [0u8; 8];
     request[..4].copy_from_slice(&8u32.to_be_bytes());
     request[4..].copy_from_slice(&SSL_REQUEST.to_be_bytes());

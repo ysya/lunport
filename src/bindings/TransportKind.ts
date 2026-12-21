@@ -2,7 +2,7 @@
 import type { PamCheck } from "./PamCheck";
 
 /**
- * The ways a host can be reached other than TCP. One variant so far.
+ * The ways a host can be reached other than TCP.
  */
 export type TransportKind = { "type": "gcp_iap", project: string, zone: string, instance: string, interface: string, 
 /**
@@ -16,4 +16,4 @@ os_login: boolean,
 /**
  * Require an in-flight Privileged Access Manager grant before connecting.
  */
-pam: PamCheck | null, };
+pam: PamCheck | null, } | { "type": "aws_ssm", account_id: string, region: string, instance: string, };

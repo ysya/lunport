@@ -121,7 +121,7 @@ impl Standing {
 
 /// The grant state of `transport`, over every entitlement it lists (`pam_status_for`).
 pub fn pam_status(gcp: &dyn GcpClient, transport: &HostTransport) -> PamStatusView {
-    let TransportKind::GcpIap { project, account, pam, .. } = &transport.kind;
+    let TransportKind::GcpIap { project, account, pam, .. } = &transport.kind else { return PamStatusView::none() };
     pam_status_for(gcp, account.as_deref(), project, pam.as_ref())
 }
 
@@ -173,12 +173,12 @@ pub(crate) fn pam_status_for(gcp: &dyn GcpClient, account: Option<&str>, project
     PamStatusView::none()
 }
 
-/// The routes of `records` whose host the library has, in host-id order. A route whose host is gone (deleted on another device, or in a
+/// The IAP routes of `records` whose host the library has, in host-id order. A route whose host is gone (deleted on another device, or in a
 /// space this computer does not keep) is ignored, as the Catalog's tunnels tolerate a host that is missing:
 /// the Access grants section names only hosts the person can see.
 pub(crate) fn live_routes(records: &SyncStateV3) -> Result<Vec<HostTransport>, String> {
     let hosts: BTreeSet<String> = repo::list_hosts(records).map_err(|error| error.to_string())?.into_iter().map(|view| view.host.id).collect();
-    Ok(transports::view(records).into_iter().filter(|route| hosts.contains(&route.host_id)).collect())
+    Ok(transports::view(records).into_iter().filter(|route| matches!(route.kind, TransportKind::GcpIap { .. }) && hosts.contains(&route.host_id)).collect())
 }
 
 /// Requests a grant on `entitlement` (one `transport` lists; the first it lists when none is named, as the connect does), remembers the
@@ -201,8 +201,9 @@ pub fn pam_request_with(
     poll_every: Duration,
     wait: Duration,
 ) -> Result<PamStatusView, String> {
-    let TransportKind::GcpIap { project, account, pam, .. } = &transport.kind;
-    let Some(pam) = pam else { return Err("This host's route requires no grant.".into()) };
+    let TransportKind::GcpIap { project, account, pam: Some(pam), .. } = &transport.kind else {
+        return Err("This host's route requires no grant.".into());
+    };
     let entitlement = match entitlement {
         Some(chosen) => pam.entitlements.iter().find(|listed| *listed == chosen).ok_or("This host's route does not list that entitlement.")?,
         None => pam.entitlements.first().ok_or("This host's route names no PAM entitlement.")?,
@@ -404,7 +405,9 @@ pub(crate) struct Probe {
 /// may supply and a connection dials. A host whose group settings need review has no effective port to trust, so the check, like the
 /// port check, declines.
 pub(crate) fn probe_target(records: &SyncStateV3, host_id: &str) -> Result<Probe, String> {
-    let TransportKind::GcpIap { project, zone, instance, interface, account, pam, .. } = transports::get(records, host_id).ok_or("This host has no Google Cloud IAP route.")?.kind;
+    let Some(TransportKind::GcpIap { project, zone, instance, interface, account, pam, .. }) = transports::get(records, host_id).map(|route| route.kind) else {
+        return Err("This host has no Google Cloud IAP route.".into());
+    };
     let host = repo::get_host(records, host_id).map_err(|error| error.to_string())?;
     if host.group_error.is_some() {
         return Err("Review the host’s group settings before checking it through IAP.".into());
@@ -532,7 +535,7 @@ mod tests {
     /// `iap()` with a PAM check on `entitlements`, as the panel sees a production host.
     fn with_pam(entitlements: &[&str]) -> HostTransport {
         let mut transport = iap();
-        let TransportKind::GcpIap { account, pam, .. } = &mut transport.kind;
+        let TransportKind::GcpIap { account, pam, .. } = &mut transport.kind else { panic!("expected a Google Cloud IAP route") };
         *account = Some("frank@example.com".into());
         *pam = Some(PamCheck { entitlements: entitlements.iter().map(|e| e.to_string()).collect(), location: "global".into(), duration_secs: 1800, justification: Some("restart app-api".into()) });
         transport
@@ -543,14 +546,14 @@ mod tests {
     fn pam_route(host_id: &str, account: Option<&str>, entitlements: &[&str]) -> HostTransport {
         let mut route = with_pam(entitlements);
         route.host_id = host_id.into();
-        let TransportKind::GcpIap { account: named, .. } = &mut route.kind;
+        let TransportKind::GcpIap { account: named, .. } = &mut route.kind else { panic!("expected a Google Cloud IAP route") };
         *named = account.map(str::to_string);
         route
     }
 
     /// `route` in another project and another PAM location.
     fn placed(mut route: HostTransport, project: &str, location: &str) -> HostTransport {
-        let TransportKind::GcpIap { project: saved, pam, .. } = &mut route.kind;
+        let TransportKind::GcpIap { project: saved, pam, .. } = &mut route.kind else { panic!("expected a Google Cloud IAP route") };
         *saved = project.into();
         pam.as_mut().expect("a route that requires a grant").location = location.into();
         route
@@ -854,6 +857,21 @@ mod tests {
         let removed = transports::set(&saved, HOST, Some(&iap()), None, 2).unwrap();
         let overview = serde_json::to_value(record_commands::overview_from(&removed, 1, None).unwrap()).unwrap();
         assert_eq!(overview["transports"], json!([]));
+    }
+
+    #[test]
+    fn aws_ssm_routes_have_no_iap_probe_or_google_grants() {
+        use crate::sync::transports::tests::{ssm, ssm_host};
+        let gcp = Pam::default();
+        let route = ssm(HOST);
+        let saved = repo::create_host(&state(), HOST, HostScope::Local, ssm_host(), 1).unwrap();
+        let saved = transports::set(&saved, HOST, None, Some(route.clone()), 2).unwrap();
+        assert!(probe_target(&saved, HOST).is_err());
+        assert!(live_routes(&saved).unwrap().is_empty());
+        assert_eq!(pam_status(&gcp, &route).state, "none");
+        assert!(pam_request(&gcp, &|_, _, _| panic!("no grant"), &route, "request", 60, None).is_err());
+        assert!(gcp.created.lock().unwrap().is_empty());
+        assert!(gcp.read.lock().unwrap().is_empty());
     }
 
     #[test]

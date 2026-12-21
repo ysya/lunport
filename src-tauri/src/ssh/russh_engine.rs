@@ -410,6 +410,8 @@ pub struct Established {
     hop: HopRef,
     handle: Handle<EngineHandler>,
     shared: Arc<HopShared>,
+    // Closing the session also stops SSM if the SSH task still owns the stream.
+    ssm: Mutex<Option<crate::aws::Guard>>,
 }
 
 /// The whole chain, outermost hop first. Owns every hop's `Handle`; a connection is closed by an explicit `disconnect()` on each hop,
@@ -491,12 +493,37 @@ impl Connection {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             }
+            locked(&established.ssm).take();
         }
     }
 }
 
 async fn connect_chain(target: &Target, host_keys: &dyn HostKeyPolicy, auth: &dyn AuthSource, options: &EngineOptions) -> Result<Connection, ConnectError> {
     check_chain(target)?;
+    let attempt = connect_hops(target, host_keys, auth, options);
+    let first = &target.hops[0];
+    if !matches!(first.transport, Transport::AwsSsm { .. }) {
+        return attempt.await;
+    }
+    // Dropping the chain signals the SSM worker even during StartSession, login or a later jump.
+    let stopped = || ConnectError::AuthAbandoned { hop: first.reference(), reason: "AWS connection cancelled.".into() };
+    tokio::select! {
+        biased;
+        _ = async {
+            while !auth.connect_cancelled() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        } => Err(stopped()),
+        result = attempt => {
+            if auth.connect_cancelled() {
+                return Err(stopped());
+            }
+            result
+        }
+    }
+}
+
+async fn connect_hops(target: &Target, host_keys: &dyn HostKeyPolicy, auth: &dyn AuthSource, options: &EngineOptions) -> Result<Connection, ConnectError> {
     let mut connection = Connection::new();
     for hop in &target.hops {
         match connect_one(hop, connection.hops.last(), host_keys, auth, options).await {
@@ -510,15 +537,22 @@ async fn connect_chain(target: &Target, host_keys: &dyn HostKeyPolicy, auth: &dy
     Ok(connection)
 }
 
-/// A chain needs at least one hop, may not list a host twice, and may put an IAP tunnel only first (a tunnel replaces the client's own
+/// A chain needs at least one hop, may not list a host twice, and may put a cloud tunnel only first (a tunnel replaces the client's own
 /// connection; a later hop is reached through the hop before it).
 fn check_chain(target: &Target) -> Result<(), ConnectError> {
     if target.hops.is_empty() {
         return Err(ConnectError::BadJumpChain { why: "the target has no hosts".to_string() });
     }
     for (index, hop) in target.hops.iter().enumerate() {
-        if index > 0 && matches!(hop.transport, Transport::GcpIap(_)) {
-            return Err(ConnectError::BadJumpChain { why: format!("{} connects through Google Cloud IAP and cannot be reached through a jump host", hop.alias) });
+        if index > 0 {
+            let provider = match hop.transport {
+                Transport::Tcp => None,
+                Transport::GcpIap(_) => Some("Google Cloud IAP"),
+                Transport::AwsSsm { .. } => Some("AWS SSM"),
+            };
+            if let Some(provider) = provider {
+                return Err(ConnectError::BadJumpChain { why: format!("{} connects through {provider} and cannot be reached through a jump host", hop.alias) });
+            }
         }
         if target.hops[..index].iter().any(|earlier| earlier.id == hop.id) {
             return Err(ConnectError::BadJumpChain { why: format!("{} appears twice", hop.alias) });
@@ -538,23 +572,24 @@ async fn connect_one(
     // A hop that starts with the password method asks for it before anything is connected: a person typing must not keep an
     // unauthenticated connection waiting (the server's login grace time runs, and russh spins while it idles).
     let password = (hop.auth == AuthMethod::Password).then(|| auth.password(&reference));
-    let (mut handle, shared) = connect_hop(hop, via, host_keys, options).await?;
-    let login = authenticate(hop, &mut handle, &shared, auth, password, options).await;
-    deliver_banners(&shared, auth, &reference);
+    let mut connection = connect_hop(hop, via, host_keys, options, auth).await?;
+    let login = authenticate(hop, &mut connection.handle, &connection.shared, auth, password, options).await;
+    deliver_banners(&connection.shared, auth, &reference);
     login?;
-    Ok(Established { hop: reference, handle, shared })
+    Ok(connection)
 }
 
-/// Connects one hop: over TCP for the first (or through a Google Cloud IAP tunnel, when its transport says so), through a direct-tcpip
+/// Connects one hop: over TCP for the first (or through a cloud tunnel, when its transport says so), through a direct-tcpip
 /// channel of the hop in front of it for every later one (the way OpenSSH's ProxyJump does), and runs the handshake with the host key
 /// check. TCP (or the tunnel) plus handshake share the hop's connect timeout.
-async fn connect_hop(hop: &Hop, via: Option<&Established>, host_keys: &dyn HostKeyPolicy, options: &EngineOptions) -> Result<(Handle<EngineHandler>, Arc<HopShared>), ConnectError> {
+async fn connect_hop(hop: &Hop, via: Option<&Established>, host_keys: &dyn HostKeyPolicy, options: &EngineOptions, auth: &dyn AuthSource) -> Result<Established, ConnectError> {
     let reference = hop.reference();
     let shared = HopShared::new();
     let (questions_in, mut questions) = mpsc::unbounded_channel();
     let handler = EngineHandler { shared: Arc::clone(&shared), questions: questions_in };
     let config = Arc::new(client_config(hop));
     let phase = std::cell::Cell::new(Phase::Tcp);
+    let mut ssm = None;
     let attempt = async {
         match (via, &hop.transport) {
             (None, Transport::Tcp) => {
@@ -571,9 +606,16 @@ async fn connect_hop(hop: &Hop, via: Option<&Established>, host_keys: &dyn HostK
                 closer.release();
                 Ok(handle)
             }
-            // The tunnel is opened within the hop's budget (still `Phase::Tcp`: it stands in for the TCP connection), then the handshake
-            // runs over it. The guard plays `SocketGuard`'s part: a handshake that runs out of time drops it, which aborts the tunnel's pump
-            // and ends russh's detached task on end-of-file.
+            (None, Transport::AwsSsm { account_id, region, instance, profile }) => {
+                let (stream, guard) = crate::aws::open(profile, account_id, region, instance, hop.port, &|| auth.connect_cancelled())
+                    .await
+                    .map_err(|text| ConnectError::Tunnel { hop: reference.clone(), text, code: None })?;
+                // The SSH task can retain its stream after this handshake is cancelled.
+                ssm = Some(guard);
+                phase.set(Phase::Handshake);
+                handshake(stream, config, handler, &mut questions, host_keys, hop, &shared).await
+            }
+            // The IAP guard aborts the tunnel pump if the handshake runs out of time.
             (None, Transport::GcpIap(target)) => {
                 let Some(tokens) = options.gcp_tokens.clone() else {
                     return Err(ConnectError::Tunnel { hop: reference.clone(), text: "Google Cloud credentials are not configured.".to_string(), code: None });
@@ -601,7 +643,7 @@ async fn connect_hop(hop: &Hop, via: Option<&Established>, host_keys: &dyn HostK
     };
     let budget = hop.connect_timeout.max(Duration::from_secs(1));
     match tokio::time::timeout(budget, attempt).await {
-        Ok(result) => result.map(|handle| (handle, shared)),
+        Ok(result) => result.map(|handle| Established { hop: reference, handle, shared, ssm: Mutex::new(ssm) }),
         Err(_) => Err(ConnectError::Timeout { hop: reference, phase: phase.get() }),
     }
 }

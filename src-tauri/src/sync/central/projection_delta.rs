@@ -261,8 +261,8 @@ pub(super) fn catalog(
     }
     // The library's route rows need their version, which nothing else on a central publication's path raises (its save admits
     // this raise, `record_runtime::save_active_with_authority`).
-    if !value.transports.is_empty() {
-        state.version = state.version.max(transports::SYNC_STATE_VERSION);
+    if let Some(version) = value.transports.iter().map(transports::HostTransport::state_version).max() {
+        state.version = state.version.max(transports::SYNC_STATE_VERSION).max(version);
     }
     // Search scopes and grant memory take the same path, and need their version too.
     replace_rows(

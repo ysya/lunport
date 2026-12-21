@@ -61,6 +61,11 @@ impl Workspace {
                     }
                 }
             }
+            // The AWS inventory checked the current endpoint and profile. A console
+            // with the same record ID might still be connected to an older endpoint.
+            Open::OpenRdsConsole(id) if self.library.databases().iter().any(|db| db.id == id && db.supports_console) => {
+                self.open_console(&id, window, cx)
+            }
             Open::Database(id) if self.library.databases().iter().any(|db| db.id == id) => {
                 self.open_database(&id, window, cx)
             }
@@ -68,7 +73,7 @@ impl Workspace {
                 self.open_host_files(&id, window, cx)
             }
             // Pages of the library window, which shows them itself; a fixture library has none of them.
-            Open::Sync | Open::Cloud | Open::Tunnels | Open::LibraryFiles => {}
+            Open::Sync | Open::Aws | Open::Cloud | Open::Tunnels | Open::LibraryFiles => {}
             Open::Activity => crate::settings::open(cx),
             // Hosts, keys, Groups and databases are edited in the library window, which sends one here only when its library
             // cannot be edited.

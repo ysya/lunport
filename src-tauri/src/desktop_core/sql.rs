@@ -326,7 +326,7 @@ impl SqlService {
                             secrets,
                             logins,
                             owner,
-                        ))
+                        ).with_rds(attempt.saved.rds.clone()))
                     }
                     None => return Err("This database requires an interactive route.".into()),
                 };

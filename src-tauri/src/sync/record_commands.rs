@@ -517,10 +517,15 @@ pub(crate) fn delete_host_with_route(state: &SyncStateV3, id: &str, revision: &R
 }
 /// `state` with the route change applied to `host_id`, if there is one; without, the route is untouched.
 fn with_route(state: SyncStateV3, host_id: &str, route: Option<&RouteChange>, now: u64) -> Result<SyncStateV3, AppError> {
-    match route {
-        Some(change) => crate::sync::transports::apply_route_change(&state, host_id, change, now).map_err(route_error),
-        None => Ok(state),
-    }
+    use crate::sync::transports;
+    let next = match route {
+        Some(change) => transports::apply_route_change(&state, host_id, change, now).map_err(route_error)?,
+        None => state,
+    };
+    let host = repo::get_host(&next, host_id).map_err(error)?;
+    let saved = transports::get(&next, host_id);
+    transports::validate_host(&host, saved.as_ref().map(|route| &route.kind)).map_err(AppError::Other)?;
+    Ok(next)
 }
 /// A refused route write, as the person reads it.
 fn route_error(e: repo::RepositoryError) -> AppError {
@@ -747,6 +752,28 @@ mod tests {
     }
 
     #[test]
+    fn aws_ssm_host_edits_must_keep_the_matching_route_and_cannot_add_a_jump() {
+        let route = fixtures::ssm(HOST);
+        let host = fixtures::ssm_host();
+        let change = RouteChange { expected: None, kind: Some(route.kind.clone()) };
+        let base = create_host_with_route(&bare_state(), OTHER, &HostScope::Local, &web("other"), false, None, 1).unwrap();
+        assert!(create_host_with_route(&base, HOST, &HostScope::Local, &host, false, None, 2).is_err());
+        assert!(create_host_with_route(&base, HOST, &HostScope::Local, &web("web-1"), false, Some(&change), 2).is_err());
+        let saved = create_host_with_route(&base, HOST, &HostScope::Local, &host, false, Some(&change), 2).unwrap();
+        let update = |payload: &HostPayload, change: Option<&RouteChange>| {
+            update_host_with_route(&saved, HOST, &revision_of(&saved, HOST), payload, false, change, 3)
+        };
+        let unchanged = RouteChange { expected: Some(route.clone()), kind: Some(route.kind.clone()) };
+        let jumped = HostPayload { jump: vec![OTHER.into()], ..host.clone() };
+        assert!(update(&jumped, Some(&unchanged)).is_err());
+        assert!(update(&web("web-1"), None).is_err());
+        let removal = RouteChange { expected: Some(route), kind: None };
+        assert!(update(&host, Some(&removal)).is_err());
+        let direct = update(&web("web-1"), Some(&removal)).unwrap();
+        assert!(transports::get(&direct, HOST).is_none());
+    }
+
+    #[test]
     fn explicit_group_scope_creates_the_host_and_route_in_one_write() {
         use crate::sync::{
             record_groups,
@@ -787,7 +814,7 @@ mod tests {
         let d = device("invalid-route", &TestClock::new());
         let id = new_host_id().unwrap();
         let mut invalid = fixtures::iap(&id);
-        let transports::TransportKind::GcpIap { project, .. } = &mut invalid.kind;
+        let transports::TransportKind::GcpIap { project, .. } = &mut invalid.kind else { panic!("expected a Google Cloud IAP route") };
         *project = "Eng".into();
         let change = RouteChange { expected: None, kind: Some(invalid.kind) };
         let refused = edit_records(&d.env(), |s, now| create_host_with_route(s, &id, &HostScope::Local, &web("web"), false, Some(&change), now));

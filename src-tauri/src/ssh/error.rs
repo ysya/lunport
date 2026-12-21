@@ -14,7 +14,7 @@ pub enum ConnectError {
     BadJumpChain { why: String },
     /// DNS or TCP failed, or the jump host could not open a connection to `hop`.
     Unreachable { hop: HopRef, reason: String },
-    /// The Google Cloud IAP tunnel that carries `hop` could not be opened. `text` is the whole sentence:
+    /// The cloud tunnel that carries `hop` could not be opened. `text` is the whole sentence:
     /// it names the instance and the account, which `Unreachable`'s "Could not reach host:port" would not. `code` is the relay's
     /// close code when IAP closed the tunnel (4033: not authorized), for the broker's note about a grant IAP does not see yet.
     Tunnel { hop: HopRef, text: String, code: Option<u16> },

@@ -374,21 +374,15 @@ fn save_active_with_authority(
         {
             return Err(AppError::Other("First central library activation requires its verified initial publication transaction. Original data is retained.".into()));
         }
-        // A delta that brings the library's route rows raises the version they need from a central source; the authority still
-        // verifies that exact source below.
-        // So does one that brings the library's first search scopes or grant memory: the version they need, and
-        // the routes' when the library also holds routes, is never above it. The library's first saved databases need the newest
-        // versions, so they are checked first: the route version once one of them is reached through a host, and the source version
-        // once one is a server or a file.
+        // A verified delta may bring the library's first rows that require a newer state format.
+        // An AWS route can require a version above even the newest database format.
         let needed = if crate::sync::databases::has_library_rows(state) {
             Some(crate::sync::databases::library_version(state))
         } else if crate::sync::pam_records::has_library_rows(state) {
             Some(crate::sync::pam_records::STATE_VERSION)
-        } else if crate::sync::transports::has_library_rows(state) {
-            Some(crate::sync::transports::SYNC_STATE_VERSION)
         } else {
             None
-        };
+        }.max(crate::sync::transports::library_version(state));
         let raised_for_routes = needed == Some(state.version)
             && (u64::from(crate::sync::records_v3::CENTRAL_STATE_VERSION)..u64::from(state.version))
                 .contains(&previous_version);
@@ -736,8 +730,7 @@ fn persist_candidate(
             .map_err(|e| AppError::Other(e.to_string()))?;
     }
     if crate::sync::tunnel_rules::has_data(&candidate) { candidate.version = candidate.version.max(crate::sync::tunnel_rules::STATE_VERSION); }
-    if crate::sync::transports::has_data(&candidate) { candidate.version = candidate.version.max(crate::sync::transports::STATE_VERSION); }
-    if crate::sync::transports::needs_sync_version(&candidate) { candidate.version = candidate.version.max(crate::sync::transports::SYNC_STATE_VERSION); }
+    candidate.version = candidate.version.max(crate::sync::transports::state_version(&candidate));
     if crate::sync::pam_records::has_data(&candidate) { candidate.version = candidate.version.max(crate::sync::pam_records::STATE_VERSION); }
     if crate::sync::databases::has_data(&candidate) { candidate.version = candidate.version.max(crate::sync::databases::state_version(&candidate)); }
     if crate::sync::group_order::has_navigation_data(&candidate) {
@@ -932,8 +925,7 @@ pub fn commit_migration_candidate(
     crate::sync::tunnel_rules::publish_local(&mut candidate, keys.as_ref(), 0)
         .map_err(|e| AppError::Other(e.to_string()))?;
     if crate::sync::tunnel_rules::has_data(&candidate) { candidate.version = candidate.version.max(crate::sync::tunnel_rules::STATE_VERSION); }
-    if crate::sync::transports::has_data(&candidate) { candidate.version = candidate.version.max(crate::sync::transports::STATE_VERSION); }
-    if crate::sync::transports::needs_sync_version(&candidate) { candidate.version = candidate.version.max(crate::sync::transports::SYNC_STATE_VERSION); }
+    candidate.version = candidate.version.max(crate::sync::transports::state_version(&candidate));
     if crate::sync::pam_records::has_data(&candidate) { candidate.version = candidate.version.max(crate::sync::pam_records::STATE_VERSION); }
     if crate::sync::databases::has_data(&candidate) { candidate.version = candidate.version.max(crate::sync::databases::state_version(&candidate)); }
     if crate::sync::group_order::has_navigation_data(&candidate) {

@@ -976,13 +976,26 @@ fn a_postgres_source_has_no_port_password() {
 }
 
 #[test]
-fn only_a_cloud_sql_database_is_unlocked_locked_or_granted() {
+fn rds_local_ports_are_bound_to_the_saved_server_and_login_method() {
+    let mut db = crate::sync::databases::tests::rds(ORDERS);
+    db.local_port = Some(6543);
+    let state = library_of(db.clone());
+    assert_eq!(startable(&state, ORDERS, Some(&db)).unwrap(), db);
+    assert!(supports_local_port(&state, ORDERS).is_ok());
+    let mut changed = db.clone();
+    changed.server.as_mut().unwrap().rds.as_mut().unwrap().iam = true;
+    assert!(changed_for_port(&db, &changed));
+    assert!(startable(&state, ORDERS, Some(&changed)).is_err());
+}
+
+#[test]
+fn regular_servers_and_files_do_not_support_local_ports() {
     for source in [postgres(ORDERS), mysql(ORDERS), sqlite(ORDERS)] {
-        assert_eq!(cloud_sql_only(&library_of(source), ORDERS), Err(NO_PORT_HERE.to_string()));
+        assert_eq!(supports_local_port(&library_of(source), ORDERS), Err(NO_PORT_HERE.to_string()));
     }
-    assert_eq!(cloud_sql_only(&library_of(guarded()), ORDERS), Ok(()));
-    // A database that runs here after its record is gone is a Cloud SQL one, and goes on to the command's own check.
-    assert_eq!(cloud_sql_only(&state(), ORDERS), Ok(()));
+    assert_eq!(supports_local_port(&library_of(guarded()), ORDERS), Ok(()));
+    // A database that runs here after its record is gone goes on to the command's own check.
+    assert_eq!(supports_local_port(&state(), ORDERS), Ok(()));
 }
 
 #[test]

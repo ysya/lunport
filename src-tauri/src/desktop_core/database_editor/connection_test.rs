@@ -157,6 +157,15 @@ impl DatabaseTest {
         draft: SavedDatabase,
         password: Option<String>,
     ) -> Result<ConnectionTest, String> {
+        self.run_with_profile(draft, password, None).await
+    }
+
+    pub async fn run_with_profile(
+        self,
+        draft: SavedDatabase,
+        password: Option<String>,
+        profile: Option<String>,
+    ) -> Result<ConnectionTest, String> {
         let password = password.map(Zeroizing::new);
         let owners = self.routes.clone();
         let tester = Tester::new(
@@ -171,7 +180,7 @@ impl DatabaseTest {
             Arc::new(move |cancel: &CancelToken| owners.host_owner(cancel.clone())),
             LIMIT,
         );
-        tester.run(draft, password, &self.cancel).await
+        tester.run_with_profile(draft, password, &self.cancel, profile).await
     }
 }
 

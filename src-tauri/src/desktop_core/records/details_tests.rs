@@ -405,6 +405,47 @@ fn the_host_editor_saves_a_route_with_the_host_and_removes_it_with_address() {
 }
 
 #[test]
+fn ssm_saves_replace_the_address_and_track_changes_to_the_aws_endpoint() {
+    let root = tempfile::tempdir().unwrap();
+    let owner = open_fixture(root.path(), Arc::new(MemKeychain::default())).unwrap();
+    let account = "123456789012";
+    let instance = "i-0123456789abcdef0";
+    let mut current = None;
+    for region in ["ap-northeast-1", "us-east-1"] {
+        let kind = TransportKind::AwsSsm { account_id: account.into(), region: region.into(), instance: instance.into() };
+        let previous = current.as_ref();
+        owner.save_host_with_route(
+            previous,
+            &draft("web-1"),
+            &HostDetails::default(),
+            HostAuthentication::Keep,
+            Some(&RouteChange {
+                expected: previous.and_then(|host| host.route.clone()),
+                kind: Some(kind.clone()),
+            }),
+        ).unwrap();
+        let host = owner.snapshot().unwrap().hosts.remove(0);
+        assert_eq!(host.draft.hostname, crate::aws::hostname(account, region, instance));
+        assert_eq!(host.route.as_ref().unwrap().kind, kind);
+        assert!(host.check_description().contains("AWS SSM"));
+        assert!(owner.with_env(|env| crate::connection_probe::saved_target(env, &host.id)).is_err());
+        current = Some(host);
+    }
+    let host = current.unwrap();
+    let direct = draft("web-1");
+    owner.save_host_with_route(
+        Some(&host),
+        &direct,
+        &host.details,
+        HostAuthentication::Keep,
+        Some(&RouteChange { expected: host.route.clone(), kind: None }),
+    ).unwrap();
+    let updated = owner.snapshot().unwrap().hosts.remove(0);
+    assert_eq!(updated.draft.hostname, direct.hostname);
+    assert!(updated.route.is_none());
+}
+
+#[test]
 fn grouped_creation_keeps_reviewed_defaults_and_uses_the_persisted_host_id() {
     let root = tempfile::tempdir().unwrap();
     let owner = open_fixture(root.path(), Arc::new(MemKeychain::default())).unwrap();

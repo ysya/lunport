@@ -1116,8 +1116,40 @@ fn a_database_through_a_host_another_device_published_raises_the_route_version()
     }
 }
 
-/// The databases' version is the newest, so it decides what a delta may raise the state to when the same Catalog also brings the library's
-/// first search scope and route rows, which need versions 11 and 10.
+#[test]
+fn aws_ssm_delta_raises_the_state_version_even_alongside_saved_databases() {
+    use crate::sync::{databases::tests::database, records_v3, transports::{self, tests::ssm}};
+    let host = "0000000000000009";
+    let f = fixture_at(records_v3::DATABASE_SOURCE_STATE_VERSION);
+    round::sync_once(&f.d.env()).unwrap();
+    remote_catalog(&f, |catalog| {
+        catalog.transports.push(ssm(host));
+        catalog.databases.push(database("00000000000000d1"));
+    });
+    round::sync_once(&f.d.env()).unwrap();
+    let after = state(&f.d);
+    assert_eq!(after.version, records_v3::AWS_SSM_STATE_VERSION);
+    assert_eq!(transports::get(&after, host), Some(ssm(host)));
+    assert!(transports::synced(&after, host));
+}
+
+#[test]
+fn rds_delta_preserves_the_target_and_raises_the_version_above_ssm() {
+    use crate::sync::{databases::{self, tests::rds}, records_v3, transports::tests::ssm};
+    let f = fixture_at(records_v3::AWS_SSM_STATE_VERSION);
+    round::sync_once(&f.d.env()).unwrap();
+    let db = rds("00000000000000d1");
+    remote_catalog(&f, |catalog| {
+        catalog.transports.push(ssm("0000000000000009"));
+        catalog.databases.push(db.clone());
+    });
+    round::sync_once(&f.d.env()).unwrap();
+    let after = state(&f.d);
+    assert_eq!(after.version, records_v3::AWS_RDS_STATE_VERSION);
+    assert_eq!(databases::library_database(&after, &db.id).as_ref(), Some(&db));
+}
+
+/// Saved databases need a higher version than a search scope and an IAP route.
 #[test]
 fn the_databases_version_wins_when_a_delta_also_brings_scopes_and_routes() {
     use crate::sync::{
@@ -1187,6 +1219,7 @@ fn a_completed_round_brings_the_database_another_device_saved_so_the_import_save
             tls: TlsMode::VerifyFull,
             ca_pem: None,
             options: None,
+            rds: None,
         }),
         ..database("00000000000000d1")
     };
@@ -1316,7 +1349,7 @@ fn a_device_upgraded_with_routes_of_its_own_keeps_the_librarys_and_publishes_the
     let catalog_conflict = |state: &SyncStateV3| state.local.central.as_ref().unwrap().replica.as_ref().unwrap().conflicts.contains_key(&catalog_id);
     // The routes 1.12 saved on this device.
     let mut mine_x = iap_route(x);
-    let TransportKind::GcpIap { zone, .. } = &mut mine_x.kind;
+    let TransportKind::GcpIap { zone, .. } = &mut mine_x.kind else { panic!("expected a Google Cloud IAP route") };
     *zone = "asia-east1-a".into();
     let mine_y = iap_route(y);
     record_runtime::mutate_records(&f.d.env(), |state| {

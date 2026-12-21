@@ -2115,6 +2115,32 @@ async fn a_refused_saved_password_says_it_is_asked_for_next_time() {
     );
 }
 
+#[tokio::test]
+async fn rds_iam_refusals_name_the_policy_and_other_refusals_keep_the_servers_words() {
+    const PAM: &str = "PAM authentication failed for user \"app\"";
+    const HINT: &str = "RDS refused IAM authentication for app. Check rds-db:connect and the rds_iam role.";
+    for (iam, code, expected) in [(true, "28000", HINT), (true, "28P01", HINT), (true, "53300", PAM), (false, "28000", PAM)] {
+        let mut db = crate::sync::databases::tests::rds("00000000000000d1");
+        db.server.as_mut().unwrap().rds.as_mut().unwrap().iam = iam;
+        let (server, mut peer) = OneServer::new(None);
+        let upstream: Arc<dyn Upstream> = server.clone();
+        let cancel = CancelToken::default();
+        let (signed_in, ()) = tokio::join!(
+            sign_in(&upstream, &db, prepared(Some(PASSWORD)), ReadOnlyMode::Transaction, &cancel),
+            async {
+                read_startup(&mut peer).await;
+                peer.write_all(&frame(b'E', &error_response(code, PAM, None))).await.unwrap();
+            }
+        );
+        match signed_in {
+            Err(OpenError::Failed(message)) => assert_eq!(message, expected, "iam {iam}, {code}"),
+            other => panic!("{:?}", other.map(|(_, opened, _)| opened)),
+        }
+        // Only a wrong password marks the saved one as refused.
+        assert_eq!(server.refused.lock().unwrap().len(), usize::from(code == "28P01"));
+    }
+}
+
 #[test]
 fn both_wrong_password_sentences() {
     let db = crate::sync::databases::tests::postgres("00000000000000d1");

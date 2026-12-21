@@ -90,8 +90,7 @@ fn jump_hosts(state: &SyncStateV3, project: &str) -> Result<Vec<String>, String>
         .map(|row| row.host.id)
         .filter(|id| {
             transports::get(state, id).is_some_and(|route| {
-                let TransportKind::GcpIap { project: own, .. } = route.kind;
-                own == project
+                matches!(route.kind, TransportKind::GcpIap { project: own, .. } if own == project)
             })
         })
         .collect())

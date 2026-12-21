@@ -140,6 +140,7 @@ fn preview_databases(mut state: SyncStateV3) -> Result<SyncStateV3, AppError> {
         TlsMode,
     };
     let server = |host: &str, tls| ServerTarget {
+        rds: None,
         host: host.into(),
         port: 5432,
         user: "app".into(),

@@ -12,7 +12,7 @@ import type { CentralStatus } from "@/lib/central-sync";
 import type { McpAuditEntry } from "@/bindings/McpAuditEntry";
 import type { GcloudAccountsView } from "@/bindings/GcloudAccountsView";
 import type { GrantMemoryView } from "@/bindings/GrantMemoryView";
-import type { HostTransport } from "@/bindings/HostTransport";
+import type { HostTransport, TransportKind } from "@/lib/transports";
 import type { IapProbeView } from "@/bindings/IapProbeView";
 import type { OsLoginProfileView } from "@/bindings/OsLoginProfileView";
 import type { PamOverview } from "@/bindings/PamOverview";
@@ -20,7 +20,6 @@ import type { PamEntitlementView } from "@/bindings/PamEntitlementView";
 import type { PamScope } from "@/bindings/PamScope";
 import type { PamStatusView } from "@/bindings/PamStatusView";
 import type { RouteChange } from "@/bindings/RouteChange";
-import type { TransportKind } from "@/bindings/TransportKind";
 import { recordsStatusKey, useRecordsStatus, type ImportPreviewResult, type RecordOverview } from "@/lib/records";
 import { applyInitialAppearance, useApplyTheme } from "@/lib/theme";
 import type { ReadOnlyMode } from "@/bindings/ReadOnlyMode";
@@ -177,6 +176,7 @@ else {
    */
   const routePatch = (hostId: string, change: RouteChange | undefined): Pick<RecordOverview, "transports" | "transport_sync" | "grant_memory"> => {
     if (change === undefined) return {};
+    if (change.kind?.type === "aws_ssm") throw new Error("AWS SSM is available in the desktop app.");
     const saved = routeOf(hostId) ?? null;
     if (!sameData(change.expected, saved)) throw new Error("The host's route changed while you were editing; reload and try again.");
     if (sameData(change.kind, saved?.kind ?? null)) return {};

@@ -7,7 +7,7 @@ use crate::{
     quit::{self, Ending, Question},
     settings,
     workspace::{
-        QuickConnect,
+        QuickConnect, SsmDraft,
         Closed, Connect, Created, CreatedConnection, Edit, GroupEditor, RecordsEditor, Saved, Source, Workspace,
         pages::{self, LibraryPage},
     },
@@ -19,6 +19,9 @@ use gpui::{
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 
+mod aws;
+#[cfg(debug_assertions)]
+pub(crate) use aws::preview_rds;
 mod hosts;
 mod keys;
 // Named apart from the `databases` module of the catalog, which this file uses.
@@ -49,6 +52,10 @@ pub(crate) enum Open {
     NewHost,
     NewHostInGroup(String),
     NewDatabase,
+    NewRds(Box<crate::workspace::RdsDraft>),
+    EditRds(String, Box<crate::workspace::RdsDraft>),
+    OpenRdsConsole(String),
+    BrowseRds,
     Key(String),
     NewKey,
     HostFiles(String),
@@ -68,6 +75,8 @@ pub(crate) enum Open {
     Cloud,
     /// A new host that begins on Google Cloud IAP.
     NewIapHost,
+    Aws,
+    NewSsmHost(SsmDraft),
 }
 
 struct Windows {
@@ -514,7 +523,7 @@ pub(crate) fn preview(document: &str, cx: &mut App) {
                             },
                         });
                         if let Some(card) = entries.hosts.iter_mut().find(|card| card.id == HOST) {
-                            card.iap = Some(IapRoute { account: Some("frank@example.com".into()) });
+                            card.cloud = Some(CloudRoute::Iap(Some("frank@example.com".into())));
                         }
                         if inspect {
                             view.selected = Some(HOST.into());
@@ -590,6 +599,9 @@ pub(crate) fn preview(document: &str, cx: &mut App) {
     if document.contains("tunnel") {
         return shown(Open::Tunnels, cx);
     }
+    if document.starts_with("aws") {
+        return shown(Open::Aws, cx);
+    }
     if document.starts_with("cloud") {
         return shown(Open::Cloud, cx);
     }
@@ -607,6 +619,7 @@ pub(crate) fn preview(document: &str, cx: &mut App) {
         "host" | "host-end" | "host-iap" | "host-iap-options" | "host-iap-changed" => Some(Open::EditHost(HOST.into())),
         "host-duplicate" => Some(Open::DuplicateHost(HOST.into())),
         "new-host" => Some(Open::NewHost),
+        "new-ssm-host" => Some(Open::NewSsmHost(aws::preview_draft())),
         "new-iap-host" => Some(Open::NewIapHost),
         "new-key" => Some(Open::NewKey),
         "group" => Some(Open::EditGroup(GROUP.into())),
@@ -629,7 +642,7 @@ pub(crate) fn preview(document: &str, cx: &mut App) {
     let action = match document {
         name if name.starts_with("workspace") => Open::Workspace,
         _ => {
-            eprintln!("Preview documents: ai-migration-toast, details, details-iap, collapsed, hosts-iap, hosts-group, hosts-move, hosts-selecting, hosts-attention, hosts-attention-route, hosts-recent, hosts-recent-empty; host, host-end, host-iap, host-iap-options, host-duplicate, new-host, new-iap-host, new-key, group, new-group; keys…, key-…, databases, databases-empty, databases-earlier, database, database-server, database-unsupported, database-grant, database-server-grant, database-create-tunnel, ports, new-database…, database-edit…, activity…, tunnels, new-tunnel, cloud…, sync…, import…, settings-…, ask-…, workspace-….");
+            eprintln!("Preview documents: ai-migration-toast, details, details-iap, collapsed, hosts-iap, hosts-group, hosts-move, hosts-selecting, hosts-attention, hosts-attention-route, hosts-recent, hosts-recent-empty; host, host-end, host-iap, host-iap-options, host-duplicate, new-host, new-iap-host, new-ssm-host, aws, aws-sso, aws-ec2, aws-rds, new-key, group, new-group; keys…, key-…, databases, databases-empty, databases-earlier, database, database-server, database-unsupported, database-grant, database-server-grant, database-create-tunnel, ports, new-database…, database-edit…, activity…, tunnels, new-tunnel, cloud…, sync…, import…, settings-…, ask-…, workspace-….");
             return;
         }
     };
@@ -779,14 +792,45 @@ fn show_workspace(action: Open, display: Option<DisplayId>, cx: &mut App) -> Res
         .map_err(|_| tr("Could not open Workspace.").to_string())
 }
 
-/// A route without a named account follows the system default on this computer.
-struct IapRoute {
-    account: Option<String>,
+enum CloudRoute {
+    Iap(Option<String>),
+    Ssm { label: String, profile: Option<String> },
 }
 
-impl IapRoute {
+impl CloudRoute {
+    fn from_kind(kind: &lunport_service::desktop_core::cloud::TransportKind, profile: Option<String>) -> Self {
+        use lunport_service::desktop_core::cloud::TransportKind;
+        match kind {
+            TransportKind::GcpIap { account, .. } => Self::Iap(account.clone()),
+            TransportKind::AwsSsm { account_id, region, instance } =>
+                Self::Ssm { label: format!("{account_id} · {region} · {instance}"), profile },
+        }
+    }
+
+    fn provider(&self) -> &'static str {
+        match self {
+            Self::Iap(_) => "IAP",
+            Self::Ssm { .. } => "AWS SSM",
+        }
+    }
+
     fn label(&self) -> &str {
-        self.account.as_deref().unwrap_or_else(|| tr("System default account"))
+        match self {
+            Self::Iap(account) => account.as_deref().unwrap_or_else(|| tr("System default account")),
+            Self::Ssm { label, .. } => label,
+        }
+    }
+}
+
+pub(crate) fn check_label(host: &lunport_service::desktop_core::EditableHost, busy: bool) -> &'static str {
+    use lunport_service::desktop_core::cloud::TransportKind;
+    if busy {
+        return tr("Checking…");
+    }
+    match host.route.as_ref().map(|route| &route.kind) {
+        Some(TransportKind::GcpIap { .. }) => tr("Check through IAP"),
+        Some(TransportKind::AwsSsm { .. }) => tr("Check through SSM"),
+        None => tr("Check port"),
     }
 }
 
@@ -806,7 +850,7 @@ struct HostCard {
     readiness: &'static str,
     /// What to change about its saved route, when that is what keeps it.
     problem: Option<String>,
-    iap: Option<IapRoute>,
+    cloud: Option<CloudRoute>,
     port: u16,
     authentication: String,
     notes: String,
@@ -855,7 +899,7 @@ struct Entries {
 /// The editor open over the window's right edge, and what follows its saving and closing.
 struct Drawer {
     editor: Entity<RecordsEditor>,
-    _events: [gpui::Subscription; 5],
+    _events: [gpui::Subscription; 6],
 }
 
 /// The Group editor open over the middle of the window, and what follows its saving and closing.
@@ -919,9 +963,14 @@ impl Entries {
                         ready: host.ready,
                         readiness: host.readiness,
                         problem: host.problem.clone(),
-                        iap: host.route.as_ref().map(|route| {
-                            let lunport_service::desktop_core::cloud::TransportKind::GcpIap { account, .. } = &route.kind;
-                            IapRoute { account: account.clone() }
+                        cloud: host.route.as_ref().map(|route| {
+                            use lunport_service::desktop_core::cloud::TransportKind;
+                            let profile = match &route.kind {
+                                TransportKind::AwsSsm { account_id, region, instance } if !SsmDraft::previewing() =>
+                                    lunport_service::aws::bound_profile(account_id, region, instance).ok(),
+                                TransportKind::AwsSsm { .. } | TransportKind::GcpIap { .. } => None,
+                            };
+                            CloudRoute::from_kind(&route.kind, profile)
                         }),
                         port: host.effective_port,
                         authentication: host.auth_label.clone(),
@@ -998,7 +1047,7 @@ impl Entries {
                     ready: true,
                     readiness: tr("Ready"),
                     problem: None,
-                    iap: None,
+                    cloud: None,
                     port: 22,
                     authentication: String::new(),
                     notes: String::new(),
@@ -1039,11 +1088,12 @@ impl Entries {
 }
 
 impl HostCard {
-    /// A host is found by its name, address, user, Google account, Groups or tags.
+    /// A host is found by its name, address, user, cloud route, Groups or tags.
     fn matches(&self, query: &str) -> bool {
         matches_text(
             query,
-            &[&self.name, &self.address, &self.user, &self.path, &self.tags.join(" "), self.iap.as_ref().map_or("", IapRoute::label)],
+            &[&self.name, &self.address, &self.user, &self.path, &self.tags.join(" "),
+                self.cloud.as_ref().map_or("", CloudRoute::label), self.cloud.as_ref().map_or("", CloudRoute::provider)],
         )
     }
 }
@@ -1057,6 +1107,7 @@ enum Page {
     Tunnels,
     Databases,
     Cloud,
+    Aws,
     Sync,
     /// Importing hosts and Groups, with the dialog of saved workspaces and exports.
     LibraryFiles,
@@ -1365,7 +1416,7 @@ impl Connections {
             return self.edit_group(action, core, window, cx);
         }
         let edit = match &action {
-            Open::NewHost | Open::NewIapHost => Edit::NewHost(None),
+            Open::NewHost | Open::NewIapHost | Open::NewSsmHost(_) => Edit::NewHost(None),
             Open::NewHostInGroup(id) => Edit::NewHost(Some(id.clone())),
             Open::NewKey | Open::Key(_) => return self.open_key(action, window, cx),
             Open::EditHost(id) => match snapshot.hosts.iter().find(|host| &host.id == id) {
@@ -1389,9 +1440,21 @@ impl Connections {
         let editor = cx.new(|cx| RecordsEditor::new(core, runtime, edit, snapshot, window, cx));
         if matches!(action, Open::NewIapHost) {
             editor.update(cx, |editor, cx| editor.start_on_iap(window, cx));
+        } else if let Open::NewSsmHost(draft) = action {
+            editor.update(cx, |editor, cx| editor.start_on_ssm(draft, window, cx));
         }
         let events = [
+            cx.subscribe_in(&editor, window, |_, _, warning: &crate::workspace::BindingFailed, window, cx| {
+                let _ = window.prompt(
+                    gpui::PromptLevel::Critical,
+                    tr("Host saved. Edit it to bind the AWS profile again."),
+                    Some(&crate::ai_request::reveal(&warning.0)),
+                    &[tr("OK")],
+                    cx,
+                );
+            }),
             cx.subscribe_in(&editor, window, |this, _, _: &Saved, window, cx| {
+                this.host_check = None;
                 this.close_drawer(window, cx);
                 this.refresh(cx);
             }),
@@ -1594,6 +1657,7 @@ impl Connections {
         {
             let made = match page {
                 Page::Tunnels => Some(pages::tunnels(core, cx)),
+                Page::Aws => Some(aws::page(window, cx)),
                 Page::Cloud => Some(pages::cloud(core, runtime, window, cx)),
                 Page::Sync => Some(pages::sync(core, window, cx)),
                 Page::LibraryFiles => Some(pages::library_files(core, window, cx, |this, window, cx| {
@@ -1636,8 +1700,16 @@ impl Connections {
             }
             return None;
         }
+        if owned && matches!(action, Open::BrowseRds) {
+            self.show(Page::Aws, window, cx);
+            if let Some(page) = self.pages.get(&Page::Aws) {
+                aws::browse_rds(page, window, cx);
+            }
+            return None;
+        }
         let page = match &action {
             Open::Tunnels if owned => Page::Tunnels,
+            Open::Aws if owned => Page::Aws,
             Open::Cloud if owned => Page::Cloud,
             Open::Sync if owned => Page::Sync,
             Open::LibraryFiles if owned => Page::LibraryFiles,
@@ -1885,7 +1957,7 @@ mod tests {
             ready,
             readiness: if ready { "Ready" } else { "Needs key" },
             problem: None,
-            iap: None,
+            cloud: None,
             port: 22,
             authentication: "SSH key".into(),
             notes: String::new(),
@@ -1897,11 +1969,23 @@ mod tests {
     fn only_iap_cards_show_and_match_their_own_google_account() {
         let mut card = host("web-1", None, &[], true);
         assert!(!card.matches("default"));
-        card.iap = Some(IapRoute { account: None });
+        card.cloud = Some(CloudRoute::Iap(None));
         assert!(card.matches("system default"));
-        card.iap = Some(IapRoute { account: Some("frank@example.com".into()) });
+        card.cloud = Some(CloudRoute::Iap(Some("frank@example.com".into())));
         assert!(card.matches("web-1 frank@example.com"));
         assert!(!card.matches("default") && !card.matches("ops@example.com"));
+    }
+
+    #[test]
+    fn ssm_cards_match_the_provider_and_target_without_a_google_account() {
+        let mut card = host("web-1", None, &[], true);
+        card.cloud = Some(CloudRoute::from_kind(&lunport_service::desktop_core::cloud::TransportKind::AwsSsm {
+            account_id: "123456789012".into(),
+            region: "us-east-1".into(),
+            instance: "i-0123456789abcdef0".into(),
+        }, None));
+        assert!(card.matches("aws ssm 123456789012 us-east-1 i-0123"));
+        assert!(!card.matches("iap") && !card.matches("system default"));
     }
 
     #[test]

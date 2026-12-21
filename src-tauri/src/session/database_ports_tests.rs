@@ -531,6 +531,49 @@ fn a_database_name_reaches_an_app_without_the_characters_that_reorder_text() {
 }
 
 #[test]
+fn production_rds_ports_require_an_unlock_and_never_send_the_cloud_sql_setting() {
+    let upstream = fake();
+    let ports = DatabasePorts::new(upstream.clone());
+    let mut db = crate::sync::databases::tests::rds(ID);
+    db.environment = DatabaseEnvironment::Prod;
+    db.local_port = Some(0);
+    let port = running(&ports, &db);
+    let mut app = App::connect(port);
+    app.startup(&[("user", "frank"), ("database", "orders")]);
+    app.asked_for_password();
+    app.password(PASSWORD);
+    assert_eq!(app.error().0, "25006");
+    assert!(upstream.received().is_empty());
+    unlock(&ports, SystemTime::now()).unwrap();
+    let mut app = App::connect(port);
+    app.startup(&[("user", "frank"), ("database", "orders")]);
+    app.sign_in(PASSWORD);
+    app.round_trip(b"select 1");
+    assert_eq!(upstream.received()[0], startup_wire(PROTOCOL_3_0, &[("user", IAM_USER), ("database", "orders")]));
+}
+
+#[test]
+fn an_rds_port_keeps_a_full_server_apart_from_a_refused_sign_in() {
+    for (code, shown, hint) in [("53300", "53300", "no free connections"), ("28000", "28000", "rds-db:connect")] {
+        let upstream = fake();
+        *upstream.answer.lock().unwrap() = Answer::Refuses(code);
+        let ports = DatabasePorts::new(upstream.clone());
+        let mut db = crate::sync::databases::tests::rds(ID);
+        db.environment = DatabaseEnvironment::Dev;
+        db.server.as_mut().unwrap().rds.as_mut().unwrap().iam = true;
+        db.local_port = Some(0);
+        let mut app = App::connect(running(&ports, &db));
+        app.startup(&[("user", "frank"), ("database", "orders")]);
+        app.asked_for_password();
+        app.password(PASSWORD);
+        let (sqlstate, sentence) = app.error();
+        assert_eq!(sqlstate, shown);
+        assert!(sentence.contains(hint), "{sentence}");
+        assert!(!sentence.contains(&cloud_sql_refusal(code)));
+    }
+}
+
+#[test]
 fn the_startup_reaches_cloud_sql_with_the_iam_user_and_the_prod_lock() {
     let upstream = fake();
     let ports = DatabasePorts::new(upstream.clone());
@@ -721,6 +764,29 @@ fn a_startup_too_long_for_cloud_sql_is_refused_with_a_sentence() {
     assert_eq!(long.error(), ("08P01".to_string(), sentence.to_string()));
     assert!(long.closed());
     assert_eq!(upstream.dialled.load(Ordering::SeqCst), 1, "nothing was sent to Cloud SQL");
+}
+
+#[test]
+fn rds_cancels_require_the_complete_backend_key_of_a_live_connection() {
+    let request = cancel_request();
+    let mut tracker = ReadyTracker::default();
+    let key = typed(b'K', &request[8..]);
+    for byte in &key {
+        assert!(!tracker.accepts_cancel(&request));
+        tracker.feed(&[*byte]);
+    }
+    assert!(tracker.accepts_cancel(&request));
+    let mut other = request.clone();
+    other[15] ^= 1;
+    assert!(!tracker.accepts_cancel(&other));
+    let upstream = fake();
+    let ports = DatabasePorts::new(upstream.clone());
+    let mut db = crate::sync::databases::tests::rds(ID);
+    db.local_port = Some(0);
+    let mut app = App::connect(running(&ports, &db));
+    app.send(&request);
+    assert!(app.closed());
+    assert!(upstream.received().is_empty());
 }
 
 #[test]

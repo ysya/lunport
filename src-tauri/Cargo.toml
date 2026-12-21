@@ -71,6 +71,18 @@ google-cloud-privilegedaccessmanager-v1 = "1.16"
 google-cloud-auth = "1.18"
 google-cloud-gax = "1.15"
 google-cloud-wkt = "1"
+# AWS service clients and the private Session Manager SSH transport.
+aws-config = { version = "1", default-features = false, features = ["rt-tokio", "default-https-client", "sso"] }
+aws-types = "1"
+aws-credential-types = "1"
+aws-sdk-ec2 = { version = "1", default-features = false, features = ["rt-tokio", "default-https-client"] }
+aws-sdk-rds = { version = "1", default-features = false, features = ["rt-tokio", "default-https-client"] }
+aws-sdk-ssm = { version = "1", default-features = false, features = ["rt-tokio", "default-https-client"] }
+aws-sdk-sts = { version = "1", default-features = false, features = ["rt-tokio", "default-https-client"] }
+aws-sdk-sso = { version = "1", default-features = false, features = ["rt-tokio", "default-https-client"] }
+aws-sdk-ssooidc = { version = "1", default-features = false, features = ["rt-tokio", "default-https-client"] }
+aws-sigv4 = "1"
+lunport-ssm = { path = "lunport-ssm" }
 http = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
@@ -96,6 +108,8 @@ russh-sftp = "=3.0.1"
 # `signal`: `lunport connect` follows the terminal's size (SIGWINCH), stops cleanly on SIGINT, SIGTERM, SIGHUP and SIGQUIT, and puts the
 # terminal back for Ctrl-Z (SIGTSTP) and sets it again when it continues (SIGCONT) (src/cli/run.rs).
 tokio = { version = "1.52", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal"] }
+bytes = "1"
+postgres-protocol = "0.6"
 tokio-postgres = { version = "0.7.18", default-features = false }
 
 [dev-dependencies]

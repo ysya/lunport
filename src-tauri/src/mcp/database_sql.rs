@@ -15,7 +15,7 @@ struct SqlInput {
 }
 
 fn chosen(state: &SyncStateV3, key: &str) -> Result<databases::SavedDatabase, String> {
-    let saved = databases::view(state);
+    let saved: Vec<_> = databases::view(state).into_iter().filter(|row| super::databases::supported_route(&row.database)).collect();
     if let Some(row) = saved.iter().find(|row| row.database.id == key) {
         return Ok(row.database.clone());
     }
@@ -34,6 +34,9 @@ fn permitted(
     state: &SyncStateV3,
     db: &databases::SavedDatabase,
 ) -> Result<(), String> {
+    if !super::databases::supported_route(db) {
+        return Err("No database with this ID or name is saved.".into());
+    }
     if !policy.enabled
         || !policy
             .allowed_databases
@@ -386,6 +389,7 @@ mod tests {
                 tls,
                 ca_pem: None,
                 options: None,
+                rds: None,
             }),
             ..database()
         }
@@ -511,6 +515,37 @@ mod tests {
         record_outcome(&mut entry, SqlMode::Write, &lost, Some(ApprovalDecision::Allow), false);
         assert_eq!(entry.outcome, "database_write_uncertain");
         assert_eq!(entry.rows_affected, None);
+    }
+
+    #[test]
+    fn a_sql_grant_cannot_authorize_an_aws_profile_or_an_unapproved_route_host() {
+        let (_device, state, web) = library_with_web_1();
+        let direct = databases::tests::rds("00000000000000b1");
+        let mut policy = McpPolicy { enabled: true, ..Default::default() };
+        policy.allowed_databases.insert(permissions::database_key(&state, &direct.id));
+        assert!(permitted(&policy, &state, &direct).is_ok());
+        let through = databases::SavedDatabase {
+            network: DatabaseNetwork::Private,
+            via_host: Some(web.clone()),
+            ..direct.clone()
+        };
+        assert!(permitted(&policy, &state, &through).is_err());
+        policy.allowed_hosts.insert(web);
+        assert!(permitted(&policy, &state, &through).is_ok());
+        for (mut db, iam, forwarded) in [
+            (through, true, false),
+            (direct.clone(), true, false),
+            (direct.clone(), false, true),
+            (direct, true, true),
+        ] {
+            let target = db.server.as_mut().unwrap().rds.as_mut().unwrap();
+            target.iam = iam;
+            target.ssm_instance = forwarded.then(|| "i-0123456789abcdef0".into());
+            let saved = databases::set(&state, &db.id, None, Some(db.clone()), 1).unwrap();
+            assert!(permitted(&policy, &saved, &db).is_err());
+            assert!(chosen(&saved, &db.id).is_err());
+            assert!(chosen(&saved, &db.name).is_err());
+        }
     }
 
     #[test]

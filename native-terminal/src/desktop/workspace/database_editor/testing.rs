@@ -17,6 +17,7 @@ struct Tested {
     draft: SavedDatabase,
     /// Stands for the typed password without keeping another copy of it.
     password: Option<u64>,
+    profile: Option<String>,
 }
 
 #[derive(Default)]
@@ -79,26 +80,32 @@ fn fingerprint(password: Option<&str>) -> Option<u64> {
 
 impl DatabaseEditor {
     /// The draft a test takes and the password typed for it; none leaves a saved database to the password this device holds.
-    fn test_input(&self, cx: &App) -> Result<(SavedDatabase, Option<String>), String> {
+    fn test_input(&self, cx: &App) -> Result<(SavedDatabase, Option<String>, Option<String>), String> {
         let form = self.form.as_ref().ok_or("Choose a database type.")?;
         let draft = test_draft(form.read_for_test(cx)?);
-        let typed = Some(self.password.read(cx).value().to_string())
+        let profile = form.aws_profile(&draft, cx)?;
+        let typed = (!draft.rds().is_some_and(|rds| rds.iam)).then(|| self.password.read(cx).value().to_string())
             .filter(|password| !password.is_empty());
-        Ok((draft, typed))
+        Ok((draft, typed, profile))
     }
 
     pub(super) fn start_test(&mut self, cx: &mut Context<Self>) {
         if self.busy || matches!(self.test.run, Run::Running { .. }) {
             return;
         }
-        let (draft, password) = match self.test_input(cx) {
+        let (draft, password, profile) = match self.test_input(cx) {
             Ok(input) => input,
             Err(error) => {
-                self.error = Some(error);
+                self.error = Some(crate::i18n::tr(&error).into());
                 cx.notify();
                 return;
             }
         };
+        if draft.rds().is_some() && crate::workspace::SsmDraft::previewing() {
+            self.error = Some(crate::i18n::tr("AWS access is disabled in preview.").into());
+            cx.notify();
+            return;
+        }
         self.error = None;
         self.test.reset();
         let generation = self.test.generation;
@@ -133,9 +140,10 @@ impl DatabaseEditor {
         }));
         let tested = Tested {
             draft: draft.clone(),
+            profile: profile.clone(),
             password: fingerprint(password.as_deref()),
         };
-        let job = self.runtime.spawn(test.run(draft, password));
+        let job = self.runtime.spawn(test.run_with_profile(draft, password, profile));
         cx.spawn(async move |view, cx| {
             let result = job.await.map_err(|e| e.to_string()).and_then(|r| r);
             let _ = view.update(cx, |this, cx| {
@@ -181,9 +189,10 @@ impl DatabaseEditor {
             | Run::Passed { tested, .. }
             | Run::Failed { tested, .. } => tested,
         };
-        let same = self.test_input(cx).is_ok_and(|(draft, password)| {
+        let same = self.test_input(cx).is_ok_and(|(draft, password, profile)| {
             same_connection(&tested.draft, &draft)
                 && tested.password == fingerprint(password.as_deref())
+                && tested.profile == profile
         });
         if !same {
             self.test.reset();
@@ -243,13 +252,14 @@ impl DatabaseEditor {
 #[cfg(debug_assertions)]
 impl DatabaseEditor {
     pub(super) fn preview_test(&mut self, cx: &App) {
-        let Ok((draft, password)) = self.test_input(cx) else {
+        let Ok((draft, password, profile)) = self.test_input(cx) else {
             return;
         };
         self.test.reset();
         self.test.run = Run::Passed {
             tested: Tested {
                 draft,
+                profile,
                 password: fingerprint(password.as_deref()),
             },
             line: "Connected · PostgreSQL 16.4 · TLS · verified · 42 ms".into(),

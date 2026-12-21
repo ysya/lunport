@@ -8,6 +8,7 @@ use crate::sync::{
     env::SyncEnv,
     record_groups, record_library, record_repository as repo, record_runtime,
     records_v3::{AuthKind, HostPayload, HostScope, SyncStateV3},
+    transports::{self, TransportKind},
 };
 
 fn port() -> u16 {
@@ -128,6 +129,7 @@ fn candidate(
     let next = repo::create_host(&promoted, id, scope.clone(), payload.clone(), now)
         .map_err(|e| e.to_string())?;
     let host = repo::get_host(&next, id).map_err(|e| e.to_string())?;
+    transports::validate_host(&host, None)?;
     let key = key_label(state, payload.key_id.as_deref());
     let groups = record_groups::list_groups(state).map_err(|e| e.to_string())?;
     let group = payload
@@ -479,6 +481,8 @@ fn update_candidate(state: &SyncStateV3, before: &repo::HostView, changes: &Upda
     let payload = changes.apply(before.host.payload.clone())?;
     let next = repo::update_host(state, &before.host.id, &before.revision, payload, now).map_err(|e| e.to_string())?;
     let after = repo::get_host(&next, &before.host.id).map_err(|e| e.to_string())?;
+    let route = transports::get(&next, &before.host.id);
+    transports::validate_host(&after, route.as_ref().map(|route| &route.kind))?;
     let mut rows = changed_rows(state, &next, before, &after)?;
     if rows.is_empty() {
         return Err("Nothing would change.".into());
@@ -577,6 +581,7 @@ pub(super) fn update(
     result
 }
 
+const AWS_READ_ONLY: &str = "Edit AWS Session Manager routes in Lunport's host editor.";
 const TRANSPORT_CHANGED: &str = "The transport changed while the request was open; read it again and retry.";
 const TRANSPORT_ONLY: &str = "Provide the transport's settings only: project, zone, instance, interface, account, os_login and pam.";
 
@@ -635,7 +640,7 @@ impl TransportInput {
     /// The transport as it would be saved: the current one (or a new one from project, zone and instance) with the fields given
     /// replaced, validated as the panel validates it.
     fn merged(&self, host_id: &str, current: Option<&crate::sync::transports::HostTransport>) -> Result<crate::sync::transports::HostTransport, String> {
-        use crate::sync::transports::{HostTransport, TransportKind};
+        use crate::sync::transports::HostTransport;
         let mut kind = match current {
             Some(current) => current.kind.clone(),
             None => match (&self.project, &self.zone, &self.instance) {
@@ -651,7 +656,9 @@ impl TransportInput {
                 _ => return Err("Provide the project, zone and instance of a new transport.".into()),
             },
         };
-        let TransportKind::GcpIap { project, zone, instance, interface, account, os_login, pam } = &mut kind;
+        let TransportKind::GcpIap { project, zone, instance, interface, account, os_login, pam } = &mut kind else {
+            return Err(AWS_READ_ONLY.into());
+        };
         if let Some(v) = &self.project {
             *project = v.clone();
         }
@@ -683,7 +690,9 @@ impl TransportInput {
 
 /// A transport's fields as the window names them.
 fn transport_fields(transport: &crate::sync::transports::HostTransport) -> Vec<(&'static str, String)> {
-    let crate::sync::transports::TransportKind::GcpIap { project, zone, instance, interface, account, os_login, pam } = &transport.kind;
+    let TransportKind::GcpIap { project, zone, instance, interface, account, os_login, pam } = &transport.kind else {
+        return vec![];
+    };
     let mut fields = vec![
         ("Project", project.clone()),
         ("Zone", zone.clone()),
@@ -772,6 +781,10 @@ fn transport_change(
     words: &TransportWords,
 ) -> Result<Value, String> {
     let id = host.host.id.clone();
+    if matches!(before.as_ref().map(|route| &route.kind), Some(TransportKind::AwsSsm { .. })) {
+        return Err(AWS_READ_ONLY.into());
+    }
+    transports::validate_host(host, after.as_ref().map(|route| &route.kind))?;
     let rows = transport_rows(before.as_ref(), after.as_ref());
     if rows.is_empty() {
         return Err("Nothing would change.".into());
@@ -815,6 +828,8 @@ fn transport_change(
             if crate::sync::transports::get(state, &id) != before {
                 return Err(AppError::Other(TRANSPORT_CHANGED.into()));
             }
+            let current = repo::get_host(state, &id).map_err(|e| AppError::Other(e.to_string()))?;
+            transports::validate_host(&current, after.as_ref().map(|route| &route.kind)).map_err(AppError::Other)?;
             crate::sync::transports::set(state, &id, before.as_ref(), after.clone(), now).map_err(|e| AppError::Other(crate::sync::transports::refusal(e)))
         })
         .map_err(|e| e.to_string())?;
@@ -908,15 +923,7 @@ pub(super) fn verify(
     owner: &dyn crate::session::auth::Owner,
     authorize: &(dyn Fn(&McpPolicy, &str) -> Result<(), String> + Sync),
 ) -> Result<Value, String> {
-    let target = connector
-        .directory
-        .resolve_host_key(&HostQuery::Id(alias.into()))
-        .or_else(|_| {
-            connector
-                .directory
-                .resolve_host_key(&HostQuery::Alias(alias.into()))
-        })
-        .map_err(|e| e.to_string())?;
+    let target = records::resolve_id_or_alias(alias, |query| connector.directory.resolve_host_key(query))?;
     let destination = target.hops.last().ok_or("No destination.")?;
     let host = destination.id.as_str().to_owned();
     // The entry names the host by its alias, however the client named it.

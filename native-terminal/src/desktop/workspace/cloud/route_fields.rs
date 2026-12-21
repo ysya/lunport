@@ -79,7 +79,9 @@ impl IapFields {
             account,
             os_login,
             pam,
-        } = kind.cloned().unwrap_or_else(blank_route);
+        } = kind.filter(|kind| matches!(kind, TransportKind::GcpIap { .. })).cloned().unwrap_or_else(blank_route) else {
+            unreachable!("a blank Google Cloud route uses IAP");
+        };
         Self {
             instance: placeholder(instance, "jumpbox", window, cx),
             project: placeholder(project, "my-project-123456", window, cx),

@@ -126,8 +126,7 @@ fn resolved(account: Option<&str>, active: Option<&str>) -> Option<String> {
 fn route_places(routes: &[HostTransport], active: Option<&str>) -> Vec<(Place, Vec<String>)> {
     let mut places: Vec<(Place, Vec<String>)> = vec![];
     for route in routes {
-        let TransportKind::GcpIap { project, account, pam, .. } = &route.kind;
-        let Some(pam) = pam else { continue };
+        let TransportKind::GcpIap { project, account, pam: Some(pam), .. } = &route.kind else { continue };
         let place = (resolved(account.as_deref(), active), format!("projects/{project}"), pam.location.clone());
         match places.iter_mut().find(|(known, _)| *known == place) {
             Some((_, hosts)) if !hosts.contains(&route.host_id) => hosts.push(route.host_id.clone()),
@@ -178,8 +177,7 @@ pub fn overview(gcp: &dyn GcpClient, active: Option<&str>, routes: &[HostTranspo
         }
     }
     for route in routes {
-        let TransportKind::GcpIap { project, account, pam, .. } = &route.kind;
-        let Some(pam) = pam else { continue };
+        let TransportKind::GcpIap { project, account, pam: Some(pam), .. } = &route.kind else { continue };
         for id in &pam.entitlements {
             let name = EntitlementName::in_project(project, &pam.location, id).full();
             let row = rows.entry((resolved(account.as_deref(), active), name)).or_insert((None, vec![], None));
@@ -238,10 +236,8 @@ pub fn listed(name: &str, account: Option<&str>, active: Option<&str>, routes: &
     let Some(parts) = EntitlementName::parse(name) else { return false };
     let who = resolved(account, active);
     let named = routes.iter().any(|route| {
-        let TransportKind::GcpIap { project, account, pam, .. } = &route.kind;
-        pam.as_ref().is_some_and(|pam| {
-            resolved(account.as_deref(), active) == who && pam.entitlements.iter().any(|id| EntitlementName::in_project(project, &pam.location, id).full() == name)
-        })
+        let TransportKind::GcpIap { project, account, pam: Some(pam), .. } = &route.kind else { return false };
+        resolved(account.as_deref(), active) == who && pam.entitlements.iter().any(|id| EntitlementName::in_project(project, &pam.location, id).full() == name)
     });
     let place = (who.clone(), parts.parent.clone(), parts.location.clone());
     named

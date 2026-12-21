@@ -135,6 +135,10 @@ struct StopBeforeLogin<'a> {
     destination: &'a HostId,
 }
 impl AuthSource for StopBeforeLogin<'_> {
+    fn connect_cancelled(&self) -> bool {
+        self.inner.connect_cancelled()
+    }
+
     fn public_key(&self, id: &str) -> Option<String> {
         self.inner.public_key(id)
     }

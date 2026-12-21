@@ -14,8 +14,8 @@ use zeroize::Zeroizing;
 
 pub use crate::session::database_secrets::PasswordState;
 pub use crate::sync::databases::{
-    DatabaseEngine, DatabaseEnvironment, DatabaseKind, DatabaseNetwork, FileTarget, SavedDatabase,
-    ServerTarget, TlsMode,
+    DatabaseEngine, DatabaseEnvironment, DatabaseKind, DatabaseNetwork, FileTarget, RdsTarget,
+    SavedDatabase, ServerTarget, TlsMode,
 };
 pub use crate::sync::transports::PamCheck;
 
@@ -26,8 +26,8 @@ pub use assist::{
     InstanceSummary, ProjectInstances,
 };
 pub use connection_test::{
-    same_connection, test_draft, test_failure_line, test_result_line, ConnectionTest,
-    DatabaseTest, TestApprovals, TestCancel,
+    same_connection, test_draft, test_failure_line, test_result_line, ConnectionTest, DatabaseTest,
+    TestApprovals, TestCancel,
 };
 
 const CHANGED: &str = "This database changed. Reopen its editor to review the saved settings.";
@@ -128,6 +128,7 @@ pub fn new_database(kind: DatabaseKind) -> SavedDatabase {
         pam: None,
         local_port: None,
         server: server.then(|| ServerTarget {
+            rds: None,
             host: String::new(),
             port: if pg { 5432 } else { 3306 },
             user: String::new(),
@@ -151,7 +152,9 @@ impl DesktopCore {
             let edit = EditableDatabase::read(&state, id)?;
             edit.check(&state)?;
             let sql = self.sql();
-            let status = if edit.database.server.is_some() {
+            let status = if edit.database.server.is_some()
+                && !edit.database.rds().is_some_and(|rds| rds.iam)
+            {
                 sql.secrets
                     .state((sql.logins)(&edit.database).as_ref(), &edit.database)
             } else {
@@ -233,6 +236,9 @@ impl DesktopCore {
             let logins = (sql.logins)(db);
             match change {
                 LoginChange::Keep => Ok(()),
+                LoginChange::Replace(_) if db.rds().is_some_and(|rds| rds.iam) => {
+                    Err("IAM authentication does not use a saved database password.".into())
+                }
                 LoginChange::Replace(password) => {
                     sql.secrets
                         .store(logins.as_ref(), db, password.value, password.persist)

@@ -195,8 +195,7 @@ pub const MAX_ORDERED_GROUPS: usize = 4096;
 /// justification a grant request left in it. That is remembered on the device that asked
 /// (`GrantMemory`) and never syncs, so a Catalog that carries one is refused when built and read.
 fn is_catalog_route(route: &HostTransport) -> bool {
-    let TransportKind::GcpIap { pam, .. } = &route.kind;
-    route.validate().is_ok() && pam.as_ref().is_none_or(|pam| pam.justification.is_none())
+    route.validate().is_ok() && !matches!(&route.kind, TransportKind::GcpIap { pam: Some(pam), .. } if pam.justification.is_some())
 }
 impl Catalog {
     /// Excess entries in each independently bounded list. An edit to an old, oversized
@@ -694,7 +693,7 @@ mod tests {
     }
     fn route_with_pam(host_id: &str) -> HostTransport {
         let mut route = route(host_id);
-        let TransportKind::GcpIap { pam, .. } = &mut route.kind;
+        let TransportKind::GcpIap { pam, .. } = &mut route.kind else { panic!("expected a Google Cloud IAP route") };
         *pam = Some(PamCheck {
             entitlements: vec!["prod-operate".into()],
             location: "global".into(),
@@ -764,7 +763,7 @@ mod tests {
         catalog.transports = vec![route(HOST), route(HOST)];
         assert!(catalog.validate().is_err(), "two routes for one host");
         let mut unusable = route(HOST);
-        let TransportKind::GcpIap { zone, .. } = &mut unusable.kind;
+        let TransportKind::GcpIap { zone, .. } = &mut unusable.kind else { panic!("expected a Google Cloud IAP route") };
         *zone = "Not A Zone".into();
         catalog.transports = vec![unusable];
         assert!(

@@ -13,6 +13,7 @@ mod connection_probe;
 mod diagnostics;
 mod error;
 mod fsutil;
+pub mod aws;
 mod gcp;
 pub mod host_start;
 pub mod identity_migration;

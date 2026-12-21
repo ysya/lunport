@@ -400,8 +400,11 @@ async fn read_server_message<R: AsyncRead + Unpin>(r: &mut R, raw: &mut Vec<u8>)
 ///
 /// It sees only what the server sends: a query that was sent and has not been answered yet does not show. It counts the ReadyForQuery
 /// messages that said idle, so that a reader who also follows what was sent can tell which came last.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct ReadyTracker {
+    // CancelRequest carries the process id and secret from BackendKeyData.
+    // Keep them only for the lifetime of this authenticated connection.
+    cancel_key: Zeroizing<Vec<u8>>,
     position: Position,
     idle: bool,
     /// How many ReadyForQuery messages with the status `I` it has read.
@@ -418,6 +421,7 @@ enum Position {
     Length { kind: u8, got: u8, length: u32 },
     /// The body of a message that does not matter: `left` bytes of it to go.
     Skip { left: usize },
+    BackendKey { left: usize },
     /// The status byte of a ReadyForQuery.
     Status,
     /// The stream broke the framing: where its messages begin is not known any more.
@@ -448,6 +452,12 @@ impl ReadyTracker {
                     self.position = if got < 3 { Position::Length { kind, got: got + 1, length } } else { self.after_length(kind, length) };
                     bytes = rest;
                 }
+                Position::BackendKey { left } => {
+                    let n = left.min(bytes.len());
+                    self.cancel_key.extend_from_slice(&bytes[..n]);
+                    bytes = &bytes[n..];
+                    self.position = if left == n { Position::Type } else { Position::BackendKey { left: left - n } };
+                }
                 Position::Status => {
                     self.idle = byte == b'I';
                     if self.idle {
@@ -458,6 +468,11 @@ impl ReadyTracker {
                 }
             }
         }
+    }
+
+    pub(super) fn accepts_cancel(&self, request: &[u8]) -> bool {
+        !self.cancel_key.is_empty() && !matches!(self.position, Position::BackendKey { .. } | Position::Lost)
+            && request.get(8..).is_some_and(|key| bool::from(self.cancel_key.as_slice().ct_eq(key)))
     }
 
     /// How many ReadyForQuery messages with the status `I` it has read. A whole answer that comes in one read leaves `idle` as it was
@@ -478,6 +493,8 @@ impl ReadyTracker {
     fn after_length(&mut self, kind: u8, length: u32) -> Position {
         let Some(body) = length.checked_sub(4) else { return self.lose() };
         match kind {
+            b'K' if self.cancel_key.is_empty() && (MIN_CANCEL_BYTES-8..=MAX_CANCEL_BYTES-8).contains(&(body as usize)) =>
+                Position::BackendKey { left: body as usize },
             // A ReadyForQuery is one status byte.
             READY_FOR_QUERY if body == 1 => Position::Status,
             READY_FOR_QUERY => self.lose(),

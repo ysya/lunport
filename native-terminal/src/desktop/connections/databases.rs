@@ -5,7 +5,7 @@ use super::{Connections, DismissEditor, Open, Page, Windows};
 use crate::{
     ui,
     workspace::{
-        DatabaseClosed, DatabaseEditor, DatabaseSaved, PortAction, PortsDocument, RouteHost, Source,
+        DatabaseClosed, DatabaseEditor, DatabaseSaved, PortAction, PortsDocument, RdsDraft, RouteHost, Source,
         create_tunnel, has_password, kind_label, shown, tls_description, tls_label,
     },
 };
@@ -143,6 +143,7 @@ struct Selection {
     id: String,
     editable: Option<Result<(EditableDatabase, PasswordState), String>>,
     ai: Option<Result<(bool, AccessRows), String>>,
+    profile: Option<String>,
 }
 
 /// What the page reads of the library window: whether the library can be changed, and the names of its hosts and Groups.
@@ -251,7 +252,16 @@ impl DatabasesPage {
         let (core, ports) = match source {
             Source::Owned { core, runtime } => {
                 let ports = cx.new(|cx| PortsDocument::for_page(core.clone(), cx));
-                subscriptions.push(cx.observe(&ports, |_, _, cx| cx.notify()));
+                subscriptions.push(cx.observe(&ports, |page: &mut Self, ports, cx| {
+                    if let Some(drawer) = &page.drawer {
+                        drawer.editor.update(cx, |editor, cx| {
+                            let ports = ports.read(cx);
+                            editor.set_library(ports.connected(), ports.views().and_then(|rows| rows.as_deref().ok()));
+                            cx.notify();
+                        });
+                    }
+                    cx.notify();
+                }));
                 (Some((core.clone(), runtime.clone())), Some(ports))
             }
             _ => (None, None),
@@ -315,21 +325,29 @@ impl DatabasesPage {
                 id: id.clone(),
                 editable: None,
                 ai: None,
+                profile: None,
             });
             let core = core.clone();
             let job = cx.background_executor().spawn(async move {
                 let editable = core.open_database_editor(&id);
+                let profile = editable.as_ref().ok().and_then(|(row, _)| {
+                    let target = row.database.rds().filter(|target| target.needs_profile())?;
+                    let server = row.database.server.as_ref()?;
+                    if crate::workspace::SsmDraft::previewing() { return Some("default".into()); }
+                    lunport_service::aws::bound_rds_profile(&target.account_id, &target.region, &server.host, server.port).ok()
+                });
                 let ai = core
                     .ai_status()
                     .and_then(|status| Ok((status.enabled, core.ai_access_rows()?)));
-                (id, editable, ai)
+                (id, editable, ai, profile)
             });
             cx.spawn(async move |page, cx| {
-                let (id, editable, ai) = job.await;
+                let (id, editable, ai, profile) = job.await;
                 let _ = page.update(cx, |page, cx| {
                     if let Some(read) = page.read.as_mut().filter(|read| read.id == id) {
                         read.editable = Some(editable);
                         read.ai = Some(ai);
+                        read.profile = profile;
                         cx.notify();
                     }
                 });
@@ -347,6 +365,17 @@ impl DatabasesPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.edit_with_inventory(id, hosts, None, window, cx);
+    }
+
+    fn edit_with_inventory(
+        &mut self,
+        id: Option<String>,
+        hosts: Vec<RouteHost>,
+        inventory: Option<RdsDraft>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some((core, runtime)) = self.core.clone() else {
             return;
         };
@@ -359,9 +388,8 @@ impl DatabasesPage {
         {
             return;
         }
-        let (syncs, used) = self.library_facts(id.as_deref(), cx);
         let Some(id) = id else {
-            return self.open_editor(core, runtime, None, hosts, (syncs, used), window, cx);
+            return self.open_editor(core, runtime, None, hosts, inventory, window, cx);
         };
         self.busy = true;
         self.error = None;
@@ -379,7 +407,7 @@ impl DatabasesPage {
                         runtime,
                         Some(initial),
                         hosts,
-                        (syncs, used),
+                        inventory,
                         window,
                         cx,
                     ),
@@ -392,21 +420,12 @@ impl DatabasesPage {
         cx.notify();
     }
 
-    /// Whether the library syncs, and the local ports of the databases other than `id`.
-    fn library_facts(&self, id: Option<&str>, cx: &App) -> (bool, Vec<u16>) {
-        let Some(ports) = &self.ports else {
-            return (false, Vec::new());
-        };
-        let ports = ports.read(cx);
-        let used = match ports.views() {
-            Some(Ok(views)) => views
-                .iter()
-                .filter(|view| Some(view.database.id.as_str()) != id)
-                .filter_map(|view| view.database.local_port)
-                .collect(),
-            _ => Vec::new(),
-        };
-        (ports.connected(), used)
+    fn import_rds(&mut self, draft: RdsDraft, hosts: Vec<RouteHost>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.drawer.is_some() || self.busy { return; }
+        self.edit(None, hosts, window, cx);
+        if let Some(drawer) = &self.drawer {
+            drawer.editor.update(cx, |editor, cx| editor.import_rds(draft, window, cx));
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -416,13 +435,19 @@ impl DatabasesPage {
         runtime: Handle,
         initial: Option<(EditableDatabase, PasswordState)>,
         hosts: Vec<RouteHost>,
-        (syncs, used): (bool, Vec<u16>),
+        inventory: Option<RdsDraft>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let editor = cx.new(|cx| {
             let mut editor = DatabaseEditor::new(core, runtime, initial, hosts, window, cx);
-            editor.set_library(syncs, used);
+            if let Some(ports) = &self.ports {
+                let ports = ports.read(cx);
+                editor.set_library(ports.connected(), ports.views().and_then(|rows| rows.as_deref().ok()));
+            }
+            if let Some(inventory) = inventory {
+                editor.apply_rds_inventory(inventory);
+            }
             editor
         });
         let events = [
@@ -558,7 +583,7 @@ impl DatabasesPage {
     }
 
     fn copy_server_url(&mut self, database: &SavedDatabase, cx: &mut Context<Self>) {
-        if let Some(url) = server_url(database) {
+        if database.rds().is_none() && let Some(url) = server_url(database) {
             cx.write_to_clipboard(ClipboardItem::new_string(url));
             self.notice = Some(tr("URL copied.").into());
             cx.notify();
@@ -615,6 +640,7 @@ impl DatabasesPage {
                 .detach();
             }
             "new-database" => self.edit(None, hosts, window, cx),
+            "new-database-rds" => self.import_rds(super::aws::preview_rds(), hosts, window, cx),
             "new-database-postgres" | "new-database-cloud" | "new-database-error" => {
                 self.preview.editor = Some(match state {
                     "new-database-postgres" => "postgres",
@@ -646,8 +672,15 @@ impl DatabasesPage {
 
 impl Connections {
     fn database_editor_hosts(&self) -> Vec<RouteHost> {
-        self.entries.as_ref().and_then(|entries| entries.snapshot.as_ref())
-            .map_or_else(Vec::new, RouteHost::from_library)
+        let Some(entries) = &self.entries else { return Vec::new() };
+        let Some(snapshot) = &entries.snapshot else { return Vec::new() };
+        let profiles = entries.hosts.iter().filter_map(|host| match &host.cloud {
+            Some(super::CloudRoute::Ssm { profile: Some(profile), .. }) => {
+                Some((host.id.as_str(), profile.as_str()))
+            }
+            _ => None,
+        }).collect();
+        RouteHost::from_library(snapshot, &profiles)
     }
 
     /// Shows the Tunnels page with the editor of a new rule holding `draft`, as a database's Create tunnel… asks.
@@ -666,7 +699,7 @@ impl Connections {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Open> {
-        if !matches!(action, Open::NewDatabase | Open::EditDatabase(_))
+        if !matches!(action, Open::NewDatabase | Open::EditDatabase(_) | Open::NewRds(_) | Open::EditRds(_, _))
             || !matches!(cx.global::<Windows>().source, Source::Owned { .. })
         {
             return Some(action);
@@ -679,7 +712,9 @@ impl Connections {
         if let Some(page) = self.databases.clone() {
             page.update(cx, |page, cx| match action {
                 Open::NewDatabase => page.edit(None, hosts, window, cx),
+                Open::NewRds(draft) => page.import_rds(*draft, hosts, window, cx),
                 Open::EditDatabase(id) => page.edit(Some(id), hosts, window, cx),
+                Open::EditRds(id, inventory) => page.edit_with_inventory(Some(id), hosts, Some(*inventory), window, cx),
                 _ => {}
             });
         }
@@ -690,7 +725,7 @@ impl Connections {
 /// The Databases page in the state `document` names, once the library has been read; false for a document of another page.
 #[cfg(debug_assertions)]
 pub(super) fn preview(document: &str, cx: &mut App) -> bool {
-    const DOCUMENTS: [&str; 20] = [
+    const DOCUMENTS: [&str; 21] = [
         "databases",
         "databases-empty",
         "databases-earlier",
@@ -704,6 +739,7 @@ pub(super) fn preview(document: &str, cx: &mut App) -> bool {
         "ports",
         "new-database",
         "new-database-postgres",
+        "new-database-rds",
         "new-database-cloud",
         "new-database-error",
         "database-edit",
@@ -816,6 +852,9 @@ fn route_line(database: &SavedDatabase, alias: Option<&str>) -> String {
             database.project, database.region, database.instance
         ),
     };
+    if let Some(instance) = database.rds().and_then(|target| target.ssm_instance.as_deref()) {
+        return format!("{place} · AWS SSM · {instance}");
+    }
     match (route_host(database), alias) {
         (Some(_), Some(alias)) => message("{0} · via {1}", &[&place, &alias]),
         _ => place,
@@ -861,8 +900,10 @@ fn server_url(database: &SavedDatabase) -> Option<String> {
 /// Search both the database label and the connection values displayed in its details.
 fn search_text(view: &DatabaseView) -> String {
     let database = &view.database;
+    let aws = database.rds().map(|rds| format!("Amazon RDS {} {} {} {}", rds.account_id, rds.region,
+        if rds.iam { "IAM" } else { "Password" }, rds.ssm_instance.as_deref().unwrap_or_default())).unwrap_or_default();
     format!(
-        "{} {} {} {} {} {} {} {} {}",
+        "{aws} {} {} {} {} {} {} {} {} {}",
         database.default_database,
         database.account.as_deref().unwrap_or_default(),
         database.server.as_ref().map_or("", |server| server.user.as_str()),
@@ -963,13 +1004,23 @@ fn route_parts(database: &SavedDatabase, live: &DatabaseLive, alias: Option<&str
     if through {
         parts.push((alias.unwrap_or(tr(HOST_UNAVAILABLE)).to_owned(), 1));
     }
-    parts.push((
-        live.address.clone().unwrap_or_else(|| {
-            if through { tr("Private IP") } else { tr("Public IP") }.to_owned()
-        }),
-        2,
-    ));
-    parts.push((tr("Cloud SQL (TLS, IAM)").to_owned(), 3));
+    if let Some(rds) = database.rds() {
+        if let Some(instance) = &rds.ssm_instance {
+            parts.push((format!("AWS SSM · {instance}"), 1));
+        }
+        if let Some(server) = &database.server {
+            parts.push((server_address(server), 2));
+        }
+        parts.push(("Amazon RDS · TLS".to_owned(), 3));
+    } else {
+        parts.push((
+            live.address.clone().unwrap_or_else(|| {
+                if through { tr("Private IP") } else { tr("Public IP") }.to_owned()
+            }),
+            2,
+        ));
+        parts.push((tr("Cloud SQL (TLS, IAM)").to_owned(), 3));
+    }
     let state = |at: u8| match (live.phase, live.step) {
         (DatabasePhase::Running, _) => PartState::Done,
         (DatabasePhase::Starting, Some(step)) => match at.cmp(&step_at(step)) {
@@ -1096,7 +1147,11 @@ impl DatabasesPage {
 
     fn header(&self, count: Option<usize>, compact: bool, library: &Library, cx: &mut Context<Self>) -> Div {
         let actions = self.core.is_some().then(|| {
-            div().child(
+            div().flex().flex_wrap().gap(rems(0.5)).when(!compact, |actions| actions.child(
+                ui::button("browse-rds", Some("cloud"), tr("Browse RDS"))
+                    .outline().disabled(self.busy)
+                    .on_click(cx.listener(|page, _, window, cx| page.launch(Open::BrowseRds, window, cx))),
+            )).child(
                 ui::button("new-database", Some("plus"), tr("New database"))
                     .primary()
                     .disabled(self.busy || !library.editable)
@@ -1210,7 +1265,9 @@ impl DatabasesPage {
             ));
         } else {
             first = first.child(line(shown(&route_line(database, alias)), muted));
-            if kind == DatabaseKind::CloudSql {
+            if let Some(rds) = database.rds() {
+                first = first.child(line(format!("Amazon RDS · {} · {}", rds.region, if rds.iam { "IAM" } else { tr("Password") }), muted));
+            } else if kind == DatabaseKind::CloudSql {
                 first = first.child(line(crate::ai_request::reveal(database.account.as_deref().unwrap_or(tr("System default account"))), muted));
             }
             // A server's row marks the missing host with the warning sign, a Cloud SQL row in words alone.
@@ -1248,9 +1305,10 @@ impl DatabasesPage {
         );
         let live = &view.live;
         let running = active(live);
-        let controllable = kind == DatabaseKind::CloudSql && (running || database.local_port.is_some());
+        let ports = kind == DatabaseKind::CloudSql || database.rds().is_some();
+        let controllable = ports && (running || database.local_port.is_some());
         let mut second = ui::cell().w(relative(CONNECTION));
-        if kind == DatabaseKind::CloudSql {
+        if ports {
             let port = live.port.or(database.local_port);
             let address = port.map_or(tr("Not shared").to_owned(), |port| format!("127.0.0.1:{port}"));
             let mut state = div().flex().flex_wrap().items_center().gap_x(rems(0.375));
@@ -1466,6 +1524,10 @@ impl DatabasesPage {
         let (muted, border) = (theme.muted_foreground, theme.border);
         let database = &view.database;
         let kind = database.kind();
+        if database.rds().is_some_and(|rds| rds.needs_profile()) {
+            return details_box(cx).child(group(tr("AI access"), cx)
+                .child(ui::hint(tr("AI access is unavailable for this AWS route or authentication method."), cx)));
+        }
         let read = self
             .read
             .as_ref()
@@ -1612,7 +1674,9 @@ impl DatabasesPage {
                 .gap_x(rems(0.25))
                 .text_size(rems(0.875))
                 .child("Lunport");
-            if route_host(database).is_some() {
+            if let Some(instance) = database.rds().and_then(|target| target.ssm_instance.as_deref()) {
+                route = route.child("→").child(format!("AWS SSM · {instance}"));
+            } else if route_host(database).is_some() {
                 route = route.child("→").child(match alias {
                     Some(alias) => div().child(shown(alias)),
                     None => div()
@@ -1635,11 +1699,13 @@ impl DatabasesPage {
                 .child(
                     group(tr("Encryption"), cx)
                         .child(div().text_size(rems(0.875)).child(tls_label(server.tls)))
-                        .child(ui::hint(tls_description(server.tls), cx)),
+                        .child(ui::hint(if server.rds.is_some() {
+                            tr("TLS verifies the RDS endpoint with the AWS CA.")
+                        } else { tls_description(server.tls) }, cx)),
                 );
         }
         connection = connection.children(self.grants_section(&database.id, cx));
-        if let Some(url) = server_url(database) {
+        if database.rds().is_none() && let Some(url) = server_url(database) {
             let copied = database.clone();
             connection = connection.child(
                 group(tr("Connection URL"), cx)
@@ -1658,7 +1724,15 @@ impl DatabasesPage {
                     ),
             );
         }
-        if database.server.is_some() {
+        if database.rds().is_some_and(|target| target.needs_profile()) {
+            let profile = self.read.as_ref().filter(|read| read.id == database.id && read.editable.is_some());
+            if let Some(read) = profile {
+                let label = read.profile.as_deref()
+                    .unwrap_or(tr("Edit this database and choose an AWS profile on this computer before connecting."));
+                connection = connection.child(group(tr("AWS profile"), cx).child(ui::hint(crate::ai_request::reveal(label), cx)));
+            }
+        }
+        if database.server.is_some() && !database.rds().is_some_and(|target| target.iam) {
             let read = self
                 .read
                 .as_ref()
@@ -1689,7 +1763,9 @@ impl DatabasesPage {
             );
         }
         let mut parts = vec![connection.into_any_element()];
-        if alias.is_some()
+        if database.rds().is_some() {
+            parts.extend(self.port_details(view, library, cx));
+        } else if alias.is_some()
             && let Some(draft) = tunnel_draft(database)
         {
             parts.push(
@@ -1720,7 +1796,7 @@ impl DatabasesPage {
     }
 
     /// The port belongs to other applications. Opening the console never requires starting it.
-    fn cloud_details(&self, view: &DatabaseView, library: &Library, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn port_details(&self, view: &DatabaseView, library: &Library, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let database = &view.database;
         let live = &view.live;
         let id = database.id.clone();
@@ -1728,7 +1804,7 @@ impl DatabasesPage {
         let ports_busy = ports.is_some_and(|ports| ports.busy());
         let has_row = ports.is_some_and(|ports| ports.row(&id).is_some());
         let mut parts = Vec::new();
-        if let Some(grants) = self.grants_section(&id, cx) {
+        if database.is_cloud_sql() && let Some(grants) = self.grants_section(&id, cx) {
             parts.push(grants.into_any_element());
         }
         if let Some(port) = live.port.or(database.local_port) {
@@ -1776,7 +1852,7 @@ impl DatabasesPage {
         parts
     }
 
-    /// What other apps connect to a Cloud SQL database's local port with: the way to the instance, the connection URL, the password,
+    /// What other apps connect to the database's local port with: the way to the instance, the connection URL, the password,
     /// and the write lock of a prod database.
     fn access_card(&self, view: &DatabaseView, library: &Library, has_row: bool, ports_busy: bool, cx: &mut Context<Self>) -> Div {
         let theme = cx.theme();
@@ -1813,8 +1889,11 @@ impl DatabasesPage {
             Some(Err(error)) => code(shown(error), cx).text_color(danger),
             None => code("…", cx).text_color(muted),
         };
+        let running = ports.and_then(|ports| ports.row(&id)).and_then(|row| row.running_target.as_deref());
         let mut card = details_box(cx)
-            .child(group(tr("Route"), cx).child(route))
+            .child(group(tr("Route"), cx).child(route).when(database.rds().is_some(), |group| {
+                group.children(running.map(|target| ui::hint(crate::ai_request::reveal(target), cx)))
+            }))
             .child(
                 group(tr("Connection URL"), cx).child(
                     div()
@@ -1846,6 +1925,8 @@ impl DatabasesPage {
             let left = writable_left(live.writable_until_ms);
             let seconds = writable_seconds(live.writable_until_ms);
             let hint = match (&left, live.phase) {
+                (Some(_), _) if database.rds().is_some() => Some(tr("Relocking blocks new connections and closes existing sessions once idle.")),
+                (None, DatabasePhase::Running) if database.rds().is_some() => Some(tr("For production RDS, unlock writes in Lunport before connecting to the local port.")),
                 (Some(_), _) => Some(tr("Open connections stay read-only until their apps reconnect.")),
                 (None, DatabasePhase::Running) => Some(tr("Connections open read-only until you unlock writes.")),
                 (None, DatabasePhase::Stopped | DatabasePhase::Error) => {
@@ -1878,7 +1959,9 @@ impl DatabasesPage {
                                     page.port(PortAction::Lock, &target, window, cx)
                                 })),
                         )
-                        .child(act("database-reconnect", None, tr("Reconnect now"), PortAction::Reconnect, cx))
+                        .when(database.is_cloud_sql(), |actions| actions.child(
+                            act("database-reconnect", None, tr("Reconnect now"), PortAction::Reconnect, cx)
+                        ))
                 }
             };
             card = card.child(
@@ -1908,6 +1991,11 @@ impl DatabasesPage {
             address = server_address(server);
             fields.push((tr("Server"), Some(address.as_str())));
             fields.push((tr("Username"), Some(server.user.as_str())));
+            if let Some(rds) = &server.rds {
+                fields.push((tr("AWS account"), Some(rds.account_id.as_str())));
+                fields.push((tr("Region"), Some(rds.region.as_str())));
+                fields.push((tr("Authentication"), Some(if rds.iam { "IAM" } else { tr("Password") })));
+            }
         } else {
             fields.extend([
                 (tr("Instance"), Some(database.instance.as_str())),
@@ -2014,7 +2102,7 @@ impl DatabasesPage {
         } else {
             let mut parts = vec![self.connection_fields(database, cx).into_any_element()];
             parts.extend(if database.kind() == DatabaseKind::CloudSql {
-                self.cloud_details(view, library, cx)
+                self.port_details(view, library, cx)
             } else {
                 self.server_details(view, library, cx)
             });

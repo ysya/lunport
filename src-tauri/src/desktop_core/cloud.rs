@@ -146,18 +146,14 @@ impl DesktopCore {
     pub fn save_cloud_host(
         &self,
         original: Option<&CloudHost>,
-        mut host: HostDraft,
+        host: HostDraft,
         kind: Option<TransportKind>,
     ) -> Result<(), String> {
         let change = transports::RouteChange {
             expected: original.and_then(|h| h.route.clone()),
             kind,
         };
-        if host.hostname.is_empty() {
-            if let Some(TransportKind::GcpIap { instance, .. }) = &change.kind {
-                host.hostname.clone_from(instance);
-            }
-        }
+        let host = host.with_route_hostname(change.kind.as_ref());
         match original {
             Some(original) => {
                 self.update_host_and_route(&original.host, &host, None, Some(&change))
@@ -263,6 +259,9 @@ impl DesktopCore {
                 != original.host.revision
         {
             return Err("The host or route changed. Refresh and check again.".into());
+        }
+        if matches!(original.route.as_ref().map(|route| &route.kind), Some(TransportKind::AwsSsm { .. })) {
+            return self.check_host_connection(runtime, &original.host).map(|result| result.label);
         }
         let view = runtime.block_on(google::probe_saved(
             google::probe_target(&state, &original.host.id)?,

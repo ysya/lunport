@@ -102,8 +102,7 @@ impl DesktopCore {
         self.write_host(original, draft, Some(details), auth, None)
     }
     /// Save the host with its details and, in the same write, its route: `route` names the route the editor began from and the one to
-    /// save, as the web interface's host editor sends it, or is `None` to leave the route as it is. A new IAP host that has no hostname
-    /// takes the instance's name, since the record needs one and Connect via does not show it.
+    /// save, as the web interface's host editor sends it, or is `None` to leave the route as it is. Cloud routes supply the endpoint used for identity checks.
     pub fn save_host_with_route(
         &self,
         original: Option<&EditableHost>,
@@ -112,7 +111,7 @@ impl DesktopCore {
         auth: HostAuthentication,
         route: Option<&crate::sync::transports::RouteChange>,
     ) -> Result<HostPasswordTarget, String> {
-        let draft = with_route_hostname(draft, route.and_then(|change| change.kind.as_ref()));
+        let draft = draft.with_route_hostname(route.and_then(|change| change.kind.as_ref()));
         if let Some(problem) = host_problem(original.map(|host| host.id.as_str()), &draft, details)
         {
             return Err(problem.into());
@@ -128,7 +127,7 @@ impl DesktopCore {
         route: Option<&crate::sync::transports::RouteChange>,
         group: Option<&HostGroupDestination>,
     ) -> Result<HostPasswordTarget, String> {
-        let draft = with_route_hostname(draft, route.and_then(|change| change.kind.as_ref()));
+        let draft = draft.with_route_hostname(route.and_then(|change| change.kind.as_ref()));
         if let Some(problem) = host_problem(None, &draft, details) {
             return Err(problem.into());
         }
@@ -145,7 +144,7 @@ impl DesktopCore {
         auth: HostAuthentication,
         route: Option<crate::sync::transports::TransportKind>,
     ) -> Result<HostPasswordTarget, String> {
-        let draft = with_route_hostname(draft, route.as_ref());
+        let draft = draft.with_route_hostname(route.as_ref());
         if let Some(problem) = host_problem(None, &draft, details) {
             return Err(problem.into());
         }
@@ -322,16 +321,22 @@ impl DesktopCore {
     }
 }
 
-/// `draft` with the instance's name as its hostname when it has none and is saved with an IAP route.
-fn with_route_hostname(
-    draft: &HostDraft,
-    route: Option<&crate::sync::transports::TransportKind>,
-) -> HostDraft {
-    let mut draft = draft.clone();
-    if let (true, Some(crate::sync::transports::TransportKind::GcpIap { instance, .. })) =
-        (draft.hostname.is_empty(), route)
-    {
-        draft.hostname.clone_from(instance);
+impl HostDraft {
+    /// The address is also the endpoint used for saved SSH credentials and server identity.
+    pub(crate) fn with_route_hostname(&self, route: Option<&crate::sync::transports::TransportKind>) -> Self {
+        use crate::sync::transports::TransportKind;
+        let mut draft = self.clone();
+        match route {
+            Some(TransportKind::AwsSsm { account_id, region, instance }) => {
+                draft.hostname = crate::aws::hostname(account_id, region, instance);
+            }
+            Some(TransportKind::GcpIap { instance, .. })
+                if draft.hostname.is_empty() || crate::sync::transports::is_ssm_hostname(&draft.hostname) =>
+            {
+                draft.hostname.clone_from(instance);
+            }
+            _ => {}
+        }
+        draft
     }
-    draft
 }

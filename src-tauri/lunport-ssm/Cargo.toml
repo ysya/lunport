@@ -1,0 +1,19 @@
+[package]
+name = "lunport-ssm"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "LicenseRef-PolyForm-Noncommercial-1.0.0"
+
+[dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1.52", features = ["rt", "time", "io-util", "sync", "macros"] }
+tokio-tungstenite = { version = "0.30", default-features = false }
+uuid = { version = "1", features = ["v4"] }
+zeroize = "1"
+
+[dev-dependencies]
+tokio = { version = "1.52", features = ["test-util"] }

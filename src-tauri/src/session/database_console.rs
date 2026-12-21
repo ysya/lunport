@@ -202,6 +202,9 @@ pub(crate) enum OpenError {
     Failed(String),
     /// A server that is not Cloud SQL refused the password (`28P01`); `sign_in` answers it with the sentence that names the user.
     WrongPassword,
+    /// A server that is not Cloud SQL refused the sign-in for another reason (the rest of SQLSTATE class 28), in its own words. RDS refuses
+    /// IAM authentication this way too, which `sign_in` answers with the sentence for it.
+    Refused(String),
 }
 
 /// The sentence a session ended with. The first one set wins: the driver's own end, the read limit, or a Cancel that did
@@ -759,6 +762,7 @@ fn console_config(login: &ConsoleLogin) -> Config {
 fn sign_in_error(error: &tokio_postgres::Error, mode: ReadOnlyMode) -> OpenError {
     match error.as_db_error() {
         Some(db) if mode == ReadOnlyMode::Transaction && *db.code() == SqlState::INVALID_PASSWORD => OpenError::WrongPassword,
+        Some(db) if mode == ReadOnlyMode::Transaction && db.code().code().starts_with("28") => OpenError::Refused(db.message().to_string()),
         Some(db)
             if mode == ReadOnlyMode::Locked
                 && *db.code() == SqlState::UNDEFINED_OBJECT
@@ -1501,6 +1505,9 @@ fn server_unreachable(db: &SavedDatabase, error: &io::Error) -> String {
 /// What a sign-in fails with when the server refused `user`'s password for `db`, the console's and an AI client's alike. With
 /// `saved_refused`, the refused password was the one saved on this device, which is not sent again.
 pub(crate) fn wrong_password_sentence(user: &str, db: &SavedDatabase, saved_refused: bool) -> String {
+    if db.rds().is_some_and(|target| target.iam) {
+        return format!("RDS refused IAM authentication for {}. Check rds-db:connect and the rds_iam role.", label(user));
+    }
     let sentence = format!("Wrong password for {} on {}.", label(user), label(&db.name));
     if saved_refused {
         format!("{sentence} The saved password was refused; Lunport asks for it the next time you connect.")
@@ -1544,7 +1551,7 @@ async fn sign_in(
         Ok(Err(error)) => {
             forget();
             return Err(OpenError::Failed(match read_only {
-                ReadOnlyMode::Locked | ReadOnlyMode::NotLocked => unreachable(&db.connection_name(), &error),
+                ReadOnlyMode::Locked | ReadOnlyMode::NotLocked => unreachable("Cloud SQL", &db.connection_name(), &error),
                 ReadOnlyMode::Transaction => server_unreachable(db, &error),
             }));
         }
@@ -1580,6 +1587,11 @@ async fn sign_in(
             let saved_refused = upstream.wrong_password(db, prepared_material);
             Err(OpenError::Failed(wrong_password_sentence(&user, db, saved_refused)))
         }
+        Err(OpenError::Refused(message)) => {
+            forget();
+            let iam = db.rds().is_some_and(|target| target.iam);
+            Err(OpenError::Failed(if iam { wrong_password_sentence(&user, db, false) } else { message }))
+        }
         Err(error) => {
             if let OpenError::Failed(_) = &error {
                 forget();
@@ -1603,7 +1615,7 @@ pub(crate) async fn install_console(
             upstream.release(&db.id);
             return match error {
                 OpenError::LockUnsupported(message) => Ok((ConsoleOpen::LockUnsupported { message }, None)),
-                OpenError::Failed(message) => Err(message),
+                OpenError::Failed(message) | OpenError::Refused(message) => Err(message),
                 // `sign_in` answers a refused password with this sentence already.
                 OpenError::WrongPassword => Err(wrong_password_sentence(&user, &db, false)),
             };

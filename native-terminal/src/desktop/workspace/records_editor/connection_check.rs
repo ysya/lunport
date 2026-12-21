@@ -18,15 +18,9 @@ impl RecordsEditor {
             return form;
         };
         let (muted, danger) = (cx.theme().muted_foreground, cx.theme().danger);
-        let label = if self.check.busy {
-            tr("Checking…")
-        } else if host.route.is_some() {
-            tr("Check through IAP")
-        } else {
-            tr("Check port")
-        };
+        let label = crate::connections::check_label(host, self.check.busy);
         let mut section = form
-            .child(ui::hint(host.check_description(), cx))
+            .child(ui::hint(tr(host.check_description()), cx))
             .child(
                 actions().child(
                     action("check-host-connection", label)

@@ -199,6 +199,82 @@ async fn helpers(
         .read_with(cx, |view, _| assert!(view.smoke_test_idle()))
         .unwrap();
 
+    #[cfg(debug_assertions)]
+    {
+        let rds = cx.update(|window, cx| {
+            let rds = cx.new(|cx| {
+                let mut editor = DatabaseEditor::new(core.clone(), runtime.clone(), None, hosts.clone(), window, cx);
+                let mut draft = crate::connections::preview_rds();
+                draft.database.server.as_mut().unwrap().user = "frank".into();
+                draft.database.server.as_mut().unwrap().rds.as_mut().unwrap().ssm_instance = Some("i-0123456789abcdef0".into());
+                editor.import_rds(draft, window, cx);
+                editor
+            });
+            window.replace_root(cx, |window, cx| {
+                gpui_component::Root::new(rds.clone(), window, cx)
+            });
+            rds
+        }).unwrap();
+        next_frame(cx).await;
+        cx.update(|window,cx| {
+            rds.update(cx, |editor,cx| {
+                use lunport_service::desktop_core::sql::ports::{DatabaseLive, DatabaseView};
+                editor.set_library(true, None);
+                assert!(editor.syncs && editor.free_port().is_none());
+                let mut existing = new_database(DatabaseKind::CloudSql);
+                existing.local_port = Some(6543);
+                let views = [DatabaseView {
+                    database: existing, environment: DatabaseEnvironment::Dev, live: DatabaseLive::default(),
+                    synced: true, removed: false, blocked: false, changed: false,
+                }];
+                editor.set_library(true, Some(&views));
+                let proposed = editor.free_port().unwrap();
+                assert_eq!(proposed, 6544);
+                let form = editor.form.as_mut().unwrap();
+                form.choose_environment(DatabaseEnvironment::Dev, window, cx);
+                form.share(true, proposed, window, cx);
+                form.rds.as_mut().unwrap().port.fill("6545", window, cx);
+                editor.set_library(true, Some(&[]));
+                let form = editor.form.as_mut().unwrap();
+                let draft = form.read(cx).unwrap();
+                let server = draft.server.as_ref().unwrap();
+                assert!(server.host.contains(".cluster-ro-"));
+                assert_eq!(server.tls, TlsMode::VerifyFull);
+                assert_eq!(draft.local_port, Some(6545));
+                assert!(draft.rds().unwrap().iam);
+                assert_eq!(draft.rds().unwrap().ssm_instance.as_deref(), Some("i-0123456789abcdef0"));
+                assert_eq!(form.aws_profile(&draft, cx).unwrap().as_deref(), Some("default"));
+                let mut reopened = Form::new(draft.clone(), true, &hosts, window, cx);
+                assert_eq!(reopened.read(cx).unwrap(), draft);
+                std::mem::swap(form, &mut reopened);
+                editor.apply_rds_inventory(crate::connections::preview_rds());
+                let form = editor.form.as_mut().unwrap();
+                assert_eq!(form.read(cx).unwrap(), draft);
+                form.pick_endpoint(0, window, cx);
+                form.rds.as_mut().unwrap().ssm = false;
+                form.set_route(true,window,cx);
+                form.route.update(cx, |route,cx| route.set_selected_value(&Some(hosts[0].id.clone()), window,cx));
+                let via = form.read(cx).unwrap();
+                assert!(via.server.as_ref().unwrap().host.contains(".cluster-"));
+                assert_eq!(via.via_host.as_ref(), Some(&hosts[0].id));
+                assert!(via.rds().unwrap().ssm_instance.is_none());
+                form.set_route(false, window, cx);
+                editor.set_iam(false, window, cx);
+                let form = editor.form.as_ref().unwrap();
+                let direct = form.read(cx).unwrap();
+                assert!(direct.via_host.is_none());
+                assert!(form.aws_profile(&direct, cx).unwrap().is_none());
+                editor.password.update(cx, |input, cx| input.set_value("synthetic", window, cx));
+                editor.set_iam(true, window, cx);
+                assert!(editor.password.read(cx).value().is_empty());
+                editor.start_test(cx);
+                assert!(editor.smoke_test_idle() && editor.error.is_some());
+            });
+        }).unwrap();
+        next_frame(cx).await;
+        println!("Rendered RDS and verified endpoint selection, IAM, passwords, local ports and all three routes without AWS access.");
+    }
+
     // A new Cloud SQL database opens at the instance list; picking an instance fills in where it is and how it is reached.
     let mut draft = new_database(DatabaseKind::CloudSql);
     draft.project = "acme-dev-654321".into();

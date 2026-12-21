@@ -32,6 +32,8 @@ mod layout;
 mod route;
 mod smoke;
 mod ssh_actions;
+mod ssm;
+pub(crate) use ssm::SsmDraft;
 use connection_check::ConnectionChecks;
 use credentials::{PasswordChange, PasswordEditor};
 use details::DetailFields;
@@ -92,6 +94,7 @@ fn hinted(
 
 /// The record was saved, moved or deleted, and the editor has nothing more to show.
 pub(crate) struct Saved;
+pub(crate) struct BindingFailed(pub String);
 /// The person closed the editor without saving.
 pub(crate) struct Closed;
 /// The person asked for a terminal on the saved host with this id.
@@ -113,7 +116,7 @@ pub(crate) struct RecordsEditor {
     connect_after_save: bool,
     password: PasswordEditor,
     ssh: SshActions,
-    /// How the host is reached: at its address, or through a Google Cloud IAP route saved with it.
+    /// How the host is reached, including the device-local profile for SSM.
     route: ConnectVia,
     _auth: gpui::Subscription,
     saving: bool,
@@ -123,6 +126,7 @@ pub(crate) struct RecordsEditor {
 }
 
 impl EventEmitter<Saved> for RecordsEditor {}
+impl EventEmitter<BindingFailed> for RecordsEditor {}
 impl EventEmitter<Closed> for RecordsEditor {}
 impl EventEmitter<Connect> for RecordsEditor {}
 impl EventEmitter<CreatedConnection> for RecordsEditor {}
@@ -249,6 +253,12 @@ impl RecordsEditor {
         };
         fields.alias.update(cx, |input, cx| input.focus(window, cx));
         let auth = cx.observe(&fields.key, |_, _, cx| cx.notify());
+        cx.subscribe(&fields.port, |editor, _, event: &gpui_component::input::InputEvent, cx| {
+            if matches!(event, gpui_component::input::InputEvent::Change) {
+                editor.reset_ssm_check();
+                cx.notify();
+            }
+        }).detach();
         let ssh = SshActions::new();
         let password = PasswordEditor::new(&edit, core.clone(), cx);
         let mut details = DetailFields::new(&edit, snapshot, window, cx);
@@ -262,6 +272,7 @@ impl RecordsEditor {
                 if creating && let Some(details) = &mut this.details {
                     let SelectEvent::Confirm(selected) = event;
                     details.select_creation_group(selected.as_ref().and_then(Option::as_ref));
+                    this.reset_ssm_check();
                 }
                 cx.notify();
             })
@@ -335,6 +346,10 @@ impl RecordsEditor {
 
     /// Whether a saved record's fields are as they were saved. A record that is not saved yet never is.
     fn unchanged(&self, cx: &App) -> bool {
+        self.record_unchanged(cx) && !self.route.needs_binding(cx)
+    }
+
+    fn record_unchanged(&self, cx: &App) -> bool {
         let Edit::Host(host) = &self.edit else {
             return false;
         };
@@ -346,7 +361,10 @@ impl RecordsEditor {
             key,
         } = &self.fields;
         alias.read(cx).value().as_ref() == host.draft.alias
-            && hostname.read(cx).value().as_ref() == host.draft.hostname
+            && self.route.ssm_draft(cx).map_or_else(
+                || hostname.read(cx).value().as_ref() == host.draft.hostname,
+                |draft| draft.hostname() == host.draft.hostname,
+            )
             && user.read(cx).value().as_ref() == host.draft.user
             && port.read(cx).value().as_ref() == host.draft.port.to_string()
             && matches!(
@@ -354,7 +372,7 @@ impl RecordsEditor {
                 Some(HostAuthentication::Keep)
             )
             && self.details.as_ref().is_none_or(|d| d.unchanged(cx))
-            && !self.route.unsaved(self.expected_route(), true, cx)
+            && matches!(self.route.change(self.expected_route(), cx), Ok(None))
     }
 
     pub(super) fn focus_handle(&self, cx: &App) -> FocusHandle {
@@ -388,13 +406,44 @@ impl RecordsEditor {
         self.saving = true;
         self.error = None;
         let core = self.core.clone();
-        let pending = cx
-            .background_executor()
-            .spawn(async move { job.save(&core, connect) });
+        let local_only = self.record_unchanged(cx) && !self.password.pending();
+        let binding = self.route.ssm_draft(cx).filter(|_| {
+            self.password.retry.is_none()
+                && (self.route.needs_binding(cx) || self.expected_route().is_none()
+                    || !matches!(self.route.change(self.expected_route(), cx), Ok(None)))
+        });
+        let pending = cx.background_executor().spawn(async move {
+            if let Some(draft) = &binding {
+                draft.verify()?;
+                // A profile-only edit must not increment the shared host revision.
+                if local_only && let Save::Host(Some(host), ..) = &job {
+                    let current = core.host_route(Some(&host.id))?;
+                    if !current.available || current.route.as_ref().map(|route| &route.kind) != Some(&draft.kind()) {
+                        return Err(tr("This host changed or became unavailable.").to_owned());
+                    }
+                    draft.bind()?;
+                    return Ok((SaveOutcome::Saved(host.id.clone()), None));
+                }
+            }
+            let outcome = job.save(&core, connect)?;
+            // A rejected library write must never change another host's local profile.
+            let warning = binding.and_then(|draft| draft.bind().err());
+            Ok((outcome, warning))
+        });
         cx.spawn(async move |view, cx| {
             let result = pending.await;
             let _ = view.update(cx, |this, cx| {
                 this.saving = false;
+                let result = result.map(|(outcome, warning)| {
+                    if let Some(error) = warning {
+                        this.connect_after_save = false;
+                        cx.emit(BindingFailed(error));
+                        if let SaveOutcome::Connect(id) = outcome {
+                            return SaveOutcome::Saved(id);
+                        }
+                    }
+                    outcome
+                });
                 match result {
                     Ok(SaveOutcome::Saved(id)) => {
                         if !matches!(&this.edit, Edit::Host(_)) {
@@ -456,8 +505,9 @@ impl RecordsEditor {
         let typed = hostname.read(cx).value().to_string();
         let draft = HostDraft {
             alias: alias.read(cx).value().to_string(),
-            hostname: match self.route.instance(cx) {
-                Some(instance) if typed.is_empty() => instance,
+            hostname: match (self.route.ssm_draft(cx), self.route.instance(cx)) {
+                (Some(draft), _) => draft.hostname(),
+                (_, Some(instance)) if typed.is_empty() => instance,
                 _ => typed,
             },
             user: match own(InheritedField::User) {

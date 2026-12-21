@@ -1,5 +1,4 @@
-//! The host editor's Connect via, as the web interface draws it: how the host is reached, at its address or through a Google Cloud
-//! IAP route saved with it. The route is saved with the host, in the same write, against the route the draft began from.
+//! Address, Google Cloud IAP and AWS SSM share one revision-checked host route.
 use crate::i18n::{message, tr};
 use super::super::cloud::{IapFields, blank_route};
 use super::*;
@@ -18,19 +17,33 @@ const LOCAL: &str = "Saved on this computer only.";
 /// The account, project and OS Login setting a Use OS Login username note speaks of.
 type NoteKey = (Option<String>, String, bool);
 
-/// The route half of the editor's draft: the choice, and the IAP fields as last typed. They stay while Address is chosen, so
-/// switching back finds them; only the choice decides what is saved.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Via {
+    Address,
+    Iap,
+    Ssm,
+}
+
+impl Via {
+    fn for_route(route: Option<&HostTransport>) -> Self {
+        match route.map(|route| &route.kind) {
+            Some(TransportKind::GcpIap { .. }) => Self::Iap,
+            Some(TransportKind::AwsSsm { .. }) => Self::Ssm,
+            None => Self::Address,
+        }
+    }
+}
+
+/// Keep drafts across provider switches. Only the active provider is saved.
 pub(super) struct ConnectVia {
-    /// Whether a new host begins on Google Cloud IAP, as the Google Cloud page's New IAP host asks.
-    prefer_iap: bool,
+    via: Via,
+    pub(super) ssm: Option<ssm::SsmFields>,
     /// The host's saved route as it was read, where it is kept, and whether a route can be written; none until it is read.
     begun: Option<HostRoute>,
     latest: Option<HostRoute>,
     _library_changes: Option<Task<()>>,
     /// Why the saved route could not be read. The route is then left as it is.
     failed: Option<String>,
-    /// Whether Google Cloud IAP is chosen rather than Address.
-    iap: bool,
     fields: Option<IapFields>,
     /// What the last use of the OS Login username learned, while it still speaks of the route's account, project and OS Login.
     note: Option<(NoteKey, String)>,
@@ -48,7 +61,7 @@ fn preview_document() -> Option<String> {
 }
 
 /// Whether the program runs as the preview, which reaches neither gcloud nor Google.
-fn previewing() -> bool {
+pub(super) fn previewing() -> bool {
     #[cfg(debug_assertions)]
     return std::env::args_os().nth(1).is_some_and(|flag| flag == "--preview");
     #[cfg(not(debug_assertions))]
@@ -103,21 +116,21 @@ fn preview_accounts() -> GcloudAccountsView {
 }
 
 impl ConnectVia {
-    /// The route half of a draft that begins on Google Cloud IAP when the host, or the host a duplicate copies, has a route.
+    /// Start the draft on the saved provider until its route has been read.
     pub(super) fn new(edit: &Edit) -> Self {
         Self {
             begun: None,
             latest: None,
             _library_changes: None,
             failed: None,
-            iap: match edit {
-                Edit::Host(host) | Edit::Duplicate(host) => host.route.is_some(),
-                _ => false,
+            via: match edit {
+                Edit::Host(host) | Edit::Duplicate(host) => Via::for_route(host.route.as_ref()),
+                _ => Via::Address,
             },
+            ssm: None,
             fields: None,
             note: None,
             accounts: false,
-            prefer_iap: false,
             _watch: Vec::new(),
         }
     }
@@ -143,16 +156,28 @@ impl ConnectVia {
 
     /// The route the draft would save: none for Address.
     fn draft(&self, cx: &App) -> Result<Option<TransportKind>, String> {
-        match (&self.fields, self.iap) {
-            (Some(fields), true) => fields.kind(cx).map(Some),
-            _ => Ok(None),
+        match self.via {
+            Via::Address => Ok(None),
+            Via::Iap => self.fields.as_ref().map(|fields| fields.kind(cx)).transpose(),
+            Via::Ssm => Ok(self.ssm_draft(cx).map(|draft| draft.kind())),
         }
+    }
+
+    pub(super) fn ssm_draft(&self, cx: &App) -> Option<SsmDraft> {
+        self.ssm.as_ref().filter(|_| self.via == Via::Ssm).map(|fields| fields.draft(cx))
+    }
+
+    pub(super) fn needs_binding(&self, cx: &App) -> bool {
+        self.via == Via::Ssm && self.ssm.as_ref().is_some_and(|fields| fields.profile_changed(cx))
     }
 
     /// The sentence for the first bad IAP field; Address has no route to be wrong.
     pub(super) fn problem(&self, cx: &App) -> Option<String> {
+        if self.ssm_draft(cx).is_some_and(|draft| draft.profile.is_empty()) {
+            return Some(tr("Choose an AWS profile on this computer before connecting.").into());
+        }
         match self.draft(cx) {
-            Ok(Some(kind)) => route_problem(&kind),
+            Ok(Some(kind)) => route_problem(&kind).map(|problem| tr(&problem).to_owned()),
             Ok(None) => None,
             Err(error) => Some(error),
         }
@@ -160,7 +185,7 @@ impl ConnectVia {
 
     /// The instance a new IAP host takes as its hostname, which Connect via does not show.
     pub(super) fn instance(&self, cx: &App) -> Option<String> {
-        self.fields.as_ref().filter(|_| self.iap).map(|fields| fields.instance(cx))
+        self.fields.as_ref().filter(|_| self.via == Via::Iap).map(|fields| fields.instance(cx))
     }
 
     /// The route half of the save: the route the editor began from (`expected`) and the route to save, none for Address; `None`
@@ -185,7 +210,10 @@ impl ConnectVia {
             return false;
         }
         if saved {
-            return !matches!(self.change(expected, cx), Ok(None));
+            return self.needs_binding(cx) || !matches!(self.change(expected, cx), Ok(None));
+        }
+        if let Some(draft) = self.ssm_draft(cx) {
+            return draft != SsmDraft::default();
         }
         match self.draft(cx) {
             Ok(Some(kind)) => kind != blank_route(),
@@ -228,11 +256,28 @@ impl RecordsEditor {
         let core = self.core.clone();
         let work = cx
             .background_executor()
-            .spawn(async move { core.host_route(id.as_deref()) });
+            .spawn(async move {
+                let result = core.host_route(id.as_deref());
+                let ssm = result.as_ref().ok().and_then(|begun| begun.route.as_ref())
+                    .and_then(|route| SsmDraft::from_kind(&route.kind)).map(|mut draft| {
+                        if !SsmDraft::previewing() {
+                            draft.profile = lunport_service::aws::bound_profile(
+                                &draft.account_id, &draft.region, &draft.instance,
+                            ).unwrap_or_default();
+                        }
+                        draft
+                    });
+                (result, ssm)
+            });
         cx.spawn_in(window, async move |view, cx| {
-            let result = work.await;
+            let (result, ssm) = work.await;
             let _ = cx.update(|window, cx| {
-                view.update(cx, |this, cx| this.route_read(result, window, cx))
+                view.update(cx, |this, cx| {
+                    if let Some(draft) = ssm {
+                        this.route.ssm = Some(ssm::SsmFields::new(draft, window, cx));
+                    }
+                    this.route_read(result, window, cx);
+                })
             });
         })
         .detach();
@@ -310,7 +355,9 @@ impl RecordsEditor {
                 let began = begun.route.as_ref().map(|route| route.kind.clone());
                 let fields = IapFields::new(began.as_ref(), window, cx);
                 self.route._watch = fields.watch(Self::route_changed, cx);
-                self.route.iap = began.is_some() || self.route.prefer_iap;
+                if !matches!(self.edit, Edit::NewHost(_)) {
+                    self.route.via = Via::for_route(begun.route.as_ref());
+                }
                 self.route.fields = Some(fields);
                 self.route.begun = Some(begun);
                 #[cfg(debug_assertions)]
@@ -328,7 +375,7 @@ impl RecordsEditor {
                         self.scroll.set_offset(gpui::point(px(0.), px(-430.)));
                     }
                 }
-                if self.route.iap {
+                if self.route.via == Via::Iap {
                     self.read_accounts(window, cx);
                 }
                 self.route_changed(cx);
@@ -378,18 +425,29 @@ impl RecordsEditor {
 
     /// Begins a new host on Google Cloud IAP, as the Google Cloud page's New IAP host does.
     pub(crate) fn start_on_iap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.route.prefer_iap = true;
-        if self.route.fields.is_some() {
-            self.choose_via(true, window, cx);
-        }
+        self.choose_via(Via::Iap, window, cx);
     }
 
-    /// Chooses Address or Google Cloud IAP.
-    fn choose_via(&mut self, iap: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.route.iap = iap;
-        if iap {
+    pub(crate) fn start_on_ssm(&mut self, draft: SsmDraft, window: &mut Window, cx: &mut Context<Self>) {
+        self.fields.alias.update(cx, |input, cx| input.set_value(draft.alias.clone(), window, cx));
+        self.route.ssm = Some(ssm::SsmFields::new(draft, window, cx));
+        self.choose_via(Via::Ssm, window, cx);
+    }
+
+    fn choose_via(&mut self, via: Via, window: &mut Window, cx: &mut Context<Self>) {
+        if self.route.via == Via::Ssm && via != Via::Ssm {
+            self.reset_ssm_check();
+            if self.fields.hostname.read(cx).value().ends_with(".ssm.invalid") {
+                self.fields.hostname.update(cx, |input, cx| input.set_value("", window, cx));
+            }
+        }
+        self.route.via = via;
+        if via == Via::Iap && self.route.fields.is_some() {
             self.read_accounts(window, cx);
             self.route_changed(cx);
+        }
+        if via == Via::Ssm && self.route.ssm.is_none() {
+            self.route.ssm = Some(ssm::SsmFields::new(SsmDraft::default(), window, cx));
         }
         cx.notify();
     }
@@ -477,7 +535,7 @@ impl RecordsEditor {
     /// Use OS Login username under the Username field while the route uses OS Login, with what its last use learned. Off while
     /// the host takes its username from its Group, which the field does not decide.
     pub(super) fn os_login_username(&self, field: Div, cx: &mut Context<Self>) -> Div {
-        let Some(fields) = self.route.fields.as_ref().filter(|f| self.route.iap && f.os_login()) else {
+        let Some(fields) = self.route.fields.as_ref().filter(|f| self.route.via == Via::Iap && f.os_login()) else {
             return field;
         };
         let inherited = self
@@ -541,7 +599,7 @@ impl RecordsEditor {
             return Some(line(crate::ai_request::reveal(error), theme.danger));
         }
         let saved = matches!(self.edit, Edit::Host(_));
-        if self.route.unsaved(self.expected_route(), saved, cx) {
+        if self.route.unsaved(self.expected_route(), saved, cx) || self.route.via == Via::Ssm {
             return self.route.problem(cx).map(|problem| line(problem, theme.muted_foreground));
         }
         None
@@ -577,6 +635,8 @@ impl RecordsEditor {
         }
         let changed = matches!(self.route.change(self.expected_route(), cx), Ok(Some(_)));
         (changed && !self.route.writable()) || self.route.problem(cx).is_some()
+            || (self.route.via == Via::Ssm && (self.route.ssm.as_ref().is_some_and(|fields| fields.checking())
+                || self.details.as_ref().is_some_and(DetailFields::has_jumps)))
     }
 
     /// The bordered Connect via block: what the choice means, the choice itself, and the fields of the one chosen: the hostname
@@ -591,8 +651,8 @@ impl RecordsEditor {
             theme.muted_foreground,
         );
         let locked = self.saving || !self.route.writable();
-        let iap = self.route.iap;
-        let description = if !iap {
+        let via = self.route.via;
+        let description = if via == Via::Address {
             tr("The hostname or IP address this host is dialed at.")
         } else {
             let unchanged = matches!(self.route.change(self.expected_route(), cx), Ok(None));
@@ -605,10 +665,12 @@ impl RecordsEditor {
             if synced { tr(SYNCED) } else { tr(LOCAL) }
         };
         // The choice, drawn as a row of buttons on the muted ground, the chosen one raised, as the web interface draws a radio group.
-        let choice = |index: u64, label: &'static str, symbol: Option<&'static str>, on: bool, cx: &mut Context<Self>| {
+        let choice = |provider: Via, label: &'static str, cx: &mut Context<Self>| {
+            let index = provider as u64;
+            let on = via == provider;
             div()
                 .id(ElementId::NamedInteger("connect-via".into(), index))
-                .flex_1()
+                .flex_grow()
                 .h(rems(1.75))
                 .px(rems(0.5))
                 .flex()
@@ -621,7 +683,6 @@ impl RecordsEditor {
                 .font_weight(FontWeight::MEDIUM)
                 .whitespace_nowrap()
                 .group(ui::HOVER)
-                .children(symbol.map(|name| ui::hover_tint((!locked && !on).then_some(foreground), move || ui::icon(name).size(rems(1.)))))
                 .child(ui::hover_tint((!locked && !on).then_some(foreground), move || label))
                 .when(on, |choice| {
                     choice
@@ -634,7 +695,7 @@ impl RecordsEditor {
                 .when(!locked, |choice| {
                     choice
                         .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, window, cx| this.choose_via(index == 1, window, cx)))
+                        .on_click(cx.listener(move |this, _, window, cx| this.choose_via(provider, window, cx)))
                 })
         };
         let choices = div()
@@ -644,8 +705,10 @@ impl RecordsEditor {
             .p(px(3.))
             .rounded(rems(0.5))
             .bg(muted)
-            .child(choice(0, tr("Address"), None, !iap, cx))
-            .child(choice(1, tr("Google Cloud IAP"), Some("cloud"), iap, cx));
+            .flex_wrap()
+            .child(choice(Via::Address, tr("Address"), cx))
+            .child(choice(Via::Iap, tr("Google Cloud IAP"), cx))
+            .child(choice(Via::Ssm, "AWS SSM", cx));
         let block = div()
             .flex_none()
             .flex()
@@ -668,8 +731,11 @@ impl RecordsEditor {
                     )
                     .child(choices),
             );
-        match (&self.route.fields, iap) {
-            (Some(fields), true) => block.children(fields.render(
+        match (&self.route.fields, &self.route.ssm, via) {
+            (_, Some(fields), Via::Ssm) => fields.render(
+                block, port, locked, self.details.as_ref().is_some_and(DetailFields::has_jumps), cx,
+            ),
+            (Some(fields), _, Via::Iap) => block.children(fields.render(
                 "host-route",
                 port.into_any_element(),
                 locked,
@@ -678,7 +744,7 @@ impl RecordsEditor {
                 cx,
             )),
             // A route still being read shows no fields yet.
-            (None, true) => block,
+            (_, _, Via::Iap | Via::Ssm) => block,
             _ => block.child(
                 div()
                     .grid()

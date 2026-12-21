@@ -1,5 +1,5 @@
-//! Where a connection to a saved PostgreSQL or MySQL server opens TCP: the server itself, whose name this computer resolves, or the
-//! loopback end of a forward through the library host the server is reached through, whose name that host resolves.
+//! Direct TCP resolves the endpoint here. SSH and RDS Session Manager forwarding
+//! leave resolution to the remote host.
 
 use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
@@ -24,7 +24,7 @@ type Library = Arc<dyn Fn() -> Result<SyncStateV3, String> + Send + Sync>;
 /// Where to open TCP for a database.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Endpoint {
-    /// The addresses to try, in order, never none: every address the server's name resolves to, in the order the resolver gave them, or
+    /// The addresses to try, in order (empty for SSM, which resolves remotely): every address the server's name resolves to, in the order the resolver gave them, or
     /// `127.0.0.1` and the port of the forward through the host the server is reached through.
     pub addrs: Vec<SocketAddr>,
     /// The server's host name as the record holds it, which TLS names and checks the server's certificate against.
@@ -77,10 +77,7 @@ impl Reach {
             // A database saved anew to be reached directly lets go of the session to the host it went through, and of the forward on it,
             // which any program on this computer could otherwise still connect to.
             self.close();
-            // Only the direct way resolves the name here. Every address is kept, in the resolver's order, and tried in turn: `localhost`
-            // may answer `::1` before `127.0.0.1` for a server that listens on one of them only.
-            let addrs: Vec<SocketAddr> = (server.host.as_str(), server.port).to_socket_addrs().map(Iterator::collect).unwrap_or_default();
-            return direct(&server.host, addrs);
+            return without_host(server, |host, port| (host, port).to_socket_addrs().map(Iterator::collect));
         };
         let _opening = locked(&self.opening);
         let live = {
@@ -110,6 +107,18 @@ impl Reach {
     pub(crate) fn close(&self) {
         drop(locked(&self.path).take());
     }
+}
+
+// SSM resolves on the managed instance. It must never use local DNS or
+// fall back to a direct TCP connection, even when SSM fails to start.
+fn without_host(
+    server: &crate::sync::databases::ServerTarget,
+    resolve: impl FnOnce(&str, u16) -> std::io::Result<Vec<SocketAddr>>,
+) -> Result<Endpoint, NotReady> {
+    if server.rds.as_ref().is_some_and(|target| target.ssm_instance.is_some()) {
+        return Ok(Endpoint { addrs: vec![], server_name: server.host.clone(), private: true });
+    }
+    direct(&server.host, resolve(&server.host, server.port).unwrap_or_default())
 }
 
 /// Where to open TCP for a server reached directly under the name `host`, which resolved to `addrs`. It stays off the network only when

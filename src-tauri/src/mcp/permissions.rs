@@ -29,7 +29,16 @@ pub(super) fn database_key(state: &SyncStateV3, id: &str) -> String {
 }
 pub(super) fn active_databases(policy: &McpPolicy, state: &SyncStateV3) -> Vec<String> {
     let prefix = format!("{}/database/", state.device_id);
-    policy.allowed_databases.iter().filter_map(|key| key.strip_prefix(&prefix).map(str::to_owned)).collect()
+    let mut grants: Vec<_> = policy.allowed_databases.iter().filter_map(|key| key.strip_prefix(&prefix).map(str::to_owned)).collect();
+    if !grants.is_empty() {
+        // An existing grant can outlive a change to IAM or Session Manager on another device.
+        for row in crate::sync::databases::view(state) {
+            if !databases::supported_route(&row.database) {
+                grants.retain(|id| id != &row.database.id);
+            }
+        }
+    }
+    grants
 }
 pub(super) fn record_allowed(
     policy: &McpPolicy,

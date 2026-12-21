@@ -146,6 +146,7 @@ impl DraftRoute {
 #[derive(Clone, PartialEq, Eq)]
 pub(in crate::desktop_core) struct Target {
     pub(in crate::desktop_core) db: SavedDatabase,
+    pub(in crate::desktop_core) rds: Option<crate::session::rds::RdsConnection>,
     route: Option<RouteIdentity>,
 }
 
@@ -194,11 +195,16 @@ impl Target {
             .route_host()
             .map(|host| RouteIdentity::capture(state, host))
             .transpose()?;
-        Ok(Self { db, route })
+        let rds = match db.server.as_ref() {
+            Some(server) => crate::session::rds::RdsConnection::resolve(server, None)?,
+            None => None,
+        };
+        Ok(Self { db, route, rds })
     }
 
     pub(super) fn matches_connection(&self, live: &Self, pins: &PinReceipts) -> bool {
         self.db == live.db
+            && self.rds == live.rds
             && match (&self.route, &live.route) {
                 (Some(route), Some(other)) => route.matches_connection(other, pins),
                 (None, None) => true,
@@ -207,6 +213,9 @@ impl Target {
     }
 
     pub(super) fn route_label(&self) -> String {
+        if let Some(id) = self.db.rds().and_then(|t| t.ssm_instance.as_deref()) {
+            return format!(" · AWS SSM · {}", label(id));
+        }
         self.route
             .as_ref()
             .map(|route| format!(" · Via {}", route.description()))

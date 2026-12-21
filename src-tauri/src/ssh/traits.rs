@@ -154,6 +154,11 @@ pub trait HostKeyPolicy: Send + Sync {
 /// Where the engine gets signatures and secrets. Implemented by the broker, which decides who is asked. Every
 /// method is called on the thread that called `SshEngine::connect`.
 pub trait AuthSource: Send + Sync {
+    /// Whether the owner left while waiting for a connection to open.
+    fn connect_cancelled(&self) -> bool {
+        false
+    }
+
     /// The public half of the vault key `key_id` as an OpenSSH line (`<algorithm> <base64> [comment]`); `None` when there is no such key,
     /// in which case the key method is skipped.
     fn public_key(&self, key_id: &str) -> Option<String>;

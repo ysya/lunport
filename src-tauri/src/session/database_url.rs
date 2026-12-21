@@ -105,7 +105,7 @@ pub(crate) fn parse(text: &str, files: CaFiles) -> Result<ParsedUrl, String> {
     notes.dedup();
     Ok(ParsedUrl {
         engine: DatabaseEngine::Postgres,
-        server: ServerTarget { host, port, user, tls, ca_pem: params.ca_pem, options: params.options },
+        server: ServerTarget { rds: None, host, port, user, tls, ca_pem: params.ca_pem, options: params.options },
         database,
         password: params.password.filter(|password| !password.is_empty()),
         notes,

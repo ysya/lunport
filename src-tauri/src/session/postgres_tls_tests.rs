@@ -315,6 +315,24 @@ async fn verify_full_refuses_a_name_it_cannot_parse() {
     assert!(tokio::time::timeout(Duration::from_millis(200), listener.accept()).await.is_err(), "no connection is made");
 }
 
+#[tokio::test]
+async fn rds_stream_uses_the_remote_dns_name_and_never_downgrades() {
+    let host = "web-1.abcdefghijkl.ap-northeast-1.rds.amazonaws.com";
+    let ca = authority("RDS test CA");
+    let remote = Endpoint { addrs: vec![], server_name: host.into(), private: true };
+    for answer in [Answer::Tls(server_cert(&ca, &[SERVER])), Answer::Plain(b"N")] {
+        let (address, _report) = serve(answer).await;
+        let socket = TcpStream::connect(address).await.unwrap();
+        assert!(negotiate_rds(Box::new(socket), &remote, &ca.pem()).await.is_err());
+    }
+    let (address, report) = serve(Answer::Tls(server_cert(&ca, &[host]))).await;
+    let socket = TcpStream::connect(address).await.unwrap();
+    let (mut stream, state) = negotiate_rds(Box::new(socket), &remote, &ca.pem()).await.unwrap();
+    assert_eq!(state, TlsState::Verified);
+    assert_eq!(&round_trip(&mut stream).await, b"pong");
+    assert_eq!(&seen(report).await.ping, b"ping");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn verify_full_accepts_the_name_through_a_forward() {
     let ca = authority("Own CA");

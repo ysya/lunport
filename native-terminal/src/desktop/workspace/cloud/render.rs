@@ -615,7 +615,9 @@ impl CloudDocument {
             );
         };
         let locked = self.busy() || !library.writable;
-        let mut listed: Vec<_> = library.hosts.iter().filter(|host| host.route.is_some()).collect();
+        let mut listed: Vec<_> = library.hosts.iter().filter(|host| {
+            matches!(host.route.as_ref().map(|route| &route.kind), Some(TransportKind::GcpIap { .. }))
+        }).collect();
         listed.sort_by(|a, b| {
             a.host
                 .draft
@@ -649,7 +651,9 @@ impl CloudDocument {
                     instance,
                     account,
                     ..
-                } = &host.route.as_ref().expect("only routed hosts are listed").kind;
+                } = &host.route.as_ref().expect("only routed hosts are listed").kind else {
+                    unreachable!("only Google Cloud IAP hosts are listed");
+                };
                 let chosen = host.clone();
                 let name = host.host.draft.alias.clone();
                 let alias = div()

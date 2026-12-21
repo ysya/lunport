@@ -311,22 +311,42 @@ impl RecordDirectory {
             if hop.pinned.as_ref().is_some_and(|key| !super::credential_approval::matches(&state, &hop.reference(), key)) {
                 hop.pinned = None;
             }
-            hops.push(hop);
-        }
-        // A device-local transport replaces the first hop's TCP connection. It cannot carry a later hop, which is
-        // reached through the hop before it.
-        for (index, hop) in hops.iter_mut().enumerate() {
-            let Some(HostTransport { kind: TransportKind::GcpIap { project, zone, instance, interface, account, .. }, .. }) = transports::get(&state, hop.id.as_str()) else {
-                continue;
-            };
-            if index > 0 {
-                return Err(DirectoryError::Unsupported(format!("{} connects through Google Cloud IAP and cannot be reached through a jump host.", hop.alias)));
+            let kind = transports::get(&state, &view.host.id).map(|route| route.kind);
+            transports::validate_host(&view, kind.as_ref()).map_err(DirectoryError::Unsupported)?;
+            if let Some(kind) = kind {
+                hop.transport = first_transport(kind, index, &hop.alias, crate::aws::bound_profile)?;
             }
-            hop.transport = Transport::GcpIap(IapTarget { project, zone, instance, interface, account, url_root: None });
+            hops.push(hop);
         }
         Ok(Target { hops })
     }
 }
+
+/// Resolve the local profile before session matching. A missing binding, an
+/// invalid target or a later cloud hop must never fall back to TCP.
+fn first_transport(
+    kind: TransportKind,
+    index: usize,
+    alias: &str,
+    local_profile: impl FnOnce(&str, &str, &str) -> Result<String, String>,
+) -> Result<Transport, DirectoryError> {
+    if index != 0 {
+        let provider = match kind {
+            TransportKind::GcpIap { .. } => "Google Cloud IAP",
+            TransportKind::AwsSsm { .. } => "AWS SSM",
+        };
+        return Err(DirectoryError::Unsupported(format!("{alias} connects through {provider} and cannot be reached through a jump host.")));
+    }
+    Ok(match kind {
+        TransportKind::GcpIap { project, zone, instance, interface, account, .. } =>
+            Transport::GcpIap(IapTarget { project, zone, instance, interface, account, url_root: None }),
+        TransportKind::AwsSsm { account_id, region, instance } => {
+            let profile = local_profile(&account_id, &region, &instance).map_err(DirectoryError::Unsupported)?;
+            Transport::AwsSsm { account_id, region, instance, profile }
+        }
+    })
+}
+
 impl HostDirectory for RecordDirectory {
     fn resolve(&self, query: &HostQuery) -> Result<Target, DirectoryError> {
         self.resolve_material(query, true, false)

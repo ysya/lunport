@@ -9,6 +9,23 @@ use crate::ssh::{
 };
 use crate::sync::testkit::MemKeychain;
 
+#[test]
+fn missing_aws_profile_cannot_redirect_a_host_id_to_a_matching_tcp_alias() {
+    let id = "0000000000000001";
+    let tcp = FakeDirectory::new().with_host(id, AuthMethod::Password);
+    let missing = "Choose an AWS profile on this computer before connecting.";
+    let resolve = |query: &HostQuery| match query {
+        HostQuery::Id(name) if name == id => Err(DirectoryError::Unsupported(missing.into())),
+        _ => tcp.resolve_public(query),
+    };
+    assert_eq!(resolve_id_or_alias(id, resolve).unwrap_err(), missing);
+
+    // The same text remains a valid alias when there is no host with that ID.
+    let by_alias = resolve_id_or_alias(id, |query| tcp.resolve_public(query)).unwrap();
+    let by_id = resolve_id_or_alias(&format!("id-{id}"), |query| tcp.resolve_public(query)).unwrap();
+    assert_eq!(by_alias, by_id);
+}
+
 /// Both execution paths resolve preview A, preflight A, actual connection B, then current A again.
 pub(crate) struct AbaDirectory {
     a: Target,
