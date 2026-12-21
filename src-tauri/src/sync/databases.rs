@@ -8,7 +8,7 @@
 //! device kept alone into the library once it uses central sync (`publish_local`), as it moves routes. Either way the records need
 //! `STATE_VERSION`, which an older Lunport refuses to open, `ROUTE_STATE_VERSION` once one is reached through a host of the library
 //! (`via_host`), which a Lunport that knows only `STATE_VERSION` cannot read, and `SOURCE_STATE_VERSION` once one is a server or a file
-//! rather than a Cloud SQL instance (`SavedDatabase::kind`), which a Lunport that knows only `ROUTE_STATE_VERSION` cannot read.
+//! rather than a Cloud SQL instance (`SavedDatabase::kind`). Amazon RDS targets require `RDS_STATE_VERSION`.
 //!
 //! A justification is never stored on a database record: every write leaves it out (`payload_of`), and a Catalog that carries one is
 //! refused, as one with such a route is. The justification of a grant request goes to the entitlement's grant memory (`pam_records`),
@@ -32,6 +32,8 @@ pub const STATE_VERSION: u32 = records_v3::DATABASE_STATE_VERSION;
 pub const ROUTE_STATE_VERSION: u32 = records_v3::DATABASE_ROUTE_STATE_VERSION;
 /// The local state version once a saved database, local or the library's, is a server or a file rather than a Cloud SQL instance.
 pub const SOURCE_STATE_VERSION: u32 = records_v3::DATABASE_SOURCE_STATE_VERSION;
+/// RDS adds a regional trust store, optional IAM authentication and optional Session Manager forwarding.
+pub const RDS_STATE_VERSION: u32 = records_v3::AWS_RDS_STATE_VERSION;
 /// The largest CA certificate bundle a server carries, in bytes.
 pub const MAX_CA_PEM_BYTES: usize = 8 * 1024;
 /// The most saved databases one library holds, as many as it holds tunnels and routes.
@@ -62,6 +64,35 @@ pub enum TlsMode {
     VerifyFull,
 }
 
+/// AWS settings shared by devices. Each device chooses its own profile for IAM or Session Manager.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../../src/bindings/"))]
+pub struct RdsTarget {
+    pub account_id: String,
+    pub region: String,
+    pub iam: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub ssm_instance: Option<String>,
+}
+
+impl RdsTarget {
+    pub fn needs_profile(&self) -> bool {
+        self.iam || self.ssm_instance.is_some()
+    }
+
+    pub(crate) fn validate(&self, host: &str, via_host: Option<&str>) -> Result<(), String> {
+        crate::aws::validate_rds_endpoint(&self.region, host)?;
+        match &self.ssm_instance {
+            Some(_) if via_host.is_some() => Err("Choose either a saved host or an EC2 instance for Session Manager.".into()),
+            Some(instance) => crate::aws::validate_target(&self.account_id, &self.region, instance),
+            None => crate::aws::validate_account(&self.account_id),
+        }
+    }
+}
+
 /// A PostgreSQL or MySQL server a database is on.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -74,7 +105,7 @@ pub struct ServerTarget {
     /// The database user to sign in as.
     pub user: String,
     pub tls: TlsMode,
-    /// The CA certificates, as PEM, that the server's certificate is checked against; `None` for the system's.
+    /// The CA certificates, as PEM. RDS uses its regional CA, other servers default to the system's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub ca_pem: Option<String>,
@@ -82,6 +113,10 @@ pub struct ServerTarget {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub options: Option<String>,
+    /// Amazon RDS for PostgreSQL, including Aurora PostgreSQL. The endpoint and port stay in `host` and `port`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub rds: Option<RdsTarget>,
 }
 
 /// A SQLite file a database is.
@@ -123,7 +158,7 @@ pub enum DatabaseEnvironment {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(test, ts(export, export_to = "../../src/bindings/"))]
 pub enum DatabaseNetwork {
-    /// Over the instance's public IP address.
+    /// Without a saved route host. An RDS target may still use Session Manager.
     Public,
     /// Over the instance's private IP address, through a host saved in the library (`via_host`).
     Private,
@@ -188,6 +223,10 @@ impl SavedDatabase {
         self.kind() == DatabaseKind::CloudSql
     }
 
+    pub fn rds(&self) -> Option<&RdsTarget> {
+        self.server.as_ref()?.rds.as_ref()
+    }
+
     /// One sentence about the first field that is not acceptable, else `Ok`.
     pub fn validate(&self) -> Result<(), String> {
         if !records_v3::is_host_id(&self.id) {
@@ -228,6 +267,10 @@ impl SavedDatabase {
         if let Some(pam) = &self.pam {
             transports::validate_pam(pam)?;
         }
+        self.validate_local_port()
+    }
+
+    fn validate_local_port(&self) -> Result<(), String> {
         if self.local_port.is_some_and(|port| !(1024..=u16::MAX).contains(&port)) {
             return Err("Choose a local port from 1024 to 65535.".into());
         }
@@ -253,6 +296,16 @@ impl SavedDatabase {
         }
         if server.user.is_empty() || server.user.chars().count() > 128 || server.user.chars().any(char::is_control) {
             return Err("Enter the database user (up to 128 characters).".into());
+        }
+        if let Some(rds) = &server.rds {
+            if self.engine != DatabaseEngine::Postgres {
+                return Err("Choose PostgreSQL for Amazon RDS.".into());
+            }
+            if server.tls != TlsMode::VerifyFull || server.ca_pem.is_some() || server.options.is_some() {
+                return Err("Amazon RDS requires full TLS verification with the regional CA and no connection options.".into());
+            }
+            rds.validate(&server.host, self.via_host.as_deref())?;
+            self.validate_local_port()?;
         }
         if server.ca_pem.as_deref().is_some_and(|pem| !is_ca_pem(pem)) {
             return Err("Paste the CA certificate as PEM (8 KiB at most).".into());
@@ -298,7 +351,7 @@ impl SavedDatabase {
         Ok(())
     }
 
-    /// A server or a file names no Google Cloud project, region, instance or account, needs no grant and offers no local port.
+    /// A server or a file names no Google Cloud project, region, instance or account. Only RDS can offer a local port here.
     fn validate_no_cloud_sql_fields(&self, what: &str) -> Result<(), String> {
         let refusal = if !self.project.is_empty() {
             "has no Google Cloud project"
@@ -310,7 +363,7 @@ impl SavedDatabase {
             "has no Google account"
         } else if self.pam.is_some() {
             "needs no Privileged Access Manager grant"
-        } else if self.local_port.is_some() {
+        } else if self.local_port.is_some() && self.rds().is_none() {
             "has no local port"
         } else {
             return Ok(());
@@ -318,7 +371,7 @@ impl SavedDatabase {
         Err(format!("A {what} {refusal}."))
     }
 
-    /// Over the public IP with no host, or over the private IP through a host of the library.
+    /// A private route must name a library host. Session Manager forwarding is checked separately on the RDS target.
     fn routed(&self) -> bool {
         match self.network {
             DatabaseNetwork::Public => self.via_host.is_none(),
@@ -335,7 +388,7 @@ impl SavedDatabase {
         self.environment == DatabaseEnvironment::Prod
     }
 
-    /// The library host a connection goes through: `via_host` for a `Private` database, `None` for one on its public IP.
+    /// The library host a connection goes through. Direct connections and RDS Session Manager routes have none.
     pub fn route_host(&self) -> Option<&str> {
         match self.network {
             DatabaseNetwork::Public => None,
@@ -344,17 +397,19 @@ impl SavedDatabase {
     }
 }
 
-/// The local state version `databases` need: `SOURCE_STATE_VERSION` when one is not a Cloud SQL instance (`kind`), else
-/// `ROUTE_STATE_VERSION` when one is reached through a host (`route_host`), else `STATE_VERSION`.
+/// The newest state format required by any saved database.
 pub fn version_for<'a>(databases: impl IntoIterator<Item = &'a SavedDatabase>) -> u32 {
-    let databases: Vec<&SavedDatabase> = databases.into_iter().collect();
-    if databases.iter().any(|database| !database.is_cloud_sql()) {
-        SOURCE_STATE_VERSION
-    } else if databases.iter().any(|database| database.route_host().is_some()) {
-        ROUTE_STATE_VERSION
-    } else {
-        STATE_VERSION
-    }
+    databases.into_iter().map(|database| {
+        if database.rds().is_some() {
+            RDS_STATE_VERSION
+        } else if !database.is_cloud_sql() {
+            SOURCE_STATE_VERSION
+        } else if database.route_host().is_some() {
+            ROUTE_STATE_VERSION
+        } else {
+            STATE_VERSION
+        }
+    }).max().unwrap_or(STATE_VERSION)
 }
 
 /// A server's host name or address: 1–253 characters, no whitespace, control character or comma (no list of hosts), and not a socket
@@ -570,8 +625,7 @@ fn write(state: &SyncStateV3, wire: &str, payload: Option<serde_json::Value>, no
 /// relies on. A new database is refused past `MAX_DATABASES`. In a library that uses central sync the database is the library's: a
 /// library whose writes are blocked refuses it (`RepositoryError::ReadOnlyAccount`), the account's row is written (a removal is a dirty
 /// tombstone) and a save must leave the Catalog room (`RepositoryError::NoRoom`). Otherwise the database is kept on this device. The
-/// version is raised to `STATE_VERSION`, to `ROUTE_STATE_VERSION` once a database is reached through a host, or to
-/// `SOURCE_STATE_VERSION` once a database is a server or a file; removing a database that is not there changes nothing. A justification
+/// version is raised as needed (`version_for`). Removing a database that is not there changes nothing. A justification
 /// the saved database carries is not stored (`without_justification`).
 pub fn set(state: &SyncStateV3, id: &str, expected: Option<&SavedDatabase>, database: Option<SavedDatabase>, now: u64) -> Result<SyncStateV3, RepositoryError> {
     let wire = wire_id(id);

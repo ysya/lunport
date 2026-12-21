@@ -338,7 +338,7 @@ async fn test_reports_the_step_that_failed() {
     let endpoint = Endpoint { addrs: vec![SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port)], server_name: "db.example.com".into(), private: false };
     let db = on_loopback(port, TlsMode::Disable);
     let password = Zeroizing::new(PASSWORD.to_string());
-    let error = tokio::time::timeout(WITHIN, sign_in(&endpoint, db.server.as_ref().unwrap(), "orders", Some(&password))).await.unwrap().unwrap_err();
+    let error = tokio::time::timeout(WITHIN, sign_in(&endpoint, db.server.as_ref().unwrap(), "orders", Some(&password), None)).await.unwrap().unwrap_err();
     assert_eq!(error, format!("Sign-in failed: {CLEAR_TEXT_REFUSED}"));
     assert_eq!(seen(server).await.password, None, "the password never reached the server");
 

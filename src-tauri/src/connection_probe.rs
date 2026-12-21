@@ -11,7 +11,7 @@ use std::{
 };
 use tokio::{net::TcpStream, sync::Semaphore, task::JoinSet, time::timeout};
 
-/// The places for connection checks at once, shared by the port check and the check through Google Cloud IAP.
+/// The places for connection checks at once, shared by direct and cloud checks.
 pub(crate) static CHECKS: Semaphore = Semaphore::const_new(4);
 /// What a check answers when `CHECKS` has no place free.
 pub(crate) const BUSY: &str = "Four connection checks are already running. Try again shortly.";
@@ -59,6 +59,12 @@ pub(crate) fn target_in_state(
     id: &str,
 ) -> Result<Target, AppError> {
     let view = repo::get_host(state, id).map_err(|e| AppError::Other(e.to_string()))?;
+    use crate::sync::transports::{self, TransportKind};
+    if transports::is_ssm_hostname(&view.effective_payload.hostname)
+        || matches!(transports::get(state, id).map(|route| route.kind), Some(TransportKind::AwsSsm { .. }))
+    {
+        return Err(AppError::Other("Use Check through SSM for this host.".into()));
+    }
     if view.group_error.is_some() {
         return Err(AppError::Other(
             "Review the host’s group settings before checking its address.".into(),

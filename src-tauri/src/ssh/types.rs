@@ -138,13 +138,15 @@ impl AuthMethod {
     }
 }
 
-/// How a hop's connection is made (Google Cloud IAP transports).
+/// How the first hop of a connection is reached.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Transport {
     /// A TCP connection to `hostname:port`.
     Tcp,
     /// A WebSocket tunnel through Google's Identity-Aware Proxy to port `port` of a GCE instance; `hostname` is not used to reach it.
     GcpIap(IapTarget),
+    /// A device-local AWS profile for this account and EC2 target. Included in session matching.
+    AwsSsm { account_id: String, region: String, instance: String, profile: String },
 }
 
 /// The instance an IAP tunnel goes to, and the Google account that opens it.
@@ -199,7 +201,7 @@ pub struct Hop {
     pub keepalive_max_missed: u32,
     /// `TCP_NODELAY` on the socket of the first hop (set it for shells; Nagle delays keystroke echo).
     pub nodelay: bool,
-    /// How the first hop of a chain is reached: over TCP, or through a Google Cloud IAP tunnel. A later hop rides a channel of the hop
+    /// How the first hop of a chain is reached: over TCP, or through a cloud tunnel. A later hop rides a channel of the hop
     /// before it whatever this says, so the engine refuses a chain with a tunnel anywhere but first.
     pub transport: Transport,
 }

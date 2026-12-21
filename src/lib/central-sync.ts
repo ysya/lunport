@@ -1,5 +1,5 @@
 import { referenceInvoke } from "@/lib/ipc";
-import type { HostTransport } from "@/bindings/HostTransport";
+import type { HostTransport } from "./transports";
 import type { SavedDatabase } from "@/bindings/SavedDatabase";
 import type { TunnelRule } from "@/bindings/TunnelRule";
 import type { HostScope } from "@/lib/records";

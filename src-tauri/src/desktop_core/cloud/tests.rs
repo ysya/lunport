@@ -41,7 +41,7 @@ fn iap_host_and_route_save_atomically_and_detect_independent_changes() {
         port: 22,
     };
     let mut invalid = route();
-    let TransportKind::GcpIap { interface, .. } = &mut invalid;
+    let TransportKind::GcpIap { interface, .. } = &mut invalid else { panic!("expected IAP") };
     *interface = "invalid interface".into();
     assert!(owner
         .save_cloud_host(None, draft.clone(), Some(invalid))
@@ -51,7 +51,7 @@ fn iap_host_and_route_save_atomically_and_detect_independent_changes() {
     let original = owner.cloud_library().unwrap().hosts.remove(0);
     assert_eq!(original.host.draft.hostname, "web-1");
     let mut changed = route();
-    let TransportKind::GcpIap { interface, .. } = &mut changed;
+    let TransportKind::GcpIap { interface, .. } = &mut changed else { panic!("expected IAP") };
     *interface = "nic0".into();
     owner
         .save_cloud_host(

@@ -228,6 +228,7 @@ impl ServerCreate {
                     tls: self.tls.unwrap_or(TlsMode::Prefer),
                     ca_pem: self.ca_pem,
                     options: self.options,
+                    rds: None,
                 };
                 let database = name.map_or_else(|| target.user.clone(), |name| name.trim().to_string());
                 (target, database)

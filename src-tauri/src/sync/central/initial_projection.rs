@@ -45,21 +45,20 @@ impl Prepared {
         &self.manifest
     }
 }
-/// The state version of an initial projection's candidate: central sync's, unless it holds what routes need, then the version of the
-/// library's route rows: the account's rows themselves, the routes this device keeps for the publish step to turn into such rows,
-/// or what its grant requests taught it. Saved databases, the library's or this device's own, need the newest version: the source
-/// version once one is a server or a file, else the route version once one is reached through a host, else the version of saved
-/// databases (`databases::state_version`). The initial publication requires exactly this version.
+/// The initial publication requires exactly the version needed by the library and this device's
+/// retained data. Even a device-local route must be ready to move to the account at publication.
 pub(in crate::sync) fn candidate_version(candidate: &SyncStateV3) -> u32 {
-    if crate::sync::databases::has_data(candidate) {
-        crate::sync::databases::state_version(candidate)
-    } else if crate::sync::pam_records::has_data(candidate) {
-        crate::sync::pam_records::STATE_VERSION
-    } else if transports::needs_sync_version(candidate) || transports::has_data(candidate) {
-        transports::SYNC_STATE_VERSION
-    } else {
-        records_v3::CENTRAL_STATE_VERSION
+    let mut version = records_v3::CENTRAL_STATE_VERSION;
+    if transports::needs_sync_version(candidate) || transports::has_data(candidate) {
+        version = transports::SYNC_STATE_VERSION.max(transports::state_version(candidate));
     }
+    if crate::sync::pam_records::has_data(candidate) {
+        version = version.max(crate::sync::pam_records::STATE_VERSION);
+    }
+    if crate::sync::databases::has_data(candidate) {
+        version = version.max(crate::sync::databases::state_version(candidate));
+    }
+    version
 }
 
 /// What this device keeps, which the shadow leaves out (`Candidate::from_owner`), back in the final candidate as this device's own,
@@ -681,6 +680,28 @@ pub(in crate::sync) mod tests {
             ),
             "a capture alone leaves it out"
         );
+    }
+
+    #[test]
+    fn aws_ssm_first_projection_preserves_the_target_and_its_version() {
+        use crate::sync::transports::tests::{ssm, ssm_host};
+        let history = [
+            (
+                Identity { kind: "meta".into(), id: "catalog".into(), scope: None },
+                Data::Catalog(Catalog { transports: vec![ssm(HOST)], ..unselected_catalog() }),
+            ),
+            (
+                Identity { kind: "host".into(), id: HOST.into(), scope: Some(HostScope::Local) },
+                Data::Host(ssm_host()),
+            ),
+        ];
+        let (source, plan, keys, committed) = fixture_of(&history);
+        let initial = Candidate::prepare(&source, &plan, committed, &keys, 100).unwrap();
+        let projected = finished(&initial, &keys);
+        assert_eq!(projected.version, records_v3::AWS_SSM_STATE_VERSION);
+        assert_eq!(transports::get(&projected, HOST), Some(ssm(HOST)));
+        assert!(transports::synced(&projected, HOST));
+        records_v3::validate_state(&projected).unwrap();
     }
 
     /// What grant requests taught this device stays through the first publication, which used to refuse such a source.

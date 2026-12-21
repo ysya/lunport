@@ -122,6 +122,17 @@ impl Connections {
                     cx,
                 )
                 .on_click(cx.listener(page(Page::Cloud))),
+            ).child(
+                ui::navigation_item(
+                    "page-aws",
+                    "globe",
+                    "AWS",
+                    None,
+                    self.page == Page::Aws,
+                    collapsed,
+                    cx,
+                )
+                .on_click(cx.listener(page(Page::Aws))),
             ));
         }
         // The product's name has a row of its own under the window's buttons on macOS.
@@ -256,6 +267,7 @@ impl Connections {
         let route = details.and_then(|host| host.route.as_ref()).map(|route| &route.kind);
         let address = match route {
             Some(TransportKind::GcpIap { project, instance, .. }) => format!("{project} / {instance}"),
+            Some(TransportKind::AwsSsm { region, instance, .. }) => format!("{region} / {instance}"),
             None => host.address.clone(),
         };
         let user = details.map_or(host.user.as_str(), |host| host.effective_user.as_str());
@@ -391,6 +403,11 @@ impl Connections {
                     .child(field(tr("Google account"), reveal(account.as_deref().unwrap_or(tr("System default account"))), false))
                     .children((!checks.is_empty()).then(|| field(tr("Checks"), checks, false)))
             }
+            Some(TransportKind::AwsSsm { account_id, region, instance }) => section(tr("Connection"))
+                .child(field(tr("Connect via"), "AWS SSM".into(), false))
+                .child(field(tr("Instance ID"), reveal(instance), true))
+                .child(field(tr("AWS account"), reveal(account_id), true))
+                .child(field(tr("Region"), reveal(region), true)),
             None => section(tr("Connection")).child(field(tr("Address"), reveal(&host.address), true)),
         };
         body = body.child(connection

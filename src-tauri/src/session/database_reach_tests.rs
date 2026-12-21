@@ -84,8 +84,19 @@ fn a_name_with_no_address_is_not_found() {
 
 #[test]
 fn unknown_name_is_unreachable() {
-    let link = Arc::new(FakeLink::new());
-    assert_eq!(open(&reach(&link), &on("db.invalid")).0, Err(NotReady::Failed("Lunport could not find db.invalid.".into())));
+    let server = on("db.invalid").server.unwrap();
+    let missing = without_host(&server, |_, _| Err(std::io::ErrorKind::NotFound.into()));
+    assert_eq!(missing, Err(NotReady::Failed("Lunport could not find db.invalid.".into())));
+}
+
+#[test]
+fn rds_ssm_bypasses_local_dns_and_preserves_the_tls_name() {
+    let mut db = crate::sync::databases::tests::rds("web-1");
+    let server = db.server.as_mut().unwrap();
+    server.rds.as_mut().unwrap().ssm_instance = Some("i-0123456789abcdef0".into());
+    let endpoint = without_host(server, |_, _| panic!("unexpected local DNS")).unwrap();
+    assert_eq!(endpoint.server_name, server.host);
+    assert!(endpoint.addrs.is_empty() && endpoint.private);
 }
 
 #[test]

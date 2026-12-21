@@ -74,6 +74,7 @@ fn display(db: SavedDatabase, hosts: &HashMap<String, String>) -> DisplayDatabas
     } else {
         db.connection_name()
     };
+    let rds = db.rds();
     let route = match (kind, db.route_host()) {
         (_, Some(id)) => match hosts.get(id) {
             Some(name) => format!("Via {}", display_text(name.clone())),
@@ -81,13 +82,18 @@ fn display(db: SavedDatabase, hosts: &HashMap<String, String>) -> DisplayDatabas
         },
         (DatabaseKind::CloudSql, None) => "Public IP".into(),
         (DatabaseKind::Sqlite, None) => "Local file".into(),
-        _ => "Direct".into(),
+        _ => rds
+            .and_then(|target| target.ssm_instance.as_ref())
+            .map(|id| format!("AWS SSM · {id}"))
+            .unwrap_or_else(|| "Direct".into()),
     };
+    let is_rds = rds.is_some();
     DisplayDatabase {
         id: db.id,
         name: display_text(db.name),
         kind: match kind {
             DatabaseKind::CloudSql => "Cloud SQL for PostgreSQL",
+            DatabaseKind::Postgres if is_rds => "Amazon RDS for PostgreSQL",
             DatabaseKind::Postgres => "PostgreSQL",
             DatabaseKind::Mysql => "MySQL",
             DatabaseKind::Sqlite => "SQLite",

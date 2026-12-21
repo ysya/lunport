@@ -138,15 +138,7 @@ pub(super) fn execute_context(
     if cancel.is_cancelled() {
         return Err("MCP request was canceled".into());
     }
-    let target = connector
-        .directory
-        .resolve_public(&HostQuery::Id(alias.into()))
-        .or_else(|_| {
-            connector
-                .directory
-                .resolve_public(&HostQuery::Alias(alias.into()))
-        })
-        .map_err(|e| e.to_string())?;
+    let target = records::resolve_id_or_alias(alias, |query| connector.directory.resolve_public(query))?;
     let destination = target.hops.last().ok_or("No destination.")?;
     let host_id = destination.id.as_str().to_string();
     let query = HostQuery::Id(host_id.clone());

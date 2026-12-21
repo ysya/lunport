@@ -685,9 +685,40 @@ fn never(_: &McpPendingRequest) -> ApprovalDecision {
     panic!("no window")
 }
 
+#[test]
+fn aws_ssm_metadata_is_visible_but_iap_tools_cannot_change_the_route() {
+    use crate::sync::transports::tests::{ssm, ssm_host};
+    let id = "0000000000000001";
+    let d = device_with(|state| {
+        let next = repo::create_host(&state, id, HostScope::Local, ssm_host(), 1).unwrap();
+        transports::set(&next, id, None, Some(ssm(id)), 2).unwrap()
+    });
+    let r = runtime(ApprovalMode::AutoLog);
+    let mut input = pam_transport();
+    input["alias"] = json!("web-1");
+    let rejected = || set_transport(&d.env(), &r, &input, RequestContext::default(), &CancelToken::default(), &never).unwrap_err();
+    assert_ne!(rejected(), AWS_READ_ONLY, "access is checked before revealing route information");
+    let check = |alias| records::authorize_route(&r.policy.lock().unwrap(), &snapshot(&d), alias);
+    for alias in [id, "web-1"] {
+        let error = check(alias).unwrap_err();
+        assert_eq!(error, "MCP request was denied by host policy");
+    }
+    r.policy.lock().unwrap().allowed_hosts.insert(id.into());
+    check("web-1").unwrap();
+    check(id).unwrap();
+    let metadata = records::metadata(&snapshot(&d), &host_of(&d, id)).unwrap();
+    assert_eq!(metadata["transport"], json!({"type":"aws_ssm","account_id":"123456789012","region":"ap-northeast-1","instance":"i-0123456789abcdef0"}));
+    assert_eq!(rejected(), AWS_READ_ONLY);
+    let removed = remove_transport(&d.env(), &r, &json!({"alias":"web-1"}), RequestContext::default(), &CancelToken::default(), &never);
+    assert_eq!(removed.unwrap_err(), AWS_READ_ONLY);
+    let changed = update(&d.env(), &r, &json!({"alias":"web-1", "hostname":"other.invalid"}), RequestContext::default(), &CancelToken::default(), &never);
+    assert!(changed.is_err());
+    assert_eq!(transport_of(&d, id), Some(ssm(id)));
+}
+
 /// The transport as saved, for the assertions.
 fn kind_of(transport: &crate::sync::transports::HostTransport) -> (String, String, String, Option<String>, bool, Option<crate::sync::transports::PamCheck>) {
-    let crate::sync::transports::TransportKind::GcpIap { project, zone, instance, account, os_login, pam, .. } = &transport.kind;
+    let crate::sync::transports::TransportKind::GcpIap { project, zone, instance, account, os_login, pam, .. } = &transport.kind else { panic!("expected a Google Cloud IAP route") };
     (project.clone(), zone.clone(), instance.clone(), account.clone(), *os_login, pam.clone())
 }
 
@@ -822,7 +853,7 @@ fn a_transport_changed_meanwhile_is_refused() {
         crate::sync::record_commands::edit_records(&d.env(), |state, now| {
             let current = crate::sync::transports::get(state, &id).unwrap();
             let mut other = current.clone();
-            let crate::sync::transports::TransportKind::GcpIap { zone, .. } = &mut other.kind;
+            let crate::sync::transports::TransportKind::GcpIap { zone, .. } = &mut other.kind else { panic!("expected a Google Cloud IAP route") };
             *zone = "asia-east1-c".into();
             crate::sync::transports::set(state, &id, Some(&current), Some(other), now).map_err(|e| AppError::Other(e.to_string()))
         })

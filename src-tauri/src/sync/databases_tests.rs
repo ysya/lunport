@@ -700,9 +700,22 @@ pub(crate) fn postgres(id: &str) -> SavedDatabase {
         default_database: "orders".into(),
         pam: None,
         local_port: None,
-        server: Some(ServerTarget { host: "db.example.com".into(), port: 5432, user: "app".into(), tls: TlsMode::VerifyFull, ca_pem: None, options: None }),
+        server: Some(ServerTarget { host: "db.example.com".into(), port: 5432, user: "app".into(), tls: TlsMode::VerifyFull, ca_pem: None, options: None, rds: None }),
         file: None,
     }
+}
+
+pub(crate) fn rds(id: &str) -> SavedDatabase {
+    let mut db = postgres(id);
+    let server = db.server.as_mut().unwrap();
+    server.host = "web-1.abcdefghijkl.ap-northeast-1.rds.amazonaws.com".into();
+    server.rds = Some(RdsTarget {
+        account_id: "123456789012".into(),
+        region: "ap-northeast-1".into(),
+        iam: false,
+        ssm_instance: None,
+    });
+    db
 }
 
 /// `postgres(id)` as a MySQL server.
@@ -763,6 +776,53 @@ fn postgres_source_round_trips() {
 /// `source(ID)` reached through the library host `ROUTE_HOST`.
 fn through_server(source: fn(&str) -> SavedDatabase) -> SavedDatabase {
     SavedDatabase { network: DatabaseNetwork::Private, via_host: Some(ROUTE_HOST.into()), ..source(ID) }
+}
+
+#[test]
+fn rds_round_trips_without_a_profile_and_requires_version_16() {
+    let mut forwarded = rds(ID);
+    let target = forwarded.server.as_mut().unwrap().rds.as_mut().unwrap();
+    target.iam = true;
+    target.ssm_instance = Some("i-0123456789abcdef0".into());
+    forwarded.local_port = Some(6543);
+    let mut written = serde_json::to_value(&forwarded).unwrap();
+    assert_eq!(written["server"]["rds"], json!({
+        "account_id": "123456789012", "region": "ap-northeast-1", "iam": true, "ssm_instance": "i-0123456789abcdef0"
+    }));
+    written["server"]["rds"]["profile"] = json!("development");
+    assert!(serde_json::from_value::<SavedDatabase>(written).is_err());
+    assert_eq!(RDS_STATE_VERSION, 16);
+    for db in [rds(ID), forwarded, through_server(rds)] {
+        assert_eq!(db.kind(), DatabaseKind::Postgres);
+        assert_eq!(version_for([&db, &postgres(OTHER), &database(THIRD)]), RDS_STATE_VERSION);
+        for base in [state(), in_central_mode(state())] {
+            let mut saved = set(&base, ID, None, Some(db.clone()), 1).unwrap();
+            assert_eq!(saved.version, RDS_STATE_VERSION);
+            assert_eq!(view(&reload(&saved))[0].database, db);
+            saved.version = records_v3::AWS_SSM_STATE_VERSION;
+            assert!(validate_state(&saved).is_err());
+        }
+    }
+}
+
+#[test]
+fn rds_requires_postgres_a_matching_endpoint_verified_tls_and_a_single_route() {
+    let mut both = through_server(rds);
+    both.server.as_mut().unwrap().rds.as_mut().unwrap().ssm_instance = Some("i-0123456789abcdef0".into());
+    for bad in [
+        both,
+        source_changed(rds, |db| db.engine = DatabaseEngine::Mysql),
+        source_changed(rds, |db| db.local_port = Some(1023)),
+        server_changed(rds, |s| s.host = "web-1.example.com".into()),
+        server_changed(rds, |s| s.rds.as_mut().unwrap().account_id = "12345678901x".into()),
+        server_changed(rds, |s| s.rds.as_mut().unwrap().region = "us-east-1".into()),
+        server_changed(rds, |s| s.rds.as_mut().unwrap().ssm_instance = Some("web-1".into())),
+        server_changed(rds, |s| s.tls = TlsMode::VerifyCa),
+        server_changed(rds, |s| s.ca_pem = Some(CA_PEM.into())),
+        server_changed(rds, |s| s.options = Some("-c search_path=app".into())),
+    ] {
+        assert!(bad.validate().is_err(), "{bad:?}");
+    }
 }
 
 #[test]

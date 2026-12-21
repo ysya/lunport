@@ -107,7 +107,7 @@ pub struct DatabaseView {
 /// local port. Its name and its default database are only shown.
 fn changed_for_port(running: &SavedDatabase, saved: &SavedDatabase) -> bool {
     let (was, now) = (running, saved);
-    (&was.project, &was.region, &was.instance, was.network, &was.via_host, &was.account, was.environment, &was.pam, was.local_port)
+    was.server != now.server || (&was.project, &was.region, &was.instance, was.network, &was.via_host, &was.account, was.environment, &was.pam, was.local_port)
         != (&now.project, &now.region, &now.instance, now.network, &now.via_host, &now.account, now.environment, &now.pam, now.local_port)
 }
 
@@ -279,7 +279,7 @@ fn revealed(mut password: Zeroizing<String>) -> String {
 pub(crate) fn port_password(ports: &DatabasePorts, keychain: &dyn Keychain, id: &str, library: impl FnOnce() -> Result<SyncStateV3, String>) -> Result<String, String> {
     let _editing = ports.editing();
     let library = library()?;
-    cloud_sql_only(&library, id)?;
+    supports_local_port(&library, id)?;
     saved_or_running(&library, ports, id)?;
     let password = ensure_password(keychain, id)?;
     ports.set_password(id, password.clone());
@@ -292,7 +292,7 @@ pub(crate) fn port_password(ports: &DatabasePorts, keychain: &dyn Keychain, id: 
 pub(crate) fn rotate_port_password(ports: &DatabasePorts, keychain: &dyn Keychain, id: &str, library: impl FnOnce() -> Result<SyncStateV3, String>) -> Result<String, String> {
     let _editing = ports.editing();
     let library = library()?;
-    cloud_sql_only(&library, id)?;
+    supports_local_port(&library, id)?;
     saved_or_running(&library, ports, id)?;
     let password = replace_password(keychain, id)?;
     ports.set_password(id, password.clone());
@@ -338,7 +338,7 @@ fn unchanged(saved: &SavedDatabase, expected: Option<&SavedDatabase>) -> Result<
 pub(crate) fn startable(state: &SyncStateV3, id: &str, expected: Option<&SavedDatabase>) -> Result<SavedDatabase, String> {
     let database = saved(state, id)?;
     unchanged(&database, expected)?;
-    if !database.is_cloud_sql() {
+    if !database.is_cloud_sql() && database.rds().is_none() {
         return Err(NO_LOCAL_PORT.to_string());
     }
     if database.local_port.is_none() {
@@ -347,12 +347,11 @@ pub(crate) fn startable(state: &SyncStateV3, id: &str, expected: Option<&SavedDa
     Ok(database)
 }
 
-/// Refuses the database `id` with `NO_LOCAL_PORT` when it is saved as a server or a file: only a Cloud SQL instance has a local port, a
-/// port password, a write lock or a grant here. A database that is not saved is left to the command's own check; one that runs here
-/// although its record is gone was started, so it is a Cloud SQL one.
-fn cloud_sql_only(state: &SyncStateV3, id: &str) -> Result<(), String> {
+/// Cloud SQL and RDS support local port passwords. A running port whose record has
+/// since been removed is left to the command's own check.
+fn supports_local_port(state: &SyncStateV3, id: &str) -> Result<(), String> {
     match databases::view(state).into_iter().find(|row| row.database.id == id) {
-        Some(row) if !row.database.is_cloud_sql() => Err(NO_LOCAL_PORT.to_string()),
+        Some(row) if !row.database.is_cloud_sql() && row.database.rds().is_none() => Err(NO_LOCAL_PORT.to_string()),
         _ => Ok(()),
     }
 }

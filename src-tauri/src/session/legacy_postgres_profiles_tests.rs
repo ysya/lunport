@@ -182,7 +182,7 @@ fn profiles_become_saved_databases_with_their_passwords() {
         default_database: "orders".into(),
         pam: None,
         local_port: None,
-        server: Some(ServerTarget { host: "db.example.com".into(), port: 5432, user: "app".into(), tls: TlsMode::VerifyFull, ca_pem: None, options: None }),
+        server: Some(ServerTarget { rds: None, host: "db.example.com".into(), port: 5432, user: "app".into(), tls: TlsMode::VerifyFull, ca_pem: None, options: None }),
         file: None,
     };
     assert_eq!(saved, expected);

@@ -86,7 +86,9 @@ impl RecordsEditor {
         if saved.is_some() {
             body = body
                 .child(self.identity_box(cx))
-                .child(self.connection_check_controls(ui::form_box(tr("Connection check"), cx), cx))
+                .when(self.route.ssm_draft(cx).is_none() && !saved.is_some_and(|host| {
+                    matches!(host.route.as_ref().map(|route| &route.kind), Some(TransportKind::AwsSsm { .. }))
+                }), |body| body.child(self.connection_check_controls(ui::form_box(tr("Connection check"), cx), cx)))
                 .children(self.manage_box(cx));
         }
         body

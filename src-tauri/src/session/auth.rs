@@ -177,6 +177,7 @@ pub enum PasswordSource {
 
 /// The auth source of one connect (see the module documentation).
 pub struct BrokerAuth<'a> {
+    cancel: Option<&'a super::connect::CancelToken>,
     keys: &'a dyn KeyStore,
     keychain: &'a dyn Keychain,
     owner: &'a dyn Owner,
@@ -198,6 +199,7 @@ pub struct BrokerAuth<'a> {
 impl<'a> BrokerAuth<'a> {
     pub fn new(keys: &'a dyn KeyStore, keychain: &'a dyn Keychain, owner: &'a dyn Owner, directory: &'a dyn HostDirectory) -> BrokerAuth<'a> {
         BrokerAuth {
+            cancel: None,
             keys,
             keychain,
             owner,
@@ -209,6 +211,11 @@ impl<'a> BrokerAuth<'a> {
             gave: Mutex::new(HashMap::new()),
             password_first: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn with_cancel(mut self, cancel: &'a super::connect::CancelToken) -> Self {
+        self.cancel = Some(cancel);
+        self
     }
 
     /// The target the next `connect` uses: the engine asks a hop that starts with the password method for its password before it
@@ -311,6 +318,10 @@ impl<'a> BrokerAuth<'a> {
 }
 
 impl AuthSource for BrokerAuth<'_> {
+    fn connect_cancelled(&self) -> bool {
+        self.cancel.is_some_and(|token| token.is_cancelled())
+    }
+
     /// Only a key `unlock` opened: anything else is skipped by the engine, which says the key is not available.
     fn public_key(&self, key_id: &str) -> Option<String> {
         locked(&self.opened).get(key_id).map(|(_, public_key)| public_key.clone())

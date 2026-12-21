@@ -10,13 +10,21 @@ pub(crate) struct RouteHost {
     group: String,
     search: String,
     project: Option<String>,
+    aws: Option<(String, String, String)>,
 }
 
 const SUGGESTED_LIMIT: usize = 6;
 
 impl RouteHost {
+    pub(super) fn in_aws_scope(&self, target: &RdsTarget, profile: &str) -> bool {
+        self.aws.as_ref().is_some_and(|(account, region, bound)| {
+            !profile.is_empty() && bound == profile && account == &target.account_id && region == &target.region
+        })
+    }
+
     pub(crate) fn from_library(
         library: &lunport_service::desktop_core::LibrarySnapshot,
+        profiles: &std::collections::HashMap<&str, &str>,
     ) -> Vec<Self> {
         use lunport_service::desktop_core::cloud::TransportKind;
         let groups = &library.groups.entries;
@@ -40,9 +48,9 @@ impl RouteHost {
             .iter()
             .map(|host| {
                 let group = group_path(host.group_id.as_deref());
-                let project = host.route.as_ref().map(|route| {
-                    let TransportKind::GcpIap { project, .. } = &route.kind;
-                    project.clone()
+                let project = host.route.as_ref().and_then(|route| match &route.kind {
+                    TransportKind::GcpIap { project, .. } => Some(project.clone()),
+                    TransportKind::AwsSsm { .. } => None,
                 });
                 RouteHost {
                     id: host.id.clone(),
@@ -62,6 +70,13 @@ impl RouteHost {
                     .to_lowercase(),
                     group,
                     project,
+                    aws: host.route.as_ref().and_then(|route| match &route.kind {
+                        TransportKind::AwsSsm { account_id, region, .. } if host.ready => {
+                            let profile = profiles.get(host.id.as_str())?;
+                            Some((account_id.clone(), region.clone(), (*profile).to_owned()))
+                        }
+                        _ => None,
+                    }),
                 }
             })
             .collect();
@@ -98,6 +113,7 @@ impl RouteHost {
             group: String::new(),
             search: format!("{alias} {id}").to_lowercase(),
             project: project.map(str::to_owned),
+            aws: None,
         }
     }
 }
@@ -163,7 +179,7 @@ impl Form {
             suggested_hosts(&self.hosts, project.as_ref().map(|project| project.trim()));
         let selected_other =
             selected.filter(|host| !suggested.iter().any(|suggestion| suggestion.id == host.id));
-        let create_host = chosen.is_none() && suggested.is_empty();
+        let create_host = self.rds.is_none() && chosen.is_none() && suggested.is_empty();
         let query = self.route_search.read(cx).value().to_lowercase();
         let words: Vec<_> = query.split_whitespace().collect();
         let searching = !words.is_empty();
@@ -307,6 +323,21 @@ impl Form {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_rds_routes_need_the_same_local_binding() {
+        let target = RdsTarget {
+            account_id: "123456789012".into(), region: "ap-northeast-1".into(),
+            iam: true, ssm_instance: None,
+        };
+        let mut host = RouteHost::smoke("00000000000000fd", "web-1", None);
+        assert!(!host.in_aws_scope(&target, "ops"));
+        host.aws = Some((target.account_id.clone(), target.region.clone(), "ops".into()));
+        assert!(!host.in_aws_scope(&target, "default"));
+        assert!(!host.in_aws_scope(&target, ""));
+        assert!(host.in_aws_scope(&target, "ops"));
+        assert!(!host.in_aws_scope(&RdsTarget { region: "us-east-1".into(), ..target }, "ops"));
+    }
 
     #[test]
     fn initial_suggestions_only_show_the_first_six_hosts_for_the_project() {

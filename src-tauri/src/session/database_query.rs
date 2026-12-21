@@ -686,6 +686,7 @@ mod tests {
             pam: None,
             local_port: None,
             server: Some(ServerTarget {
+                rds: None,
                 host: "db.example.com".into(),
                 port: 5432,
                 user: "app".into(),

@@ -29,6 +29,8 @@ pub(crate) fn run(window: &mut Window, cx: &mut App, next: fn(&mut Window, &mut 
             if let Some(ready) = ready { break ready; }
             cx.background_executor().timer(Duration::from_millis(12)).await;
         };
+        #[cfg(debug_assertions)]
+        aws::smoke(&view, launcher, cx);
         let enter = gpui::Keystroke::parse("enter").unwrap();
         // Open the actual dropdown and paint it before selecting a destination.
         let select = launcher.update(cx, |_, window, cx| {

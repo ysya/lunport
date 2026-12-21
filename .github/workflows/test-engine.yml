@@ -238,6 +238,8 @@ jobs:
         run: |
           ls -l /usr/sbin/sshd
           ssh -V
+      - name: Session Manager data channel
+        run: cargo test --locked --manifest-path lunport-ssm/Cargo.toml
       # A random password for the test user, masked in the log, passed to the tests through the environment of the later steps.
       - name: Start OpenSSH with PAM in a container
         run: |

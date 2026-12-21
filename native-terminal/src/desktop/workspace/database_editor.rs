@@ -21,7 +21,7 @@ mod suggestions;
 mod testing;
 mod url;
 pub(super) use form::smoke::smoke;
-pub(crate) use form::{RouteHost, kind_label, tls_description, tls_label};
+pub(crate) use form::{RdsDraft, RouteHost, kind_label, tls_description, tls_label};
 use form::{Extras, Form, NEW_KINDS, segmented};
 
 /// The editor saved the database `id`. `lost` says why the password typed for it was not kept, when it was not: the record is
@@ -69,7 +69,7 @@ pub(crate) struct DatabaseEditor {
     hosts: Vec<RouteHost>,
     form: Option<Form>,
     /// The kind the kind step has chosen, before Continue opens its form.
-    kind: Option<DatabaseKind>,
+    kind: Option<usize>,
     /// What the form held when it opened, to tell whether closing it loses changes.
     opened: Option<Result<SavedDatabase, String>>,
     focus: FocusHandle,
@@ -81,7 +81,7 @@ pub(crate) struct DatabaseEditor {
     /// Whether a password saved for a new database reaches the person's other devices.
     syncs: bool,
     /// The local ports the other databases hold, which a new local port is not proposed on.
-    used_ports: Vec<u16>,
+    used_ports: Option<Vec<u16>>,
     busy: bool,
     error: Option<String>,
     forgetting: bool,
@@ -136,7 +136,7 @@ impl DatabaseEditor {
             status,
             action: PasswordAction::Save,
             syncs,
-            used_ports: Vec::new(),
+            used_ports: None,
             busy: false,
             error: None,
             forgetting: false,
@@ -157,17 +157,29 @@ impl DatabaseEditor {
 
     /// What the library says that the editor cannot read itself: whether a new database's password syncs, and the local
     /// ports the other databases hold.
-    pub(crate) fn set_library(&mut self, syncs: bool, used_ports: Vec<u16>) {
+    pub(crate) fn set_library(
+        &mut self,
+        syncs: bool,
+        views: Option<&[lunport_service::desktop_core::sql::ports::DatabaseView]>,
+    ) {
         if self.original.is_none() {
             self.syncs = syncs;
         }
-        self.used_ports = used_ports;
+        // A poll changes future suggestions only. Never replace an open form's port.
+        let id = self.original.as_ref().map(|row| &row.database.id);
+        self.used_ports = views.map(|views| {
+            views.iter()
+                .filter(|view| Some(&view.database.id) != id)
+                .flat_map(|view| [view.database.local_port, view.live.port])
+                .flatten()
+                .collect()
+        });
     }
 
     /// Show `form` with the helpers its database type has: a connection URL for a PostgreSQL server, and the instance
     /// list for Cloud SQL, which a new database opens at.
     fn open_form(&mut self, form: Form, window: &mut Window, cx: &mut Context<Self>) {
-        self.url = (form.draft.kind() == DatabaseKind::Postgres)
+        self.url = (form.draft.kind() == DatabaseKind::Postgres && form.rds.is_none())
             .then(|| url::UrlField::new(0, window, cx));
         self.instances = instances::Instances::new(&form, self.original.is_none(), window, cx);
         self._checks = form
@@ -191,6 +203,7 @@ impl DatabaseEditor {
         }));
         self.opened = Some(form.read_for_test(cx));
         self.form = Some(form);
+        self.load_profiles(window, cx);
         self.suggestions = Default::default();
         self.suggest_entitlements(std::time::Duration::ZERO, cx);
     }
@@ -205,6 +218,7 @@ impl DatabaseEditor {
             return false;
         };
         !self.password.read(cx).value().is_empty()
+            || form.profile_changed(cx)
             || self.opened.as_ref().is_none_or(|opened| *opened != form.read_for_test(cx))
     }
 
@@ -251,8 +265,27 @@ impl DatabaseEditor {
                 return;
             }
         };
+        let profile = match form.aws_profile(&draft, cx) {
+            Ok(profile) => profile,
+            Err(error) => {
+                self.error = Some(tr(&error).into());
+                cx.notify();
+                return;
+            }
+        };
+        if draft.rds().is_some() && super::SsmDraft::previewing() {
+            self.error = Some(tr("AWS access is disabled in preview.").into());
+            cx.notify();
+            return;
+        }
         let typed = self.password.read(cx).value().to_string();
-        let change = if typed.is_empty() || draft.server.is_none() {
+        let change = if draft.rds().is_some_and(|target| target.iam) {
+            if self.original.as_ref().and_then(|o| o.database.rds()).is_some_and(|old| !old.iam) {
+                LoginChange::Forget
+            } else {
+                LoginChange::Keep
+            }
+        } else if typed.is_empty() || draft.server.is_none() {
             LoginChange::Keep
         } else {
             match LoginChange::replace(typed, self.action == PasswordAction::Save) {
@@ -268,21 +301,50 @@ impl DatabaseEditor {
         self.error = None;
         let core = self.core.clone();
         let original = self.original.clone();
+        let expected_sync = self.syncs;
         let save = cx.background_executor().spawn(async move {
+            if let Some(profile) = &profile {
+                let target = draft.rds().expect("AWS profile requires an RDS target");
+                let identity = lunport_service::aws::identity(profile, &target.region)?;
+                if identity.account_id != target.account_id {
+                    return Err(tr("This profile belongs to another AWS account.").to_owned());
+                }
+            }
             let saved = core.save_database(original.as_ref(), draft)?;
-            let result = core.change_database_login(&saved, change);
-            Ok::<_, String>((saved, result))
+            let mut warnings = Vec::new();
+            if let Some(profile) = &profile {
+                let server = saved.database.server.as_ref().expect("RDS server");
+                let target = saved.database.rds().expect("RDS target");
+                if lunport_service::aws::bind_rds(&target.account_id, &target.region, &server.host, server.port, profile).is_err() {
+                    warnings.push(tr("Database saved. Edit it to bind the AWS profile again.").to_owned());
+                }
+            }
+            // The account can change while an AWS identity check is running.
+            // Never persist a password under a different scope than the one shown.
+            let change = if saved.synced != expected_sync && matches!(change, LoginChange::Replace(_)) {
+                warnings.push(tr("The password change could not be applied.").to_owned());
+                LoginChange::Keep
+            } else {
+                change
+            };
+            let forgetting = matches!(change, LoginChange::Forget);
+            if let Err(error) = core.change_database_login(&saved, change) {
+                warnings.push(if forgetting {
+                    tr("Database saved. The previous password could not be removed.").to_owned()
+                } else {
+                    message("The database was saved, but its password was not: {0}", &[&error])
+                });
+            }
+            Ok::<_, String>((saved, warnings))
         });
         cx.spawn(async move |view, cx| {
             let result = save.await;
             let _ = view.update(cx, |this, cx| {
                 this.busy = false;
                 match result {
-                    Ok((saved, login)) => cx.emit(DatabaseSaved {
+                    Ok((saved, warnings)) => cx.emit(DatabaseSaved {
                         id: saved.database.id,
-                        lost: login.err().map(|error| {
-                            message("The database was saved, but its password was not: {0}", &[&error])
-                        }),
+                        lost: (!warnings.is_empty()).then(|| warnings.join(" ")),
                     }),
                     Err(error) => this.error = Some(error),
                 }
@@ -481,8 +543,10 @@ impl DatabaseEditor {
         );
         let chosen_ground = ui::mix(primary, gpui::transparent_black(), 0.05);
         let mut body = ui::dialog_body("database-kind").gap(rems(0.5));
-        for (index, (kind, description)) in NEW_KINDS.into_iter().enumerate() {
-            let on = self.kind == Some(kind);
+        let choices = NEW_KINDS.into_iter().map(|(kind, description)| (kind_label(kind), description))
+            .chain([("Amazon RDS", "Amazon RDS and Aurora for PostgreSQL, with IAM or a password")]);
+        for (index, (label, description)) in choices.enumerate() {
+            let on = self.kind == Some(index);
             body = body.child(
                 div()
                     .id(ElementId::NamedInteger("database-kind".into(), index as u64))
@@ -496,7 +560,7 @@ impl DatabaseEditor {
                     .when(on, |card| card.border_color(primary).bg(chosen_ground))
                     .when(!on, |card| card.border_color(border).hover(move |card| card.bg(hover)))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.kind = Some(kind);
+                        this.kind = Some(index);
                         cx.notify();
                     }))
                     .child(
@@ -519,7 +583,7 @@ impl DatabaseEditor {
                                 div()
                                     .text_size(rems(0.875))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .child(kind_label(kind)),
+                                    .child(label),
                             )
                             .child(ui::hint(tr(description), cx)),
                     ),
@@ -537,8 +601,12 @@ impl DatabaseEditor {
                         .primary()
                         .disabled(self.kind.is_none())
                         .on_click(cx.listener(|this, _, window, cx| {
-                            if let Some(kind) = this.kind {
-                                this.choose_kind(kind, window, cx);
+                            if let Some(index) = this.kind {
+                                if let Some((kind, _)) = NEW_KINDS.get(index) {
+                                    this.choose_kind(*kind, window, cx);
+                                } else {
+                                    this.import_rds(RdsDraft::new(String::new(), "ap-northeast-1".into(), String::new(), None), window, cx);
+                                }
                             }
                         })),
                 ),
@@ -561,7 +629,6 @@ impl DatabaseEditor {
     pub(crate) fn preview(&mut self, state: &str, window: &mut Window, cx: &mut Context<Self>) {
         match state {
             "postgres" | "error" => {
-                self.kind = Some(DatabaseKind::Postgres);
                 self.choose_kind(DatabaseKind::Postgres, window, cx);
                 if state == "error" {
                     if let Some(form) = &self.form {
@@ -571,7 +638,6 @@ impl DatabaseEditor {
                 }
             }
             "cloud" => {
-                self.kind = Some(DatabaseKind::CloudSql);
                 self.choose_kind(DatabaseKind::CloudSql, window, cx);
                 let instance = |name: &str, public_ip| InstanceSummary {
                     name: name.into(),
@@ -614,12 +680,9 @@ impl DatabaseEditor {
     }
 
     /// The first port from 6543 up that no other database holds.
-    fn free_port(&self) -> u16 {
-        let mut port = 6543;
-        while self.used_ports.contains(&port) {
-            port += 1;
-        }
-        port
+    fn free_port(&self) -> Option<u16> {
+        let used = self.used_ports.as_ref()?;
+        (6543..=u16::MAX).find(|port| !used.contains(port))
     }
 }
 
@@ -652,6 +715,9 @@ impl Render for DatabaseEditor {
         };
         let description = match kind {
             None => tr("Choose the kind of database to add."),
+            Some(_) if self.form.as_ref().is_some_and(|form| form.rds.is_some()) => {
+                tr("Amazon RDS and Aurora for PostgreSQL, with IAM or a password")
+            }
             Some(DatabaseKind::CloudSql) => {
                 tr("Lunport signs in with your Google account, asks for a PAM grant when the database needs one, and can open a local port for your other apps.")
             }
@@ -695,7 +761,7 @@ impl Render for DatabaseEditor {
         let listing = self.instances.as_ref().is_some_and(|list| list.listing());
         let extras = Extras {
             url: self.url_element(cx),
-            password: server.then(|| self.password_element(cx)),
+            password: (server && !form.rds.as_ref().is_some_and(|fields| fields.iam)).then(|| self.password_element(cx)),
             mode: self.instance_mode(cx),
             instances: self.instances_element(cx),
             listing,

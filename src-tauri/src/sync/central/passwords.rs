@@ -8,7 +8,7 @@ use super::{
 use crate::{
     error::AppError,
     sync::{
-        databases::{self, DatabaseKind, SavedDatabase, ServerTarget, TlsMode},
+        databases::{self, DatabaseKind, RdsTarget, SavedDatabase, ServerTarget, TlsMode},
         env::{Keychain, SyncEnv},
         record_import::central_local::{self, Context, Invocation},
         record_repository::{self as repo, HostView, RecordRevision},
@@ -41,16 +41,22 @@ pub struct DatabaseBinding {
     /// The lowercase hex SHA-256 of the record's `ca_pem` bytes; written as `null` when it has none.
     pub ca_sha256: Option<String>,
     pub tls: TlsMode,
+    /// Changing the AWS account or Session Manager route invalidates a saved login.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rds: Option<RdsTarget>,
 }
 impl DatabaseBinding {
-    /// `None` for a database that is not a PostgreSQL or MySQL server.
+    /// Only password-based PostgreSQL and MySQL servers have a login to save.
     pub(crate) fn of(db: &SavedDatabase) -> Option<DatabaseBinding> {
         let kind = match db.kind() {
             DatabaseKind::Postgres => "postgres",
             DatabaseKind::Mysql => "mysql",
             DatabaseKind::CloudSql | DatabaseKind::Sqlite => return None,
         };
-        let ServerTarget { host, port, user, tls, ca_pem, .. } = db.server.as_ref()?;
+        let ServerTarget { host, port, user, tls, ca_pem, rds, .. } = db.server.as_ref()?;
+        if rds.as_ref().is_some_and(|rds| rds.iam) {
+            return None;
+        }
         Some(DatabaseBinding {
             kind: kind.into(),
             host: host.clone(),
@@ -59,12 +65,16 @@ impl DatabaseBinding {
             via_host: db.via_host.clone(),
             ca_sha256: ca_pem.as_deref().map(|pem| crypto::hash(pem.as_bytes())),
             tls: *tls,
+            rds: rds.clone(),
         })
     }
-    /// The JSON text of `[kind, host, port, user, via_host, ca_sha256]`, which a keychain entry for the database holds.
+    /// Preserve existing keychain bindings byte for byte, and bind RDS logins to their AWS target as well.
     pub(crate) fn key(&self) -> String {
-        serde_json::to_string(&(&self.kind, &self.host, self.port, &self.user, &self.via_host, &self.ca_sha256))
-            .unwrap_or_default()
+        let server = (&self.kind, &self.host, self.port, &self.user, &self.via_host, &self.ca_sha256);
+        match &self.rds {
+            Some(rds) => serde_json::to_string(&(server, rds)),
+            None => serde_json::to_string(&server),
+        }.unwrap_or_default()
     }
     fn valid(&self) -> bool {
         let text = |s: &str| !s.is_empty() && s.len() <= 1024 && !s.chars().any(char::is_control);
@@ -74,6 +84,13 @@ impl DatabaseBinding {
             && text(&self.user)
             && self.via_host.as_deref().is_none_or(|id| super::wire::hex(id, 16))
             && self.ca_sha256.as_deref().is_none_or(|digest| super::wire::hex(digest, 64))
+            && self.rds.as_ref().is_none_or(|rds| {
+                !rds.iam
+                    && self.kind == "postgres"
+                    && self.tls == TlsMode::VerifyFull
+                    && self.ca_sha256.is_none()
+                    && rds.validate(&self.host, self.via_host.as_deref()).is_ok()
+            })
     }
 }
 /// A host's binding or a database's. Their fields differ, so a record holding one never parses as the other.

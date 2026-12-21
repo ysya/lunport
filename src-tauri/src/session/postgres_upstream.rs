@@ -67,6 +67,7 @@ pub(crate) fn by_kind(db: &SavedDatabase, cloud_sql: impl FnOnce() -> Arc<dyn Up
 #[derive(Clone)]
 struct Target {
     endpoint: Endpoint,
+    rds: Option<super::rds::RdsConnection>,
     tls: TlsMode,
     ca_pem: Option<String>,
     /// Whether the sign-in's password is the one saved on this device (`Login::saved`).
@@ -87,10 +88,12 @@ pub(crate) struct PostgresUpstream {
     /// The store of each database's saved password (`database_secrets::logins_for`), chosen at each use.
     logins: LoginsFor,
     make_owner: MakeOwner,
+    /// A desktop console or port holds the AWS profile selected at startup.
+    rds: Option<super::rds::RdsConnection>,
     /// The way to each database, by its id.
     reaches: Mutex<HashMap<String, Arc<Reach>>>,
     /// Where the connections of each database's latest sign-ins dial, by the database's id: the material number of each sign-in, oldest
-    /// first, with the server it was got ready for. At most `KEPT_TARGETS` of them. Taken after `reaches` when both are held.
+    /// first, with the server it was got ready for. RDS ports also retain enough targets for a full pool. Taken after `reaches` when both are held.
     targets: Mutex<HashMap<String, Vec<(u64, Target)>>>,
     /// How the last connection to each database turned out, by its id; the connections record it as they dial.
     tls: Arc<Mutex<HashMap<String, TlsState>>>,
@@ -105,13 +108,18 @@ impl PostgresUpstream {
 
     pub(crate) fn new(link: Arc<dyn HostLink>, library: Library, secrets: Arc<DatabaseSecrets>, logins: LoginsFor, make_owner: MakeOwner) -> Self {
         Self {
-            link, library, secrets, logins, make_owner,
+            link, library, secrets, logins, make_owner, rds: None,
             reaches: Mutex::default(),
             targets: Mutex::default(),
             tls: Arc::default(),
             prepared: AtomicU64::new(1),
             asking: Mutex::default(),
         }
+    }
+
+    pub(crate) fn with_rds(mut self, connection: Option<super::rds::RdsConnection>) -> Self {
+        self.rds = connection;
+        self
     }
 
     /// The way to the database `id`, made the first time it is asked for.
@@ -129,10 +137,22 @@ impl PostgresUpstream {
     /// server it was got ready for, which its connections dial. A database released meanwhile keeps nothing, and the sign-in is refused.
     fn ready(&self, db: &SavedDatabase, cancel: &CancelToken, ai: Option<&AiAsker>) -> Result<Prepared, NotReady> {
         let server = db.server.as_ref().filter(|_| db.kind() == DatabaseKind::Postgres).ok_or_else(|| NotReady::Failed(NOT_POSTGRES.to_string()))?;
+        let rds = match &self.rds {
+            Some(bound) => Some(bound.clone()),
+            None => super::rds::RdsConnection::resolve(server, None).map_err(NotReady::Failed)?,
+        };
         let reach = self.reach(&db.id);
         let host_owner = (self.make_owner)(cancel, ai, None);
         let mut endpoint = reach.open(db, host_owner.as_ref(), cancel, ai, &|_| {})?;
-        let Login { password, saved, token } = self.login(db, cancel, ai)?;
+        let iam = match &rds {
+            Some(rds) if db.rds().is_some_and(|t| t.iam) =>
+                crate::aws::run(std::time::Duration::from_secs(30), rds.iam_password(server)).map_err(NotReady::Failed)?,
+            _ => None,
+        };
+        let Login { password, saved, token } = match iam {
+            Some(password) => Login { password, saved: false, token: String::new() },
+            None => self.login(db, cancel, ai)?,
+        };
         if db.route_host().is_some() {
             // A way released while the person was asked is not opened again.
             if !self.keeps(&db.id, &reach) {
@@ -149,8 +169,11 @@ impl PostgresUpstream {
             }
             let mut targets = locked(&self.targets);
             let kept = targets.entry(db.id.clone()).or_default();
-            kept.push((material, Target { endpoint, tls: server.tls, ca_pem: server.ca_pem.clone(), saved_password: saved, saved_token: token }));
-            if kept.len() > KEPT_TARGETS {
+            kept.push((material, Target { endpoint, rds, tls: server.tls, ca_pem: server.ca_pem.clone(), saved_password: saved, saved_token: token }));
+            // A local app can fill its entire connection pool before the first
+            // prepared login is polled. Keep a target for every admitted slot.
+            let limit = if db.rds().is_some() { super::database_ports::MAX_PORT_CONNECTIONS } else { KEPT_TARGETS };
+            if kept.len() > limit {
                 kept.remove(0);
             }
         }
@@ -237,7 +260,10 @@ impl Upstream for PostgresUpstream {
         };
         let (states, id) = (Arc::clone(&self.tls), db_id.to_string());
         let stream = Box::pin(async move {
-            let (stream, state) = postgres_tls::dial(&target.endpoint, target.tls, target.ca_pem.as_deref()).await?;
+            let (stream, state) = match target.rds {
+                Some(rds) => rds.dial(&target.endpoint).await?,
+                None => postgres_tls::dial(&target.endpoint, target.tls, target.ca_pem.as_deref()).await?,
+            };
             locked(&states).insert(id, state);
             if state == TlsState::Plain && !target.endpoint.private {
                 return Ok(Box::new(ClearTextGuard::new(stream)) as BoxStream);
@@ -247,8 +273,13 @@ impl Upstream for PostgresUpstream {
         Dialling { material: Some(material), stream }
     }
 
-    /// A server has no material that a failed connection could spoil.
-    fn forget(&self, _: &str, _: u64) {}
+    /// A server has no material that a failed connection could spoil, except the AWS identity a connection to RDS shares with others.
+    fn forget(&self, db_id: &str, material: u64) {
+        let targets = locked(&self.targets);
+        if targets.get(db_id).is_some_and(|kept| kept.iter().any(|(number, target)| *number == material && target.rds.is_some())) {
+            crate::aws::forget_identities();
+        }
+    }
 
     /// The way to the server closes, and what was found for it goes.
     fn release(&self, db_id: &str) {
@@ -267,6 +298,10 @@ impl Upstream for PostgresUpstream {
     /// again, and the person is asked next time until they replace it. Any other refused password, remembered in memory or just typed,
     /// goes from memory, and the person is asked next time. A sign-in whose server is no longer kept is taken for one of the latter.
     fn wrong_password(&self, db: &SavedDatabase, material: u64) -> bool {
+        if db.rds().is_some_and(|t| t.iam) {
+            self.forget(&db.id, material);
+            return false;
+        }
         let saved = locked(&self.targets)
             .get(&db.id)
             .and_then(|kept| kept.iter().find(|(number, target)| *number == material && target.saved_password).map(|(_, target)| target.saved_token.clone()));

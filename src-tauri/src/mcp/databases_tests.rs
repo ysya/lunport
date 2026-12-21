@@ -936,7 +936,7 @@ fn the_tools_are_listed_with_their_words_and_hints() {
             ("create_database", "Propose a new saved database: name, environment (dev, staging or prod) and, to connect through an allowed host, via_host. kind cloud_sql (the default) takes connection_name (project:region:instance), default_database, account, pam and local_port; kind postgres takes either url or host and user, with port, database, tls, ca_pem and options. Never send a password: Lunport asks the person for it when they connect. Lunport always asks the user before saving, including in Auto-log mode. Does not start the database or connect."),
             ("update_database", "Propose changes to a saved database this client may use, with the fields of its kind as create_database takes them; default_database is the database to open for either kind. A field given replaces that field only: via_host null connects directly, pam, ca_pem or options null removes it. A url replaces the server's host, port, user, database and tls with what it says, a part it leaves out taking its default (port 5432, the database named after the user, tls prefer); it keeps ca_pem, and keeps options unless it gives some, and it cannot come with those fields. The kind cannot change. Lunport always asks the user before saving and shows each change as old → new. A running database must be stopped first."),
             ("delete_database", "Propose deleting a saved database this client may use, with its port password on this computer and its saved sign-in password. Lunport always asks the user. A running database must be stopped first."),
-            ("start_database", "Start a saved Cloud SQL database's local port; a PostgreSQL server has none. Lunport requests the grants it needs, connects through its host and gets the Cloud SQL certificate, asking the user in its own windows. Follows Ask or Auto-log like start_tunnel. Answers when the port runs or fails, or after 90 seconds while it is still starting. Apps connect with the port password, which no tool returns."),
+            ("start_database", "Start a saved Cloud SQL database's local port. MCP controls local ports for Cloud SQL only. Lunport requests the grants it needs, connects through its host and gets the Cloud SQL certificate, asking the user in its own windows. Follows Ask or Auto-log like start_tunnel. Answers when the port runs or fails, or after 90 seconds while it is still starting. Apps connect with the port password, which no tool returns."),
             ("stop_database", "Stop a saved Cloud SQL database's local port and close its connections. Never asks."),
         ]
     );
@@ -992,7 +992,7 @@ fn server(id: &str, name: &str, via: Option<&str>) -> SavedDatabase {
         default_database: "orders".into(),
         pam: None,
         local_port: None,
-        server: Some(ServerTarget { host: "db.example.com".into(), port: 5432, user: "app".into(), tls: TlsMode::Require, ca_pem: None, options: None }),
+        server: Some(ServerTarget { host: "db.example.com".into(), port: 5432, user: "app".into(), tls: TlsMode::Require, ca_pem: None, options: None, rds: None }),
         file: None,
     }
 }
@@ -1020,6 +1020,44 @@ fn keys_of(row: &Value) -> Vec<&str> {
     let mut keys: Vec<&str> = row.as_object().unwrap().keys().map(String::as_str).collect();
     keys.sort_unstable();
     keys
+}
+
+#[test]
+fn rds_routes_using_aws_profiles_are_hidden_and_rds_settings_stay_in_lunport() {
+    let d = device();
+    let r = runtime(ApprovalMode::AutoLog);
+    let (ports, _) = ports();
+    let db = databases::tests::rds(SERVER);
+    save_directly(&d, &db);
+    assert_eq!(list(&d.env(), &r, &ports).unwrap()["databases"][0]["route"], "direct");
+    let permissions = McpRuntime::unsaved();
+    permissions.set_database_allowed(&d.runtime, SERVER, true).unwrap();
+    assert!(permissions.access_rows(&d.runtime).unwrap().databases[0].allowed);
+    for edit in [
+        json!({"database": SERVER, "url": "postgresql://app@web-1.example.com/orders"}),
+        json!({"database": SERVER, "via_host": "web-1"}),
+        json!({"database": SERVER, "tls": "disable"}),
+        json!({"database": SERVER, "user": "frank"}),
+    ] {
+        let result = update(&d.env(), &r, &ports, &edit, RequestContext::default(), &CancelToken::default(), &never);
+        assert_eq!(result.unwrap_err(), "Edit Amazon RDS connections in Lunport.");
+    }
+    assert_eq!(saved(&d), [db.clone()]);
+    for (iam, forwarded) in [(true, false), (false, true), (true, true)] {
+        let mut hidden = db.clone();
+        let target = hidden.server.as_mut().unwrap().rds.as_mut().unwrap();
+        target.iam = iam;
+        target.ssm_instance = forwarded.then(|| "i-0123456789abcdef0".into());
+        save_directly(&d, &hidden);
+        assert_eq!(list(&d.env(), &r, &ports).unwrap()["databases"], json!([]));
+        assert!(permissions.status_in(&d.runtime, false).allowed_databases.is_empty());
+        assert!(permissions.access_rows(&d.runtime).unwrap().databases.is_empty());
+        assert!(permissions.set_database_allowed(&d.runtime, SERVER, true).is_err());
+        let input = json!({"database": SERVER});
+        let result = delete(&d.env(), &r, &ports, &d.keychain, &DatabaseSecrets::new(), &input, RequestContext::default(), &CancelToken::default(), &never);
+        assert_eq!(result.unwrap_err(), format!("No database this client may use is named or identified as '{SERVER}'."));
+    }
+    assert_eq!(audited(&r), 0);
 }
 
 #[test]
@@ -1096,7 +1134,7 @@ fn creates_from_a_url() {
     assert_eq!((database.default_database.as_str(), database.local_port, database.account.as_deref()), ("orders", None, None));
     assert_eq!(
         database.server,
-        Some(ServerTarget { host: "db.example.com".into(), port: 5433, user: "app".into(), tls: TlsMode::VerifyFull, ca_pem: None, options: Some("-c search_path=app".into()) })
+        Some(ServerTarget { host: "db.example.com".into(), port: 5433, user: "app".into(), tls: TlsMode::VerifyFull, ca_pem: None, options: Some("-c search_path=app".into()), rds: None })
     );
     assert_eq!((&value["database"]["kind"], &value["database"]["route"]), (&json!("postgres"), &json!("through web-1")));
     assert_eq!(last_entry(&r).outcome, "database_created");

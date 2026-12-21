@@ -81,6 +81,16 @@ fn later() -> Instant {
     Instant::now() + Duration::from_secs(60)
 }
 
+#[test]
+fn aws_ssm_does_not_add_a_google_scope_or_entitlement() {
+    let google = Google::default();
+    let routes = [crate::sync::transports::tests::ssm(H1)];
+    let view = overview(&google, Some(FRANK), &routes, &[], &[], later());
+    assert!(view.scopes.is_empty() && view.entitlements.is_empty());
+    assert!(!listed(OPERATE, Some(FRANK), Some(FRANK), &routes, &[]));
+    assert!(google.calls.lock().unwrap().is_empty());
+}
+
 fn names(overview: &PamOverview) -> Vec<(Option<&str>, &str)> {
     overview.entitlements.iter().map(|row| (row.account.as_deref(), row.name.as_str())).collect()
 }

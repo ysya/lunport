@@ -107,6 +107,7 @@ impl World {
         let (owner, made) = (Arc::clone(&self.owner), Arc::clone(&self.made));
         let (keys, store) = (Arc::clone(&self.keys), self.library.clone());
         PostgresUpstream {
+            rds: None,
             link: Arc::clone(&self.link) as Arc<dyn HostLink>,
             library: Arc::new(|| -> Result<SyncStateV3, String> { Ok(library()) }),
             secrets: Arc::clone(&self.secrets),
@@ -146,6 +147,26 @@ fn orders_on_loopback() -> AuthDatabase {
 
 fn claude() -> AiAsker {
     AiAsker { client: "Claude".into(), unreviewed: None, grant: None }
+}
+
+#[test]
+fn rds_local_port_keeps_its_selected_profile_and_a_full_pool_of_pending_logins() {
+    let world = World::new(FakeOwner::default());
+    let mut db = crate::sync::databases::tests::rds(ID);
+    let server = db.server.as_mut().unwrap();
+    server.rds.as_mut().unwrap().ssm_instance = Some("i-0123456789abcdef0".into());
+    let connection = crate::session::rds::RdsConnection::resolve(server, Some("operations".into())).unwrap();
+    world.save(&db, PASSWORD);
+    let upstream = world.upstream().with_rds(connection.clone());
+    let mut materials = Vec::new();
+    for _ in 0..crate::session::database_ports::MAX_PORT_CONNECTIONS {
+        materials.push(upstream.prepare(&db, &CancelToken::default()).unwrap().material);
+    }
+    for material in materials {
+        let dial = upstream.connect(ID, Some(material));
+        assert_eq!(dial.material, Some(material));
+    }
+    assert!(locked(&upstream.targets)[ID].iter().all(|(_, target)| target.rds == connection));
 }
 
 #[test]

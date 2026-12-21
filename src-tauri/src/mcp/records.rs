@@ -627,6 +627,19 @@ mod sudo_command_tests {
     }
 }
 
+/// An alias can equal another host's ID. Once the ID exists, its route error must
+/// reach the caller even when the other host is also approved.
+pub(super) fn resolve_id_or_alias(
+    name: &str,
+    resolve: impl Fn(&HostQuery) -> Result<Target, crate::session::directory::DirectoryError>,
+) -> Result<Target, String> {
+    match resolve(&HostQuery::Id(name.into())) {
+        Err(crate::session::directory::DirectoryError::NotFound(_)) => resolve(&HostQuery::Alias(name.into())),
+        result => result,
+    }
+    .map_err(|error| error.to_string())
+}
+
 fn execute_command_context(
     runtime: &McpRuntime,
     connector: &Connector<'_>,
@@ -656,15 +669,7 @@ fn execute_command_context(
     if cancel.is_cancelled() {
         return Err("MCP request was canceled".into());
     }
-    let target = connector
-        .directory
-        .resolve_public(&HostQuery::Id(alias.into()))
-        .or_else(|_| {
-            connector
-                .directory
-                .resolve_public(&HostQuery::Alias(alias.into()))
-        })
-        .map_err(|e| e.to_string())?;
+    let target = resolve_id_or_alias(alias, |query| connector.directory.resolve_public(query))?;
     let destination = target.hops.last().ok_or("No destination.")?;
     let host_id = destination.id.as_str().to_string();
     let query = HostQuery::Id(host_id.clone());
@@ -1127,6 +1132,17 @@ pub(super) fn validate_method(method: &str) -> Result<(), String> {
     }
 }
 
+/// Resolving a route can reveal device-local settings such as a missing AWS
+/// profile. Check access before resolution and keep the live execution checks.
+pub(super) fn authorize_route(
+    policy: &McpPolicy,
+    records: &crate::sync::records_v3::SyncStateV3,
+    alias: &str,
+) -> Result<(), String> {
+    let host = super::management::find_host(records, alias)?;
+    permissions::ensure_record(policy, records, &host.host.id).map_err(|_| "MCP request was denied by host policy".into())
+}
+
 pub(crate) fn dispatch<H: super::host::Host>(
     host: &H,
     connector: &Connector<'_>,
@@ -1261,6 +1277,7 @@ pub(crate) fn dispatch<H: super::host::Host>(
                 return Err("verify_host_key accepts only an AI-approved host ID or alias; it never accepts a trust answer from the client.".into());
             }
             // Nothing runs after a verification: the windows only name the AI client.
+            authorize_route(&policy, &records, string_param(params, "alias")?)?;
             let owner = host.owner(ai_asker(&context, None), context.id.clone(), cancel.clone());
             super::management::verify(
                 runtime,
@@ -1291,6 +1308,7 @@ pub(crate) fn dispatch<H: super::host::Host>(
         }
         "list_tmux_sessions" | "list_tmux_panes" | "read_tmux_pane" | "create_tmux_session" | "send_tmux_input" => {
             let operation = TmuxOperation::parse(method, params)?;
+            authorize_route(&policy, &records, operation.alias())?;
             let asker = if operation.requires_review() {
                 ai_asker(&context, None)
             } else {
@@ -1305,6 +1323,7 @@ pub(crate) fn dispatch<H: super::host::Host>(
                 return Err("ssh_sudo_exec accepts only alias, command and timeout_seconds; never send a password.".into());
             }
             let alias = string_param(params, "alias")?;
+            authorize_route(&policy, &records, alias)?;
             let command = params
                 .get("command")
                 .and_then(Value::as_str)
@@ -1327,6 +1346,7 @@ pub(crate) fn dispatch<H: super::host::Host>(
         "scp_upload" | "scp_download" => {
             let kind = if method == "scp_upload" { super::transfers::TransferKind::Upload } else { super::transfers::TransferKind::Download };
             let alias = string_param(params, "alias")?;
+            authorize_route(&policy, &records, alias)?;
             let local_path = params.get("local_path").and_then(Value::as_str).ok_or("missing local_path")?;
             let remote_path = params.get("remote_path").and_then(Value::as_str).ok_or("missing remote_path")?;
             let timeout = match params.get("timeout_seconds") {
@@ -1360,7 +1380,7 @@ pub(super) fn metadata(
         p.user.clone()
     };
     let safe = |s: &str| crate::session::auth::printable(s).replace(['\n', '\t'], "?");
-    // The host's Google Cloud IAP transport, when it has one: what the client would change.
+    // Only public route metadata follows the approved host.
     let transport = crate::sync::transports::get(state, &view.host.id).map(|transport| transport_view(&transport));
     Ok(
         json!({"id":view.host.id,"alias":safe(&p.alias),"hostname":safe(&p.hostname),"user":safe(&user),"port":p.port,"auth":p.auth,"key_id":p.key_id,"jump_ids":p.jump,"tags":p.tags.iter().map(|t|safe(t)).collect::<Vec<_>>(),"scope":view.host.scope,"group_path":path.iter().rev().map(|g|json!({"id":g.id,"name":safe(&g.payload.name)})).collect::<Vec<_>>(),"inherited_from":view.inherited_from,"transport":transport}),
@@ -1370,16 +1390,24 @@ pub(super) fn metadata(
 /// A transport as the client reads it: its connection settings and the PAM check's shape, never the justification the person last
 /// sent (that is theirs; the client sends its own when it requests).
 pub(super) fn transport_view(transport: &crate::sync::transports::HostTransport) -> Value {
-    let crate::sync::transports::TransportKind::GcpIap { project, zone, instance, interface, account, os_login, pam } = &transport.kind;
-    json!({
-        "project": project,
-        "zone": zone,
-        "instance": instance,
-        "interface": interface,
-        "account": account,
-        "os_login": os_login,
-        "pam": pam.as_ref().map(|pam| json!({"entitlements": pam.entitlements, "location": pam.location, "duration_minutes": pam.duration_secs / 60})),
-    })
+    use crate::sync::transports::TransportKind;
+    match &transport.kind {
+        TransportKind::AwsSsm { account_id, region, instance } => json!({
+            "type": "aws_ssm",
+            "account_id": account_id,
+            "region": region,
+            "instance": instance,
+        }),
+        TransportKind::GcpIap { project, zone, instance, interface, account, os_login, pam } => json!({
+            "project": project,
+            "zone": zone,
+            "instance": instance,
+            "interface": interface,
+            "account": account,
+            "os_login": os_login,
+            "pam": pam.as_ref().map(|pam| json!({"entitlements": pam.entitlements, "location": pam.location, "duration_minutes": pam.duration_secs / 60})),
+        }),
+    }
 }
 
 #[cfg(test)]

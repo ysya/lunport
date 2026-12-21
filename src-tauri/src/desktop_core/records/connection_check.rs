@@ -1,6 +1,7 @@
 //! Whether a saved host can be reached from this computer. The check opens no SSH session and verifies no host key.
 use super::*;
 use crate::{
+    sync::transports::{self, TransportKind},
     connection_probe::{self, ProbeResult, ProbeStatus},
     session::transports::{self as google, IapProbeView},
 };
@@ -92,7 +93,9 @@ pub struct HostCheckTarget {
 
 impl EditableHost {
     pub fn check_description(&self) -> &'static str {
-        if self.route.is_some() {
+        if matches!(self.route.as_ref().map(|route| &route.kind), Some(TransportKind::AwsSsm { .. })) {
+            "Check whether SSH answers through AWS SSM. Login and server identity are verified separately."
+        } else if self.route.is_some() {
             "Check whether this computer reaches the instance's port through IAP with its Google sign-in. Login and server identity are verified separately."
         } else {
             "Check whether the saved TCP port can be reached from this computer. Login and server identity are verified separately."
@@ -113,7 +116,7 @@ impl EditableHost {
 const SETTINGS_CHANGED: &str = "Connection settings changed — check again";
 
 impl DesktopCore {
-    /// Check the reviewed host through its saved IAP route when it has one, else at its TCP port.
+    /// Check the reviewed host through its saved cloud route when it has one, else at its TCP port.
     pub fn check_host_connection(
         &self,
         runtime: &tokio::runtime::Handle,
@@ -123,20 +126,38 @@ impl DesktopCore {
         let check = |state: &SyncStateV3| {
             let current = repo::get_host(state, &host.id)
                 .map_err(|_| AppError::Other(SETTINGS_CHANGED.into()))?;
-            let endpoint = current.effective_payload;
+            let route = transports::get(state, &host.id);
+            let endpoint = &current.effective_payload;
             if endpoint.hostname != expected.hostname
                 || endpoint.port != expected.port
                 || endpoint.jump != expected.jump
-                || crate::sync::transports::get(state, &host.id) != expected.route
+                || route != expected.route
             {
                 return Err(AppError::Other(SETTINGS_CHANGED.into()));
             }
-            Ok(())
+            transports::validate_host(&current, route.as_ref().map(|r| &r.kind)).map_err(AppError::Other)
         };
         let state = self
             .with_env(|env| record_runtime::snapshot(env).map(|(state, _)| state))
             .map_err(|e| e.to_string())?;
         check(&state).map_err(|e| e.to_string())?;
+        if let Some(TransportKind::AwsSsm { account_id, region, instance }) = expected.route.as_ref().map(|r| &r.kind) {
+            let profile = crate::aws::bound_profile(account_id, region, instance)?;
+            let start = std::time::Instant::now();
+            let outcome = crate::aws::probe(&profile, account_id, region, instance, expected.port);
+            let elapsed_ms = start.elapsed().as_millis() as u64;
+            self.with_env(|env| check(&record_runtime::snapshot(env)?.0)).map_err(|e| e.to_string())?;
+            if crate::aws::bound_profile(account_id, region, instance)? != profile {
+                return Err(SETTINGS_CHANGED.into());
+            }
+            return Ok(ConnectionCheck {
+                reachable: outcome.is_ok(),
+                label: outcome.map_or_else(|reason| reason, |()| timed("SSH reachable through AWS SSM", Some(elapsed_ms))),
+                checked_at_ms: std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_millis() as u64,
+                elapsed_ms,
+                via_jump: false,
+            });
+        }
         if host.route.is_some() {
             let probe = google::probe_target(&state, &host.id)?;
             let tokens = self.terminal_services().gcp.tokens();

@@ -11,6 +11,8 @@ mod jump;
 mod liveness;
 mod login_methods;
 mod shell;
+#[cfg(unix)]
+mod ssm;
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};

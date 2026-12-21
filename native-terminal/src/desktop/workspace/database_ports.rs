@@ -168,13 +168,15 @@ impl PortsDocument {
                     .await;
             }
         });
+        // Import may open an editor immediately, before the first background poll.
+        let connected = core.sync_linked();
         Self {
             core,
             panel: Default::default(),
             rows: vec![],
             load_error: None,
             views: None,
-            connected: false,
+            connected,
             focus: None,
             url: None,
             notice: None,

@@ -26,8 +26,57 @@ pub(crate) fn iap(host: &str) -> HostTransport {
     }
 }
 
+pub(crate) fn ssm(host: &str) -> HostTransport {
+    HostTransport {
+        host_id: host.into(),
+        kind: TransportKind::AwsSsm {
+            account_id: "123456789012".into(),
+            region: "ap-northeast-1".into(),
+            instance: "i-0123456789abcdef0".into(),
+        },
+    }
+}
+
+pub(crate) fn ssm_host() -> records_v3::HostPayload {
+    let hostname = crate::aws::hostname("123456789012", "ap-northeast-1", "i-0123456789abcdef0");
+    serde_json::from_value(json!({"schema":2,"alias":"web-1","hostname":hostname,"auth":"password"})).unwrap()
+}
+
+#[test]
+fn aws_ssm_carries_only_the_target_and_requires_its_own_state_version() {
+    let route = ssm(A);
+    let mut wire = serde_json::to_value(&route).unwrap();
+    assert_eq!(wire["kind"], json!({"type":"aws_ssm","account_id":"123456789012","region":"ap-northeast-1","instance":"i-0123456789abcdef0"}));
+    for field in ["profile", "pam", "account", "os_login"] {
+        let mut invalid = wire.clone();
+        invalid["kind"][field] = json!("extra");
+        assert!(serde_json::from_value::<HostTransport>(invalid).is_err());
+    }
+    wire["kind"]["region"] = json!("invalid");
+    let bad: HostTransport = serde_json::from_value(wire).unwrap();
+    assert!(bad.validate().is_err());
+    assert!(Catalog { transports: vec![bad], ..Catalog::default() }.validate().is_err());
+
+    let host = repo::create_host(&state(), A, records_v3::HostScope::Local, ssm_host(), 1).unwrap();
+    let local = set(&host, A, None, Some(route.clone()), 2).unwrap();
+    let published = publish_local(&in_central_mode(local.clone()), 3).unwrap().unwrap();
+    let catalog = central::catalog_of(&published, &Catalog::default()).unwrap();
+    catalog.validate().unwrap();
+    assert_eq!(catalog.transports, [route.clone()]);
+    assert!(synced(&published, A));
+    assert!(published.local.transports.is_empty());
+    for mut saved in [local, published] {
+        assert_eq!(saved.version, records_v3::AWS_SSM_STATE_VERSION);
+        let DecodedState::V3(restored) = decode_state(&serde_json::to_string(&saved).unwrap()).unwrap() else { panic!("expected records") };
+        assert_eq!(get(&restored, A), Some(route.clone()));
+        assert!(remember_grant_request(&saved, A, "request", 60, 4).is_err());
+        saved.version = records_v3::DATABASE_SOURCE_STATE_VERSION;
+        assert!(validate_state(&saved).is_err());
+    }
+}
+
 pub(crate) fn with_zone(mut transport: HostTransport, new_zone: &str) -> HostTransport {
-    let TransportKind::GcpIap { zone, .. } = &mut transport.kind;
+    let TransportKind::GcpIap { zone, .. } = &mut transport.kind else { panic!("expected a Google Cloud IAP route") };
     *zone = new_zone.into();
     transport
 }
@@ -96,7 +145,7 @@ fn validation_rejects_bad_fields() {
     /// The validation sentence after `mutate` has changed the IAP fields of a good transport.
     fn edit(mutate: impl Fn(&mut String, &mut String, &mut String, &mut String, &mut Option<String>, &mut Option<PamCheck>)) -> Option<String> {
         let mut transport = iap(A);
-        let TransportKind::GcpIap { project, zone, instance, interface, account, pam, .. } = &mut transport.kind;
+        let TransportKind::GcpIap { project, zone, instance, interface, account, pam, .. } = &mut transport.kind else { panic!("expected a Google Cloud IAP route") };
         mutate(project, zone, instance, interface, account, pam);
         transport.validate().err()
     }
@@ -131,7 +180,7 @@ fn validation_rejects_bad_fields() {
 /// A transport with a PAM check, for the grant-request tests.
 pub(crate) fn with_pam(host: &str) -> HostTransport {
     let mut transport = iap(host);
-    let TransportKind::GcpIap { pam, .. } = &mut transport.kind;
+    let TransportKind::GcpIap { pam, .. } = &mut transport.kind else { panic!("expected a Google Cloud IAP route") };
     *pam = Some(PamCheck { entitlements: vec!["prod-operate".into()], location: "global".into(), duration_secs: 1800, justification: None });
     transport
 }
@@ -332,7 +381,7 @@ fn a_payload_with_an_unknown_field_or_schema_is_not_decoded() {
     kind.remove("os_login");
     kind.remove("pam");
     let decoded = decode(&defaults).expect("optional fields have defaults");
-    let TransportKind::GcpIap { interface, account, os_login, pam, .. } = decoded.kind;
+    let TransportKind::GcpIap { interface, account, os_login, pam, .. } = decoded.kind else { panic!("expected a Google Cloud IAP route") };
     assert_eq!((interface.as_str(), account, os_login, pam), ("nic0", None, false, None));
 }
 
@@ -701,7 +750,7 @@ fn the_librarys_own_refusals_read_as_sentences() {
     let stale = "This tunnel changed on another device. Refresh and try again.";
     assert_eq!(refusal(repo::invalid("tunnel", A, stale)), stale);
     let mut bad_project = iap(A);
-    let TransportKind::GcpIap { project, .. } = &mut bad_project.kind;
+    let TransportKind::GcpIap { project, .. } = &mut bad_project.kind else { panic!("expected a Google Cloud IAP route") };
     *project = "Eng".into();
     assert_eq!(refusal(set(&state(), A, None, Some(bad_project), 1).unwrap_err()), "Enter the Google Cloud project id.");
 }

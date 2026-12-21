@@ -204,8 +204,13 @@ impl Tester {
     /// `cancel` is set. The sentence of a failure is led by the step that failed; a saved password in a locked library fails it with the
     /// sentence of that.
     pub(crate) async fn run(&self, draft: SavedDatabase, password: Option<Zeroizing<String>>, cancel: &CancelToken) -> Result<ConnectionTest, String> {
+        self.run_with_profile(draft, password, cancel, None).await
+    }
+
+    pub(crate) async fn run_with_profile(&self, draft: SavedDatabase, password: Option<Zeroizing<String>>, cancel: &CancelToken, profile: Option<String>) -> Result<ConnectionTest, String> {
         let (db, new) = checked_draft(draft)?;
         let password = match password {
+            _ if db.rds().is_some_and(|t| t.iam) => None,
             Some(given) => Some(checked_password(given)?),
             None if !new => self.saved_password(&db).await?,
             None => None,
@@ -217,7 +222,7 @@ impl Tester {
         let asking = Arc::new(Asking::default());
         let timed_out = AtomicBool::new(false);
         let outcome = tokio::select! {
-            outcome = self.steps(&db, password, reach, Arc::clone(&asking), cancel) => outcome,
+            outcome = self.steps(&db, password, profile, reach, Arc::clone(&asking), cancel) => outcome,
             () = watch(cancel, &asking, self.limit, &timed_out) => Err(String::new()),
         };
         // A step that failed because the test was cancelled or ran out of time says so, whatever it failed with.
@@ -247,7 +252,7 @@ impl Tester {
     }
 
     /// The steps of a test: the way to the server, then TLS and the sign-in on it.
-    async fn steps(&self, db: &SavedDatabase, password: Option<Zeroizing<String>>, reach: Arc<Reach>, asking: Arc<Asking>, cancel: &CancelToken) -> Result<ConnectionTest, String> {
+    async fn steps(&self, db: &SavedDatabase, password: Option<Zeroizing<String>>, profile: Option<String>, reach: Arc<Reach>, asking: Arc<Asking>, cancel: &CancelToken) -> Result<ConnectionTest, String> {
         let started = Instant::now();
         let server = db.server.as_ref().ok_or_else(|| ONLY_POSTGRES.to_string())?;
         let owner = Timed { inner: (self.make_owner)(cancel), asking };
@@ -263,7 +268,7 @@ impl Tester {
         .await
         .map_err(|error| format!("{UNREACHABLE}{error}"))?
         .map_err(|not_ready| format!("{UNREACHABLE}{}", not_ready.sentence()))?;
-        let (tls, server_version) = sign_in(&endpoint, server, &db.default_database, password.as_ref()).await?;
+        let (tls, server_version) = sign_in(&endpoint, server, &db.default_database, password.as_ref(), profile).await?;
         let elapsed_ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
         Ok(ConnectionTest { tls, server_version, elapsed_ms })
     }
@@ -304,9 +309,23 @@ async fn watch(cancel: &CancelToken, asking: &Asking, limit: Duration, timed_out
 /// Signs in to the server `server` at `endpoint`, opening TCP and negotiating TLS on it, and answers how the connection was encrypted and
 /// the version the server reports. A connection in clear text to a server on the network ends when the server asks for the password in
 /// clear text. Everything it opened is closed when it answers.
-async fn sign_in(endpoint: &Endpoint, server: &ServerTarget, database: &str, password: Option<&Zeroizing<String>>) -> Result<(TlsState, String), String> {
-    let socket = postgres_tls::connect(endpoint).await.map_err(|error| format!("{UNREACHABLE}{error}"))?;
-    let (stream, tls) = postgres_tls::negotiate(socket, endpoint, server.tls, server.ca_pem.as_deref()).await.map_err(|error| format!("{ENCRYPTION}{error}"))?;
+async fn sign_in(endpoint: &Endpoint, server: &ServerTarget, database: &str, password: Option<&Zeroizing<String>>, profile: Option<String>) -> Result<(TlsState, String), String> {
+    let rds = super::rds::RdsConnection::resolve(server, profile)?;
+    if rds.is_some() {
+        // A test shows what the profile allows now, not a moment ago.
+        crate::aws::forget_identities();
+    }
+    let (stream, tls) = if let Some(rds) = &rds {
+        rds.dial(endpoint).await.map_err(|error| format!("{UNREACHABLE}{error}"))?
+    } else {
+        let socket = postgres_tls::connect(endpoint).await.map_err(|error| format!("{UNREACHABLE}{error}"))?;
+        postgres_tls::negotiate(socket, endpoint, server.tls, server.ca_pem.as_deref()).await.map_err(|error| format!("{ENCRYPTION}{error}"))?
+    };
+    let iam = match rds {
+        Some(rds) => rds.iam_password(server).await?,
+        None => None,
+    };
+    let password = iam.as_ref().or(password);
     let stream: BoxStream = if tls == TlsState::Plain && !endpoint.private { Box::new(ClearTextGuard::new(stream)) } else { stream };
     let mut config = Config::new();
     config.user(&server.user).dbname(database).application_name(APPLICATION_NAME);
@@ -317,7 +336,12 @@ async fn sign_in(endpoint: &Endpoint, server: &ServerTarget, database: &str, pas
     if let Some(options) = &server.options {
         config.options(options);
     }
-    let failed = |error: tokio_postgres::Error| format!("{SIGN_IN}{}", sign_in_sentence(&error, &server.user));
+    let failed = |error: tokio_postgres::Error| {
+        if iam.is_some() && error.as_db_error().is_some_and(|e| e.code().code().starts_with("28")) {
+            return format!("{SIGN_IN}RDS refused IAM authentication. Check rds-db:connect and the rds_iam role.");
+        }
+        format!("{SIGN_IN}{}", sign_in_sentence(&error, &server.user))
+    };
     let (client, connection) = config.connect_raw(stream, NoTls).await.map_err(failed)?;
     let mut driver = Driver(tokio::spawn(async move {
         let _ = connection.await;

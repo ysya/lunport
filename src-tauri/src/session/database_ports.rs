@@ -1,11 +1,10 @@
-//! The local port of a saved database: Lunport listens on 127.0.0.1 for the apps on this computer (DataGrip, psql) and signs them in to
-//! Cloud SQL with the person's Google account. An app signs in to the port with the password Lunport made for the database. Lunport then
-//! gets what the connection needs from Google (the Privileged Access Manager grant the database asks for, and a client certificate Cloud
-//! SQL signs), dials the instance over TLS, passes the app's start-up message on as the IAM database user, with Cloud SQL's read-only lock
-//! for a prod database, and relays the session.
+//! Local database ports listen on 127.0.0.1. Apps sign in with a separate password.
+//! Cloud SQL prepares the Google grant, route and client certificate before the
+//! port runs. RDS connects on demand, verifies the endpoint and answers upstream
+//! PostgreSQL authentication with the saved login or a fresh IAM token.
 //!
-//! Start opens the whole way first (the grant, the session to the host a database is reached through, the certificate), with each step on
-//! the database's row, and the port runs once it is open; a start that cannot open it fails with the sentence of why, at its step.
+//! Cloud SQL sends a session read-only setting for locked production connections.
+//! RDS refuses them until the user unlocks writes.
 //!
 //! The lock stays with a session for as long as it lasts. Once the person unlocks writes, for `WRITABLE_WINDOW`, the new connections to a
 //! prod database come without it; the locked ones go on until their apps connect again. When the window ends, the connections that came
@@ -35,6 +34,7 @@ use zeroize::Zeroizing;
 use super::auth::{label, printable};
 use super::connect::CancelToken;
 use super::databases::{DatabaseLive, DatabasePhase, DatabaseStep};
+use super::database_console::wrong_password_sentence;
 use super::pgwire::{auth_cleartext, error_response, passwords_match, read_first, read_password, read_server_auth, FirstMessage, ReadyTracker, ServerAuth, Startup};
 use super::postgres_tls::TlsState;
 use super::protocol::AiAsker;
@@ -1180,7 +1180,11 @@ async fn serve_app(port: Arc<Port>, mut app: TcpStream, upstream: Arc<dyn Upstre
         Ok(Ok(Opening::Startup(startup))) => startup,
         // A cancel request takes a slot as any connection does: it needs no password, and it dials Cloud SQL. Without one it is closed.
         Ok(Ok(Opening::Cancel(request))) => {
-            if slot.is_some() {
+            // A cancel has no password exchange. Never open a new RDS/SSM
+            // connection for an unauthenticated caller guessing the local port.
+            let permitted = port.db.rds().is_none() || locked(&port.writes).connections.values()
+                .any(|connection| locked(&connection.flow).server.accepts_cancel(&request));
+            if slot.is_some() && permitted {
                 pass_on_cancel(upstream.as_ref(), &port.db.id, &request).await;
             }
             return;
@@ -1220,13 +1224,22 @@ async fn serve_app(port: Arc<Port>, mut app: TcpStream, upstream: Arc<dyn Upstre
     };
     // Whether the session carries the lock is decided here, and the port follows the connection from here on.
     let registered = port.register(prod);
+    // The Cloud SQL session lock has no PostgreSQL equivalent that a client
+    // cannot unset. For RDS require the explicit production unlock window.
+    if registered.connection.locked && port.db.rds().is_some() {
+        return refuse(&mut app, "25006", "This production RDS port is locked. Unlock writes in Lunport before connecting.").await;
+    }
     let startup = startup.with_user(&prepared.user);
     let startup = if registered.connection.locked { startup.with_read_only_lock() } else { startup };
     let message = startup.encode();
     if message.len() - 4 > MAX_CLOUD_SQL_STARTUP_BYTES {
         return refuse(&mut app, "08P01", TOO_LONG).await;
     }
-    let connection = port.db.connection_name();
+    let connection = match &port.db.server {
+        Some(server) => format!("{}:{}", server.host, server.port),
+        None => port.db.connection_name(),
+    };
+    let service = if port.db.rds().is_some() { "Amazon RDS" } else { "Cloud SQL" };
     let Dialling { material, stream } = upstream.connect(&port.db.id, Some(prepared.material));
     // What failed before Cloud SQL answered is not dialled with again: in TLS 1.3 a refused certificate shows only then.
     let forget = || {
@@ -1234,29 +1247,43 @@ async fn serve_app(port: Arc<Port>, mut app: TcpStream, upstream: Arc<dyn Upstre
             upstream.forget(&port.db.id, material);
         }
     };
-    let mut server = match stream.await {
+    let connected = if port.db.rds().is_some() {
+        tokio::time::timeout(Duration::from_secs(60), stream).await
+            .unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "Timed out connecting to RDS.")))
+    } else {
+        stream.await
+    };
+    let mut server = match connected {
         Ok(server) => server,
         Err(error) => {
             forget();
-            return refuse(&mut app, "08006", &unreachable(&connection, &error)).await;
+            return refuse(&mut app, "08006", &unreachable(service, &connection, &error)).await;
         }
     };
     let answer = async {
         server.write_all(&message).await?;
         server.flush().await?;
-        read_server_auth(&mut server).await
+        if port.db.rds().is_some() {
+            let password = prepared.password.as_ref().map_or("", |p| p.as_str());
+            let iam = port.db.rds().is_some_and(|target| target.iam);
+            let refused = iam.then(|| wrong_password_sentence(&prepared.user, &port.db, false));
+            super::rds_auth::authenticate(&mut server, &prepared.user, password, refused.as_deref()).await
+        } else {
+            read_server_auth(&mut server).await
+        }
     };
     let answered = match tokio::time::timeout(SERVER_ANSWER_WITHIN, answer).await {
         Ok(answered) => answered,
-        Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, format!("Cloud SQL did not answer within {} seconds.", SERVER_ANSWER_WITHIN.as_secs()))),
+        Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, format!("{} did not answer within {} seconds.", service, SERVER_ANSWER_WITHIN.as_secs()))),
     };
     let (auth, first) = match answered {
         Ok(answer) => answer,
         Err(error) => {
             forget();
-            return refuse(&mut app, "08006", &unreachable(&connection, &error)).await;
+            return refuse(&mut app, "08006", &unreachable(service, &connection, &error)).await;
         }
     };
+    drop(prepared.password);
     match auth {
         ServerAuth::Ok => {
             if app.write_all(&first).await.is_ok() {
@@ -1271,6 +1298,9 @@ async fn serve_app(port: Arc<Port>, mut app: TcpStream, upstream: Arc<dyn Upstre
         // Cloud SQL refused the session and said why: the app gets its words. A refused sign-in (SQLSTATE class 28) can be the
         // certificate's, whose token Cloud SQL no longer takes: the next connection gets new material.
         ServerAuth::Error { sqlstate } => {
+            if port.db.rds().is_some() && sqlstate.as_deref() == Some("28P01") {
+                upstream.wrong_password(&port.db, prepared.material);
+            }
             if sqlstate.is_some_and(|code| code.starts_with("28")) {
                 forget();
             }
@@ -1352,10 +1382,10 @@ async fn relay(mut from_app: impl AsyncRead + Unpin, mut to_app: impl AsyncWrite
     }
 }
 
-/// The sentence an app is refused with when Cloud SQL could not be reached, for `error`.
-pub(super) fn unreachable(connection: &str, error: &io::Error) -> String {
+/// The sentence an app is refused with when `service` (Cloud SQL or Amazon RDS) could not be reached, for `error`.
+pub(super) fn unreachable(service: &str, connection: &str, error: &io::Error) -> String {
     let reason = match error.kind() {
-        io::ErrorKind::UnexpectedEof => "Cloud SQL closed the connection.".to_string(),
+        io::ErrorKind::UnexpectedEof => format!("{service} closed the connection."),
         _ => error.to_string(),
     };
     let reason = reason.trim();

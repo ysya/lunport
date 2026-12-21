@@ -282,6 +282,7 @@ fn database_binding() -> DatabaseBinding {
         via_host: Some(VIA.into()),
         ca_sha256: Some(crypto::hash(CA_PEM.as_bytes())),
         tls: crate::sync::databases::TlsMode::VerifyFull,
+        rds: None,
     }
 }
 fn database_material(binding: DatabaseBinding, value: &str) -> Material {
@@ -413,6 +414,27 @@ fn the_key_of_a_binding_is_what_the_keychain_entry_holds() {
     assert!(binding == database_binding());
     assert!(DatabaseBinding::of(&sqlite(DB)).is_none());
     assert!(DatabaseBinding::of(&database(DB)).is_none(), "a Cloud SQL instance");
+}
+
+#[test]
+fn rds_passwords_are_bound_to_the_aws_account_and_route_and_never_used_for_iam() {
+    let mut db = databases::tests::rds(DB);
+    let direct = DatabaseBinding::of(&db).unwrap();
+    let ordinary = DatabaseBinding { rds: None, ..direct.clone() };
+    assert_ne!(direct.key(), ordinary.key());
+    db.server.as_mut().unwrap().rds.as_mut().unwrap().ssm_instance = Some("i-0123456789abcdef0".into());
+    let forwarded = DatabaseBinding::of(&db).unwrap();
+    assert_ne!(direct.key(), forwarded.key());
+    let written = serde_json::to_string(&database_material(forwarded.clone(), "synthetic").outgoing()).unwrap();
+    let material: Material = serde_json::from_str(&written).unwrap();
+    material.validate().unwrap();
+    assert!(material.binding == Binding::Database(forwarded.clone()));
+    db.server.as_mut().unwrap().rds.as_mut().unwrap().account_id = "111122223333".into();
+    assert_ne!(forwarded.key(), DatabaseBinding::of(&db).unwrap().key());
+    db.server.as_mut().unwrap().rds.as_mut().unwrap().iam = true;
+    assert!(DatabaseBinding::of(&db).is_none());
+    let invalid = DatabaseBinding { rds: db.rds().cloned(), ..forwarded };
+    assert!(database_material(invalid, "synthetic").validate().is_err());
 }
 
 // ---- Reading, changing and removing a database's password ----

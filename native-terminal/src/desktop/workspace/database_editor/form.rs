@@ -16,6 +16,9 @@ use std::{cell::Cell, rc::Rc};
 
 use super::super::choices::{Choices, choices};
 
+#[path = "rds.rs"]
+mod rds;
+pub(crate) use rds::RdsDraft;
 #[path = "route_hosts.rs"]
 mod route_hosts;
 pub(crate) use route_hosts::RouteHost;
@@ -290,6 +293,7 @@ pub(super) struct Form {
     route: Choices<Option<String>>,
     pub(super) database: Text,
     target: Target,
+    pub(super) rds: Option<rds::Fields>,
     hosts: Vec<RouteHost>,
     pub(super) route_search: Entity<InputState>,
     /// Whether a server's Advanced box is open.
@@ -494,12 +498,16 @@ impl Form {
         let mut field = |label, value: &str, placeholder| text(label, value, placeholder, None);
         let target = if let (Some(server), Some(tls), Some(ca), Some(user)) = (&draft.server, tls, ca, user) {
             Target::Server {
-                host: field(tr("Host"), &server.host, "db.example.com"),
+                host: if server.rds.is_some() {
+                    field(tr("Endpoint"), &server.host, "web-1.abcdefgh1234.ap-northeast-1.rds.amazonaws.com")
+                } else {
+                    field(tr("Host"), &server.host, "db.example.com")
+                },
                 port: field(tr("Port"), &server.port.to_string(), ""),
                 user,
                 tls,
                 ca,
-                options: (draft.kind() == DatabaseKind::Postgres).then(|| {
+                options: (draft.kind() == DatabaseKind::Postgres && server.rds.is_none()).then(|| {
                     field(
                         tr("Options"),
                         server.options.as_deref().unwrap_or_default(),
@@ -548,6 +556,7 @@ impl Form {
             server.ca_pem.is_some() || server.options.is_some() || server.tls != TlsMode::Prefer
         });
         Self {
+            rds: rds::Fields::new(&draft, window, cx),
             sharing: draft.local_port.is_some(),
             pam: draft.pam.is_some(),
             access_open: draft.pam.is_some(),
@@ -666,6 +675,14 @@ impl Form {
                 server.port = port_of(&port.value(cx)?)
                     .ok_or(tr(PORT_PROBLEM))?;
                 server.user = user.value(cx)?;
+                if let Some(fields) = &self.rds {
+                    server.rds = Some(fields.target(cx)?);
+                    server.tls = TlsMode::VerifyFull;
+                    server.ca_pem = None;
+                    server.options = None;
+                    draft.local_port = self.read_port(&fields.port, cx)?;
+                    return Ok(draft);
+                }
                 server.tls = *tls.read(cx).selected_value().ok_or(tr("Choose an encryption mode."))?;
                 server.ca_pem = optional(ca.value(cx)?);
                 if let Some(options) = options {
@@ -686,16 +703,7 @@ impl Form {
                 draft.region = region.value(cx)?;
                 draft.instance = instance.value(cx)?;
                 draft.account = optional(account.value(cx)?);
-                draft.local_port = if self.sharing {
-                    Some(
-                        port.value(cx)?
-                            .trim()
-                            .parse::<u16>()
-                            .map_err(|_| tr("Enter a local port between 1024 and 65535."))?,
-                    )
-                } else {
-                    None
-                };
+                draft.local_port = self.read_port(port, cx)?;
                 let ids = entitlements.value(cx)?;
                 if !self.pam || ids.trim().is_empty() {
                     draft.pam = None;
@@ -973,19 +981,50 @@ impl Form {
         connection.set(&named, window, cx);
     }
 
-    /// Offer the instance to other apps on a local port, on `port` when the field is empty, or stop offering it.
+    fn read_port(&self, port: &Text, cx: &App) -> Result<Option<u16>, String> {
+        if !self.sharing { return Ok(None); }
+        port_of(&port.value(cx)?).filter(|port| *port >= 1024).map(Some)
+            .ok_or_else(|| tr("Enter a local port between 1024 and 65535.").into())
+    }
+
+    fn sharing_group(&self, port: &Text, used_port: Option<u16>, busy: bool, cx: &mut Context<DatabaseEditor>) -> Div {
+        let mut sharing = div().flex().flex_col().gap(rems(0.75)).child(switch_row(
+            "database-sharing",
+            self.sharing,
+            busy || (!self.sharing && used_port.is_none()),
+            tr("Let other apps connect"),
+            tr("Other apps on this computer, such as psql, connect to 127.0.0.1 with a password Lunport makes and keeps in the keychain."),
+            move |editor, on, window, cx| {
+                if let Some(form) = &mut editor.form {
+                    form.share(on, used_port.unwrap_or_default(), window, cx);
+                }
+            },
+            cx,
+        ));
+        if self.sharing {
+            sharing = sharing.child(ui::field(
+                port.label,
+                div().w(rems(8.)).child(port.control(busy, true, cx)),
+            ));
+        }
+        sharing
+    }
+
+    /// Other apps connect on the chosen port. Propose a free one the first time.
     fn share(&mut self, on: bool, port: u16, window: &mut Window, cx: &mut App) {
         self.sharing = on;
-        if let Target::Cloud { port: field, .. } = &mut self.target
-            && on
-            && field.is_empty(cx)
-        {
+        let field = match &mut self.target {
+            Target::Cloud { port, .. } => Some(port),
+            _ => self.rds.as_mut().map(|rds| &mut rds.port),
+        };
+        if let Some(field) = field && on && field.is_empty(cx) {
             field.fill(&port.to_string(), window, cx);
         }
     }
 
-    /// The route the form shows: 0 directly or over the public IP, 1 through a host, chosen or not yet.
+    /// Direct, through a host, or through a managed EC2 instance.
     fn route_choice(&self, cx: &App) -> usize {
+        if self.rds.as_ref().is_some_and(|fields| fields.ssm) { return 2; }
         match self.route.read(cx).selected_value() {
             Some(None) => 0,
             _ => 1,
@@ -1007,6 +1046,8 @@ impl Form {
     fn route_group(&self, busy: bool, cx: &mut Context<DatabaseEditor>) -> Div {
         let cloud = self.draft.is_cloud_sql();
         let choice = self.route_choice(cx);
+        let mut labels = vec![if cloud { tr("Public IP") } else { tr("Direct") }, tr("Through a host")];
+        if self.rds.is_some() { labels.push(tr("SSM forwarding")); }
         let mut group = div()
             .flex()
             .flex_col()
@@ -1014,17 +1055,25 @@ impl Form {
             .child(group_label(tr("Route")))
             .child(segmented(
                 "database-route",
-                &[if cloud { tr("Public IP") } else { tr("Direct") }, tr("Through a host")],
+                &labels,
                 Some(choice),
                 busy,
                 |editor, index, window, cx| {
                     if let Some(form) = &mut editor.form {
                         form.set_route(index == 1, window, cx);
+                        if let Some(fields) = &mut form.rds {
+                            fields.ssm = index == 2;
+                            editor.error = None;
+                        }
                     }
                 },
                 cx,
             ));
-        if choice == 1 {
+        if choice == 2 && let Some(fields) = &self.rds {
+            group = group.child(fields.forwarding(busy, cx));
+        } else if choice == 0 && self.rds_private(cx) {
+            group = group.child(ui::hint(tr("A private endpoint needs a network path from this computer."), cx).text_color(cx.theme().warning));
+        } else if choice == 1 {
             if !cloud {
                 group = group.child(ui::hint(
                     tr("Lunport forwards a local port through this host while you use the database. Other programs on this computer can reach that port, so the database's own sign-in is what protects it."),
@@ -1085,6 +1134,12 @@ impl Form {
             .when(chosen.is_none(), |group| {
                 group.child(ui::hint(tr("Choose Dev, Staging or Prod."), cx))
             })
+            .when(self.rds.is_some() && self.sharing && chosen == Some(2), |group| {
+                group.child(ui::hint(
+                    tr("For production RDS, unlock writes in Lunport before connecting to the local port."),
+                    cx,
+                ))
+            })
             .when(self.draft.is_cloud_sql(), |group| {
                 group.child(ui::hint(
                     tr("Prod is marked in red, and connections through the local port open read-only."),
@@ -1144,7 +1199,7 @@ impl Form {
     pub(super) fn render(
         &self,
         busy: bool,
-        used_port: u16,
+        used_port: Option<u16>,
         extras: Extras,
         cx: &mut Context<DatabaseEditor>,
     ) -> Div {
@@ -1216,12 +1271,13 @@ impl Form {
                             .child(ui::hint(tr("Sent to the server when Lunport signs in."), cx)),
                     );
                 }
-                form.children(extras.url)
+                let form = form.children(extras.url)
                     .child(
                         self.name
                             .field(busy, false, cx)
                             .children(self.note(Field::Name, cx)),
                     )
+                    .children(self.rds.as_ref().map(|fields| self.rds_scope(fields, busy, cx)))
                     .child(
                         div()
                             .flex()
@@ -1252,10 +1308,15 @@ impl Form {
                                     .children(self.note(Field::User, cx)),
                             ),
                     )
+                    .children(self.rds.as_ref().map(|fields| self.rds_auth(fields, busy, cx)))
                     .children(extras.password)
                     .child(self.environment_group(busy, cx))
-                    .child(self.route_group(busy, cx))
-                    .child(Self::collapsible(
+                    .child(self.route_group(busy, cx));
+                if let Some(fields) = &self.rds {
+                    return form.child(ui::hint(tr("TLS verifies the RDS endpoint with the AWS CA."), cx))
+                        .child(self.sharing_group(&fields.port, used_port, busy, cx));
+                }
+                form.child(Self::collapsible(
                         "database-advanced",
                         tr("Advanced"),
                         self.advanced,
@@ -1308,25 +1369,7 @@ impl Form {
                 if !self.located(cx) {
                     return form;
                 }
-                let mut sharing = div().flex().flex_col().gap(rems(0.75)).child(switch_row(
-                    "database-sharing",
-                    self.sharing,
-                    busy,
-                    tr("Let other apps connect"),
-                    tr("Other apps on this computer, such as psql, connect to 127.0.0.1 with a password Lunport makes and keeps in the keychain."),
-                    move |editor, on, window, cx| {
-                        if let Some(form) = &mut editor.form {
-                            form.share(on, used_port, window, cx);
-                        }
-                    },
-                    cx,
-                ));
-                if self.sharing {
-                    sharing = sharing.child(ui::field(
-                        port.label,
-                        div().w(rems(8.)).child(port.control(busy, true, cx)),
-                    ));
-                }
+                let sharing = self.sharing_group(port, used_port, busy, cx);
                 let mut access = div().flex().flex_col().gap(rems(0.75)).child(switch_row(
                     "database-pam",
                     self.pam,

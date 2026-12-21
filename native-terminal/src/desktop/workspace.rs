@@ -43,11 +43,11 @@ pub(crate) mod sync;
 #[cfg(feature = "owned-core")]
 pub(crate) use group_editor::GroupEditor;
 #[cfg(feature = "owned-core")]
-pub(crate) use records_editor::{Closed, Connect, Created, CreatedConnection, Edit, RecordsEditor, Saved};
+pub(crate) use records_editor::{BindingFailed, Closed, Connect, Created, CreatedConnection, Edit, RecordsEditor, Saved, SsmDraft};
 #[cfg(feature = "owned-core")]
 pub(crate) use {
     database_editor::{
-        DatabaseClosed, DatabaseEditor, DatabaseSaved, RouteHost, has_password, kind_label, shown,
+        DatabaseClosed, DatabaseEditor, DatabaseSaved, RdsDraft, RouteHost, has_password, kind_label, shown,
         tls_description, tls_label,
     },
     database_ports::{Action as PortAction, PortsDocument},

@@ -80,15 +80,9 @@ impl Connections {
         let host = self.inspected_host()?;
         let check = self.host_check.as_ref();
         let busy = check.is_some_and(|check| check.busy);
-        let label = if busy {
-            tr("Checking…")
-        } else if host.route.is_some() {
-            tr("Check through IAP")
-        } else {
-            tr("Check port")
-        };
+        let label = check_label(host, busy);
         let mut section = section
-            .child(ui::hint(host.check_description(), cx))
+            .child(ui::hint(tr(host.check_description()), cx))
             .child(div().child(
                 ui::small_button("details-check-host", busy.then_some("loader-circle"), label)
                     .outline()
@@ -141,7 +135,11 @@ impl Connections {
             #[cfg(debug_assertions)]
             if std::env::args_os().nth(1).is_some_and(|flag| flag == "--preview") {
                 return Ok(ConnectionCheck {
-                    label: if host.route.is_some() { tr("Reachable through IAP · 12 ms") } else { tr("Port reachable · 12 ms") }.into(),
+                    label: match host.route.as_ref().map(|route| &route.kind) {
+                        Some(lunport_service::desktop_core::cloud::TransportKind::GcpIap { .. }) => tr("Reachable through IAP · 12 ms"),
+                        Some(lunport_service::desktop_core::cloud::TransportKind::AwsSsm { .. }) => tr("Reachable through SSM · 12 ms"),
+                        None => tr("Port reachable · 12 ms"),
+                    }.into(),
                     reachable: true,
                     checked_at_ms: 0,
                     elapsed_ms: 12,
@@ -670,14 +668,14 @@ impl Connections {
         };
         let connection = format!(
             "{}{}",
-            if host.iap.is_some() { "IAP" } else { "SSH" },
+            host.cloud.as_ref().map_or("SSH", CloudRoute::provider),
             if host.user.is_empty() { String::new() } else { format!(" · {}", host.user) }
         );
         let path = if host.path.is_empty() { tr("Ungrouped").to_owned() } else { host.path.clone() };
         let mut actions = div().flex_none().flex().items_center().pr(rems(0.4));
         if !selecting {
             let view = cx.weak_entity();
-            let (id, address, ready, iap) = (host.id.clone(), host.address.clone(), host.ready, host.iap.is_some());
+            let (id, address, ready, routed) = (host.id.clone(), host.address.clone(), host.ready, host.cloud.is_some());
             let connect = id.clone();
             actions = actions
                 .child(
@@ -692,7 +690,7 @@ impl Connections {
                 .child(
                     ui::icon_button(("host-actions", index), "ellipsis", tr("Host actions"))
                         .dropdown_menu_with_anchor(gpui::Corner::TopRight, move |menu, _, cx| {
-                            host_menu(menu, &view, &id, &address, ready, iap, editable, cx)
+                            host_menu(menu, &view, &id, &address, ready, routed, editable, cx)
                         }),
                 );
         }
@@ -819,11 +817,11 @@ impl Connections {
                                 )
                             }),
                     )
-                    .when_some(host.iap.as_ref(), |content, route| {
+                    .when_some(host.cloud.as_ref(), |content, route| {
                         let account = crate::ai_request::reveal(route.label());
                         content.child(
                             div()
-                                .id(ElementId::NamedInteger("host-google-account".into(), index as u64))
+                                .id(ElementId::NamedInteger("host-cloud-account".into(), index as u64))
                                 .min_w_0()
                                 .flex()
                                 .items_center()
@@ -842,9 +840,9 @@ impl Connections {
             return surface.into_any_element();
         }
         let view = cx.entity().downgrade();
-        let (id, address, iap) = (host.id.clone(), host.address.clone(), host.iap.is_some());
+        let (id, address, routed) = (host.id.clone(), host.address.clone(), host.cloud.is_some());
         surface
-            .context_menu(move |menu, _, cx| host_menu(menu, &view, &id, &address, ready, iap, editable, cx))
+            .context_menu(move |menu, _, cx| host_menu(menu, &view, &id, &address, ready, routed, editable, cx))
             .into_any_element()
     }
 
@@ -1519,7 +1517,7 @@ fn host_menu(
     id: &str,
     address: &str,
     ready: bool,
-    iap: bool,
+    routed: bool,
     editable: bool,
     cx: &App,
 ) -> PopupMenu {
@@ -1560,7 +1558,7 @@ fn host_menu(
             cx.notify();
         })));
     // A host with a route is reached through it, so its saved address is never dialled and there is none to copy.
-    if !iap {
+    if !routed {
         let address = address.to_owned();
         menu = menu.item(
             PopupMenuItem::new(tr("Copy address"))

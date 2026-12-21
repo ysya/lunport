@@ -707,8 +707,12 @@ impl McpRuntime {
             let _lifecycle = sync.lifecycle.lock().unwrap();
             let core = sync.core.lock().unwrap();
             let records = crate::sync::record_runtime::active_state(&core)?;
-            if allowed && !crate::sync::databases::view(records).iter().any(|row| row.database.id == id) {
-                return Err(AppError::NotFound("Database is not saved in this library.".into()));
+            if allowed {
+                let saved = crate::sync::databases::view(records).into_iter().find(|row| row.database.id == id)
+                    .ok_or_else(|| AppError::NotFound("Database is not saved in this library.".into()))?;
+                if !databases::supported_route(&saved.database) {
+                    return Err(AppError::Other("Direct SQL does not support Amazon RDS connections that use an AWS profile.".into()));
+                }
             }
             let key = permissions::database_key(records, id);
             change_database_permission(&self.policy, &key, allowed, || Ok(()), |policy| self.persist(policy))?;
@@ -763,7 +767,7 @@ impl McpRuntime {
             id: group.group.id,
         }).collect();
         let direct = permissions::active_databases(&policy, records);
-        let databases = crate::sync::databases::view(records).into_iter().map(|row| AccessRow {
+        let databases = crate::sync::databases::view(records).into_iter().filter(|row| databases::supported_route(&row.database)).map(|row| AccessRow {
             allowed: direct.contains(&row.database.id),
             inherited: false,
             name: row.database.name.clone(),

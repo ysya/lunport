@@ -228,7 +228,7 @@ impl DatabaseRoutes {
                             Box::new(host_owner.owner(cancel.clone()))
                         }
                     }),
-                ))
+                ).with_rds(attempt.saved.rds.clone()))
             },
         )
     }

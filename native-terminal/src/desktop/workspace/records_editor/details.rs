@@ -189,6 +189,18 @@ impl DetailFields {
         self.offer_jumps(window, cx);
     }
 
+    pub(super) fn has_jumps(&self) -> bool {
+        if self.inherits(InheritedField::Jump) {
+            self.inherited.as_ref().is_some_and(|settings| !settings.jump.is_empty())
+        } else {
+            !self.jump.is_empty()
+        }
+    }
+
+    pub(super) fn inherited_port(&self) -> Option<u16> {
+        self.inherited.as_ref().map(|settings| settings.port)
+    }
+
     pub(super) fn inherits(&self, field: InheritedField) -> bool {
         self.inherit.contains(&field)
     }
@@ -270,6 +282,9 @@ impl RecordsEditor {
             .on_click(cx.listener(move |view, checked: &bool, _, cx| {
                 if let Some(details) = &mut view.details {
                     details.set_inheritance(field, *checked, matches!(&view.edit, Edit::NewHost(_)));
+                    if field == InheritedField::Port {
+                        view.reset_ssm_check();
+                    }
                 }
                 cx.notify();
             }));

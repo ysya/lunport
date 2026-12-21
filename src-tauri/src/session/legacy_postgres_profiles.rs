@@ -183,6 +183,7 @@ fn database_of(draft: &Draft) -> SavedDatabase {
         pam: None,
         local_port: None,
         server: Some(ServerTarget {
+            rds: None,
             host: draft.host.clone(),
             port: draft.port,
             user: draft.username.clone(),

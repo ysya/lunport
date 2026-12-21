@@ -92,6 +92,33 @@ fn fixture(
     (RecordDirectory::new(sources), state, count)
 }
 #[test]
+fn ssm_requires_a_device_profile_for_the_exact_first_hop() {
+    let route = TransportKind::AwsSsm {
+        account_id: "123456789012".into(),
+        region: "ap-northeast-1".into(),
+        instance: "i-0123456789abcdef0".into(),
+    };
+    let resolved = first_transport(route.clone(), 0, "web-1", |account, region, instance| {
+        assert_eq!((account, region, instance), ("123456789012", "ap-northeast-1", "i-0123456789abcdef0"));
+        Ok("operations".into())
+    }).unwrap();
+    assert!(matches!(resolved, Transport::AwsSsm { profile, .. } if profile == "operations"));
+    assert!(first_transport(route.clone(), 0, "web-1", |_, _, _| Err("missing".into())).is_err());
+    assert!(first_transport(route, 1, "web-1", |_, _, _| panic!("unexpected profile lookup")).is_err());
+}
+
+#[test]
+fn an_ssm_host_arriving_before_its_route_cannot_resolve_to_tcp() {
+    let mut host = payload("web-1");
+    host.hostname = crate::aws::hostname("123456789012", "ap-northeast-1", "i-0123456789abcdef0");
+    let (directory, _, _) = fixture(add(&state(), WEB, host), true, true);
+    let query = HostQuery::Id(WEB.into());
+    assert!(directory.resolve(&query).is_err());
+    assert!(directory.resolve_public(&query).is_err());
+    assert!(directory.resolve_host_key(&query).is_err());
+}
+
+#[test]
 fn resolves_a_jump_chain_from_one_snapshot_and_maps_explicit_settings() {
     let mut gate = payload("gate");
     gate.port = 2222;
@@ -938,7 +965,7 @@ mod gcp_transport {
         // The rest of the question is the route's, as before.
         assert_eq!((need.entitlement.as_str(), need.entitlements.len(), need.project.as_str()), ("prod-operate", 2, "acme-prod-123456"));
         // The route itself keeps the default (1800 s): the memory is not part of it.
-        let TransportKind::GcpIap { pam, .. } = transports::get(&routed, GATE).unwrap().kind;
+        let TransportKind::GcpIap { pam, .. } = transports::get(&routed, GATE).unwrap().kind else { panic!("expected IAP") };
         assert_eq!(pam.map(|pam| pam.duration_secs), Some(1800));
     }
 

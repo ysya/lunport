@@ -56,7 +56,7 @@ pub struct HostTransport {
     pub kind: TransportKind,
 }
 
-/// The ways a host can be reached other than TCP. One variant so far.
+/// The ways a host can be reached other than TCP.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -78,6 +78,12 @@ pub enum TransportKind {
         /// Require an in-flight Privileged Access Manager grant before connecting.
         #[serde(default)]
         pam: Option<PamCheck>,
+    },
+    /// SSH over AWS Systems Manager. The AWS profile is chosen on each device.
+    AwsSsm {
+        account_id: String,
+        region: String,
+        instance: String,
     },
 }
 
@@ -160,7 +166,10 @@ impl HostTransport {
         if !records_v3::is_host_id(&self.host_id) {
             return Err("Invalid host identity.".into());
         }
-        let TransportKind::GcpIap { project, zone, instance, interface, account, pam, .. } = &self.kind;
+        let (project, zone, instance, interface, account, pam) = match &self.kind {
+            TransportKind::AwsSsm { account_id, region, instance } => return crate::aws::validate_target(account_id, region, instance),
+            TransportKind::GcpIap { project, zone, instance, interface, account, pam, .. } => (project, zone, instance, interface, account, pam),
+        };
         if !is_project(project) {
             return Err("Enter the Google Cloud project id.".into());
         }
@@ -181,6 +190,36 @@ impl HostTransport {
         }
         Ok(())
     }
+
+    /// The minimum readable format for this device's own copy of the route.
+    pub(crate) fn state_version(&self) -> u32 {
+        match self.kind {
+            TransportKind::GcpIap { .. } => STATE_VERSION,
+            TransportKind::AwsSsm { .. } => records_v3::AWS_SSM_STATE_VERSION,
+        }
+    }
+}
+
+/// Reserved addresses bind the SSH host key to an SSM target and must never be resolved as DNS.
+pub(crate) fn is_ssm_hostname(hostname: &str) -> bool {
+    hostname.trim_end_matches('.').to_ascii_lowercase().ends_with(".ssm.invalid")
+}
+
+/// The host and Catalog can arrive separately. Validate them together on save and before dialing.
+pub(crate) fn validate_host(host: &repo::HostView, kind: Option<&TransportKind>) -> Result<(), String> {
+    let payload = &host.effective_payload;
+    if let Some(TransportKind::AwsSsm { account_id, region, instance }) = kind {
+        crate::aws::validate_target(account_id, region, instance)?;
+        if payload.hostname != crate::aws::hostname(account_id, region, instance) {
+            return Err("The saved host does not match its AWS Session Manager target.".into());
+        }
+        if host.group_error.is_some() || !payload.jump.is_empty() {
+            return Err("Review the host's Group settings and remove any jump hosts before using AWS Session Manager.".into());
+        }
+    } else if is_ssm_hostname(&payload.hostname) {
+        return Err("This host needs its matching AWS Session Manager route.".into());
+    }
+    Ok(())
 }
 
 /// One sentence about the first field of a grant requirement that is not acceptable, else `Ok`: the rules a host's route and a saved
@@ -413,15 +452,18 @@ pub fn set(state: &SyncStateV3, host_id: &str, expected: Option<&HostTransport>,
     if get(state, host_id).as_ref() != expected {
         return Err(RepositoryError::RouteChanged);
     }
-    if let Some(transport) = &transport {
-        transport.validate().map_err(|reason| repo::invalid("transport", host_id, &reason))?;
-        if transport.host_id != host_id {
+    if let Some(route) = &transport {
+        route.validate().map_err(|reason| repo::invalid("transport", host_id, &reason))?;
+        if route.host_id != host_id {
             return Err(repo::invalid("transport", host_id, "The transport names another host."));
         }
+        if matches!(route.kind, TransportKind::AwsSsm { .. }) {
+            validate_host(&repo::get_host(state, host_id)?, Some(&route.kind)).map_err(|reason| repo::invalid("transport", host_id, &reason))?;
+        }
     }
-    let removal = transport.is_none();
+    let forget_grant = !matches!(transport.as_ref().map(|route| &route.kind), Some(TransportKind::GcpIap { .. }));
     let mut next = if library { write_library(state, host_id, transport, now)? } else { write(state, host_id, transport, now)? };
-    if removal {
+    if forget_grant {
         next.local.transport_grants.remove(host_id);
     }
     Ok(next)
@@ -482,7 +524,26 @@ pub fn needs_sync_version(state: &SyncStateV3) -> bool {
 
 /// Whether the account holds rows of the library's routes (`transport:` rows, tombstones included).
 pub fn has_library_rows(state: &SyncStateV3) -> bool {
-    state.account.as_ref().is_some_and(|account| account.records.values().any(|row| row.record.kind == RecordKind::Meta && is_id(&row.record.id)))
+    library_rows(state).next().is_some()
+}
+
+fn library_rows(state: &SyncStateV3) -> impl Iterator<Item = &LocalRecord> {
+    state.account.iter().flat_map(|account| account.records.values()).filter(|row| row.record.kind == RecordKind::Meta && is_id(&row.record.id))
+}
+
+/// Include tombstones in the minimum version, even when the last route has gone.
+pub(crate) fn row_version(row: &LocalRecord) -> u32 {
+    decode(&row.record).map_or(STATE_VERSION, |route| route.state_version())
+}
+
+pub(crate) fn library_version(state: &SyncStateV3) -> Option<u32> {
+    library_rows(state).map(row_version).max().map(|version| version.max(SYNC_STATE_VERSION))
+}
+
+pub(crate) fn state_version(state: &SyncStateV3) -> u32 {
+    let local = state.local.transports.values().map(row_version).max().unwrap_or(records_v3::STATE_VERSION);
+    let grants = if state.local.transport_grants.is_empty() { records_v3::STATE_VERSION } else { SYNC_STATE_VERSION };
+    local.max(grants).max(library_version(state).unwrap_or_default())
 }
 
 /// What a grant request taught this device about the host: the duration asked for and the
@@ -491,8 +552,7 @@ pub fn has_library_rows(state: &SyncStateV3) -> bool {
 /// and the request form's rules apply to what is remembered. The state version is raised to `SYNC_STATE_VERSION`.
 pub fn remember_grant_request(state: &SyncStateV3, host_id: &str, justification: &str, duration_secs: u32, _now: u64) -> Result<SyncStateV3, RepositoryError> {
     let Some(transport) = get(state, host_id) else { return Err(repo::invalid("transport", host_id, "This host has no transport.")) };
-    let TransportKind::GcpIap { pam, .. } = &transport.kind;
-    if pam.is_none() {
+    if !matches!(transport.kind, TransportKind::GcpIap { pam: Some(_), .. }) {
         return Err(repo::invalid("transport", host_id, "This transport requires no grant."));
     }
     let memory = GrantMemory { justification: justification.to_string(), duration_secs };
@@ -520,7 +580,7 @@ fn write(state: &SyncStateV3, host_id: &str, transport: Option<HostTransport>, n
     record.kind = RecordKind::Meta;
     let mut next = state.clone();
     next.local.transports.insert(key, LocalRecord { record, seq: previous.map_or(0, |row| row.seq), dirty: false });
-    next.version = next.version.max(STATE_VERSION);
+    next.version = next.version.max(transport.as_ref().map_or(STATE_VERSION, HostTransport::state_version));
     Ok(next)
 }
 
@@ -535,7 +595,7 @@ fn write_library(state: &SyncStateV3, host_id: &str, transport: Option<HostTrans
     let key = record_key(RecordKind::Meta, &wire);
     let mut next = state.clone();
     next.local.transports.remove(&key);
-    next.version = next.version.max(SYNC_STATE_VERSION);
+    next.version = next.version.max(SYNC_STATE_VERSION).max(transport.as_ref().map_or(STATE_VERSION, HostTransport::state_version));
     let records = &mut next.account.as_mut().expect("a library that uses central sync keeps its rows in the account").records;
     let previous = records.get(&key);
     let earlier: Vec<&Record> = previous.map(|row| &row.record).into_iter().collect();
@@ -552,8 +612,7 @@ fn write_library(state: &SyncStateV3, host_id: &str, transport: Option<HostTrans
 /// A route as the library holds it: without the justification earlier releases kept in it. The device that asked remembers that
 /// (`GrantMemory`); it never syncs.
 pub(crate) fn without_justification(mut route: HostTransport) -> HostTransport {
-    let TransportKind::GcpIap { pam, .. } = &mut route.kind;
-    if let Some(pam) = pam {
+    if let TransportKind::GcpIap { pam: Some(pam), .. } = &mut route.kind {
         pam.justification = None;
     }
     route

@@ -283,6 +283,16 @@ impl SqlConsole {
                 rows.push((tr("Server"), format::line(&format!("{host}:{}", server.port), 400).into(), None));
                 rows.push((tr("Default database"), format::line(&record.database.default_database, 200).into(), None));
                 rows.push((tr("Username"), format::line(user.unwrap_or(&server.user), 200).into(), None));
+                if let Some(target) = &server.rds {
+                    rows.push((tr("AWS account"), target.account_id.clone().into(), None));
+                    rows.push((tr("Region"), target.region.clone().into(), None));
+                    rows.push((tr("Authentication"), (if target.iam { "IAM" } else { tr("Password") }).into(), None));
+                    if let Some(instance) = &target.ssm_instance {
+                        rows.push((tr("Route"), format!("AWS SSM · {instance}").into(), None));
+                    } else if through.is_none() {
+                        rows.push((tr("Route"), tr("Direct").into(), None));
+                    }
+                }
             }
             if let Some(record) = through {
                 rows.push((tr("Route"), route(record).into(), None));

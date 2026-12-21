@@ -55,9 +55,9 @@ pub(super) fn route_accounts(library: Option<&CloudLibrary>) -> Vec<Option<Strin
             .hosts
             .iter()
             .filter_map(|host| host.route.as_ref())
-            .map(|route| {
-                let TransportKind::GcpIap { account, .. } = &route.kind;
-                account.clone()
+            .filter_map(|route| match &route.kind {
+                TransportKind::GcpIap { account, .. } => Some(account.clone()),
+                TransportKind::AwsSsm { .. } => None,
             })
             .collect()
     })

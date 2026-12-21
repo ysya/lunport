@@ -279,7 +279,7 @@ impl Connector<'_> {
         let mut target = self.directory.resolve(query).map_err(directory_failure)?;
         // What the outside world has to say before anything connects (a PAM grant, OS Login): the target is read, never changed.
         let prepared = self.prepare_granted(&target, owner, cancel)?;
-        let auth = BrokerAuth::new(self.keys, self.keychain, owner, self.directory);
+        let auth = BrokerAuth::new(self.keys, self.keychain, owner, self.directory).with_cancel(cancel);
         auth.unlock(&target).map_err(|text| ConnectFailure::new(kinds::AUTH, text))?;
         let policy = PinPolicy::from_target(&target);
         self.ask_for_saved_key_types(&mut target);
