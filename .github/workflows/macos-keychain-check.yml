@@ -158,8 +158,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.credentials == 'true' && inputs.identity_only != true && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: macos-latest
-    # Without a cache, as after a Cargo.lock change, the two universal builds alone take about an hour.
-    timeout-minutes: 90
+    # Without a cache, as after a Cargo.lock change, a slow runner needs over 90 minutes for the three release builds.
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v7
       - uses: pnpm/action-setup@v6.1.0
@@ -180,6 +180,8 @@ jobs:
             ./native-terminal -> target/package-development
           # Match the release jobs, which build the same universal macOS targets.
           shared-key: build
+          # A run stopped by the time limit leaves its dependencies for the next one.
+          cache-on-failure: true
       - run: pnpm install --frozen-lockfile
       - name: Prepare the fixed macOS signing identity
         env:
