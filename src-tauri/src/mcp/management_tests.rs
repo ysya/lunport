@@ -205,7 +205,7 @@ fn a_concurrent_conflicting_save_cannot_overwrite_the_existing_host() {
                     s,
                     "0000000000000001",
                     HostScope::Local,
-                    payload(&input()).unwrap(),
+                    payload(&input()).unwrap().0,
                     now,
                 )
                 .map_err(|e| AppError::Other(e.to_string()))
@@ -547,13 +547,10 @@ fn an_update_asks_shows_old_and_new_and_saves_only_on_consent() {
     }
 }
 
-#[test]
-fn an_update_of_a_pinned_address_says_the_key_will_be_verified_again() {
-    let d = device();
-    let r = runtime(ApprovalMode::Ask);
-    let id = created(&d, &r);
+/// Pins a server key at the host's address.
+fn pin(d: &TestDevice, id: &str) {
     crate::sync::record_commands::edit_records(&d.env(), |state, now| {
-        let host = repo::get_host(state, &id).map_err(|e| AppError::Other(e.to_string()))?;
+        let host = repo::get_host(state, id).map_err(|e| AppError::Other(e.to_string()))?;
         let endpoint = repo::HostEndpoint { hostname: host.effective_payload.hostname.clone(), port: host.effective_payload.port };
         // A key whose fingerprint matches its blob, as the repository checks (the test key of the slot rules).
         let public = ssh_key::PublicKey::from_openssh(crate::sync::slot_rules::test_keys::PLAIN_PUBLIC).unwrap();
@@ -564,9 +561,17 @@ fn an_update_of_a_pinned_address_says_the_key_will_be_verified_again() {
             pinned_at_ms: now,
             pinned_by_device_id: state.device_id.clone(),
         };
-        repo::pin_host_key(state, &id, &endpoint, None, key, now).map_err(|e| AppError::Other(e.to_string()))
+        repo::pin_host_key(state, id, &endpoint, None, key, now).map_err(|e| AppError::Other(e.to_string()))
     })
     .unwrap();
+}
+
+#[test]
+fn an_update_of_a_pinned_address_says_the_key_will_be_verified_again() {
+    let d = device();
+    let r = runtime(ApprovalMode::Ask);
+    let id = created(&d, &r);
+    pin(&d, &id);
     assert!(host_of(&d, &id).host.payload.host_key.is_some(), "pinned");
     let value = update(&d.env(), &r, &json!({"alias":"fixture-web","hostname":"192.0.2.8"}), RequestContext::default(), &CancelToken::default(), &|q| {
         assert!(rows(q).contains(&("Server key".into(), "pinned → verified again at the next connection".into())), "{:?}", rows(q));
@@ -685,19 +690,36 @@ fn never(_: &McpPendingRequest) -> ApprovalDecision {
     panic!("no window")
 }
 
-#[test]
-fn aws_ssm_metadata_is_visible_but_iap_tools_cannot_change_the_route() {
+const EC2: &str = "i-0123456789abcdef0.ap-northeast-1.123456789012.ssm.invalid";
+
+fn aws_input(alias: &str) -> Value {
+    json!({"alias":alias,"aws_ssm":{"account_id":"123456789012","region":"ap-northeast-1","instance":"i-0123456789abcdef0","profile":crate::aws::tests::PROFILE}})
+}
+
+fn bound() -> Option<String> {
+    crate::aws::bound_profile("123456789012", "ap-northeast-1", "i-0123456789abcdef0").ok()
+}
+
+/// A device with the host `web-1`, which the client may use, on AWS Session Manager.
+fn aws_device() -> (TestDevice, McpRuntime, &'static str) {
     use crate::sync::transports::tests::{ssm, ssm_host};
     let id = "0000000000000001";
     let d = device_with(|state| {
         let next = repo::create_host(&state, id, HostScope::Local, ssm_host(), 1).unwrap();
         transports::set(&next, id, None, Some(ssm(id)), 2).unwrap()
     });
-    let r = runtime(ApprovalMode::AutoLog);
+    (d, runtime(ApprovalMode::AutoLog), id)
+}
+
+#[test]
+fn aws_ssm_metadata_and_changes_need_ai_access_and_the_right_tool_input() {
+    use crate::sync::transports::tests::ssm;
+    let (d, r, id) = aws_device();
     let mut input = pam_transport();
     input["alias"] = json!("web-1");
-    let rejected = || set_transport(&d.env(), &r, &input, RequestContext::default(), &CancelToken::default(), &never).unwrap_err();
-    assert_ne!(rejected(), AWS_READ_ONLY, "access is checked before revealing route information");
+    let rejected = |input: &Value| set_transport(&d.env(), &r, input, RequestContext::default(), &CancelToken::default(), &never).unwrap_err();
+    let removed = |input: Value| remove_transport(&d.env(), &r, &input, RequestContext::default(), &CancelToken::default(), &never).unwrap_err();
+    assert_ne!(rejected(&input), OTHER_ROUTE, "access is checked before revealing route information");
     let check = |alias| records::authorize_route(&r.policy.lock().unwrap(), &snapshot(&d), alias);
     for alias in [id, "web-1"] {
         let error = check(alias).unwrap_err();
@@ -708,12 +730,172 @@ fn aws_ssm_metadata_is_visible_but_iap_tools_cannot_change_the_route() {
     check(id).unwrap();
     let metadata = records::metadata(&snapshot(&d), &host_of(&d, id)).unwrap();
     assert_eq!(metadata["transport"], json!({"type":"aws_ssm","account_id":"123456789012","region":"ap-northeast-1","instance":"i-0123456789abcdef0"}));
-    assert_eq!(rejected(), AWS_READ_ONLY);
-    let removed = remove_transport(&d.env(), &r, &json!({"alias":"web-1"}), RequestContext::default(), &CancelToken::default(), &never);
-    assert_eq!(removed.unwrap_err(), AWS_READ_ONLY);
+    assert_eq!(rejected(&input), OTHER_ROUTE);
+    input["aws_ssm"] = aws_input("web-1")["aws_ssm"].clone();
+    assert_eq!(rejected(&input), AWS_ONLY);
+    let mut keys = aws_input("web-1");
+    keys["aws_ssm"]["secret_access_key"] = json!("synthetic");
+    assert_eq!(rejected(&keys), TRANSPORT_ONLY);
+    assert_eq!(removed(json!({"alias":"web-1"})), AWS_ADDRESS);
+    assert!(removed(json!({"alias":"web-1","hostname":EC2})).contains("matching AWS Session Manager route"));
     let changed = update(&d.env(), &r, &json!({"alias":"web-1", "hostname":"other.invalid"}), RequestContext::default(), &CancelToken::default(), &never);
     assert!(changed.is_err());
     assert_eq!(transport_of(&d, id), Some(ssm(id)));
+}
+
+#[test]
+fn an_aws_host_is_created_with_its_route_and_profile_only_on_consent() {
+    let _root = crate::aws::tests::DataRoot::new();
+    let _aws = crate::aws::tests::Fixture::new();
+    let d = device();
+    let r = runtime(ApprovalMode::AutoLog);
+    let ask = |input: &Value, approve: &(dyn Fn(&McpPendingRequest) -> ApprovalDecision + Sync)| create(&d.env(), &r, input, RequestContext::default(), &CancelToken::default(), approve);
+    let mut both = aws_input("web-1");
+    both["hostname"] = json!("fixture.invalid");
+    for input in [both, json!({"alias":"web-1"})] {
+        assert_eq!(ask(&input, &never).unwrap_err(), "Provide either hostname or aws_ssm.");
+    }
+    let mut wrong = aws_input("web-1");
+    wrong["aws_ssm"]["instance"] = json!("web-1");
+    assert_eq!(ask(&wrong, &never).unwrap_err(), "Enter an EC2 instance ID starting with i-.");
+    let shown = |q: &McpPendingRequest| {
+        assert_eq!(q.hostname.as_deref(), Some(EC2));
+        let rows = rows(q);
+        for (label, value) in [("AWS account", "123456789012"), ("Region", "ap-northeast-1"), ("Instance", "i-0123456789abcdef0"), (AWS_PROFILE, crate::aws::tests::PROFILE)] {
+            assert!(rows.contains(&(label.into(), value.into())), "{label} in {rows:?}");
+        }
+        assert!(rows.iter().any(|(label, _)| label == "Library format"), "{rows:?}");
+        assert_eq!(bound(), None, "nothing saved before consent");
+    };
+    ask(&aws_input("web-1"), &|q| {
+        shown(q);
+        ApprovalDecision::Deny
+    })
+    .unwrap_err();
+    assert!(repo::list_hosts(&snapshot(&d)).unwrap().is_empty());
+    assert_eq!(bound(), None);
+    let value = ask(&aws_input("web-1"), &|q| {
+        shown(q);
+        ApprovalDecision::Allow
+    })
+    .unwrap();
+    assert_eq!(value["host"]["transport"]["type"], "aws_ssm");
+    assert_eq!(value["ai_access_allowed"], false);
+    assert_eq!(bound().as_deref(), Some(crate::aws::tests::PROFILE));
+    // The next host on the instance keeps the profile without naming it.
+    let mut again = aws_input("web-2");
+    again["aws_ssm"].as_object_mut().unwrap().remove("profile");
+    ask(&again, &|q| {
+        let rows = rows(q);
+        assert!(rows.contains(&(AWS_PROFILE.into(), crate::aws::tests::PROFILE.into())), "{rows:?}");
+        assert!(!rows.iter().any(|(label, _)| label == "Library format"), "{rows:?}");
+        ApprovalDecision::Allow
+    })
+    .unwrap();
+}
+
+#[test]
+fn a_profile_of_another_aws_account_saves_nothing() {
+    let _root = crate::aws::tests::DataRoot::new();
+    let _aws = crate::aws::tests::Fixture::new();
+    let d = device();
+    let r = runtime(ApprovalMode::Ask);
+    let mut input = aws_input("web-1");
+    input["aws_ssm"]["account_id"] = json!("210987654321");
+    let error = create(&d.env(), &r, &input, RequestContext::default(), &CancelToken::default(), &|_| ApprovalDecision::Allow).unwrap_err();
+    assert_eq!(error, "The AWS profile belongs to another AWS account.");
+    assert!(repo::list_hosts(&snapshot(&d)).unwrap().is_empty());
+    assert!(crate::aws::bound_profile("210987654321", "ap-northeast-1", "i-0123456789abcdef0").is_err());
+}
+
+#[test]
+fn an_aws_host_without_a_named_profile_takes_the_accounts_only_sso_profile() {
+    let _root = crate::aws::tests::DataRoot::new();
+    let d = device();
+    let r = runtime(ApprovalMode::Ask);
+    let mut input = aws_input("web-1");
+    input["aws_ssm"].as_object_mut().unwrap().remove("profile");
+    let shown = |expected: &str| {
+        create(&d.env(), &r, &input, RequestContext::default(), &CancelToken::default(), &|q| {
+            assert!(rows(q).contains(&(AWS_PROFILE.into(), expected.into())), "{:?}", rows(q));
+            ApprovalDecision::Deny
+        })
+        .unwrap_err()
+    };
+    shown("None yet; choose one in the host editor before connecting");
+    let name = crate::aws::tests::enroll("123456789012", "ReadOnly");
+    shown(&name);
+    crate::aws::tests::enroll("123456789012", "Operations");
+    let value = create(&d.env(), &r, &input, RequestContext::default(), &CancelToken::default(), &|_| ApprovalDecision::Allow).unwrap();
+    assert!(value["message"].as_str().unwrap().contains("no AWS profile for the instance yet"), "{value}");
+}
+
+#[test]
+fn a_host_moves_to_aws_and_back_with_its_address_and_server_key() {
+    let _root = crate::aws::tests::DataRoot::new();
+    let _aws = crate::aws::tests::Fixture::new();
+    let d = device();
+    let r = runtime(ApprovalMode::Ask);
+    let id = created(&d, &r);
+    // From an IAP route, whose fields go.
+    set_transport(&d.env(), &r, &pam_transport(), RequestContext::default(), &CancelToken::default(), &|_| ApprovalDecision::Allow).unwrap();
+    pin(&d, &id);
+    let value = set_transport(&d.env(), &r, &aws_input("fixture-web"), RequestContext::default(), &CancelToken::default(), &|q| {
+        let rows = rows(q);
+        for row in [("Project", "acme-prod-123456 → none"), ("Instance", "jumpbox → i-0123456789abcdef0"), ("Server key", PIN_CLEARED)] {
+            assert!(rows.contains(&(row.0.into(), row.1.into())), "{row:?} in {rows:?}");
+        }
+        assert!(rows.contains(&("Hostname".into(), format!("fixture.invalid → {EC2}"))), "{rows:?}");
+        ApprovalDecision::Allow
+    })
+    .unwrap();
+    assert_eq!(value["message"], "Transport saved.");
+    let host = host_of(&d, &id);
+    assert_eq!((host.host.payload.hostname.as_str(), host.host.payload.host_key.is_none()), (EC2, true));
+    assert_eq!(bound().as_deref(), Some(crate::aws::tests::PROFILE));
+    assert_eq!(set_transport(&d.env(), &r, &aws_input("fixture-web"), RequestContext::default(), &CancelToken::default(), &never).unwrap_err(), "Nothing would change.");
+
+    // Only this computer's profile changes: the shared host stays as it is.
+    crate::aws::bind("123456789012", "ap-northeast-1", "i-0123456789abcdef0", "fixture-old").unwrap();
+    set_transport(&d.env(), &r, &aws_input("fixture-web"), RequestContext::default(), &CancelToken::default(), &|q| {
+        assert_eq!(rows(q), [(AWS_PROFILE.to_string(), format!("fixture-old → {}", crate::aws::tests::PROFILE))]);
+        ApprovalDecision::Allow
+    })
+    .unwrap();
+    assert_eq!(host_of(&d, &id).revision, host.revision);
+    assert_eq!(bound().as_deref(), Some(crate::aws::tests::PROFILE));
+
+    let back = json!({"alias":"fixture-web","hostname":"192.0.2.8"});
+    remove_transport(&d.env(), &r, &back, RequestContext::default(), &CancelToken::default(), &|q| {
+        assert_eq!(q.hostname.as_deref(), Some("192.0.2.8"));
+        assert!(rows(q).contains(&("Hostname".into(), format!("{EC2} → 192.0.2.8"))), "{:?}", rows(q));
+        ApprovalDecision::Allow
+    })
+    .unwrap();
+    assert_eq!(host_of(&d, &id).effective_payload.hostname, "192.0.2.8");
+    assert_eq!(transport_of(&d, &id), None);
+}
+
+#[test]
+fn a_move_to_aws_over_a_host_changed_meanwhile_is_refused() {
+    let _root = crate::aws::tests::DataRoot::new();
+    let _aws = crate::aws::tests::Fixture::new();
+    let d = device();
+    let r = runtime(ApprovalMode::Ask);
+    let id = created(&d, &r);
+    let error = set_transport(&d.env(), &r, &aws_input("fixture-web"), RequestContext::default(), &CancelToken::default(), &|_| {
+        crate::sync::record_commands::edit_records(&d.env(), |state, now| {
+            let host = repo::get_host(state, &id).map_err(|e| AppError::Other(e.to_string()))?;
+            let payload = HostPayload { user: "deploy".into(), ..host.host.payload.clone() };
+            repo::update_host(state, &id, &host.revision, payload, now).map_err(|e| AppError::Other(e.to_string()))
+        })
+        .unwrap();
+        ApprovalDecision::Allow
+    })
+    .unwrap_err();
+    assert_eq!(error, HOST_CHANGED);
+    assert_eq!(transport_of(&d, &id), None);
+    assert_eq!(bound(), None);
 }
 
 /// The transport as saved, for the assertions.
@@ -1037,7 +1219,7 @@ fn proposals_record_their_review_and_stop_apart_from_errors() {
     let r = runtime(ApprovalMode::Ask);
     let error = create(&d.env(), &r, &input(), RequestContext::default(), &CancelToken::default(), &|_| {
         crate::sync::record_commands::edit_records(&d.env(), |s, now| {
-            repo::create_host(s, "0000000000000001", HostScope::Local, payload(&input()).unwrap(), now).map_err(|e| AppError::Other(e.to_string()))
+            repo::create_host(s, "0000000000000001", HostScope::Local, payload(&input()).unwrap().0, now).map_err(|e| AppError::Other(e.to_string()))
         })
         .unwrap();
         ApprovalDecision::Allow

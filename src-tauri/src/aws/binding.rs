@@ -127,12 +127,12 @@ fn read(file: &Path) -> Result<String, String> {
 }
 
 pub fn bind(account_id: &str, region: &str, instance: &str, profile: &str) -> Result<(), String> {
-    let root = fsutil::app_data_root().map_err(|e| e.to_string())?;
+    let root = super::data_root().map_err(|e| e.to_string())?;
     store(&path(&root, account_id, region, instance)?, profile)
 }
 
 pub fn bound_profile(account_id: &str, region: &str, instance: &str) -> Result<String, String> {
-    let root = fsutil::app_data_root().map_err(|e| e.to_string())?;
+    let root = super::data_root().map_err(|e| e.to_string())?;
     read(&path(&root, account_id, region, instance)?)
 }
 
@@ -162,7 +162,7 @@ pub fn bind_rds(
     port: u16,
     profile: &str,
 ) -> Result<(), String> {
-    let root = fsutil::app_data_root().map_err(|e| e.to_string())?;
+    let root = super::data_root().map_err(|e| e.to_string())?;
     store(&rds_path(&root, account, region, host, port)?, profile)
 }
 
@@ -172,7 +172,7 @@ pub fn bound_rds_profile(
     host: &str,
     port: u16,
 ) -> Result<String, String> {
-    let root = fsutil::app_data_root().map_err(|e| e.to_string())?;
+    let root = super::data_root().map_err(|e| e.to_string())?;
     read(&rds_path(&root, account, region, host, port)?).map_err(|_| {
         "Edit this database and choose an AWS profile on this computer before connecting.".into()
     })

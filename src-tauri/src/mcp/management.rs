@@ -30,7 +30,10 @@ fn timeout() -> u32 {
 #[serde(deny_unknown_fields)]
 struct CreateInput {
     alias: String,
-    hostname: String,
+    #[serde(default)]
+    hostname: Option<String>,
+    #[serde(default)]
+    aws_ssm: Option<AwsInput>,
     #[serde(default = "port")]
     port: u16,
     #[serde(default)]
@@ -52,10 +55,102 @@ struct CreateInput {
     #[serde(default)]
     tags: Vec<String>,
 }
-fn payload(input: &Value) -> Result<HostPayload, String> {
+
+/// An EC2 instance reached through Session Manager. The route syncs with the host; the profile is this computer's choice.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AwsInput {
+    account_id: String,
+    region: String,
+    instance: String,
+    #[serde(default)]
+    profile: Option<String>,
+}
+
+const AWS_PROFILE: &str = "AWS profile (this computer)";
+
+impl AwsInput {
+    fn checked(&self) -> Result<(), String> {
+        crate::aws::validate_target(&self.account_id, &self.region, &self.instance)?;
+        self.profile.as_deref().map_or(Ok(()), crate::aws::validate_profile)
+    }
+
+    fn kind(&self) -> TransportKind {
+        TransportKind::AwsSsm { account_id: self.account_id.clone(), region: self.region.clone(), instance: self.instance.clone() }
+    }
+
+    fn hostname(&self) -> String {
+        crate::aws::hostname(&self.account_id, &self.region, &self.instance)
+    }
+
+    /// The profile this computer would use for the instance: the one given, else the one it already uses, else its only SSO profile
+    /// for the account.
+    fn profile(&self) -> ProfileChoice {
+        let bound = crate::aws::bound_profile(&self.account_id, &self.region, &self.instance).ok();
+        let chosen = self.profile.clone().or_else(|| bound.clone()).or_else(|| crate::aws::only_sso_profile(&self.account_id));
+        ProfileChoice { bound, chosen }
+    }
+
+    /// Asks AWS whether the profile belongs to the route's account, as the host editor does before it saves.
+    fn verify(&self, profile: &str) -> Result<(), String> {
+        if crate::aws::identity(profile, &self.region)?.account_id != self.account_id {
+            return Err("The AWS profile belongs to another AWS account.".into());
+        }
+        Ok(())
+    }
+}
+
+/// An instance's profile on this computer, now and after the change.
+struct ProfileChoice {
+    bound: Option<String>,
+    chosen: Option<String>,
+}
+
+impl ProfileChoice {
+    /// The profile to save, when it is not the one in use already.
+    fn change(&self) -> Option<&str> {
+        self.chosen.as_deref().filter(|_| self.chosen != self.bound)
+    }
+
+    fn row(&self) -> (String, String) {
+        let value = match (&self.bound, &self.chosen) {
+            (Some(old), Some(new)) if old != new => format!("{old} → {new}"),
+            (_, Some(profile)) => profile.clone(),
+            (_, None) => "None yet; choose one in the host editor before connecting".into(),
+        };
+        (AWS_PROFILE.into(), value)
+    }
+
+    /// Saves the choice once its host is saved, and says what the client should know about it.
+    fn bind(&self, aws: &AwsInput) -> String {
+        match (self.change(), &self.chosen) {
+            (Some(profile), _) => match crate::aws::bind(&aws.account_id, &aws.region, &aws.instance, profile) {
+                Ok(()) => String::new(),
+                Err(error) => format!(" {error} Choose the profile in Lunport's host editor before connecting."),
+            },
+            (None, Some(_)) => String::new(),
+            (None, None) => " This computer has no AWS profile for the instance yet; the user chooses one in Lunport's host editor before connecting.".into(),
+        }
+    }
+}
+
+/// The row of a route that older versions of Lunport cannot read.
+fn format_row(before: &SyncStateV3, after: &SyncStateV3) -> Option<(String, String)> {
+    (after.version > before.version).then(|| ("Library format".into(), "Upgraded; older versions of Lunport cannot open this library afterwards".into()))
+}
+
+fn payload(input: &Value) -> Result<(HostPayload, Option<AwsInput>), String> {
     let p:CreateInput=serde_json::from_value(input.clone()).map_err(|_|"Provide public connection settings only. Passwords, private keys, host-key pins and unknown fields are not accepted.".to_string())?;
+    let hostname = match (p.hostname, &p.aws_ssm) {
+        (Some(hostname), None) => hostname,
+        (None, Some(aws)) => {
+            aws.checked()?;
+            aws.hostname()
+        }
+        _ => return Err("Provide either hostname or aws_ssm.".into()),
+    };
     if p.alias.len() > 128
-        || p.hostname.len() > 255
+        || hostname.len() > 255
         || p.user.len() > 128
         || p.tags.len() > 32
         || p.tags.iter().any(|t| t.chars().count() > 64)
@@ -63,10 +158,10 @@ fn payload(input: &Value) -> Result<HostPayload, String> {
     {
         return Err("Connection fields exceed their limits or the key reference does not match the authentication method.".into());
     }
-    Ok(HostPayload {
+    let payload = HostPayload {
         schema: if p.group_id.is_some() { 3 } else { 2 },
         alias: p.alias,
-        hostname: p.hostname,
+        hostname,
         port: p.port,
         user: p.user,
         auth: p.auth,
@@ -81,7 +176,8 @@ fn payload(input: &Value) -> Result<HostPayload, String> {
         tags: p.tags,
         notes: String::new(),
         imported: None,
-    })
+    };
+    Ok((payload, p.aws_ssm))
 }
 /// The key as the window names it: its name and fingerprint, never its material.
 fn key_label(state: &SyncStateV3, key_id: Option<&str>) -> String {
@@ -118,6 +214,7 @@ fn candidate(
     state: &SyncStateV3,
     id: &str,
     payload: &HostPayload,
+    kind: Option<&TransportKind>,
     now: u64,
 ) -> Result<(SyncStateV3, McpHostProposal), String> {
     let scope = match payload.group_id.as_deref() {
@@ -126,10 +223,17 @@ fn candidate(
     }
     .map_err(|e| e.to_string())?;
     let promoted=record_groups::promote_for_host(state,&scope,payload,false,now).map_err(|_|"This connection requires a format upgrade. Confirm that upgrade in Lunport first, then retry create_host.".to_string())?;
-    let next = repo::create_host(&promoted, id, scope.clone(), payload.clone(), now)
+    let mut next = repo::create_host(&promoted, id, scope.clone(), payload.clone(), now)
         .map_err(|e| e.to_string())?;
     let host = repo::get_host(&next, id).map_err(|e| e.to_string())?;
-    transports::validate_host(&host, None)?;
+    transports::validate_host(&host, kind)?;
+    let mut route_rows = Vec::new();
+    if let Some(kind) = kind {
+        let transport = transports::HostTransport { host_id: id.into(), kind: kind.clone() };
+        route_rows = transport_rows(None, Some(&transport));
+        next = transports::set(&next, id, None, Some(transport), now).map_err(transports::refusal)?;
+        route_rows.extend(format_row(state, &next));
+    }
     let key = key_label(state, payload.key_id.as_deref());
     let groups = record_groups::list_groups(state).map_err(|e| e.to_string())?;
     let group = payload
@@ -140,11 +244,7 @@ fn candidate(
         .unwrap_or_else(|| "Ungrouped".into());
     let route = route_label(&next, id)?;
     let p = &host.effective_payload;
-    Ok((
-        next,
-        McpHostProposal {
-            kind: proposal_kinds::CREATE_HOST.into(),
-            settings: vec![
+    let mut settings = vec![
                 (
                     "Storage".into(),
                     match &scope {
@@ -176,9 +276,9 @@ fn candidate(
                     format!("{} s", p.connect_timeout_secs),
                 ),
                 ("Tags".into(), p.tags.join(", ")),
-            ],
-        },
-    ))
+            ];
+    settings.extend(route_rows);
+    Ok((next, McpHostProposal { kind: proposal_kinds::CREATE_HOST.into(), settings }))
 }
 
 pub(super) struct Active<'a> {
@@ -235,10 +335,14 @@ pub(super) fn create(
     if !policy.enabled {
         return Err("MCP access is disabled.".into());
     }
-    let payload = payload(input)?;
+    let (payload, aws) = payload(input)?;
+    let kind = aws.as_ref().map(AwsInput::kind);
+    let profile = aws.as_ref().map(AwsInput::profile);
     let id = crate::sync::record_commands::new_host_id().map_err(|e| e.to_string())?;
     let state = record_runtime::snapshot(env).map_err(|e| e.to_string())?.0;
-    let (candidate_state, mut proposal) = candidate(&state, &id, &payload, env.now())?;
+    let (candidate_state, mut proposal) = candidate(&state, &id, &payload, kind.as_ref(), env.now())?;
+    let profile_row = profile.as_ref().map(ProfileChoice::row);
+    proposal.settings.extend(profile_row.clone());
     let access = |s: &SyncStateV3, policy: &McpPolicy| repo::get_host(s, &id).is_ok_and(|host| permissions::record_allowed(policy, s, &host));
     proposal.settings.push(("AI access".into(), if access(&candidate_state, &policy) { "Allowed by existing Group permission" } else { "Not allowed" }.into()));
     let _active = active(runtime, &mut context, &id, cancel)?;
@@ -268,19 +372,24 @@ pub(super) fn create(
             ApprovalDecision::Cancel => return Err("Host creation was canceled.".into()),
             ApprovalDecision::Deny => return Err("Host creation was denied.".into()),
         }
+        if let Some((aws, profile)) = aws.as_ref().zip(profile.as_ref().and_then(ProfileChoice::change)) {
+            aws.verify(profile)?;
+        }
         live(runtime, policy.approval_mode, cancel)?;
         crate::sync::record_commands::edit_records(env,|state,now|{
             live(runtime,policy.approval_mode,cancel).map_err(AppError::Other)?;
-            let (next,mut current)=candidate(state,&id,&payload,now).map_err(AppError::Other)?;
+            let (next,mut current)=candidate(state,&id,&payload,kind.as_ref(),now).map_err(AppError::Other)?;
+            current.settings.extend(profile_row.clone());
             let current_policy = runtime.policy.lock().unwrap().clone();
             current.settings.push(("AI access".into(), if access(&next, &current_policy) { "Allowed by existing Group permission" } else { "Not allowed" }.into()));
             if current!=proposal{return Err(AppError::Other("Connection settings or storage changed while awaiting approval. Request creation again.".into()));}
             Ok(next)
         }).map_err(|e|e.to_string())?;
+        let note = aws.as_ref().zip(profile.as_ref()).map(|(aws, profile)| profile.bind(aws)).unwrap_or_default();
         let state = record_runtime::snapshot(env).map_err(|e| e.to_string())?.0;
         let host = repo::get_host(&state, &id).map_err(|e| e.to_string())?;
         Ok(
-            json!({"host":records::metadata(&state,&host)?,"ai_access_allowed":permissions::record_allowed(&runtime.policy.lock().unwrap(), &state, &host),"message":"Host saved. AI access follows existing individual and Group permissions; server trust is still verified separately."}),
+            json!({"host":records::metadata(&state,&host)?,"ai_access_allowed":permissions::record_allowed(&runtime.policy.lock().unwrap(), &state, &host),"message":format!("Host saved. AI access follows existing individual and Group permissions; server trust is still verified separately.{note}")}),
         )
     })();
     runtime.record(McpAuditEntry {
@@ -581,9 +690,11 @@ pub(super) fn update(
     result
 }
 
-const AWS_READ_ONLY: &str = "Edit AWS Session Manager routes in Lunport's host editor.";
+const OTHER_ROUTE: &str = "This host uses AWS Session Manager. Remove its transport before setting a Google Cloud IAP one, or pass aws_ssm to change it.";
+const AWS_ONLY: &str = "Pass aws_ssm without the Google Cloud IAP settings.";
+const AWS_ADDRESS: &str = "Provide the hostname this host is reached at without AWS Session Manager.";
 const TRANSPORT_CHANGED: &str = "The transport changed while the request was open; read it again and retry.";
-const TRANSPORT_ONLY: &str = "Provide the transport's settings only: project, zone, instance, interface, account, os_login and pam.";
+const TRANSPORT_ONLY: &str = "Provide the transport's settings only: project, zone, instance, interface, account, os_login and pam, or aws_ssm with account_id, region, instance and profile.";
 
 /// `null` and an absent field apart: `None` absent, `Some(None)` given as null.
 pub(super) fn given<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
@@ -634,6 +745,8 @@ struct TransportInput {
     os_login: Option<bool>,
     #[serde(default, deserialize_with = "given")]
     pam: Option<Option<PamInput>>,
+    #[serde(default)]
+    aws_ssm: Option<AwsInput>,
 }
 
 impl TransportInput {
@@ -641,6 +754,13 @@ impl TransportInput {
     /// replaced, validated as the panel validates it.
     fn merged(&self, host_id: &str, current: Option<&crate::sync::transports::HostTransport>) -> Result<crate::sync::transports::HostTransport, String> {
         use crate::sync::transports::HostTransport;
+        if let Some(aws) = &self.aws_ssm {
+            if self.project.is_some() || self.zone.is_some() || self.instance.is_some() || self.interface.is_some() || self.account.is_some() || self.os_login.is_some() || self.pam.is_some() {
+                return Err(AWS_ONLY.into());
+            }
+            aws.checked()?;
+            return Ok(HostTransport { host_id: host_id.into(), kind: aws.kind() });
+        }
         let mut kind = match current {
             Some(current) => current.kind.clone(),
             None => match (&self.project, &self.zone, &self.instance) {
@@ -657,7 +777,7 @@ impl TransportInput {
             },
         };
         let TransportKind::GcpIap { project, zone, instance, interface, account, os_login, pam } = &mut kind else {
-            return Err(AWS_READ_ONLY.into());
+            return Err(OTHER_ROUTE.into());
         };
         if let Some(v) = &self.project {
             *project = v.clone();
@@ -690,8 +810,11 @@ impl TransportInput {
 
 /// A transport's fields as the window names them.
 fn transport_fields(transport: &crate::sync::transports::HostTransport) -> Vec<(&'static str, String)> {
-    let TransportKind::GcpIap { project, zone, instance, interface, account, os_login, pam } = &transport.kind else {
-        return vec![];
+    let (project, zone, instance, interface, account, os_login, pam) = match &transport.kind {
+        TransportKind::AwsSsm { account_id, region, instance } => {
+            return vec![("AWS account", account_id.clone()), ("Region", region.clone()), ("Instance", instance.clone())];
+        }
+        TransportKind::GcpIap { project, zone, instance, interface, account, os_login, pam } => (project, zone, instance, interface, account, os_login, pam),
     };
     let mut fields = vec![
         ("Project", project.clone()),
@@ -763,8 +886,44 @@ const REMOVE_WORDS: TransportWords = TransportWords {
     not_saved: "transport_not_removed",
 };
 
-/// Shows a transport change (`after`, or its removal when `None`) in the window and saves it on consent against the transport as it
-/// was (`before`, read from `state`): the shape `set_transport` and `remove_transport` share.
+/// A transport change and what comes with it: `after`, or its removal when `None`, and the address the host takes when it changes.
+struct TransportEdit {
+    before: Option<transports::HostTransport>,
+    after: Option<transports::HostTransport>,
+    hostname: Option<String>,
+    aws: Option<AwsInput>,
+}
+
+impl TransportEdit {
+    /// The state with the change applied, the host as it would be saved, and the rows the window shows.
+    fn candidate(&self, state: &SyncStateV3, host: &repo::HostView, now: u64) -> Result<(SyncStateV3, repo::HostView, Vec<(String, String)>), String> {
+        let id = &host.host.id;
+        let mut rows = transport_rows(self.before.as_ref(), self.after.as_ref());
+        let mut next = state.clone();
+        let old = &host.host.payload;
+        if let Some(hostname) = self.hostname.as_ref().filter(|hostname| **hostname != old.hostname) {
+            let payload = HostPayload { hostname: hostname.clone(), ..old.clone() };
+            next = repo::update_host(state, id, &host.revision, payload, now).map_err(|e| e.to_string())?;
+            rows.push(("Hostname".into(), format!("{} → {hostname}", old.hostname)));
+            if old.host_key.is_some() {
+                rows.push(("Server key".into(), PIN_CLEARED.into()));
+            }
+        }
+        let moved = repo::get_host(&next, id).map_err(|e| e.to_string())?;
+        transports::validate_host(&moved, self.after.as_ref().map(|route| &route.kind))?;
+        let change = transports::RouteChange { expected: self.before.clone(), kind: self.after.as_ref().map(|route| route.kind.clone()) };
+        // What the save would refuse is refused before the window: a library whose writes are blocked, or one whose Catalog has no
+        // room for the route.
+        next = transports::apply_route_change(&next, id, &change, now).map_err(transports::refusal)?;
+        if self.aws.is_some() {
+            rows.extend(format_row(state, &next));
+        }
+        Ok((next, moved, rows))
+    }
+}
+
+/// Shows a transport change in the window and saves it on consent against the transport as it
+/// was (`edit.before`, read from `state`): the shape `set_transport` and `remove_transport` share.
 #[allow(clippy::too_many_arguments)]
 fn transport_change(
     env: &SyncEnv,
@@ -775,24 +934,19 @@ fn transport_change(
     approve: &(dyn Fn(&McpPendingRequest) -> ApprovalDecision + Sync),
     state: &SyncStateV3,
     host: &repo::HostView,
-    before: Option<crate::sync::transports::HostTransport>,
-    after: Option<crate::sync::transports::HostTransport>,
+    edit: TransportEdit,
     kind: &str,
     words: &TransportWords,
 ) -> Result<Value, String> {
     let id = host.host.id.clone();
-    if matches!(before.as_ref().map(|route| &route.kind), Some(TransportKind::AwsSsm { .. })) {
-        return Err(AWS_READ_ONLY.into());
-    }
-    transports::validate_host(host, after.as_ref().map(|route| &route.kind))?;
-    let rows = transport_rows(before.as_ref(), after.as_ref());
-    if rows.is_empty() {
+    let (_, moved, rows) = edit.candidate(state, host, env.now())?;
+    let profile = edit.aws.as_ref().map(AwsInput::profile);
+    let binding = edit.aws.as_ref().zip(profile.as_ref().and_then(ProfileChoice::change));
+    if rows.is_empty() && binding.is_none() {
         return Err("Nothing would change.".into());
     }
-    // What the save would refuse is refused before the window: a library whose writes are blocked, or one whose Catalog has no room
-    // for the route.
-    crate::sync::transports::set(state, &id, before.as_ref(), after.clone(), env.now()).map_err(crate::sync::transports::refusal)?;
-    let proposal = McpHostProposal { kind: kind.into(), settings: rows };
+    let mut proposal = McpHostProposal { kind: kind.into(), settings: rows.clone() };
+    proposal.settings.extend(profile.as_ref().map(ProfileChoice::row));
     let _active = active(runtime, &mut context, &id, cancel)?;
     live(runtime, policy.approval_mode, cancel)?;
     let request = McpPendingRequest {
@@ -800,9 +954,9 @@ fn transport_change(
         id: context.id.clone(),
         alias: host.host.payload.alias.clone(),
         host_id: Some(id.clone()),
-        hostname: Some(host.effective_payload.hostname.clone()),
-        user: Some(host.effective_payload.user.clone()),
-        port: Some(host.effective_payload.port.to_string()),
+        hostname: Some(moved.effective_payload.hostname.clone()),
+        user: Some(moved.effective_payload.user.clone()),
+        port: Some(moved.effective_payload.port.to_string()),
         requested_by: context.requested_by.clone(),
         requester_id: context.requester_id.clone(),
         client_info: context.client_info.clone(),
@@ -820,22 +974,32 @@ fn transport_change(
             ApprovalDecision::Cancel => return Err(words.canceled.into()),
             ApprovalDecision::Deny => return Err(words.denied.into()),
         }
+        if let Some((aws, profile)) = binding {
+            aws.verify(profile)?;
+        }
         live(runtime, policy.approval_mode, cancel)?;
         crate::sync::record_commands::edit_records(env, |state, now| {
             live(runtime, policy.approval_mode, cancel).map_err(AppError::Other)?;
             let current_policy = runtime.policy.lock().unwrap().clone();
             permissions::ensure_record(&current_policy, state, &id).map_err(AppError::Other)?;
-            if crate::sync::transports::get(state, &id) != before {
+            if transports::get(state, &id) != edit.before {
                 return Err(AppError::Other(TRANSPORT_CHANGED.into()));
             }
             let current = repo::get_host(state, &id).map_err(|e| AppError::Other(e.to_string()))?;
-            transports::validate_host(&current, after.as_ref().map(|route| &route.kind)).map_err(AppError::Other)?;
-            crate::sync::transports::set(state, &id, before.as_ref(), after.clone(), now).map_err(|e| AppError::Other(crate::sync::transports::refusal(e)))
+            if edit.hostname.is_some() && current.revision != host.revision {
+                return Err(AppError::Other(HOST_CHANGED.into()));
+            }
+            let (next, _, again) = edit.candidate(state, &current, now).map_err(AppError::Other)?;
+            if again != rows {
+                return Err(AppError::Other(TRANSPORT_CHANGED.into()));
+            }
+            Ok(next)
         })
         .map_err(|e| e.to_string())?;
+        let note = edit.aws.as_ref().zip(profile.as_ref()).map(|(aws, profile)| profile.bind(aws)).unwrap_or_default();
         let state = record_runtime::snapshot(env).map_err(|e| e.to_string())?.0;
         let saved = repo::get_host(&state, &id).map_err(|e| e.to_string())?;
-        Ok(json!({"host": records::metadata(&state, &saved)?, "message": words.done}))
+        Ok(json!({"host": records::metadata(&state, &saved)?, "message": format!("{}{note}", words.done)}))
     })();
     runtime.record(McpAuditEntry {
         at_ms: request.requested_at_ms,
@@ -856,7 +1020,7 @@ fn transport_change(
     result
 }
 
-/// `set_transport`: a permitted host's Google Cloud IAP transport, set or changed with the person's consent.
+/// `set_transport`: a permitted host's Google Cloud IAP or AWS Session Manager transport, set or changed with the person's consent.
 pub(super) fn set_transport(
     env: &SyncEnv,
     runtime: &McpRuntime,
@@ -878,13 +1042,16 @@ pub(super) fn set_transport(
     }
     let before = crate::sync::transports::get(&state, &host.host.id);
     let after = changes.merged(&host.host.id, before.as_ref())?;
-    transport_change(env, runtime, policy, context, cancel, approve, &state, &host, before, Some(after), proposal_kinds::SET_TRANSPORT, &SET_WORDS)
+    let edit = TransportEdit { before, after: Some(after), hostname: changes.aws_ssm.as_ref().map(AwsInput::hostname), aws: changes.aws_ssm };
+    transport_change(env, runtime, policy, context, cancel, approve, &state, &host, edit, proposal_kinds::SET_TRANSPORT, &SET_WORDS)
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RemoveInput {
     alias: String,
+    #[serde(default)]
+    hostname: Option<String>,
 }
 
 /// `remove_transport`: a permitted host reached at its saved address again, with the person's consent.
@@ -900,7 +1067,7 @@ pub(super) fn remove_transport(
     if !policy.enabled {
         return Err("MCP access is disabled.".into());
     }
-    let RemoveInput { alias } = serde_json::from_value(input.clone()).map_err(|_| "remove_transport accepts only an AI-approved host ID or alias.".to_string())?;
+    let RemoveInput { alias, hostname } = serde_json::from_value(input.clone()).map_err(|_| "remove_transport accepts only an AI-approved host ID or alias, and the hostname the host is then reached at.".to_string())?;
     let state = record_runtime::snapshot(env).map_err(|e| e.to_string())?.0;
     let host = find_host(&state, &alias)?;
     permissions::ensure_record(&policy, &state, &host.host.id)?;
@@ -908,10 +1075,17 @@ pub(super) fn remove_transport(
         return Err("Host Group inheritance needs review.".into());
     }
     let before = crate::sync::transports::get(&state, &host.host.id);
-    if before.is_none() {
-        return Err("This host has no transport.".into());
+    match &before {
+        None => return Err("This host has no transport.".into()),
+        // Its saved address only names the instance to Session Manager.
+        Some(route) if matches!(route.kind, TransportKind::AwsSsm { .. }) && hostname.is_none() => return Err(AWS_ADDRESS.into()),
+        Some(_) => {}
     }
-    transport_change(env, runtime, policy, context, cancel, approve, &state, &host, before, None, proposal_kinds::REMOVE_TRANSPORT, &REMOVE_WORDS)
+    if hostname.as_ref().is_some_and(|hostname| hostname.len() > 255) {
+        return Err("Connection fields exceed their limits or the key reference does not match the authentication method.".into());
+    }
+    let edit = TransportEdit { before, after: None, hostname, aws: None };
+    transport_change(env, runtime, policy, context, cancel, approve, &state, &host, edit, proposal_kinds::REMOVE_TRANSPORT, &REMOVE_WORDS)
 }
 
 pub(super) fn verify(
@@ -963,15 +1137,17 @@ pub(super) fn verify(
 }
 
 pub(super) fn tool_definitions() -> Vec<Value> {
+    let aws_ssm = json!({"type":"object","description":"An EC2 instance reached through AWS Session Manager. No AWS keys are accepted.","properties":{
+        "account_id":{"type":"string","pattern":"^[0-9]{12}$"},"region":{"type":"string","description":"The instance's region, such as ap-northeast-1."},"instance":{"type":"string","description":"The EC2 instance ID, starting with i-."},"profile":{"type":"string","maxLength":256,"description":"Optional name of an AWS profile on the user's computer; it does not sync. Without it Lunport keeps the profile already chosen for the instance, or takes the only SSO profile saved for the account. A profile not yet in use for the instance is checked with AWS after the user approves."}},"required":["account_id","region","instance"],"additionalProperties":false});
     vec![
-        json!({"name":"create_host","title":"Propose a new SSH host","description":"Propose public connection settings. Lunport always asks the user before saving, including in Auto-log mode. Does not connect, trust a host key or import private keys. A host in an explicitly allowed Group inherits its AI access.","inputSchema":{"type":"object","properties":{
-        "alias":{"type":"string","maxLength":128},"hostname":{"type":"string","maxLength":255},"port":{"type":"integer","minimum":1,"maximum":65535,"default":22},"user":{"type":"string","maxLength":128},"auth":{"type":"string","enum":["password","key","interactive"],"default":"password"},"key_id":{"type":"string","description":"Existing Lunport key ID; no private key or password."},"group_id":{"type":"string","description":"Optional existing Group ID; settings remain explicit overrides."},"jump":{"type":"array","items":{"type":"string"},"maxItems":5},"keepalive_secs":{"type":"integer","minimum":0},"keepalive_max_missed":{"type":"integer","minimum":0},"connect_timeout_secs":{"type":"integer","minimum":1},"tags":{"type":"array","maxItems":32,"items":{"type":"string","maxLength":64}}},"required":["alias","hostname"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}}),
+        json!({"name":"create_host","title":"Propose a new SSH host","description":"Propose public connection settings. Give hostname, or aws_ssm for an EC2 instance reached through AWS Session Manager. Lunport always asks the user before saving, including in Auto-log mode. Does not connect, trust a host key or import private keys. A host in an explicitly allowed Group inherits its AI access.","inputSchema":{"type":"object","properties":{
+        "alias":{"type":"string","maxLength":128},"hostname":{"type":"string","maxLength":255,"description":"The address to connect to. Leave it out with aws_ssm."},"aws_ssm":aws_ssm.clone(),"port":{"type":"integer","minimum":1,"maximum":65535,"default":22},"user":{"type":"string","maxLength":128},"auth":{"type":"string","enum":["password","key","interactive"],"default":"password"},"key_id":{"type":"string","description":"Existing Lunport key ID; no private key or password."},"group_id":{"type":"string","description":"Optional existing Group ID; settings remain explicit overrides."},"jump":{"type":"array","items":{"type":"string"},"maxItems":5},"keepalive_secs":{"type":"integer","minimum":0},"keepalive_max_missed":{"type":"integer","minimum":0},"connect_timeout_secs":{"type":"integer","minimum":1},"tags":{"type":"array","maxItems":32,"items":{"type":"string","maxLength":64}}},"required":["alias"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}}),
         json!({"name":"verify_host_key","title":"Verify and review a server fingerprint","description":"For an AI-approved host, perform the SSH handshake and show Lunport's native trust window for a new or changed server key. New or changed keys always need a human trust decision; never authenticates to the destination or runs a command. Jump hosts may require login, and a Privileged Access Manager grant the route needs is asked for in Lunport's Request a grant window. ssh_exec and start_tunnel open the same trust window for a new or changed key.","inputSchema":{"type":"object","properties":{"alias":{"type":"string","description":"AI-approved stable host ID or exact unambiguous alias."}},"required":["alias"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":true,"openWorldHint":true}}),
         json!({"name":"update_host","title":"Change an SSH host's connection settings","description":"Propose changes to the public connection settings of a host this client may use. Only the fields given change; a field the host takes from its Group becomes the host's own. Lunport always asks the user before saving, including in Auto-log mode, and shows each change as old → new. Never changes the server key, passwords or private keys; changing the hostname or port clears the pinned server key, which the next connection verifies again (run verify_host_key). Does not move the host between Groups.","inputSchema":{"type":"object","properties":{
         "alias":{"type":"string","description":"AI-approved stable host ID or exact unambiguous alias of the host to change."},"new_alias":{"type":"string","maxLength":128},"hostname":{"type":"string","maxLength":255},"port":{"type":"integer","minimum":1,"maximum":65535},"user":{"type":"string","maxLength":128},"auth":{"type":"string","enum":["password","key","interactive"]},"key_id":{"type":"string","description":"Existing Lunport key ID; no private key or password."},"jump":{"type":"array","items":{"type":"string"},"maxItems":5},"keepalive_secs":{"type":"integer","minimum":0},"keepalive_max_missed":{"type":"integer","minimum":0},"connect_timeout_secs":{"type":"integer","minimum":1},"tags":{"type":"array","maxItems":32,"items":{"type":"string","maxLength":64}}},"required":["alias"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}}),
-        json!({"name":"set_transport","title":"Set a host's Google Cloud IAP transport","description":"Propose a host's Google Cloud IAP tunnel settings (project, zone, instance, network interface, Google account, OS Login, and the Privileged Access Manager check) for a host this client may use. A field given replaces that field only; a host without a transport needs project, zone and instance. pam as an object sets the grant check (entitlements, location, duration_minutes); pam as null removes the check. Lunport always asks the user before saving, including in Auto-log mode, and shows each change as old → new. Does not connect or request a grant.","inputSchema":{"type":"object","properties":{
-        "alias":{"type":"string","description":"AI-approved stable host ID or exact unambiguous alias."},"project":{"type":"string"},"zone":{"type":"string"},"instance":{"type":"string"},"interface":{"type":"string","description":"nic0 for the first interface."},"account":{"type":["string","null"],"description":"The Google account whose gcloud sign-in is used; null for gcloud's active account."},"os_login":{"type":"boolean"},"pam":{"anyOf":[{"type":"null"},{"type":"object","properties":{"entitlements":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":8},"location":{"type":"string"},"duration_minutes":{"type":"integer","minimum":1,"maximum":480}},"required":["entitlements"],"additionalProperties":false}]}},"required":["alias"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}}),
-        json!({"name":"remove_transport","title":"Remove a host's Google Cloud IAP transport","description":"Propose removing a host's Google Cloud IAP transport, so the host is reached at its saved address again. Lunport always asks the user before saving, including in Auto-log mode.","inputSchema":{"type":"object","properties":{"alias":{"type":"string","description":"AI-approved stable host ID or exact unambiguous alias."}},"required":["alias"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":true,"openWorldHint":false}}),
+        json!({"name":"set_transport","title":"Set a host's Google Cloud IAP or AWS Session Manager transport","description":"Propose how a host this client may use is reached. For AWS Session Manager, pass only alias and aws_ssm: the host's address then names the instance, its pinned server key is cleared (run verify_host_key), and it must have no jump hosts. For Google Cloud IAP, propose the tunnel settings (project, zone, instance, network interface, Google account, OS Login, and the Privileged Access Manager check). A field given replaces that field only; a host without a transport needs project, zone and instance. pam as an object sets the grant check (entitlements, location, duration_minutes); pam as null removes the check. Lunport always asks the user before saving, including in Auto-log mode, and shows each change as old → new. Does not connect or request a grant.","inputSchema":{"type":"object","properties":{
+        "alias":{"type":"string","description":"AI-approved stable host ID or exact unambiguous alias."},"project":{"type":"string"},"zone":{"type":"string"},"instance":{"type":"string"},"interface":{"type":"string","description":"nic0 for the first interface."},"account":{"type":["string","null"],"description":"The Google account whose gcloud sign-in is used; null for gcloud's active account."},"os_login":{"type":"boolean"},"pam":{"anyOf":[{"type":"null"},{"type":"object","properties":{"entitlements":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":8},"location":{"type":"string"},"duration_minutes":{"type":"integer","minimum":1,"maximum":480}},"required":["entitlements"],"additionalProperties":false}]},"aws_ssm":aws_ssm},"required":["alias"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}}),
+        json!({"name":"remove_transport","title":"Remove a host's transport","description":"Propose removing a host's Google Cloud IAP or AWS Session Manager transport, so the host is reached at its address again. A host on AWS Session Manager has no other address, so give its hostname. Lunport always asks the user before saving, including in Auto-log mode.","inputSchema":{"type":"object","properties":{"alias":{"type":"string","description":"AI-approved stable host ID or exact unambiguous alias."},"hostname":{"type":"string","maxLength":255,"description":"The address the host is reached at from then on. Required for AWS Session Manager; otherwise the saved address stays."}},"required":["alias"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":true,"openWorldHint":false}}),
     ]
 }
 

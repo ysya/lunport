@@ -210,6 +210,29 @@ aws_secret_access_key = synthetic
         .contains(&"outer".to_owned()));
 }
 
+/// Enrolls an SSO profile in this thread's data root and returns its name.
+pub(crate) fn enroll(account_id: &str, role: &str) -> String {
+    let assignment = Assignment {
+        start_url: PORTAL.into(),
+        region: REGION.into(),
+        account_id: account_id.into(),
+        role: role.into(),
+    };
+    assignment.save(&directory().unwrap()).unwrap()
+}
+
+#[test]
+fn an_accounts_sso_profile_is_suggested_only_when_there_is_one() {
+    let _root = super::super::tests::DataRoot::new();
+    assert_eq!(only_sso_profile(ACCOUNT), None);
+    enroll("210987654321", "ReadOnly");
+    assert_eq!(only_sso_profile(ACCOUNT), None);
+    let name = enroll(ACCOUNT, "ReadOnly");
+    assert_eq!(only_sso_profile(ACCOUNT), Some(name));
+    enroll(ACCOUNT, "Operations");
+    assert_eq!(only_sso_profile(ACCOUNT), None);
+}
+
 #[test]
 fn a_broken_assignment_or_shared_file_does_not_hide_other_profiles() {
     let root = tempfile::tempdir().unwrap();
