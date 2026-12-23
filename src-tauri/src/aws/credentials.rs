@@ -2,7 +2,7 @@
 //! AWS's parser, but never install the SDK's ambient credentials or endpoints.
 mod sso;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 pub use sso::Account;
 pub(super) use sso::{sso_accounts, sso_roles};
@@ -133,7 +133,7 @@ impl Assignment {
 }
 
 fn directory() -> Result<PathBuf, String> {
-    Ok(fsutil::app_data_root()
+    Ok(super::data_root()
         .map_err(|_| STORAGE)?
         .join("aws-sso"))
 }
@@ -144,6 +144,14 @@ fn local_file(dir: &Path, name: &str) -> PathBuf {
 
 pub(super) async fn profiles() -> Result<Vec<String>, String> {
     available_profiles(shared_profiles().await, directory())
+}
+
+pub(super) fn only_sso_profile(account_id: &str) -> Option<String> {
+    let enrolled = available_profiles(Err(UNAVAILABLE.into()), directory()).ok()?;
+    let prefix = format!("{LOCAL}{account_id}/");
+    let mut matching = enrolled.into_iter().filter(|name| name.starts_with(&prefix));
+    let only = matching.next()?;
+    matching.next().is_none().then_some(only)
 }
 
 // An unreadable shared file or a damaged assignment must not hide unrelated

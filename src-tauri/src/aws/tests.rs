@@ -16,6 +16,29 @@ const STREAM: &str = "wss://ssmmessages.ap-northeast-1.amazonaws.com/v1/data-cha
 thread_local! {
     static FIXTURE: RefCell<Option<(String, SocketAddr)>> = const { RefCell::new(None) };
     static VERIFIED: RefCell<Arc<verified::Cache>> = RefCell::default();
+    static ROOT: RefCell<Option<tempfile::TempDir>> = const { RefCell::new(None) };
+}
+
+pub(crate) use super::credentials::tests::enroll;
+
+pub(super) fn data_root() -> Option<std::path::PathBuf> {
+    ROOT.with_borrow(|root| root.as_ref().map(|root| root.path().to_owned()))
+}
+
+/// Keeps the calling thread's profile choices and SSO enrollments in a folder of its own.
+pub(crate) struct DataRoot;
+
+impl DataRoot {
+    pub(crate) fn new() -> Self {
+        ROOT.set(Some(tempfile::tempdir().unwrap()));
+        Self
+    }
+}
+
+impl Drop for DataRoot {
+    fn drop(&mut self) {
+        ROOT.set(None);
+    }
 }
 
 pub(super) fn verified() -> Arc<verified::Cache> {
@@ -63,7 +86,7 @@ impl Drop for Fixture {
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::checking(None)
     }
 

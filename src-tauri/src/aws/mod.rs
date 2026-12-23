@@ -38,6 +38,15 @@ const INVALID_DATA: &str = "AWS returned an invalid response.";
 const MISMATCH: &str =
     "This AWS profile belongs to a different account. Choose a profile for the saved AWS account.";
 
+/// Where this computer keeps its AWS profile choices and SSO enrollments.
+fn data_root() -> Result<std::path::PathBuf, crate::error::AppError> {
+    #[cfg(test)]
+    if let Some(root) = tests::data_root() {
+        return Ok(root);
+    }
+    crate::fsutil::app_data_root()
+}
+
 #[derive(Clone, Debug)]
 pub struct Identity {
     pub account_id: String,
@@ -87,6 +96,11 @@ pub(crate) fn run<T>(
 
 pub fn profiles() -> Result<Vec<String>, String> {
     run(REQUEST_LIMIT, credentials::profiles())
+}
+
+/// The one SSO profile this computer enrolled for the account; none when there are several to choose from.
+pub(crate) fn only_sso_profile(account_id: &str) -> Option<String> {
+    credentials::only_sso_profile(account_id)
 }
 
 // Dropping the UI sender ends the browser grant poll, including when the
