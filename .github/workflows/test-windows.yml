@@ -71,8 +71,9 @@ jobs:
     # Native changes, and changes to the scripts the console helper step below shares with the Windows builds.
     if: needs.changes.outputs.native == 'true' || needs.changes.outputs.windows == 'true'
     runs-on: windows-latest
-    # Includes default sync, production/development profile builds and actual GUI/SSH checks.
-    timeout-minutes: 60
+    # Includes default sync, production/development profile builds and actual GUI/SSH checks. The cache saved on `main` holds the
+    # test build's dependencies only, so `Build the whole app` can compile its own set for over 15 minutes.
+    timeout-minutes: 90
     defaults:
       run:
         working-directory: src-tauri
