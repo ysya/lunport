@@ -591,6 +591,16 @@ pub(crate) fn preview(document: &str, cx: &mut App) {
         return settings::preview(state.trim_start_matches('-'), cx);
     }
     if let Some(state) = document.strip_prefix("ask-") {
+        // Started to check what comes to the front, the question opens once another application could be brought forward.
+        if let Some(delay) = crate::system::question::preview_delay() {
+            let state = state.to_owned();
+            return cx
+                .spawn(async move |cx| {
+                    cx.background_executor().timer(delay).await;
+                    let _ = cx.update(|cx| crate::approval::preview(&state, cx));
+                })
+                .detach();
+        }
         return crate::approval::preview(state, cx);
     }
     if document.starts_with("key") {

@@ -1116,23 +1116,37 @@ fn window_size(prompt: &Prompt) -> gpui::Size<gpui::Pixels> {
     gpui::size(gpui::px(width), gpui::px(height))
 }
 
+/// Opens a question of a connection that was started in Lunport, and brings Lunport forward for it.
 pub(crate) fn open_window(
     target: Option<String>,
     prompt: Prompt,
     answer: impl Fn(&Prompt, Option<String>) -> Result<(), String> + 'static,
     cx: &mut App,
 ) -> Result<gpui::AnyWindowHandle, String> {
-    let handle = open(target, prompt, answer, |_| {}, cx)?;
+    let handle = open(target, prompt, answer, |_| {}, false, cx)?;
     cx.activate(true);
     Ok(handle)
 }
 
-/// Opens the window of one question. `prepare` sees the view before it is first drawn.
+/// Opens a question of a connection that a program outside Lunport started: only the question comes forward.
+pub(crate) fn open_outside(
+    prompt: Prompt,
+    answer: impl Fn(&Prompt, Option<String>) -> Result<(), String> + 'static,
+    cx: &mut App,
+) -> Result<gpui::AnyWindowHandle, String> {
+    let handle = open(None, prompt, answer, |_| {}, true, cx)?;
+    crate::system::question::present(handle, cx);
+    Ok(handle)
+}
+
+/// Opens the window of one question. `prepare` sees the view before it is first drawn. `outside` opens it for a person who
+/// works in another application.
 fn open(
     target: Option<String>,
     prompt: Prompt,
     answer: impl Fn(&Prompt, Option<String>) -> Result<(), String> + 'static,
     prepare: impl FnOnce(&mut ApprovalView) + 'static,
+    outside: bool,
     cx: &mut App,
 ) -> Result<gpui::AnyWindowHandle, String> {
     let title = match &prompt {
@@ -1152,6 +1166,7 @@ fn open(
                 title: Some(title.into()),
                 ..Default::default()
             }),
+            kind: if outside { crate::system::question::kind() } else { gpui::WindowKind::Normal },
             ..crate::window_options()
         },
         move |window, cx| {
@@ -1296,7 +1311,8 @@ pub(crate) fn preview(state: &str, cx: &mut App) {
         // A terminal outside the app, the AI client's own request, the library migrations and the installation rename have windows
         // of their own.
         "connect" | "connect-once" | "connect-unknown" => return crate::connect_request::preview(state, cx),
-        "ai-approval" | "ai-request" | "ai-sudo" | "ai-long-command" | "ai-sql" | "ai-transfer" | "ai-tunnel" => {
+        "ai-approval" | "ai-request" | "ai-request-inherited" | "ai-request-auto-log" | "ai-request-unknown" | "ai-sudo"
+        | "ai-long-command" | "ai-sql" | "ai-transfer" | "ai-tunnel" => {
             return crate::ai_request::preview(state, cx);
         }
         migration if migration.starts_with("migration") => {
@@ -1316,6 +1332,7 @@ pub(crate) fn preview(state: &str, cx: &mut App) {
             return;
         }
     };
+    let outside = crate::system::question::preview_delay().is_some();
     match open(
         None,
         prompt,
@@ -1327,8 +1344,10 @@ pub(crate) fn preview(state: &str, cx: &mut App) {
             view.abandoned = error.is_some();
             view.error = error;
         },
+        outside,
         cx,
     ) {
+        Ok(handle) if outside => crate::system::question::present(handle, cx),
         // In front of the library window, so that it is drawn as it changes.
         Ok(handle) => {
             let _ = handle.update(cx, |_, window, _| window.activate_window());

@@ -62,6 +62,18 @@ pub(super) struct HostCheck {
     error: Option<String>,
 }
 
+/// The host whose details are open once a click has selected `id`: details that are open follow the selection, and closed
+/// details stay closed.
+fn details_following(open: Option<&str>, id: &str) -> Option<String> {
+    open.map(|_| id.to_owned())
+}
+
+/// The host whose details are open once the details button of `id` was pressed: its own details close, and it takes the
+/// place of any other host's.
+fn details_toggled(open: Option<&str>, id: &str) -> Option<String> {
+    (open != Some(id)).then(|| id.to_owned())
+}
+
 impl Connections {
     pub(super) fn inspected_host(&self) -> Option<&EditableHost> {
         let id = self.inspected.as_ref().filter(|_| self.page == Page::Hosts)?;
@@ -676,8 +688,20 @@ impl Connections {
         if !selecting {
             let view = cx.weak_entity();
             let (id, address, ready, routed) = (host.id.clone(), host.address.clone(), host.ready, host.cloud.is_some());
-            let connect = id.clone();
+            let (connect, inspect) = (id.clone(), id.clone());
+            let inspecting = self.inspected.as_deref() == Some(host.id.as_str());
             actions = actions
+                .child(
+                    ui::icon_button(("host-details", index), "info", tr("Connection details"))
+                        .selected(inspecting)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            // The press belongs to the button, not to the card under it.
+                            cx.stop_propagation();
+                            this.inspected = details_toggled(this.inspected.as_deref(), &inspect);
+                            this.selected = Some(inspect.clone());
+                            cx.notify();
+                        })),
+                )
                 .child(
                     ui::icon_button(("host-connect", index), if ready { "arrow-up-right" } else { "pencil" },
                         if ready { tr("Connect") } else { tr("Edit host…") })
@@ -748,8 +772,8 @@ impl Connections {
                     this.connect(&id, ready, false, window, cx);
                     return;
                 } else {
+                    this.inspected = details_following(this.inspected.as_deref(), &id);
                     this.selected = Some(id.clone());
-                    this.inspected = None;
                 }
                 cx.notify();
             }))
@@ -1792,6 +1816,18 @@ fn plain_dialog(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_details_follow_the_selected_host_and_the_details_button_opens_and_closes_them() {
+        // Selecting a host does not open details, and details that are open change to the host selected.
+        assert_eq!(details_following(None, "web-1"), None);
+        assert_eq!(details_following(Some("web-1"), "web-2").as_deref(), Some("web-2"));
+        assert_eq!(details_following(Some("web-1"), "web-1").as_deref(), Some("web-1"));
+        // The button opens a host's details, replaces another host's, and closes its own.
+        assert_eq!(details_toggled(None, "web-1").as_deref(), Some("web-1"));
+        assert_eq!(details_toggled(Some("web-2"), "web-1").as_deref(), Some("web-1"));
+        assert_eq!(details_toggled(Some("web-1"), "web-1"), None);
+    }
 
     #[test]
     fn a_page_holds_as_many_card_columns_as_fit_and_never_none() {
