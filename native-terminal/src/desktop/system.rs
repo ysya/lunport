@@ -6,6 +6,7 @@ mod smoke;
 pub(crate) use smoke::run as smoke;
 #[cfg(target_os = "linux")]
 mod panel;
+pub(crate) mod question;
 mod tray;
 mod visibility;
 #[cfg(target_os = "linux")]

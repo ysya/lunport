@@ -139,11 +139,13 @@ fn window_size(request: &ConnectRequest) -> gpui::Size<gpui::Pixels> {
     gpui::size(gpui::px(480.), gpui::px(height))
 }
 
-/// Opens the window of one question. Closing it refuses. `prepare` sees the view before it is first drawn.
+/// Opens the window of one question. Closing it refuses. `prepare` sees the view before it is first drawn. `outside` opens it
+/// for a person who works in another application.
 fn open(
     request: ConnectRequest,
     answer: impl Fn(ConnectAnswer) -> Result<(), String> + 'static,
     prepare: impl FnOnce(&mut ConnectView) + 'static,
+    outside: bool,
     cx: &mut App,
 ) -> Result<AnyWindowHandle, String> {
     const TITLE: &str = "Lunport — Terminal connection";
@@ -155,6 +157,7 @@ fn open(
             window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
             window_min_size: Some(gpui::size(gpui::px(400.), gpui::px(300.))),
             titlebar: Some(gpui::TitlebarOptions { title: Some(tr(TITLE).into()), ..Default::default() }),
+            kind: if outside { crate::system::question::kind() } else { gpui::WindowKind::Normal },
             ..crate::window_options()
         },
         move |window, cx| {
@@ -181,14 +184,15 @@ fn open(
     }
 }
 
-/// Opens the question in front of everything: the person is waited for in a terminal of another app.
+/// Opens the question in front of everything, and nothing else of Lunport with it: the person is waited for in a terminal
+/// of another app.
 pub(crate) fn open_window(
     request: ConnectRequest,
     answer: impl Fn(ConnectAnswer) -> Result<(), String> + 'static,
     cx: &mut App,
 ) -> Result<AnyWindowHandle, String> {
-    let handle = open(request, answer, |_| {}, cx)?;
-    cx.activate(true);
+    let handle = open(request, answer, |_| {}, true, cx)?;
+    crate::system::question::present(handle, cx);
     Ok(handle)
 }
 
@@ -212,7 +216,9 @@ pub(crate) fn preview(state: &str, cx: &mut App) {
     };
     // A window in the background is seldom redrawn, so the preview's buttons start as they are once the question has been on
     // screen for a moment.
-    match open(request, |_| Ok(()), |view| view.armed = true, cx) {
+    let outside = crate::system::question::preview_delay().is_some();
+    match open(request, |_| Ok(()), |view| view.armed = true, outside, cx) {
+        Ok(handle) if outside => crate::system::question::present(handle, cx),
         Ok(handle) => {
             let _ = handle.update(cx, |_, window, _| window.activate_window());
         }

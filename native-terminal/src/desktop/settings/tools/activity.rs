@@ -1284,7 +1284,7 @@ fn empty_box(
     icon: &str,
     heading: &'static str,
     hint: &'static str,
-    button: AnyElement,
+    button: Option<AnyElement>,
     cx: &App,
 ) -> Div {
     let theme = cx.theme();
@@ -1314,7 +1314,7 @@ fn empty_box(
                 .text_color(theme.muted_foreground)
                 .child(hint),
         )
-        .child(button)
+        .children(button)
 }
 
 impl Render for Activity {
@@ -1335,11 +1335,18 @@ impl Render for Activity {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let loaded = self.revision.is_some();
+        // What AI clients may use is set in Settings; the way there stays on the page, with or without entries.
+        let access = div().flex().items_center().child(
+            ui::button("activity-access", Some("settings"), tr("AI access"))
+                .outline()
+                .tooltip(tr("Choose what AI clients may use"))
+                .on_click(|_, _, cx| crate::settings::open_ai_access(cx)),
+        );
         let mut page = ui::page("ai-activity").child(ui::page_header(
             tr("AI activity"),
             loaded.then_some(self.entries.len()),
             Some(tr("What AI clients did through Lunport, newest first. Output and authentication answers are never recorded.").into()),
-            None,
+            Some(access),
             cx,
         ));
         if let Some(error) = &self.audit_error {
@@ -1379,10 +1386,7 @@ impl Render for Activity {
                 "bot",
                 tr("No AI activity yet"),
                 tr("Commands, file transfers, tunnels, databases, host and route changes and server key checks that AI clients ask Lunport for appear here with their results."),
-                ui::button("activity-set-up", None, tr("Set up AI access"))
-                    .outline()
-                    .on_click(|_, _, cx| crate::settings::open_ai_access(cx))
-                    .into_any_element(),
+                None,
                 cx,
             ));
         }
@@ -1427,10 +1431,12 @@ impl Render for Activity {
                 "search",
                 tr("No activity matches these filters"),
                 tr("Try another client, host or result."),
-                ui::button("activity-clear", None, tr("Clear filters"))
-                    .outline()
-                    .on_click(cx.listener(|this, _, window, cx| this.clear_filters(window, cx)))
-                    .into_any_element(),
+                Some(
+                    ui::button("activity-clear", None, tr("Clear filters"))
+                        .outline()
+                        .on_click(cx.listener(|this, _, window, cx| this.clear_filters(window, cx)))
+                        .into_any_element(),
+                ),
                 cx,
             ));
         } else {

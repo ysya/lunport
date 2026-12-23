@@ -81,12 +81,8 @@ fn display(id: u64, prompt: Option<Prompt>, cx: &mut App) {
     }
     let Some(prompt) = prompt else { return };
     let clients = cx.global::<Host>().clients.clone();
-    if let Ok(handle) = crate::approval::open_window(
-        None,
-        prompt,
-        move |p, value| clients.answer(id, p, value),
-        cx,
-    ) {
+    // The connection belongs to a client outside Lunport, an AI client's or a terminal's.
+    if let Ok(handle) = crate::approval::open_outside(prompt, move |p, value| clients.answer(id, p, value), cx) {
         cx.global_mut::<Host>().approvals.insert(id, handle);
     }
 }

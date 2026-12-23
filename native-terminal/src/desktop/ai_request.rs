@@ -9,6 +9,7 @@ use gpui::{
 };
 use gpui_component::{ActiveTheme, Disableable, button::ButtonVariants};
 use lunport_service::desktop_core::{DesktopCore, ai::McpPendingRequest};
+use lunport_service::mcp::ApprovalMode;
 use std::{
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -192,6 +193,52 @@ fn words(kind: Option<&str>) -> Words {
     }
 }
 
+/// The row the owner adds to a host it is asked to save, saying whether AI clients could use it.
+const ACCESS_ROW: &str = "AI access";
+
+/// What saving a proposed host means for AI clients, as the owner worked it out when the request was made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NewHostAccess {
+    /// AI clients cannot use the host once it is saved.
+    Off,
+    /// An allowed Group covers the host from the moment it is saved. The mode says whether its commands are still reviewed;
+    /// none when it could not be read.
+    Inherited(Option<ApprovalMode>),
+    /// The owner did not say, or said it in words this version does not know. This is never read as off.
+    Unknown,
+}
+
+impl NewHostAccess {
+    fn of(settings: &[(String, String)], mode: Option<ApprovalMode>) -> Self {
+        let mut rows = settings.iter().filter(|(label, _)| label == ACCESS_ROW).map(|(_, value)| value.as_str());
+        match (rows.next(), rows.next()) {
+            (Some("Not allowed"), None) => Self::Off,
+            (Some("Allowed by existing Group permission"), None) => Self::Inherited(mode),
+            _ => Self::Unknown,
+        }
+    }
+
+    /// The sentence the window shows, and whether it is a warning.
+    fn sentence(self) -> (&'static str, bool) {
+        match self {
+            Self::Off => ("AI access: off. Saving does not let AI clients use this host. You can allow it in Settings → AI access.", false),
+            Self::Inherited(Some(ApprovalMode::Ask)) => (
+                "AI access: on as soon as this host is saved, through an allowed Group. Lunport still asks you before each command and file transfer.",
+                false,
+            ),
+            Self::Inherited(Some(ApprovalMode::AutoLog)) => (
+                "AI access: on as soon as this host is saved, through an allowed Group. Auto-log is on, so commands and file transfers on this host run without asking you.",
+                true,
+            ),
+            Self::Inherited(None) => (
+                "AI access: on as soon as this host is saved, through an allowed Group. Lunport could not read whether commands are reviewed first.",
+                true,
+            ),
+            Self::Unknown => ("AI access: status unavailable. Check Settings → AI access after saving.", true),
+        }
+    }
+}
+
 /// Text from outside Lunport on one line, with every character that could hide or reorder it written out.
 pub(crate) fn reveal(text: &str) -> String {
     let mut shown = String::with_capacity(text.len());
@@ -250,6 +297,9 @@ struct RequestView {
     /// The owner that answers the request; none for a preview, whose answer goes nowhere.
     core: Option<Arc<DesktopCore>>,
     request: McpPendingRequest,
+    /// How AI commands were reviewed when the window opened; none when it was not read. The owner refuses to save a host
+    /// under another mode than the one the request was made in, so the window never understates what allowing does.
+    mode: Option<ApprovalMode>,
     ticking: bool,
     armed: bool,
     sent: bool,
@@ -348,11 +398,14 @@ impl Render for RequestView {
             .border_color(border)
             .rounded(rems(0.5))
             .bg(theme.muted.opacity(0.3));
+        // A host that is not saved yet says once, under its address, what saving it means for AI clients.
+        let access = (words.subject == Subject::NewHost)
+            .then(|| NewHostAccess::of(proposal.map(|p| p.settings.as_slice()).unwrap_or_default(), self.mode));
         if words.subject == Subject::Database {
             target = target.child(line(message("Database: {0}", &[&reveal(&request.alias)]), foreground));
         } else {
             let id = if words.subject == Subject::NewHost {
-                tr("New record · AI access remains off").to_owned()
+                tr("New record").to_owned()
             } else {
                 format!("ID: {}", request.host_id.as_deref().map(reveal).unwrap_or_else(|| tr("Legacy alias").into()))
             };
@@ -363,7 +416,11 @@ impl Render for RequestView {
                 .child(line(
                     message("Resolved: {0}{1}{2}", &[&user, &reveal(request.hostname.as_deref().unwrap_or(&request.alias)), &port]),
                     foreground,
-                ));
+                ))
+                .when_some(access, |target, access| {
+                    let (sentence, caution) = access.sentence();
+                    target.child(line(tr(sentence), if caution { warning } else { foreground }))
+                });
         }
         if proposal.is_none() || transfer || sudo || tmux {
             let route = if request.route.is_empty() {
@@ -410,6 +467,8 @@ impl Render for RequestView {
             .pb(rems(1.25))
             .child(target);
         let settings = proposal.filter(|_| !sudo).map(|p| p.settings.as_slice()).unwrap_or_default();
+        // The sentence above has said what the owner's row says. A row it could not read stays, as the owner wrote it.
+        let said = access.is_some_and(|access| access != NewHostAccess::Unknown);
         if proposal.is_some() && !sudo && !sql && !tmux_input {
             // A record's settings, a label beside each value.
             body = body.when(!tmux || !settings.is_empty(), |body| body.child(
@@ -424,7 +483,7 @@ impl Render for RequestView {
                     .rounded(rems(0.5))
                     .text_size(rems(0.75))
                     .line_height(rems(1.))
-                    .children(settings.iter().map(|(label, value)| {
+                    .children(settings.iter().filter(|(label, _)| !(said && label == ACCESS_ROW)).map(|(label, value)| {
                         let value = if value.is_empty() { tr("None").to_owned() } else { reveal(value) };
                         div()
                             .flex()
@@ -572,16 +631,21 @@ pub(crate) fn sync(cx: &mut App) {
         return;
     };
     let id = request.id.clone();
-    if let Ok(handle) = open(Some(core), request, cx) {
+    // Only the window of a host that is not saved yet says how commands are reviewed.
+    let new_host = words(request.host_proposal.as_ref().map(|p| p.kind.as_str())).subject == Subject::NewHost;
+    let mode = new_host.then(|| core.ai_status().ok()).flatten().map(|status| status.approval_mode);
+    if let Ok(handle) = open(Some(core), request, mode, true, cx) {
         cx.global_mut::<Shown>().0 = Some((id, handle));
-        cx.activate(true);
+        crate::system::question::present(handle, cx);
     }
 }
 
-/// Opens the window of one request. Closing it answers no.
+/// Opens the window of one request. Closing it answers no. `outside` opens it for a person who works in another application.
 fn open(
     core: Option<Arc<DesktopCore>>,
     request: McpPendingRequest,
+    mode: Option<ApprovalMode>,
+    outside: bool,
     cx: &mut App,
 ) -> Result<AnyWindowHandle, String> {
     let closing = core.clone().map(|core| (core, request.id.clone()));
@@ -594,6 +658,7 @@ fn open(
                 title: Some(tr("AI request").into()),
                 ..Default::default()
             }),
+            kind: if outside { crate::system::question::kind() } else { gpui::WindowKind::Normal },
             ..crate::window_options()
         },
         move |window, cx| {
@@ -609,6 +674,7 @@ fn open(
             let view = cx.new(|_| RequestView {
                 core,
                 request,
+                mode,
                 ticking: false,
                 armed: false,
                 sent: false,
@@ -649,19 +715,34 @@ pub(crate) fn preview(state: &str, cx: &mut App) {
         requested_at_ms: now_ms(),
         ..Default::default()
     };
+    let mut mode = None;
     match state {
-        "ai-request" => {
-            request.host_id = None;
+        // A host to save: outside every allowed Group, then inside one under each way of reviewing commands, then with a
+        // row about AI access that this version cannot read.
+        "ai-request" | "ai-request-inherited" | "ai-request-auto-log" | "ai-request-unknown" => {
+            let (access, group) = match state {
+                "ai-request" => ("Not allowed", "Ungrouped"),
+                "ai-request-unknown" => ("Decided by a newer rule", "Operations (00000000000000b1)"),
+                _ => ("Allowed by existing Group permission", "Operations (00000000000000b1)"),
+            };
+            mode = Some(if state == "ai-request-auto-log" { ApprovalMode::AutoLog } else { ApprovalMode::Ask });
             request.command = String::new();
             request.host_proposal = proposal(
                 "create_host",
                 &[
+                    ("Storage", "This device's library"),
                     ("Alias", "web-1"),
                     ("Hostname", "web-1.example.com"),
-                    ("User", "frank_example_com"),
                     ("Port", "22"),
-                    ("Group", "Operations"),
-                    ("Jump host", ""),
+                    ("Username", "frank_example_com"),
+                    ("Authentication", "Key"),
+                    ("SSH key", "frank@laptop · SHA256:7Qm3e2Vb9yXo1KcN4tLwZpF8sRj6uHaDgE0iT5vBnCk"),
+                    ("Group", group),
+                    ("Route", "frank_example_com@web-1.example.com:22 (web-1)"),
+                    ("Keepalive interval / missed", "30 s / 3"),
+                    ("Connect timeout", "10 s"),
+                    ("Tags", ""),
+                    (ACCESS_ROW, access),
                 ],
             );
         }
@@ -702,7 +783,9 @@ pub(crate) fn preview(state: &str, cx: &mut App) {
         }
         _ => {}
     }
-    match open(None, request, cx) {
+    let outside = crate::system::question::preview_delay().is_some();
+    match open(None, request, mode, outside, cx) {
+        Ok(handle) if outside => crate::system::question::present(handle, cx),
         // In front of the library window, so that it is drawn as it changes.
         Ok(handle) => {
             let _ = handle.update(cx, |_, window, _| window.activate_window());
@@ -730,6 +813,7 @@ pub(crate) fn smoke(window: &mut Window, cx: &mut App) {
     let view = cx.new(|_| RequestView {
         core: Some(owner),
         request,
+        mode: None,
         ticking: false,
         armed: false,
         sent: false,
@@ -773,6 +857,49 @@ mod tests {
         assert!(words(Some("a_newer_kind")).subject == Subject::NewHost);
         assert_eq!(reveal("web-1"), "web-1");
         assert_eq!(reveal("a\u{202E}b\nc"), "a⟨U+202E⟩b⟨U+000A⟩c");
+    }
+
+    #[test]
+    fn a_proposed_host_says_what_saving_it_means_for_ai_clients() {
+        let rows = |access: &[&str]| -> Vec<(String, String)> {
+            std::iter::once(("Group".to_owned(), "Operations (00000000000000b1)".to_owned()))
+                .chain(access.iter().map(|value| (ACCESS_ROW.to_owned(), value.to_string())))
+                .collect()
+        };
+        let (ask, auto) = (Some(ApprovalMode::Ask), Some(ApprovalMode::AutoLog));
+        // Outside every allowed Group the host stays closed to AI clients, however commands are reviewed.
+        for mode in [ask, auto, None] {
+            assert_eq!(NewHostAccess::of(&rows(&["Not allowed"]), mode), NewHostAccess::Off);
+        }
+        assert!(!NewHostAccess::Off.sentence().1);
+
+        // Inside an allowed Group the sentence follows the way commands are reviewed, and Auto-log is a warning.
+        let inherited = rows(&["Allowed by existing Group permission"]);
+        assert_eq!(NewHostAccess::of(&inherited, ask), NewHostAccess::Inherited(ask));
+        assert_eq!(NewHostAccess::of(&inherited, auto), NewHostAccess::Inherited(auto));
+        let (asked, caution) = NewHostAccess::Inherited(ask).sentence();
+        assert!(asked.contains("still asks you") && !caution);
+        let (unasked, caution) = NewHostAccess::Inherited(auto).sentence();
+        assert!(unasked.contains("without asking you") && caution);
+        // A mode that could not be read does not promise a review.
+        let (unread, caution) = NewHostAccess::Inherited(None).sentence();
+        assert!(!unread.contains("still asks you") && caution);
+
+        // No row, a row in other words and two rows that disagree are not read as off.
+        for unreadable in [rows(&[]), rows(&["Allowed"]), rows(&["not allowed"]), rows(&["Not allowed", "Allowed by existing Group permission"])] {
+            let access = NewHostAccess::of(&unreadable, ask);
+            assert_eq!(access, NewHostAccess::Unknown, "{unreadable:?}");
+            assert!(access.sentence().0.contains("status unavailable") && access.sentence().1);
+        }
+        // A value that only looks like the label of the row is one of the host's own settings.
+        let named = vec![("Alias".to_owned(), ACCESS_ROW.to_owned()), (ACCESS_ROW.to_owned(), "Not allowed".to_owned())];
+        assert_eq!(NewHostAccess::of(&named, ask), NewHostAccess::Off);
+
+        // Every sentence is in the catalogue of the other languages.
+        for access in [NewHostAccess::Off, NewHostAccess::Inherited(ask), NewHostAccess::Inherited(auto), NewHostAccess::Inherited(None), NewHostAccess::Unknown] {
+            let sentence = access.sentence().0;
+            assert_ne!(crate::i18n::Language::Traditional.translate(sentence), sentence, "{sentence}");
+        }
     }
 
     #[test]

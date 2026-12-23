@@ -821,6 +821,10 @@ impl Render for Connections {
                         .clone()
                         .update(cx, |editor, cx| editor.request_close(window, cx)),
                     None if this.compact_browse_open => this.close_browse(window, cx),
+                    None if this.inspected.is_some() => {
+                        this.inspected = None;
+                        cx.notify();
+                    }
                     None => cx.propagate(),
                 }
             }))
