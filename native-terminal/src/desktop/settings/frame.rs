@@ -20,10 +20,28 @@ pub(super) type Activate = Rc<dyn Fn(&mut Window, &mut App)>;
 /// A temporary non-tab-stop at the start of the match. Once layout is known,
 /// move to its first control (or the enclosing palette card) without activating it.
 pub(crate) fn search_marker(name: &str, card: bool, cx: &App) -> Option<Div> {
-    let jump = cx.global::<super::Settings>().jump.as_ref().filter(|jump| jump.target == name || crate::i18n::tr(jump.target) == name)?;
+    let jump = cx.global::<super::Settings>().jump.as_ref().filter(|jump| {
+        matches!(&jump.target, super::JumpTarget::Found(target) if *target == name || crate::i18n::tr(target) == name)
+    })?;
+    Some(marker(jump, Some(card), cx))
+}
+
+/// The mark over the row of the AI access lists the window was opened on. The row is brought into view once layout is known;
+/// the keyboard stays where it was, so that no key pressed next lands on the button that changes the row's access.
+#[cfg(feature = "owned-core")]
+pub(super) fn row_marker(target: &super::AiTarget, cx: &App) -> Option<Div> {
+    let jump = cx.global::<super::Settings>().jump.as_ref().filter(|jump| {
+        matches!(&jump.target, super::JumpTarget::Row(row) if row == target)
+    })?;
+    Some(marker(jump, None, cx))
+}
+
+/// The tint over what `jump` goes to, which scrolls there once. `focus` moves the keyboard to the first control after the mark,
+/// or to the card around it when it is `true`.
+fn marker(jump: &super::SearchJump, focus: Option<bool>, cx: &App) -> Div {
     let marker = jump.marker.clone();
     let tint = ui::mix(cx.theme().primary, gpui::transparent_black(), 0.12);
-    Some(div().absolute().inset_0().bg(tint).when(jump.pending, |layer| {
+    div().absolute().inset_0().bg(tint).when(jump.pending, |layer| {
         let handle = marker.clone();
         layer.child(div().track_focus(&handle).size_full().child(gpui::canvas(
             move |bounds, window, _| {
@@ -36,18 +54,20 @@ pub(crate) fn search_marker(name: &str, card: bool, cx: &App) -> Option<Div> {
                     let scroll = &jump.scroll;
                     let y = scroll.offset().y + scroll.bounds().origin.y - bounds.origin.y + px(16.);
                     scroll.set_offset(gpui::point(px(0.), y.clamp(-scroll.max_offset().height, px(0.))));
-                    marker.focus(window);
-                    if card {
-                        window.focus_prev();
-                    } else {
-                        window.focus_next();
+                    if let Some(card) = focus {
+                        marker.focus(window);
+                        if card {
+                            window.focus_prev();
+                        } else {
+                            window.focus_next();
+                        }
                     }
                     window.refresh();
                 });
             },
             |_, _, _, _| {},
         ).size_full()))
-    }))
+    })
 }
 
 /// The column a category's sections stand in, a little apart.

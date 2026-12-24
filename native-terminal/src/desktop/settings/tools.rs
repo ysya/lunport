@@ -1,9 +1,10 @@
 //! The categories that work with the library's owner: the default terminal and known hosts of Connections, Local data, AI
 //! access, Diagnostics, and the installation's own state in About.
 use crate::i18n::{message, tr};
+pub(crate) mod access;
 mod activity;
 mod ai_access;
-pub(crate) use ai_access::{RouteAccess, access_block, migration_card, sql_status};
+pub(crate) use ai_access::migration_card;
 mod known_hosts;
 use super::{Choices, Settings, choices, frame, navigation::Category, preferences};
 use crate::{
@@ -53,6 +54,8 @@ pub(super) struct Tools {
     terminal: Choices<Option<String>>,
     ai: Option<Ai>,
     pub(super) ai_target: Option<&'static str>,
+    /// The row of the AI access lists to show when the category is next drawn.
+    pub(super) ai_row: Option<super::AiTarget>,
     identities: Option<Entity<known_hosts::KnownHosts>>,
     /// Whether the Known hosts dialog shows made-up OpenSSH entries, as a preview does.
     synthetic: bool,
@@ -105,6 +108,7 @@ impl Tools {
             terminal,
             ai: None,
             ai_target: None,
+            ai_row: None,
             identities: None,
             synthetic: false,
             show_capabilities: false,
@@ -538,6 +542,9 @@ impl Tools {
         };
         if let Some(target) = self.ai_target.take() {
             access.update(cx, |access, cx| access.show_section(target, cx));
+        }
+        if let Some(target) = self.ai_row.take() {
+            access.update(cx, |access, cx| access.show_row(&target, window, cx));
         }
         frame::pane().child(access).into_any_element()
     }

@@ -2,7 +2,8 @@
 //! Groups and databases they may reach, how their requests are reviewed, how a tool is connected, and the latest AI activity.
 use crate::i18n::{message, tr};
 use super::Settings;
-use super::super::{Choice, Choices, choices};
+use super::super::{AiTarget, Choice, Choices, choices};
+use super::access::{self, RouteAccess, Service, route_access, row_label, sql_status};
 use super::activity::{entry_time, result, shown, title};
 use crate::ui;
 use gpui::{
@@ -64,7 +65,7 @@ const FORMATS: [(SetupFormat, &str); 3] = [
     (SetupFormat::Toml, "TOML · Codex"),
     (SetupFormat::Vscode, "JSON · VS Code"),
 ];
-const ACCESS: [&str; 3] = ["All resources", "With rules", "Without rules"];
+const ACCESS: [&str; 3] = ["All resources", "With access", "Without access"];
 
 /// What a PostgreSQL connection's row says about its password, whether or not AI tools may run SQL on it.
 const NO_PASSWORD: &str =
@@ -339,6 +340,8 @@ pub(super) struct AiAccess {
     setup: Option<SetupOverview>,
     error: Option<String>,
     notice: Option<String>,
+    /// The page was opened on a row that the lists do not show, and says so above them until the person does something here.
+    gone: Option<&'static str>,
     /// The person is reading what Auto-log allows, and has ticked that they understand it or not.
     risk: Option<bool>,
     limit: Entity<InputState>,
@@ -574,6 +577,7 @@ impl AiAccess {
             setup: None,
             error: None,
             notice: None,
+            gone: None,
             risk: None,
             limit: cx.new(|cx| InputState::new(window, cx).placeholder("MiB")),
             limit_note: None,
@@ -620,6 +624,7 @@ impl AiAccess {
     /// Lists `view` in the resource access card, with the search that suits it.
     fn show(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
         self.view = view;
+        self.gone = None;
         let placeholder = if view == View::Groups {
             tr("Search Groups or member hosts…")
         } else {
@@ -744,10 +749,12 @@ impl AiAccess {
             return;
         }
         self.notice = None;
+        self.gone = None;
         self.error = change(&self.core).err();
         self.reload(window, cx);
-        // A request the change withdrew leaves its window.
+        // A request the change withdrew leaves its window, and the library window says what its hosts are allowed now.
         cx.defer(crate::ai_request::sync);
+        cx.defer(crate::connections::reread);
     }
 
     /// A change to one grant, with the line that says what it did once it is done.
@@ -847,8 +854,34 @@ impl AiAccess {
         cx.notify();
     }
 
-    fn editing_rules(&self) -> bool {
-        self.status.as_ref().is_some_and(|status| !status.enabled)
+    /// Lists the kind of thing `target` is with nothing narrowing the list, so that its row is there to be shown.
+    pub(super) fn show_row(&mut self, target: &AiTarget, window: &mut Window, cx: &mut Context<Self>) {
+        // What was saved a moment ago is listed too.
+        self.reload(window, cx);
+        self.tab = Tab::Resources;
+        let (view, search) = match target {
+            AiTarget::Group(_) => (View::Groups, self.search.clone()),
+            AiTarget::Host(_) => (View::Hosts, self.search.clone()),
+            AiTarget::Database(_) => (View::Databases, self.database_search.clone()),
+        };
+        search.update(cx, |input, cx| input.set_value("", window, cx));
+        self.access = 0;
+        self.filters.update(cx, |filters, cx| filters.set_selected_value(&0, window, cx));
+        self.show(view, window, cx);
+        self.notice = None;
+        // With no row to show there is nothing to scroll to, and the page stays at its top, where it says why.
+        if self.rows.as_ref().is_some_and(|rows| !lists(rows, &self.library, target)) {
+            self.gone = Some(match target {
+                AiTarget::Group(_) => tr("The Group you came from is not in this list."),
+                AiTarget::Host(_) => tr("The host you came from is not in this list."),
+                AiTarget::Database(_) => tr("The database you came from is not in this list."),
+            });
+        }
+    }
+
+    /// Whether AI clients are served, as the rows' badges and buttons say it.
+    fn service(&self) -> Service {
+        self.status.as_ref().map_or(Service::Unknown, Service::of)
     }
 
     /// The line tabs that choose a part of the settings.
@@ -898,7 +931,7 @@ impl AiAccess {
     fn resources(&self, cx: &mut Context<Self>) -> Div {
         let section = settings_section(
             tr("Resource access"),
-            if self.editing_rules() { tr("Saved rules apply when you enable AI access.") }
+            if self.service() == Service::Off { tr("Saved access applies when you enable AI access.") }
             else { tr("Manage the resources available to local AI tools.") },
             true,
             cx,
@@ -1005,16 +1038,18 @@ impl AiAccess {
                             .text_size(rems(0.75))
                             .text_color(theme.muted_foreground)
                             .child(if view == View::Groups {
-                                tr("Group grants apply to current and future members, including synced hosts.")
+                                tr("A Group's access applies to its current and future members, including synced hosts.")
                             } else {
-                                tr("Removing a direct grant keeps any access provided by a Group.")
+                                tr("Removing direct access keeps any access provided by a Group.")
                             }),
                     )
             }
         };
         let theme = cx.theme();
         let (success, danger) = (theme.success, theme.danger);
+        let warning = theme.warning;
         section
+            .children(self.gone.map(|gone| div().mb(rems(0.5)).text_size(rems(0.8)).text_color(warning).child(gone)))
             .child(card)
             .children(self.notice.clone().map(|notice| {
                 div()
@@ -1158,61 +1193,56 @@ impl AiAccess {
             }
             shown_rows += 1;
             let count = members.len();
-            let grant = match (group.allowed, &inherited) {
-                (true, Some(source)) => message("Direct grant + via {0}", &[&source]),
-                (true, None) => tr("Direct Group grant").to_owned(),
-                (false, Some(source)) => message("Via {0}", &[&source]),
-                (false, None) if partial => tr("Individual or subgroup grants").to_owned(),
-                (false, None) => String::new(),
-            };
+            let grant = access::source(group.allowed, inherited.as_deref()).unwrap_or_else(|| {
+                if partial { tr("Only some of its hosts or subgroups").to_owned() } else { String::new() }
+            });
             let synced = library
                 .groups
                 .get(&group.id)
                 .is_some_and(|place| place.synced);
             let (row, generation, own) = (group.clone(), rows.generation.clone(), group.allowed);
             let name = shown(&group.name);
-            let editing = self.editing_rules();
+            let service = self.service();
+            let editing = service == Service::Off;
             let action = if own {
                 ui::small_button(
                     ElementId::NamedInteger("ai-group-remove".into(), index as u64),
                     None,
-                    if editing { tr("Remove rule") } else { tr("Remove grant") },
+                    access::remove_label(service),
                 )
                 .ghost()
             } else if inherited.is_some() {
                 ui::small_button(
                     ElementId::NamedInteger("ai-group-separately".into(), index as u64),
                     None,
-                    if editing { tr("Add direct rule") } else { tr("Allow separately") },
+                    access::allow_label(service, "Allow separately"),
                 )
                 .ghost()
             } else {
                 ui::small_button(
                     ElementId::NamedInteger("ai-group-allow".into(), index as u64),
                     None,
-                    if editing { tr("Add rule") } else { tr("Allow Group") },
+                    access::allow_label(service, "Allow Group"),
                 )
                 .outline()
             }
             .disabled(unknown)
-            .on_click(cx.listener(move |this, _, window, cx| {
+            .on_click(cx.listener({
+                let inherited = inherited.clone();
+                move |this, _, window, cx| {
                 let (row, generation) = (row.clone(), generation.clone());
-                let done = if own && editing {
-                    message("Removed the direct rule for {0}. AI access is off.", &[&name])
-                } else if own {
-                    message("Removed the direct grant for {0}. Other grants still apply.", &[&name])
-                } else if editing {
-                    message("Saved the rule for {0} and its subgroups. AI access is off.", &[&name])
+                let done = removed(own, editing, &name, inherited.as_deref()).unwrap_or_else(|| if editing {
+                    message("Saved access for {0} and its subgroups. AI access is off.", &[&name])
                 } else {
                     message("Allowed {0}, including its subgroups.", &[&name])
-                };
+                });
                 this.grant(
                     move |core| core.set_ai_group_allowed(&row, &generation, !own),
                     done,
                     window,
                     cx,
                 );
-            }));
+            }}));
             list = list.child(
                 div()
                     .flex()
@@ -1220,6 +1250,8 @@ impl AiAccess {
                     .items_center()
                     .gap_x(rems(0.75))
                     .gap_y(rems(0.5))
+                    .relative()
+                    .children(super::frame::row_marker(&AiTarget::Group(group.id.clone()), cx))
                     .pl(rems(1. + depth.min(4) as f32 * 1.0667))
                     .pr(rems(1.))
                     .py(rems(0.75))
@@ -1265,7 +1297,7 @@ impl AiAccess {
                             .flex()
                             .items_center()
                             .gap(rems(0.5))
-                            .child(access_badge(self.status.as_ref().map(|status| status.enabled), allowed, partial, cx))
+                            .child(access_badge(self.service(), allowed, partial, cx))
                             .child(action),
                     ),
             );
@@ -1324,55 +1356,50 @@ impl AiAccess {
                 continue;
             }
             shown_rows += 1;
-            let grant = match (host.allowed, &source) {
-                (true, Some(source)) => message("Individual grant + via {0}", &[&source]),
-                (true, None) => tr("Individual grant").to_owned(),
-                (false, Some(source)) => message("Via {0}", &[&source]),
-                (false, None) => group_path.clone().unwrap_or_else(|| tr("Ungrouped").into()),
-            };
+            let grant = access::source(host.allowed, source.as_deref())
+                .unwrap_or_else(|| group_path.clone().unwrap_or_else(|| tr("Ungrouped").into()));
             let (id, own, name) = (host.id.clone(), host.allowed, shown(&host.name));
-            let editing = self.editing_rules();
+            let service = self.service();
+            let editing = service == Service::Off;
             let action = if own {
                 ui::small_button(
                     ElementId::NamedInteger("ai-host-remove".into(), index as u64),
                     None,
-                    if editing { tr("Remove rule") } else { tr("Remove direct grant") },
+                    access::remove_label(service),
                 )
                 .ghost()
             } else if host.inherited {
                 ui::small_button(
                     ElementId::NamedInteger("ai-host-separately".into(), index as u64),
                     None,
-                    if editing { tr("Add direct rule") } else { tr("Allow separately") },
+                    access::allow_label(service, "Allow separately"),
                 )
                 .ghost()
             } else {
                 ui::small_button(
                     ElementId::NamedInteger("ai-host-allow".into(), index as u64),
                     None,
-                    if editing { tr("Add rule") } else { tr("Allow host") },
+                    access::allow_label(service, "Allow host"),
                 )
                 .outline()
             }
             .disabled(unknown)
-            .on_click(cx.listener(move |this, _, window, cx| {
+            .on_click(cx.listener({
+                let source = source.clone();
+                move |this, _, window, cx| {
                 let id = id.clone();
-                let done = if own && editing {
-                    message("Removed the direct rule for {0}. AI access is off.", &[&name])
-                } else if own {
-                    message("Removed the individual grant for {0}. Other grants still apply.", &[&name])
-                } else if editing {
-                    message("Saved the rule for {0}. AI access is off.", &[&name])
+                let done = removed(own, editing, &name, source.as_deref()).unwrap_or_else(|| if editing {
+                    message("Saved access for {0}. AI access is off.", &[&name])
                 } else {
                     message("Allowed {0}.", &[&name])
-                };
+                });
                 this.grant(
                     move |core| core.set_ai_host_allowed(&id, !own),
                     done,
                     window,
                     cx,
                 );
-            }));
+            }}));
             list = list.child(
                 div()
                     .flex()
@@ -1380,6 +1407,8 @@ impl AiAccess {
                     .items_center()
                     .gap_x(rems(0.75))
                     .gap_y(rems(0.5))
+                    .relative()
+                    .children(super::frame::row_marker(&AiTarget::Host(host.id.clone()), cx))
                     .px(rems(1.))
                     .py(rems(0.75))
                     .when(shown_rows > 1, |row| row.border_t_1().border_color(border))
@@ -1418,7 +1447,7 @@ impl AiAccess {
                             .flex()
                             .items_center()
                             .gap(rems(0.5))
-                            .child(access_badge(self.status.as_ref().map(|status| status.enabled), allowed, false, cx))
+                            .child(access_badge(self.service(), allowed, false, cx))
                             .child(action),
                     ),
             );
@@ -1469,7 +1498,7 @@ impl AiAccess {
                 .px(rems(1.))
                 .pt(rems(0.75))
                 .child(hint(
-                    tr("Direct SQL grants allow reads and requests for writes. Every write requires approval. Local port management follows the database route."),
+                    tr("Direct SQL access allows reads and requests for writes. Every write requires approval. Local port management follows the database route."),
                     cx,
                 ))
                 .child(Input::new(&self.database_search).h(rems(2.)).text_size(rems(0.875))),
@@ -1492,7 +1521,7 @@ impl AiAccess {
         for (index, (row, place)) in visible.into_iter().enumerate() {
             let granted = row.allowed;
             let route = route_access(place.route_host.as_deref(), &rows.hosts);
-            let sql = sql_status(status.map(|status| status.enabled), granted, route);
+            let sql = sql_status(self.service(), granted, route);
             // The route's line says what the grant still needs, as the database's details do.
             let route_line = match route {
                 RouteAccess::Refused if granted => message("{0} · Host access required", &[&shown(&place.route)]),
@@ -1508,6 +1537,8 @@ impl AiAccess {
                     .items_start()
                     .justify_between()
                     .gap(rems(0.75))
+                    .relative()
+                    .children(super::frame::row_marker(&AiTarget::Database(row.id.clone()), cx))
                     .px(rems(1.))
                     .py(rems(0.75))
                     .when(index > 0, |row| row.border_t_1().border_color(border))
@@ -1550,7 +1581,7 @@ impl AiAccess {
                                     .flex()
                                     .flex_col()
                                     .text_size(rems(0.75))
-                                    .child(div().text_color(muted).child(tr("Direct SQL")))
+                                    .child(div().text_color(muted).child(tr("Direct SQL access")))
                                     .child(div().font_weight(FontWeight::MEDIUM).child(sql)),
                             )
                             .when(!place.route.is_empty(), |column| column.child(small(route_line)))
@@ -1565,7 +1596,7 @@ impl AiAccess {
                             .items_center()
                             .gap(rems(0.5))
                             .text_size(rems(0.75))
-                            .child(if self.editing_rules() { tr("Saved SQL rule") } else { tr("Direct SQL grant") })
+                            .child(tr("Allow"))
                             .child(
                                 Switch::new(ElementId::NamedInteger(
                                     "ai-database".into(),
@@ -2264,6 +2295,28 @@ impl AiAccess {
     }
 }
 
+/// Whether the lists have a row for `target`: a host or a Group of the library, or a database Lunport can run SQL on.
+fn lists(rows: &AccessRows, library: &Library, target: &AiTarget) -> bool {
+    match target {
+        AiTarget::Host(id) => rows.hosts.iter().any(|row| &row.id == id),
+        AiTarget::Group(id) => rows.groups.iter().any(|row| &row.id == id),
+        AiTarget::Database(id) => {
+            rows.databases.iter().any(|row| &row.id == id)
+                && library.databases.get(id).is_none_or(DatabasePlace::grants_sql)
+        }
+    }
+}
+
+/// What the page says once a host's or a Group's own access was removed, `None` when that is not what happened. `via` is the
+/// Group that still allows it; while AI access is `off` nothing is allowed either way.
+fn removed(own: bool, off: bool, name: &str, via: Option<&str>) -> Option<String> {
+    own.then(|| match (off, via) {
+        (true, _) => message("Removed the saved access for {0}. AI access is off.", &[&name]),
+        (false, Some(group)) => message("Removed the direct access for {0}. It is still allowed via {1}.", &[&name, &group]),
+        (false, None) => message("Removed the direct access for {0}.", &[&name]),
+    })
+}
+
 /// The single-file transfer limit the field holds, in MiB, when it is one Lunport accepts: 1 to 10,240.
 fn transfer_limit(text: &str) -> Option<u32> {
     text.trim().parse().ok().filter(|limit| (1..=10_240).contains(limit))
@@ -2305,68 +2358,12 @@ fn empty_line(text: &'static str, cx: &App) -> Div {
         .child(text)
 }
 
-/// How the host a database goes through stands for an AI client.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RouteAccess {
-    /// It goes through no host, or through one the client is allowed.
-    Open,
-    /// The host it goes through is no longer in the library.
-    Missing,
-    /// The client is not allowed the host it goes through.
-    Refused,
-}
-
-/// How the host `host` stands, by the hosts' grants: a database that names none goes through none.
-fn route_access(host: Option<&str>, hosts: &[ai::AccessRow]) -> RouteAccess {
-    let Some(host) = host else {
-        return RouteAccess::Open;
-    };
-    match hosts.iter().find(|row| row.id == host) {
-        None => RouteAccess::Missing,
-        Some(row) if row.allowed || row.inherited => RouteAccess::Open,
-        Some(_) => RouteAccess::Refused,
-    }
-}
-
-/// What keeps an AI client from a database whatever its own grant says. `on` is whether AI access is on, `None` while that is
-/// not known.
-pub(crate) fn access_block(on: Option<bool>, route: RouteAccess) -> Option<&'static str> {
-    match (on, route) {
-        (None, _) => Some(tr("Status unavailable")),
-        (Some(false), _) => Some(tr("Paused")),
-        (Some(true), RouteAccess::Missing) => Some(tr("Route unavailable")),
-        (Some(true), RouteAccess::Refused) => Some(tr("Blocked by route")),
-        (Some(true), RouteAccess::Open) => None,
-    }
-}
-
-/// What a database's Direct SQL line says: `granted` is whether its own grant is on.
-pub(crate) fn sql_status(on: Option<bool>, granted: bool, route: RouteAccess) -> &'static str {
-    match on {
-        None => tr("Status unavailable"),
-        Some(_) if !granted => tr("Not granted"),
-        Some(_) => access_block(on, route).unwrap_or(tr("Allowed")),
-    }
-}
-
-/// Distinguish a saved rule from a live permission while AI access is off.
-fn access_label(on: Option<bool>, allowed: bool, partial: bool) -> &'static str {
-    match on {
-        None => tr("Unavailable"),
-        Some(false) if allowed || partial => tr("Rule saved"),
-        Some(false) => tr("No rule"),
-        Some(_) if allowed => tr("Allowed"),
-        Some(true) if partial => tr("Partial"),
-        Some(_) => tr("Not allowed"),
-    }
-}
-
 /// Whether a host or Group is allowed, as a badge: tinted with the success colour when it is, the primary one when only some of a
-/// Group's members are, and plain while AI access is off or its status is not known (`on`).
-fn access_badge(on: Option<bool>, allowed: bool, partial: bool, cx: &App) -> Div {
+/// Group's members are, and plain while AI clients are not served or that is not known.
+fn access_badge(service: Service, allowed: bool, partial: bool, cx: &App) -> Div {
     let theme = cx.theme();
     let tint = |color: Hsla| (color.opacity(0.25), color.opacity(0.1), color);
-    let live = on == Some(true);
+    let live = service == Service::On;
     let (line, ground, text) = if live && allowed {
         tint(theme.success)
     } else if live && partial {
@@ -2392,7 +2389,7 @@ fn access_badge(on: Option<bool>, allowed: bool, partial: bool, cx: &App) -> Div
         .when(live && allowed, |badge| {
             badge.child(ui::icon("check").size(rems(0.75)))
         })
-        .child(access_label(on, allowed, partial))
+        .child(row_label(service, allowed, partial))
 }
 
 impl Render for AiAccess {
@@ -2448,7 +2445,7 @@ impl Render for AiAccess {
         let enabled = status.as_ref().is_some_and(|status| status.enabled);
         let mut access = settings_group(cx).child(super::frame::row(
             tr("Enable AI access"),
-            Some(tr("Controls local MCP requests on this device. Turning it off cancels pending requests and keeps your saved rules.").into()),
+            Some(tr("Controls local MCP requests on this device. Turning it off cancels pending requests and keeps the access you saved.").into()),
             Switch::new("ai-enabled")
                 .checked(enabled)
                 .disabled(status.is_none())
@@ -2482,7 +2479,7 @@ impl Render for AiAccess {
                             })),
                     ),
             );
-        } else if enabled && !status.as_ref().is_some_and(|status| status.bridge_active) {
+        } else if self.service() == Service::Down {
             access = access.child(
                 div()
                     .px(rems(0.75))
@@ -2499,16 +2496,13 @@ impl Render for AiAccess {
         if let (Some(state), Some(rows)) = (&status, &self.rows) {
             let hosts = rows.hosts.iter().filter(|host| host.allowed || host.inherited).count();
             let databases = rows.databases.iter().filter(|db| db.allowed).count();
-            let grants = message(
-                if databases == 1 { "{0} database grant" } else { "{0} database grants" },
-                &[&databases],
-            );
-            let summary = format!(
-                "{} · {} · {grants}",
-                if !state.enabled { tr("AI access is off. Saved rules") }
-                else if !state.bridge_active { tr("AI service unavailable. Configured") }
-                else { tr("AI access is on. Configured") },
-                crate::i18n::host_count(hosts),
+            let summary = message(
+                match Service::of(state) {
+                    Service::Off => "AI access is off. Hosts with saved access: {0} · Databases with saved access: {1}",
+                    Service::Down => "The AI service is unavailable. Allowed hosts: {0} · Allowed databases: {1}",
+                    _ => "AI access is on. Allowed hosts: {0} · Allowed databases: {1}",
+                },
+                &[&hosts, &databases],
             );
             access = access.child(
                 div()
@@ -2811,38 +2805,49 @@ mod tests {
     }
 
     #[test]
-    fn a_database_is_blocked_by_a_route_host_the_client_is_not_allowed() {
-        use RouteAccess::{Missing, Open, Refused};
-        assert_eq!(sql_status(None, true, Open), "Status unavailable");
-        assert_eq!(sql_status(Some(true), false, Refused), "Not granted");
-        assert_eq!(sql_status(Some(false), true, Refused), "Paused");
-        assert_eq!(sql_status(Some(true), true, Missing), "Route unavailable");
-        assert_eq!(sql_status(Some(true), true, Refused), "Blocked by route");
-        assert_eq!(sql_status(Some(true), true, Open), "Allowed");
-        assert_eq!(access_block(Some(true), Open), None);
-        assert_eq!(access_block(Some(false), Open), Some("Paused"));
+    fn removing_direct_access_says_what_still_allows_the_host_or_group() {
+        assert_eq!(removed(false, false, "web-1", None), None);
+        assert_eq!(removed(false, true, "web-1", Some("Production")), None);
+        assert_eq!(removed(true, false, "web-1", None).as_deref(), Some("Removed the direct access for web-1."));
+        assert_eq!(
+            removed(true, false, "web-1", Some("Production")).as_deref(),
+            Some("Removed the direct access for web-1. It is still allowed via Production.")
+        );
+        // While AI access is off nothing is allowed, whatever a Group says.
+        assert_eq!(
+            removed(true, true, "web-1", Some("Production")).as_deref(),
+            Some("Removed the saved access for web-1. AI access is off.")
+        );
     }
 
     #[test]
-    fn a_route_host_is_open_when_allowed_itself_or_through_a_group() {
-        let row = |id: &str, allowed, inherited| ai::AccessRow { id: id.into(), name: id.into(), allowed, inherited };
-        let hosts = [row("host-own", true, false), row("host-group", false, true), row("host-none", false, false)];
-        assert_eq!(route_access(None, &hosts), RouteAccess::Open);
-        assert_eq!(route_access(Some("host-own"), &hosts), RouteAccess::Open);
-        assert_eq!(route_access(Some("host-group"), &hosts), RouteAccess::Open);
-        assert_eq!(route_access(Some("host-none"), &hosts), RouteAccess::Refused);
-        assert_eq!(route_access(Some("host-gone"), &hosts), RouteAccess::Missing);
-    }
+    fn a_row_to_open_on_is_one_the_lists_show() {
+        let row = |id: &str| ai::AccessRow { id: id.into(), name: id.into(), allowed: false, inherited: false };
+        let rows = AccessRows {
+            generation: "7".into(),
+            hosts: vec![row("host-web")],
+            groups: vec![ai::GroupAccessRow {
+                id: "group-production".into(),
+                scope: ai::HostScope::Local,
+                name: "Production".into(),
+                allowed: true,
+            }],
+            databases: vec![row("database-orders"), row("database-legacy"), row("database-new")],
+        };
+        let mut library = Library::default();
+        library.databases.insert("database-orders".into(), DatabasePlace { sql: true, ..Default::default() });
+        library.databases.insert("database-legacy".into(), DatabasePlace::default());
 
-    #[test]
-    fn inactive_grants_are_saved_rules_while_sql_is_paused() {
-        assert_eq!(access_label(None, true, false), "Unavailable");
-        assert_eq!(access_label(Some(true), true, false), "Allowed");
-        assert_eq!(access_label(Some(true), false, true), "Partial");
-        assert_eq!(access_label(Some(true), false, false), "Not allowed");
-        assert_eq!(access_label(Some(false), true, false), "Rule saved");
-        assert_eq!(access_label(Some(false), false, true), "Rule saved");
-        assert_eq!(access_label(Some(false), false, false), "No rule");
+        assert!(lists(&rows, &library, &AiTarget::Host("host-web".into())));
+        assert!(!lists(&rows, &library, &AiTarget::Host("host-gone".into())));
+        assert!(lists(&rows, &library, &AiTarget::Group("group-production".into())));
+        assert!(!lists(&rows, &library, &AiTarget::Group("host-web".into())));
+        assert!(lists(&rows, &library, &AiTarget::Database("database-orders".into())));
+        // A database Lunport cannot run SQL on has no row, and one deleted since has none either.
+        assert!(!lists(&rows, &library, &AiTarget::Database("database-legacy".into())));
+        assert!(!lists(&rows, &library, &AiTarget::Database("database-gone".into())));
+        // One the library no longer describes keeps its row, so that its access can still be removed.
+        assert!(lists(&rows, &library, &AiTarget::Database("database-new".into())));
     }
 
     #[test]

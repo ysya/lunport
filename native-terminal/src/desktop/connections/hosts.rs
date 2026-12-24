@@ -12,6 +12,7 @@ use gpui_component::{
     select::{SearchableVec, Select, SelectItem, SelectState},
 };
 use lunport_service::desktop_core::{ConnectionCheck, EditableHost, HostAuthentication, HostCheckTarget};
+use crate::settings::access::{self, HostStep, Service, Weight};
 
 /// The name the cards and Group rows share, so that their own actions appear while the pointer is over them.
 const CARD: &str = "host-card";
@@ -59,6 +60,16 @@ pub(super) struct HostCheck {
     generation: u64,
     busy: bool,
     outcome: Option<ConnectionCheck>,
+    error: Option<String>,
+}
+
+/// A change the details make to a host's AI access.
+pub(super) struct AiChange {
+    host: String,
+    /// The change was made and the library is being read again, so the details still show what was true before it.
+    written: bool,
+    /// Until the library has been read again the button stays off, so that a second press cannot undo the first.
+    busy: bool,
     error: Option<String>,
 }
 
@@ -120,6 +131,228 @@ impl Connections {
             }
         }
         Some(section)
+    }
+
+    /// What AI clients may do with the host whose details are open, and the one step that changes it from here. The settings
+    /// stay the place where everything else about AI access is changed, and the box opens them on this host's row.
+    pub(super) fn host_ai_access(&self, host: &HostCard, cx: &mut Context<Self>) -> Option<Div> {
+        let (service, mode) = self.entries.as_ref()?.ai?;
+        // A host the access rows do not list is one whose access could not be read.
+        let unknown = access::HostAccess::default();
+        let (service, allowed) = match &host.ai {
+            Some(allowed) => (service, allowed),
+            None => (Service::Unknown, &unknown),
+        };
+        let theme = cx.theme();
+        let (border, muted, warning, danger, success) =
+            (theme.border, theme.muted_foreground, theme.warning, theme.danger, theme.success);
+        let change = self.ai_change.as_ref().filter(|change| change.host == host.id);
+        let busy = self.ai_change.as_ref().is_some_and(|change| change.busy);
+        let source = access::source(allowed.direct, allowed.via());
+        let live = service == Service::On && allowed.allowed();
+        let state = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x(rems(0.375))
+            .text_size(rems(0.8))
+            .when(live, |state| state.child(ui::icon("check").size(rems(0.875)).text_color(success)))
+            .child(div().font_weight(FontWeight::MEDIUM).child(access::state(service, allowed.allowed())))
+            .children(source.map(|source| div().text_color(muted).child(format!("· {source}"))));
+        let notes = access::host_notes(service, mode, allowed).into_iter().map(|(text, weight)| {
+            ui::hint(text, cx).when(weight == Weight::Warning, |note| note.text_color(warning))
+        });
+        let id = host.id.clone();
+        let step = match access::host_step(service, allowed) {
+            HostStep::Nothing => None,
+            HostStep::Allow => Some(
+                ui::small_button("details-ai-allow", busy.then_some("loader-circle"), access::allow_label(service, "Allow host"))
+                    .outline()
+                    .disabled(busy)
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_host_ai(id.clone(), true, cx))),
+            ),
+            HostStep::RemoveDirect => Some(
+                ui::small_button("details-ai-remove", busy.then_some("loader-circle"), access::remove_label(service))
+                    .outline()
+                    .disabled(busy)
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_host_ai(id.clone(), false, cx))),
+            ),
+            HostStep::ViewGroup => {
+                // A Group the library does not name has no row to open on; the host's own row says the same.
+                let target = allowed
+                    .group
+                    .as_ref()
+                    .map_or_else(|| settings::AiTarget::Host(id.clone()), |(group, _)| settings::AiTarget::Group(group.clone()));
+                Some(
+                    ui::small_button("details-ai-group", None, tr("View Group access"))
+                        .outline()
+                        .on_click(move |_, _, cx| settings::open_ai_access_at(target.clone(), cx)),
+                )
+            }
+        };
+        let steps = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(rems(0.5))
+            .children(step)
+            .when(service == Service::Off, |steps| {
+                steps.child(
+                    ui::small_button("details-ai-switch", None, tr("Open AI access"))
+                        .ghost()
+                        .on_click(|_, _, cx| settings::open_ai_access(cx)),
+                )
+            });
+        let manage = host.id.clone();
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(rems(0.5))
+                .p(rems(0.75))
+                .border_1()
+                .border_color(border)
+                .rounded(rems(0.5))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(rems(0.5))
+                        .child(div().text_size(rems(0.875)).font_weight(FontWeight::MEDIUM).child(tr("AI access")))
+                        .child(
+                            ui::small_button("details-ai-manage", None, tr("Manage AI access"))
+                                .outline()
+                                .on_click(move |_, _, cx| {
+                                    settings::open_ai_access_at(settings::AiTarget::Host(manage.clone()), cx)
+                                }),
+                        ),
+                )
+                .child(state)
+                .children(notes)
+                .child(steps)
+                .children(change.and_then(|change| change.error.as_deref()).map(|error| {
+                    ui::hint(crate::ai_request::reveal(error), cx).text_color(danger)
+                })),
+        )
+    }
+
+    /// Gives the host AI access of its own or takes it away, as its row in the AI access settings does. Taking it away also
+    /// withdraws what an AI client waits for on the host.
+    fn set_host_ai(&mut self, id: String, allowed: bool, cx: &mut Context<Self>) {
+        let Source::Owned { core, .. } = cx.global::<Windows>().source.clone() else {
+            return;
+        };
+        if self.ai_change.as_ref().is_some_and(|change| change.busy) {
+            return;
+        }
+        self.ai_change = Some(AiChange { host: id.clone(), written: false, busy: true, error: None });
+        let host = id.clone();
+        let work = cx.background_executor().spawn(async move { core.set_ai_host_allowed(&host, allowed) });
+        cx.spawn(async move |view, cx| {
+            let result = work.await;
+            let _ = view.update(cx, |this, cx| {
+                if let Some(change) = this.ai_change.as_mut().filter(|change| change.host == id) {
+                    change.written = true;
+                    change.error = result.err();
+                }
+                this.refresh(cx);
+                // A request the change withdrew leaves its window.
+                cx.defer(crate::ai_request::sync);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Lets the details change AI access again once the library read after a change shows what the change left. A change that
+    /// went through is forgotten; one that failed keeps its reason.
+    pub(super) fn settle_ai_change(&mut self) {
+        if let Some(change) = self.ai_change.as_mut().filter(|change| change.written) {
+            change.busy = false;
+            if change.error.is_none() {
+                self.ai_change = None;
+            }
+        }
+    }
+
+    /// The AI access of the hosts in the state the interface preview names, set in the preview's own unsaved access so that
+    /// the buttons and the settings they open act on what is shown. `details-ai…` opens the details of `host`, which is in
+    /// `group`; `hosts-ai…` only marks the cards. Two states cannot be set there and are made up in what the window read:
+    /// `details-ai-down` and `details-ai-unavailable`.
+    #[cfg(debug_assertions)]
+    pub(super) fn preview_ai(&mut self, state: &str, host: &str, group: &str, cx: &mut Context<Self>) {
+        use lunport_service::desktop_core::ai::ApprovalMode;
+        let Source::Owned { core, .. } = cx.global::<Windows>().source.clone() else {
+            return;
+        };
+        let cards = state.starts_with("hosts-ai");
+        if !cards {
+            self.selected = Some(host.into());
+            self.inspected = Some(host.into());
+        }
+        let made_up = match state {
+            "details-ai-down" => Some(Service::Down),
+            "details-ai-unavailable" => Some(Service::Unknown),
+            _ => None,
+        };
+        if let Some(service) = made_up {
+            self.ai_preview = Some((service, host.into()));
+            self.make_up_ai();
+            return cx.notify();
+        }
+        // Whether AI access is on, the host's own access, its Group's, and Auto-log.
+        let (on, direct, via, auto) = match state {
+            "details-ai-direct" => (true, true, false, false),
+            "details-ai-group" | "hosts-ai" => (true, false, true, false),
+            "details-ai-both" => (true, true, true, false),
+            "details-ai-paused" => (false, true, false, false),
+            "hosts-ai-paused" => (false, false, true, false),
+            "details-ai-off" => (false, false, false, false),
+            "details-ai-auto-log" => (true, false, false, true),
+            "details-ai-auto-log-allowed" => (true, true, false, true),
+            _ => (true, false, false, false),
+        };
+        let (host, group) = (host.to_owned(), group.to_owned());
+        let work = cx.background_executor().spawn(async move {
+            core.set_ai_enabled(on)?;
+            core.set_ai_approval_mode(if auto { ApprovalMode::AutoLog } else { ApprovalMode::Ask }, auto)?;
+            let rows = core.ai_access_rows()?;
+            for row in &rows.hosts {
+                // The cards show a host with access of its own beside one a Group allows.
+                core.set_ai_host_allowed(&row.id, if row.id == host { direct } else { cards })?;
+            }
+            if let Some(row) = rows.groups.iter().find(|row| row.id == group) {
+                core.set_ai_group_allowed(row, &rows.generation, via)?;
+            }
+            Ok::<_, String>(())
+        });
+        cx.spawn(async move |view, cx| {
+            let result = work.await;
+            let _ = view.update(cx, |view, cx| {
+                view.refresh(cx);
+                if let Err(error) = result {
+                    eprintln!("{error}");
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Puts the state of AI access the interface preview made up over what the window read, each time it reads the library.
+    #[cfg(debug_assertions)]
+    pub(super) fn make_up_ai(&mut self) {
+        let (Some((service, host)), Some(entries)) = (&self.ai_preview, &mut self.entries) else {
+            return;
+        };
+        entries.ai = Some((*service, Default::default()));
+        if let Some(card) = entries.hosts.iter_mut().find(|card| &card.id == host) {
+            // Access the host has of its own while the service is down; nothing that could be read otherwise.
+            let mut allowed = access::HostAccess::default();
+            allowed.direct = true;
+            card.ai = (*service == Service::Down).then_some(allowed);
+        }
     }
 
     fn check_inspected_host(&mut self, cx: &mut Context<Self>) {
@@ -684,6 +917,12 @@ impl Connections {
             if host.user.is_empty() { String::new() } else { format!(" · {}", host.user) }
         );
         let path = if host.path.is_empty() { tr("Ungrouped").to_owned() } else { host.path.clone() };
+        // A host that access is saved for carries a mark, faded while that access does not apply.
+        let ai_mark = self.entries.as_ref().and_then(|entries| entries.ai).and_then(|(service, _)| {
+            let mark = access::host_mark(service, host.ai.as_ref()?)?;
+            Some((mark, service == Service::On))
+        });
+        let success = theme.success;
         let mut actions = div().flex_none().flex().items_center().pr(rems(0.4));
         if !selecting {
             let view = cx.weak_entity();
@@ -826,6 +1065,19 @@ impl Connections {
                                     .text_color(muted)
                                     .child(div().truncate().child(connection)),
                             )
+                            .when_some(ai_mark, |line, (mark, live)| {
+                                line.child(
+                                    div()
+                                        .id(ElementId::NamedInteger("host-ai".into(), index as u64))
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .text_color(if live { success } else { muted })
+                                        .when(!live, |mark| mark.opacity(0.55))
+                                        .child(ui::icon("bot").size(rems(0.8)))
+                                        .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(mark.clone()).build(window, cx)),
+                                )
+                            })
                             .when(!host.ready, |line| {
                                 line.child(
                                     div()

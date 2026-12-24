@@ -19,9 +19,9 @@ use gpui_component::{
     button::ButtonVariants,
     input::{InputEvent, InputState},
 };
+use crate::settings::access;
 use lunport_service::desktop_core::{
     DesktopCore,
-    ai::AccessRows,
     earlier_connections::{EarlierConnectionsStatus, earlier_connections_notice},
     database_editor::{
         DatabaseKind, DatabaseNetwork, EditableDatabase, LoginChange, PasswordState,
@@ -142,7 +142,7 @@ struct Drawer {
 struct Selection {
     id: String,
     editable: Option<Result<(EditableDatabase, PasswordState), String>>,
-    ai: Option<Result<(bool, AccessRows), String>>,
+    ai: Option<Result<access::Reading, String>>,
     profile: Option<String>,
 }
 
@@ -336,9 +336,7 @@ impl DatabasesPage {
                     if crate::workspace::SsmDraft::previewing() { return Some("default".into()); }
                     lunport_service::aws::bound_rds_profile(&target.account_id, &target.region, &server.host, server.port).ok()
                 });
-                let ai = core
-                    .ai_status()
-                    .and_then(|status| Ok((status.enabled, core.ai_access_rows()?)));
+                let ai = access::Reading::take(&core);
                 (id, editable, ai, profile)
             });
             cx.spawn(async move |page, cx| {
@@ -1537,40 +1535,34 @@ impl DatabasesPage {
         let host = route_host(database);
         let alias = host.and_then(|host| library.alias(host));
         let private = database.network == DatabaseNetwork::Private;
-        let host_row = host.zip(read).and_then(|(host, (_, rows))| rows.hosts.iter().find(|row| row.id == host));
-        let direct_host = host_row.is_some_and(|row| row.allowed);
-        let group = host.zip(read).and_then(|(host, (_, rows))| {
-            library.groups_of(host).into_iter().find(|(id, _)| {
-                rows.groups.iter().any(|group| group.id == *id && group.allowed)
-            })
+        // The host the database goes through, as its own details say it: allowed itself, through a Group, or not.
+        let route_host = host.zip(read).and_then(|(host, read)| {
+            access::HostAccess::of(&read.rows, host, &library.groups_of(host))
         });
-        let route_allowed = !private || direct_host || group.is_some();
-        let granted = read.is_some_and(|(_, rows)| {
-            rows.databases.iter().any(|row| row.id == database.id && row.allowed)
+        let route_allowed = !private || route_host.as_ref().is_some_and(access::HostAccess::allowed);
+        let granted = read.is_some_and(|read| {
+            read.rows.databases.iter().any(|row| row.id == database.id && row.allowed)
         });
         // The same words as the database's row in Settings → AI access.
         let route_access = if private && alias.is_none() {
-            crate::settings::RouteAccess::Missing
+            access::RouteAccess::Missing
         } else if route_allowed {
-            crate::settings::RouteAccess::Open
+            access::RouteAccess::Open
         } else {
-            crate::settings::RouteAccess::Refused
+            access::RouteAccess::Refused
         };
-        let on = read.map(|(on, _)| *on);
-        let blocked = crate::settings::access_block(on, route_access);
-        let sql = crate::settings::sql_status(on, granted, route_access);
+        let service = read.map_or(access::Service::Unknown, |read| read.service);
+        let blocked = access::access_block(service, route_access);
+        let sql = access::sql_status(service, granted, route_access);
         let port = if database.local_port.is_none() {
             tr("No port configured")
         } else {
             blocked.unwrap_or(if view.blocked { tr("Needs sync review to start") } else { tr("Allowed") })
         };
-        let source = if direct_host {
-            tr("Host grant").to_owned()
-        } else if let Some((_, name)) = group {
-            message("Group {0}", &[&shown(name)])
-        } else {
-            tr("Host access required").to_owned()
-        };
+        let source = route_host
+            .as_ref()
+            .and_then(|host| access::source(host.direct, host.via()))
+            .map_or_else(|| tr("Host access required").to_owned(), |source| message("Host allowed: {0}", &[&source]));
         let route = match alias {
             Some(alias) => Some(message("Via {0}{1}", &[&shown(alias), &(if read.is_some() { format!(" · {source}") } else { String::new() })])),
             None if private => Some(tr("Route host unavailable").to_owned()),
@@ -1593,8 +1585,8 @@ impl DatabasesPage {
                     .flex_wrap()
                     .gap_x(rems(1.25))
                     .gap_y(rems(0.25))
-                    .child(fact(tr("Direct SQL"), sql))
-                    .when(kind == DatabaseKind::CloudSql, |facts| facts.child(fact(tr("Local port"), port))),
+                    .child(fact(tr("Direct SQL access"), sql))
+                    .when(kind == DatabaseKind::CloudSql, |facts| facts.child(fact(tr("Local port access"), port))),
             )
             .children(route.map(|route| div().text_color(muted).child(route)))
             .when(kind == DatabaseKind::Postgres, |summary| {
@@ -1627,7 +1619,12 @@ impl DatabasesPage {
                     .child(
                         ui::small_button("database-ai-access", None, tr("Manage AI access"))
                             .outline()
-                            .on_click(|_, _, cx| crate::settings::open_ai_access(cx)),
+                            .on_click({
+                                let id = database.id.clone();
+                                move |_, _, cx| {
+                                    crate::settings::open_ai_access_at(crate::settings::AiTarget::Database(id.clone()), cx)
+                                }
+                            }),
                     ),
             )
             .child(summary)
