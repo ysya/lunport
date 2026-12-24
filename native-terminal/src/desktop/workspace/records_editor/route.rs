@@ -17,6 +17,37 @@ const LOCAL: &str = "Saved on this computer only.";
 /// The account, project and OS Login setting a Use OS Login username note speaks of.
 type NoteKey = (Option<String>, String, bool);
 
+/// What can keep a host's route from being saved.
+#[derive(Default)]
+struct Blocks {
+    reading: bool,
+    unavailable: bool,
+    paused: bool,
+    problem: Option<String>,
+    checking: bool,
+    jumps: bool,
+}
+
+/// The first of them, as the sentence that tells what to wait for or to change. What Lunport is still doing or cannot do now
+/// comes before what the person has to fill in, and the fields come before the settings further down.
+fn first_blocker(blocks: Blocks) -> Option<String> {
+    if blocks.reading {
+        Some(tr("Loading…").into())
+    } else if blocks.unavailable {
+        Some(tr("This host changed or became unavailable. Your draft and saved revision are retained.").into())
+    } else if blocks.paused {
+        Some(tr(SYNC_PAUSED).into())
+    } else if blocks.problem.is_some() {
+        blocks.problem
+    } else if blocks.checking {
+        Some(tr("Checking…").into())
+    } else {
+        blocks
+            .jumps
+            .then(|| tr("Remove jump hosts in Advanced SSH settings before using SSM.").into())
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Via {
     Address,
@@ -580,8 +611,8 @@ impl RecordsEditor {
         )
     }
 
-    /// What the route lets the editor say above its sections: that the library's writes keep the route as it is, that the route
-    /// could not be read, and what the edited route still needs.
+    /// What the route lets the editor say above its sections: that the library's writes keep the route as it is, or that the
+    /// route could not be read. What the edited route still needs is said at the editor's foot, beside Save.
     pub(super) fn route_status(&self, cx: &mut Context<Self>) -> Option<Div> {
         let theme = cx.theme();
         let line = |text: String, color| {
@@ -595,14 +626,10 @@ impl RecordsEditor {
         if self.route.begun.is_some() && !self.route.writable() {
             return Some(line(tr(SYNC_PAUSED).into(), theme.danger));
         }
-        if let Some(error) = &self.route.failed {
-            return Some(line(crate::ai_request::reveal(error), theme.danger));
-        }
-        let saved = matches!(self.edit, Edit::Host(_));
-        if self.route.unsaved(self.expected_route(), saved, cx) || self.route.via == Via::Ssm {
-            return self.route.problem(cx).map(|problem| line(problem, theme.muted_foreground));
-        }
-        None
+        self.route
+            .failed
+            .as_ref()
+            .map(|error| line(crate::ai_request::reveal(error), theme.danger))
     }
 
     pub(super) fn route_notice(&self, cx: &mut Context<Self>) -> Option<Div> {
@@ -627,17 +654,21 @@ impl RecordsEditor {
         })
     }
 
-    /// Whether Save must wait: the route is still being read, a route change cannot be written now, or the IAP route the draft
-    /// would save is not acceptable yet.
-    pub(super) fn route_blocks_save(&self, cx: &App) -> bool {
-        if self.route.reading() || self.route.unavailable() {
-            return true;
-        }
+    /// Why Save must wait, in a sentence for the editor's foot: the route is still being read, a route change cannot be written
+    /// now, the route the draft would save is not acceptable yet, or an AWS check or a jump host stands in the way.
+    pub(super) fn save_blocker(&self, cx: &App) -> Option<String> {
         let changed = matches!(self.route.change(self.expected_route(), cx), Ok(Some(_)));
-        (changed && !self.route.writable()) || self.route.problem(cx).is_some()
-            || (self.route.via == Via::Ssm && (self.route.ssm.as_ref().is_some_and(|fields| fields.checking())
-                || self.details.as_ref().is_some_and(DetailFields::has_jumps)))
+        let ssm = self.route.via == Via::Ssm;
+        first_blocker(Blocks {
+            reading: self.route.reading(),
+            unavailable: self.route.unavailable(),
+            paused: changed && !self.route.writable(),
+            problem: self.route.problem(cx),
+            checking: ssm && self.route.ssm.as_ref().is_some_and(|fields| fields.checking()),
+            jumps: ssm && self.details.as_ref().is_some_and(DetailFields::has_jumps),
+        })
     }
+
 
     /// The bordered Connect via block: what the choice means, the choice itself, and the fields of the one chosen: the hostname
     /// beside the port, or the IAP route with the instance in the hostname's place.
@@ -754,5 +785,39 @@ impl RecordsEditor {
                     .child(port),
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_foot_names_the_first_thing_that_keeps_a_route_from_being_saved() {
+        assert_eq!(first_blocker(Blocks::default()), None);
+        let problem = || Some("Choose an AWS profile on this computer before connecting.".to_owned());
+        // What Lunport is still reading, or cannot write, comes before what is left to fill in.
+        assert_eq!(
+            first_blocker(Blocks { reading: true, problem: problem(), ..Blocks::default() }).as_deref(),
+            Some(tr("Loading…"))
+        );
+        assert_eq!(
+            first_blocker(Blocks { paused: true, problem: problem(), ..Blocks::default() }).as_deref(),
+            Some(tr(SYNC_PAUSED))
+        );
+        // A field comes before a running check and before the jump hosts further down.
+        assert_eq!(
+            first_blocker(Blocks { problem: problem(), checking: true, jumps: true, ..Blocks::default() }),
+            problem()
+        );
+        assert_eq!(
+            first_blocker(Blocks { checking: true, jumps: true, ..Blocks::default() }).as_deref(),
+            Some(tr("Checking…"))
+        );
+        assert_eq!(
+            first_blocker(Blocks { jumps: true, ..Blocks::default() }).as_deref(),
+            Some(tr("Remove jump hosts in Advanced SSH settings before using SSM."))
+        );
+        assert!(first_blocker(Blocks { unavailable: true, ..Blocks::default() }).is_some());
     }
 }

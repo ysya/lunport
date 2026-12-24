@@ -156,12 +156,15 @@ impl Render for RecordsEditor {
         if recovering {
             return editor;
         }
-        let state = match (&self.edit, saved) {
-            (_, Some(true)) => tr("Saved to your library"),
-            (_, Some(false)) => tr("Unsaved changes"),
-            _ => tr("Save this host before connecting."),
+        // What keeps the host from being saved stands beside the buttons it disables.
+        let blocker = self.save_blocker(cx);
+        let state: SharedString = match (&blocker, saved) {
+            (Some(blocker), _) => blocker.clone().into(),
+            (None, Some(true)) => tr("Saved to your library").into(),
+            (None, Some(false)) => tr("Unsaved changes").into(),
+            (None, None) => tr("Save this host before connecting.").into(),
         };
-        let can_save = !self.saving && saved != Some(true) && !self.route_blocks_save(cx);
+        let can_save = !self.saving && saved != Some(true) && blocker.is_none();
         let save = if self.saving { tr("Saving…") } else { tr("Save host") };
         editor = editor.key_context("LibraryEditor")
             .on_action(cx.listener(move |this, _: &crate::connections::SaveEditor, _, cx| {
@@ -183,7 +186,7 @@ impl Render for RecordsEditor {
             buttons = buttons.child(
                 ui::button("create-and-connect-record", None, tr("Save and connect"))
                     .outline()
-                    .disabled(self.saving || self.route_blocks_save(cx))
+                    .disabled(self.saving || blocker.is_some())
                     .on_click(cx.listener(|this, _, _, cx| this.submit(true, cx))),
             );
         }

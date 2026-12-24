@@ -63,7 +63,7 @@ pub(crate) fn target_in_state(
     if transports::is_ssm_hostname(&view.effective_payload.hostname)
         || matches!(transports::get(state, id).map(|route| route.kind), Some(TransportKind::AwsSsm { .. }))
     {
-        return Err(AppError::Other("Use Check through SSM for this host.".into()));
+        return Err(AppError::Other("Use Check SSH via SSM for this host.".into()));
     }
     if view.group_error.is_some() {
         return Err(AppError::Other(

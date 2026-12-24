@@ -307,6 +307,11 @@ impl RecordsEditor {
         self.scroll.scroll_to_bottom();
     }
 
+    /// Brings Connect via to the top of the editor, where all of it shows: the first screen cuts off its last lines.
+    pub(crate) fn show_route(&self) {
+        self.scroll.set_offset(gpui::point(gpui::px(0.), gpui::px(-230.)));
+    }
+
     pub(crate) fn saving(&self) -> bool {
         self.saving
     }

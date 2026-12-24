@@ -104,8 +104,31 @@ fn profile_index(profiles: &mut Vec<String>, bound: &str) -> Option<IndexPath> {
     Some(IndexPath::new(index))
 }
 
+/// What to say under a profile that is not chosen: to choose one when this computer has some, where to add one when it has
+/// none, and nothing while they are still being looked for.
+fn profile_hint(chosen: bool, listed: bool, looked: bool) -> Option<&'static str> {
+    if chosen {
+        None
+    } else if listed {
+        Some("Choose an AWS profile available on this computer.")
+    } else {
+        looked.then_some("No AWS profiles found on this computer. Add an SSO profile in AWS → Profiles.")
+    }
+}
+
+/// Verifying a profile also fills an account that is still empty, which the button says while it would.
+fn verify_label(account: &str) -> &'static str {
+    if account.is_empty() {
+        "Verify and fill account"
+    } else {
+        "Verify profile"
+    }
+}
+
 pub(super) struct SsmFields {
     profile: Profile,
+    /// Whether this computer's profiles were looked for and the answer arrived.
+    looked: bool,
     initial_profile: String,
     region: Entity<InputState>,
     account_id: Entity<InputState>,
@@ -148,24 +171,26 @@ impl SsmFields {
         let field = profile.clone();
         let work = cx.background_executor().spawn(async {
             if SsmDraft::previewing() {
-                Ok(vec!["default".into(), "ops".into()])
+                // One preview document shows a computer that has no profiles.
+                let none = std::env::args().nth(2).as_deref() == Some("new-ssm-host-no-profiles");
+                Ok(if none { Vec::new() } else { vec!["default".into(), "ops".into()] })
             } else {
                 aws::profiles()
             }
         });
         cx.spawn_in(window, async move |view, cx| {
-            let Ok(mut profiles) = work.await else { return };
-            if profiles.is_empty() {
-                return;
-            }
+            let mut profiles = work.await.unwrap_or_default();
             let _ = view.update_in(cx, |editor, window, cx| {
                 let Some(fields) = &mut editor.route.ssm else {
                     return;
                 };
+                if !matches!(&fields.profile, Profile::Text(input) if input == &field) {
+                    return;
+                }
+                fields.looked = true;
+                cx.notify();
                 // Keep edits made during discovery, including changes of target.
-                if !matches!(&fields.profile, Profile::Text(input) if input == &field)
-                    || fields.profile_changed(cx)
-                {
+                if profiles.is_empty() || fields.profile_changed(cx) {
                     return;
                 }
                 let index = profile_index(&mut profiles, &fields.initial_profile);
@@ -188,6 +213,7 @@ impl SsmFields {
         .detach();
         Self {
             profile: Profile::Text(profile),
+            looked: false,
             initial_profile: draft.profile,
             region,
             account_id,
@@ -239,25 +265,30 @@ impl SsmFields {
             Profile::Text(field) => ui::field(tr("AWS profile"), input(field)),
             Profile::List(list) => ui::field(
                 tr("AWS profile"),
-                ui::field_size(Select::new(list)).disabled(locked),
+                ui::field_size(Select::new(list).placeholder(tr("Choose a profile"))).disabled(locked),
             ),
         };
+        let hint = profile_hint(
+            !draft.profile.is_empty(),
+            matches!(self.profile, Profile::List(_)),
+            self.looked,
+        );
         let mut form = block.child(ui::field_row()
                 .child(profile)
                 .child(ui::field(tr("Region"), input(&self.region))))
+            .children(hint.map(|hint| ui::hint(tr(hint), cx).text_color(cx.theme().warning)))
             .child(ui::field(tr("AWS account"), input(&self.account_id)))
             .child(div().grid().grid_cols(3).gap(rems(1.))
                 .child(ui::field(tr("Instance ID"), input(&self.instance)).col_span(2))
                 .child(port))
-            .when(draft.profile.is_empty(), |form| form.child(ui::hint(tr("Add an SSO profile in AWS → Accounts."), cx)))
             .child(ui::hint(tr("This profile is used for all hosts on this computer targeting the same account, region and instance."), cx))
             .child(ui::hint(tr("SSM opens the tunnel. SSH still verifies the server and requires your login."), cx))
             .when(has_jumps, |form| form.child(ui::hint(tr("Remove jump hosts in Advanced SSH settings before using SSM."), cx).text_color(cx.theme().warning)))
             .child(layout::actions()
-                .child(layout::action("ssm-identity", tr("Verify profile"))
+                .child(layout::action("ssm-identity", tr(verify_label(&draft.account_id)))
                     .disabled(locked || checking || draft.profile.is_empty() || draft.region.is_empty())
                     .on_click(cx.listener(|editor, _, window, cx| editor.check_ssm(false, window, cx))))
-                .child(layout::action("ssm-probe", if checking { tr("Checking…") } else { tr("Check through SSM") })
+                .child(layout::action("ssm-probe", if checking { tr("Checking…") } else { tr("Check SSH via SSM") })
                     .disabled(locked || checking || has_jumps || draft.profile.is_empty() || draft.region.is_empty() || draft.instance.is_empty() || draft.account_id.is_empty())
                     .on_click(cx.listener(|editor, _, window, cx| editor.check_ssm(true, window, cx)))));
         if let Some(result) = &self.result
@@ -321,7 +352,7 @@ impl RecordsEditor {
                 Ok((
                     None,
                     message(
-                        "SSH port {0} reached through SSM. Login was not tested.",
+                        "SSH responded on port {0} through SSM. Host identity and login were not verified.",
                         &[&port],
                     ),
                 ))
@@ -368,6 +399,24 @@ impl RecordsEditor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unchosen_profile_says_to_choose_one_or_where_to_add_one() {
+        assert_eq!(profile_hint(true, true, true), None);
+        assert_eq!(
+            profile_hint(false, true, true),
+            Some("Choose an AWS profile available on this computer.")
+        );
+        // Nothing is said of this computer's profiles before they were looked for.
+        assert_eq!(profile_hint(false, false, false), None);
+        assert!(profile_hint(false, false, true).unwrap().contains("AWS → Profiles"));
+    }
+
+    #[test]
+    fn verifying_says_when_it_also_fills_the_account() {
+        assert_eq!(verify_label(""), "Verify and fill account");
+        assert_eq!(verify_label("123456789012"), "Verify profile");
+    }
 
     #[test]
     fn a_synced_target_has_no_default_and_a_missing_binding_stays_visible() {
