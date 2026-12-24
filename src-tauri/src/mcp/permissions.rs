@@ -62,6 +62,17 @@ pub(super) fn record_allowed(
             })
         })
 }
+/// The nearest allowed Group above `host`, by name. `None` when no Group allows it, or its Groups need review.
+pub(super) fn allowing_group(policy: &McpPolicy, state: &SyncStateV3, host: &repo::HostView) -> Option<String> {
+    if host.group_error.is_some() {
+        return None;
+    }
+    record_groups::ancestor_path(state, &host.host.scope, host.host.payload.group_id.as_deref())
+        .ok()?
+        .into_iter()
+        .find(|group| policy.allowed_groups.contains(&grant_key(state, &group.scope, &group.id)))
+        .map(|group| group.payload.name)
+}
 pub(super) fn ensure_record(
     policy: &McpPolicy,
     state: &SyncStateV3,

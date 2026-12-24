@@ -69,6 +69,10 @@ impl AiHost {
             let result = mcp::records::dispatch(&self, connector, method, params, context, cancel);
             // Whatever waited for the person is answered, expired or withdrawn by now.
             (self.notify)(Event::Requests);
+            // Access the person gave with their answer is saved after the host, so the library is told once both are.
+            if method == "create_host" && result.is_ok() {
+                (self.notify)(Event::HostSaved);
+            }
             result
         })
     }
@@ -256,6 +260,14 @@ impl DesktopCore {
     pub fn answer_ai_request(&self, request_id: &str, allow: bool) -> Result<(), String> {
         self.ai_runtime()?
             .resolve(request_id, allow)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Approves a request to save a new host and lets AI clients use that host. Refused, with the request still waiting, when
+    /// the request does not offer it.
+    pub fn answer_ai_request_allowing_host(&self, request_id: &str) -> Result<(), String> {
+        self.ai_runtime()?
+            .resolve_with_access(request_id)
             .map_err(|e| e.to_string())
     }
 

@@ -123,7 +123,7 @@ pub(super) fn run<H: super::host::Host>(
             decision = Some(answer);
             match answer {
                 ApprovalDecision::Allow => {}
-                ApprovalDecision::Deny => {
+                ApprovalDecision::Deny | ApprovalDecision::AllowWithAccess => {
                     return Err(SqlError::Rejected("The request was denied.".into()))
                 }
                 ApprovalDecision::TimedOut => {

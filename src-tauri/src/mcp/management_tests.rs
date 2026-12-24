@@ -33,7 +33,7 @@ fn device_with(edit: impl FnOnce(SyncStateV3) -> SyncStateV3) -> TestDevice {
     d
 }
 fn runtime(mode: ApprovalMode) -> McpRuntime {
-    let r = McpRuntime::default();
+    let r = McpRuntime::unsaved();
     *r.policy.lock().unwrap() = McpPolicy {
         enabled: true,
         approval_mode: mode,
@@ -493,6 +493,370 @@ fn native_creation_review_discloses_existing_group_access_and_rejects_stale_gran
             assert!(r.policy.lock().unwrap().allowed_hosts.is_empty());
         }
     }
+}
+
+// ---- AI access with a new host ----
+
+/// A device whose library has the Group `Operations`, and the runtime that allows it for AI clients when `allowed`.
+fn grouped(mode: ApprovalMode, allowed: bool) -> (TestDevice, McpRuntime, Value) {
+    let group_id = "0000000000000001";
+    let d = device();
+    crate::sync::record_commands::edit_records(&d.env(), |state, now| {
+        crate::sync::record_groups::create_group(state, group_id, HostScope::Local,
+            serde_json::from_value(json!({"schema":1,"name":"Operations","defaults":{}})).unwrap(), true, now)
+            .map_err(|e| AppError::Other(e.to_string()))
+    }).unwrap();
+    let r = runtime(mode);
+    if allowed {
+        permissions::change_group(&r.policy, &snapshot(&d), &HostScope::Local, group_id, true, |_| Ok(())).unwrap();
+    }
+    let mut proposal = input();
+    proposal["group_id"] = json!(group_id);
+    (d, r, proposal)
+}
+
+fn propose(d: &TestDevice, r: &McpRuntime, input: &Value, approve: &(dyn Fn(&McpPendingRequest) -> ApprovalDecision + Sync)) -> Result<Value, String> {
+    create(&d.env(), r, input, RequestContext::default(), &CancelToken::default(), approve)
+}
+
+#[test]
+fn a_proposed_host_says_what_saving_it_means_for_ai_clients() {
+    let seen = |d: &TestDevice, r: &McpRuntime, input: &Value| {
+        let seen = Mutex::new(None);
+        let _ = propose(d, r, input, &|request| {
+            *seen.lock().unwrap() = request.new_host_access.clone();
+            ApprovalDecision::Deny
+        });
+        seen.into_inner().unwrap().expect("a request to save a host says what it means for AI clients")
+    };
+    for mode in [ApprovalMode::Ask, ApprovalMode::AutoLog] {
+        // Outside every allowed Group nothing lets AI clients use the host. The answer may allow it only while each command
+        // is still reviewed.
+        let access = seen(&device(), &runtime(mode), &input());
+        assert_eq!(access, McpNewHostAccess { allowed: false, group: None, mode });
+        assert_eq!(access.offers_access(), mode == ApprovalMode::Ask);
+
+        // A Group that is not allowed changes nothing.
+        let (d, r, grouped_input) = grouped(mode, false);
+        assert_eq!(seen(&d, &r, &grouped_input), McpNewHostAccess { allowed: false, group: None, mode });
+
+        // In an allowed Group the host is usable from the moment it is saved, and there is nothing left to offer.
+        let (d, r, grouped_input) = grouped(mode, true);
+        let access = seen(&d, &r, &grouped_input);
+        assert_eq!(access, McpNewHostAccess { allowed: true, group: Some("Operations".into()), mode });
+        assert!(!access.offers_access());
+    }
+}
+
+#[test]
+fn allowing_ai_in_the_answer_saves_the_host_and_allows_only_it() {
+    let d = device();
+    let r = runtime(ApprovalMode::Ask);
+    let other = created(&d, &runtime(ApprovalMode::Ask));
+    let mut second = input();
+    second["alias"] = json!("fixture-db");
+    second["hostname"] = json!("db.fixture.invalid");
+    let value = propose(&d, &r, &second, &|_| ApprovalDecision::AllowWithAccess).unwrap();
+    let id = value["host"]["id"].as_str().unwrap().to_string();
+    assert_ne!(id, other);
+    assert_eq!(value["ai_access_allowed"], true);
+    assert_eq!(r.policy.lock().unwrap().allowed_hosts, BTreeSet::from([id.clone()]));
+    assert!(value["message"].as_str().unwrap().contains("the user allowed AI clients to use it"), "{}", value["message"]);
+    // Allowing the host for AI clients trusts no server key.
+    assert!(host_of(&d, &id).host.payload.host_key.is_none());
+    assert_eq!(r.status().recent[0].outcome, "host_created");
+}
+
+#[test]
+fn an_approval_without_the_option_leaves_the_host_closed_and_says_where_to_allow_it() {
+    let d = device();
+    let r = runtime(ApprovalMode::Ask);
+    let value = propose(&d, &r, &input(), &|_| ApprovalDecision::Allow).unwrap();
+    assert_eq!(value["ai_access_allowed"], false);
+    assert!(r.policy.lock().unwrap().allowed_hosts.is_empty());
+    let message = value["message"].as_str().unwrap();
+    assert!(message.contains("AI clients cannot use it yet") && message.contains("host's details"), "{message}");
+}
+
+#[test]
+fn an_answer_that_allows_ai_is_no_approval_where_it_was_not_offered() {
+    // Under Auto-log commands on an allowed host run without review, so the host is allowed only from its details.
+    let d = device();
+    let r = runtime(ApprovalMode::AutoLog);
+    let error = propose(&d, &r, &input(), &|_| ApprovalDecision::AllowWithAccess).unwrap_err();
+    assert!(error.contains("cannot be allowed with this request"), "{error}");
+    assert!(repo::list_hosts(&snapshot(&d)).unwrap().is_empty());
+    assert!(r.policy.lock().unwrap().allowed_hosts.is_empty());
+
+    // A host an allowed Group covers has nothing to allow.
+    let (d, r, grouped_input) = grouped(ApprovalMode::Ask, true);
+    assert!(propose(&d, &r, &grouped_input, &|_| ApprovalDecision::AllowWithAccess).is_err());
+    assert!(repo::list_hosts(&snapshot(&d)).unwrap().is_empty());
+    assert!(r.policy.lock().unwrap().allowed_hosts.is_empty());
+}
+
+#[test]
+fn auto_log_turned_on_while_the_person_decides_saves_and_allows_nothing() {
+    let d = device();
+    let r = runtime(ApprovalMode::Ask);
+    let result = propose(&d, &r, &input(), &|_| {
+        r.policy.lock().unwrap().approval_mode = ApprovalMode::AutoLog;
+        ApprovalDecision::AllowWithAccess
+    });
+    assert!(result.is_err());
+    assert!(repo::list_hosts(&snapshot(&d)).unwrap().is_empty());
+    assert!(r.policy.lock().unwrap().allowed_hosts.is_empty());
+}
+
+#[test]
+fn a_host_that_could_not_be_allowed_is_still_saved_and_says_so() {
+    let d = device();
+    let r = runtime(ApprovalMode::Ask);
+    // The policy cannot be saved: its folder is a file.
+    let folder = tempfile::tempdir().unwrap();
+    let blocker = folder.path().join("blocker");
+    std::fs::write(&blocker, b"").unwrap();
+    *r.policy_store.lock().unwrap() = PolicyStore::File(blocker.join("mcp-policy.json"));
+    let value = propose(&d, &r, &input(), &|_| ApprovalDecision::AllowWithAccess).unwrap();
+    assert_eq!(value["ai_access_allowed"], false);
+    assert!(r.policy.lock().unwrap().allowed_hosts.is_empty());
+    let message = value["message"].as_str().unwrap();
+    assert!(message.contains("Host saved") && message.contains("AI access could not be allowed") && message.contains("host's details"), "{message}");
+    // The client is told that it failed, not where this computer keeps the settings.
+    assert!(message.contains("could not save its AI access settings. The user can allow it"), "{message}");
+    assert!(!message.contains("blocker") && !message.contains("os error"), "{message}");
+    assert_eq!(repo::list_hosts(&snapshot(&d)).unwrap().len(), 1);
+}
+
+#[test]
+fn a_saved_host_is_allowed_only_as_the_person_approved_it() {
+    let d = device();
+    let r = runtime(ApprovalMode::Ask);
+    let id = propose(&d, &r, &input(), &|_| ApprovalDecision::Allow).unwrap()["host"]["id"].as_str().unwrap().to_string();
+    let approved = reached(&snapshot(&d), &id).unwrap();
+
+    // The host was changed after it was saved: it goes somewhere the person did not review.
+    crate::sync::record_commands::edit_records(&d.env(), |state, now| {
+        let host = repo::get_host(state, &id).map_err(|e| AppError::Other(e.to_string()))?;
+        let mut payload = host.host.payload.clone();
+        payload.hostname = "elsewhere.invalid".into();
+        repo::update_host(state, &id, &host.revision, payload, now).map_err(|e| AppError::Other(e.to_string()))
+    }).unwrap();
+    let cancel = CancelToken::default();
+    let error = allow_saved(&d.env(), &r, &id, &approved, &cancel).unwrap_err();
+    assert!(error.contains("changed after it was saved"), "{error}");
+    assert!(r.policy.lock().unwrap().allowed_hosts.is_empty());
+
+    // A host that is gone is not allowed either.
+    assert!(allow_saved(&d.env(), &r, "00000000000000ff", &approved, &cancel).is_err());
+    assert!(r.policy.lock().unwrap().allowed_hosts.is_empty());
+
+    // As approved, it is allowed.
+    let current = reached(&snapshot(&d), &id).unwrap();
+    allow_saved(&d.env(), &r, &id, &current, &cancel).unwrap();
+    assert!(r.policy.lock().unwrap().allowed_hosts.contains(&id));
+}
+
+#[test]
+fn a_host_reached_through_another_is_allowed_only_while_every_hop_is_as_approved() {
+    use crate::sync::transports::tests::{iap, with_zone};
+    let jump = "0000000000000001";
+    let d = device_with(|state| {
+        let bastion = serde_json::from_value(json!({"schema":2,"alias":"bastion","hostname":"bastion.invalid","user":"ops","auth":"password"})).unwrap();
+        let next = repo::create_host(&state, jump, HostScope::Local, bastion, 1).unwrap();
+        transports::set(&next, jump, None, Some(iap(jump)), 2).unwrap()
+    });
+    let r = runtime(ApprovalMode::Ask);
+    let mut proposal = input();
+    proposal["jump"] = json!([jump]);
+    let id = propose(&d, &r, &proposal, &|_| ApprovalDecision::Allow).unwrap()["host"]["id"].as_str().unwrap().to_string();
+    let approved = reached(&snapshot(&d), &id).unwrap();
+    let words = route_label(&snapshot(&d), &id).unwrap();
+
+    // The jump host now starts from another instance. Nothing the window's words for the route show has changed.
+    crate::sync::record_commands::edit_records(&d.env(), |state, now| {
+        transports::set(state, jump, Some(&iap(jump)), Some(with_zone(iap(jump), "asia-east1-c")), now).map_err(|e| AppError::Other(e.to_string()))
+    }).unwrap();
+    assert_eq!(route_label(&snapshot(&d), &id).unwrap(), words);
+    assert_ne!(reached(&snapshot(&d), &id).unwrap(), approved);
+    let error = allow_saved(&d.env(), &r, &id, &approved, &CancelToken::default()).unwrap_err();
+    assert!(error.contains("changed after it was saved"), "{error}");
+    assert!(r.policy.lock().unwrap().allowed_hosts.is_empty());
+}
+
+#[test]
+fn an_answer_that_allows_ai_saves_nothing_when_a_hop_changed_while_the_person_decided() {
+    use crate::sync::transports::tests::{iap, with_zone};
+    let jump = "0000000000000001";
+    let device = || device_with(|state| {
+        let bastion = serde_json::from_value(json!({"schema":2,"alias":"bastion","hostname":"bastion.invalid","user":"ops","auth":"password"})).unwrap();
+        let next = repo::create_host(&state, jump, HostScope::Local, bastion, 1).unwrap();
+        transports::set(&next, jump, None, Some(iap(jump)), 2).unwrap()
+    });
+    let mut proposal = input();
+    proposal["jump"] = json!([jump]);
+    let moved = |d: &TestDevice| {
+        crate::sync::record_commands::edit_records(&d.env(), |state, now| {
+            transports::set(state, jump, Some(&iap(jump)), Some(with_zone(iap(jump), "asia-east1-c")), now).map_err(|e| AppError::Other(e.to_string()))
+        }).unwrap();
+    };
+
+    let d = device();
+    let r = runtime(ApprovalMode::Ask);
+    let error = propose(&d, &r, &proposal, &|_| {
+        moved(&d);
+        ApprovalDecision::AllowWithAccess
+    }).unwrap_err();
+    assert!(error.contains("changed while awaiting approval"), "{error}");
+    assert_eq!(repo::list_hosts(&snapshot(&d)).unwrap().len(), 1, "only the jump host");
+    assert!(r.policy.lock().unwrap().allowed_hosts.is_empty());
+
+    // Unchanged, the same answer saves the host and allows it.
+    let d = device();
+    let r = runtime(ApprovalMode::Ask);
+    let value = propose(&d, &r, &proposal, &|_| ApprovalDecision::AllowWithAccess).unwrap();
+    assert_eq!(value["ai_access_allowed"], true, "{value}");
+}
+
+#[test]
+fn a_host_is_allowed_only_once_no_edit_of_the_library_is_under_way() {
+    let d = device();
+    let r = runtime(ApprovalMode::Ask);
+    let id = propose(&d, &r, &input(), &|_| ApprovalDecision::Allow).unwrap()["host"]["id"].as_str().unwrap().to_string();
+    let approved = reached(&snapshot(&d), &id).unwrap();
+    let env = d.env();
+    let cancel = CancelToken::default();
+
+    // An edit of the library is under way, as another window or a sync makes one.
+    let editing = env.runtime.lifecycle.lock().unwrap();
+    let (started, starts) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let allowing = scope.spawn(|| {
+            started.send(()).unwrap();
+            allow_saved(&env, &r, &id, &approved, &cancel)
+        });
+        starts.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!allowing.is_finished(), "the host was judged while the library was being edited");
+        assert!(r.policy.lock().unwrap().allowed_hosts.is_empty());
+        // The edit sends the host elsewhere, and only then ends.
+        record_runtime::mutate_records(&env, |state| {
+            let host = repo::get_host(state, &id).map_err(|e| AppError::Other(e.to_string()))?;
+            let mut payload = host.host.payload.clone();
+            payload.hostname = "elsewhere.invalid".into();
+            repo::update_host(state, &id, &host.revision, payload, 9).map_err(|e| AppError::Other(e.to_string()))
+        }).unwrap();
+        drop(editing);
+        let error = allowing.join().unwrap().unwrap_err();
+        assert!(error.contains("changed after it was saved"), "{error}");
+    });
+    assert!(r.policy.lock().unwrap().allowed_hosts.is_empty());
+}
+
+#[test]
+fn the_answer_about_a_saved_host_is_read_while_no_edit_of_the_library_is_under_way() {
+    let d = device();
+    let r = runtime(ApprovalMode::Ask);
+    let id = created(&d, &r);
+    let env = d.env();
+
+    // While the library is being edited, a Group could come to allow what the host is being moved out of.
+    let editing = env.runtime.lifecycle.lock().unwrap();
+    let (started, starts) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let reading = scope.spawn(|| {
+            started.send(()).unwrap();
+            saved_now(&env, &r)
+        });
+        starts.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!reading.is_finished(), "the answer was read while the library was being edited");
+        // AI access is withdrawn during the edit: the answer has the library and the access of one moment after it.
+        r.policy.lock().unwrap().allowed_hosts.clear();
+        drop(editing);
+        let (state, policy) = reading.join().unwrap().unwrap();
+        assert!(!usable(&policy, &state, &repo::get_host(&state, &id).unwrap()));
+    });
+}
+
+#[test]
+fn a_request_ended_while_its_host_was_saved_allows_nothing() {
+    let d = device();
+    let r = runtime(ApprovalMode::Ask);
+    let id = propose(&d, &r, &input(), &|_| ApprovalDecision::Allow).unwrap()["host"]["id"].as_str().unwrap().to_string();
+    let approved = reached(&snapshot(&d), &id).unwrap();
+
+    // The client withdrew the request.
+    let cancel = CancelToken::default();
+    cancel.cancel();
+    assert!(allow_saved(&d.env(), &r, &id, &approved, &cancel).is_err());
+    assert!(r.policy.lock().unwrap().allowed_hosts.is_empty());
+
+    // Auto-log was turned on and off again: each command is reviewed once more, but what was under way has ended.
+    let cancel = CancelToken::default();
+    let mut context = RequestContext::default();
+    let _active = active(&r, &mut context, &id, &cancel).unwrap();
+    r.set_approval_mode(ApprovalMode::AutoLog, true).unwrap();
+    r.set_approval_mode(ApprovalMode::Ask, false).unwrap();
+    assert_eq!(r.policy.lock().unwrap().approval_mode, ApprovalMode::Ask);
+    let error = allow_saved(&d.env(), &r, &id, &approved, &cancel).unwrap_err();
+    assert!(error.contains("AI access changed"), "{error}");
+    assert!(r.policy.lock().unwrap().allowed_hosts.is_empty());
+}
+
+#[test]
+fn the_answer_about_a_saved_host_never_contradicts_itself() {
+    let details = "The user can allow it in the host's details in Lunport.";
+    // Not usable: the client is told where the person can allow it, and why their choice was not saved when it was not.
+    assert_eq!(saved_message(None, false, false, false), format!("Host saved. AI clients cannot use it yet. {details}"));
+    let refused = saved_message(Some("AI access changed while the host was saved."), false, true, false);
+    assert!(refused.starts_with("Host saved, but AI access could not be allowed: AI access changed while the host was saved. ") && refused.ends_with(details), "{refused}");
+
+    // Usable: by the person's choice, through a Group, or because the host was allowed elsewhere meanwhile.
+    assert_eq!(saved_message(None, true, true, false), "Host saved, and the user allowed AI clients to use it.");
+    assert_eq!(saved_message(None, true, false, true), "Host saved. AI clients can use it through an allowed Group.");
+    assert_eq!(saved_message(None, true, false, false), "Host saved. AI clients can use it.");
+    // A Group came to allow the host while the person's own choice could not be saved: usable, and nothing asks for more.
+    let both = saved_message(Some("Lunport could not save its AI access settings."), true, true, true);
+    assert!(both.starts_with("Host saved. AI clients can use it through an allowed Group."), "{both}");
+    assert!(!both.contains("can allow it") && both.contains("could not save its AI access settings."), "{both}");
+}
+
+#[test]
+fn a_saved_host_is_not_called_usable_while_ai_access_is_off() {
+    let d = device();
+    let r = runtime(ApprovalMode::Ask);
+    let id = created(&d, &r);
+    let state = snapshot(&d);
+    let host = repo::get_host(&state, &id).unwrap();
+    let mut policy = r.policy.lock().unwrap().clone();
+    assert!(usable(&policy, &state, &host));
+    policy.enabled = false;
+    assert!(!usable(&policy, &state, &host));
+}
+
+#[test]
+fn changing_a_host_or_its_route_takes_an_answer_that_allows_ai_as_a_refusal() {
+    let d = device();
+    let r = runtime(ApprovalMode::Ask);
+    let id = created(&d, &r);
+    let before = host_of(&d, &id);
+    let allowing = |_: &McpPendingRequest| ApprovalDecision::AllowWithAccess;
+    let error = update(&d.env(), &r, &json!({"alias":"fixture-web","port":2200}), RequestContext::default(), &CancelToken::default(), &allowing).unwrap_err();
+    assert_eq!(error, "Host update was denied.");
+    assert_eq!(host_of(&d, &id).host.payload, before.host.payload);
+
+    let error = set_transport(&d.env(), &r, &pam_transport(), RequestContext::default(), &CancelToken::default(), &allowing).unwrap_err();
+    assert!(error.contains("denied"), "{error}");
+    assert_eq!(transport_of(&d, &id), None);
+
+    // A route the person saved stays when its removal is answered that way.
+    set_transport(&d.env(), &r, &pam_transport(), RequestContext::default(), &CancelToken::default(), &|_| ApprovalDecision::Allow).unwrap();
+    let route = transport_of(&d, &id);
+    assert!(route.is_some());
+    let error = remove_transport(&d.env(), &r, &json!({"alias":"fixture-web","hostname":"192.0.2.8"}), RequestContext::default(), &CancelToken::default(), &allowing).unwrap_err();
+    assert!(error.contains("denied"), "{error}");
+    assert_eq!(transport_of(&d, &id), route);
 }
 
 // ---- update_host ----

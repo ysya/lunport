@@ -52,6 +52,8 @@ impl Listener {
                         Event::Prompt(id, prompt) => display(id, prompt, cx),
                         Event::Admission(id, request) => admission(id, request, cx),
                         Event::Requests => crate::ai_request::sync(cx),
+                        // A host an AI client saved may have been allowed with the same answer, after the library changed.
+                        Event::HostSaved => connections::reread(cx),
                         Event::Disconnected(id) => {
                             display(id, None, cx);
                             admission(id, None, cx);

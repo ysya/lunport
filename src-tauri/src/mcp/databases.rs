@@ -462,7 +462,7 @@ fn save(
             ApprovalDecision::Allow => {}
             ApprovalDecision::TimedOut => return Err(words.timed_out.into()),
             ApprovalDecision::Cancel => return Err(words.canceled.into()),
-            ApprovalDecision::Deny => return Err(words.denied.into()),
+            ApprovalDecision::Deny | ApprovalDecision::AllowWithAccess => return Err(words.denied.into()),
         }
         live(runtime, policy.approval_mode, cancel)?;
         let record = || -> Result<(), String> {
@@ -714,7 +714,7 @@ pub(super) fn start(
                 ApprovalDecision::Allow => {}
                 ApprovalDecision::TimedOut => return Err("Database start approval timed out.".to_string()),
                 ApprovalDecision::Cancel => return Err("Database start was canceled.".into()),
-                ApprovalDecision::Deny => return Err("Database start was denied.".into()),
+                ApprovalDecision::Deny | ApprovalDecision::AllowWithAccess => return Err("Database start was denied.".into()),
             }
         }
         live(runtime, mode, cancel)?;

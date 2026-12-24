@@ -87,6 +87,10 @@ pub struct McpPendingRequest {
     #[serde(default)]
     #[cfg_attr(test, ts(optional = nullable))]
     pub database_id: Option<String>,
+    /// What saving the host means for AI clients, in a request to save a new host.
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub new_host_access: Option<McpNewHostAccess>,
     #[serde(default)] pub route: Vec<String>,
     #[serde(default)] pub requested_by: Vec<String>,
     #[serde(default)] pub requester_id: Option<String>,
@@ -99,6 +103,27 @@ pub struct McpPendingRequest {
     pub port: Option<String>,
     #[cfg_attr(test, ts(type = "number"))]
     pub requested_at_ms: u64,
+}
+
+/// What saving a proposed host means for AI clients, as the owner worked it out when the request was made.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../../src/bindings/"))]
+pub struct McpNewHostAccess {
+    /// Whether AI clients can use the host from the moment it is saved.
+    pub allowed: bool,
+    /// The nearest allowed Group the host would be in, by name, when one makes it so.
+    pub group: Option<String>,
+    /// How AI commands were reviewed when the request was made. The host is not saved under another mode.
+    pub mode: ApprovalMode,
+}
+
+impl McpNewHostAccess {
+    /// Whether the person may allow the host in the answer that saves it: only a host that nothing allows yet, and only while each
+    /// command is still reviewed. Under Auto-log a host is allowed from its details, which the person opens themselves.
+    pub fn offers_access(&self) -> bool {
+        !self.allowed && self.mode == ApprovalMode::Ask
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -211,6 +236,8 @@ pub struct McpHostProposal {
 #[derive(Debug, Clone, Copy)]
 enum ApprovalDecision {
     Allow,
+    /// Approved, and the person also let AI clients use the host the request saves. Only a request to save a new host offers it.
+    AllowWithAccess,
     Deny,
     Cancel,
     TimedOut,
@@ -353,8 +380,20 @@ impl McpRuntime {
         }
     }
 
-    fn resolve_approval(&self, request_id: &str, allow: bool) -> Result<(), AppError> {
+    /// Answers the request with `decision`. An answer that also allows AI access is taken only by a request that offers it; any
+    /// other keeps waiting for a plain answer.
+    fn resolve_approval(&self, request_id: &str, decision: ApprovalDecision) -> Result<(), AppError> {
         let mut waiting = self.pending.lock().unwrap();
+        let offered = waiting
+            .get(request_id)
+            .ok_or_else(|| AppError::NotFound("MCP request already resolved or expired".into()))?
+            .request
+            .new_host_access
+            .as_ref()
+            .is_some_and(McpNewHostAccess::offers_access);
+        if matches!(decision, ApprovalDecision::AllowWithAccess) && !offered {
+            return Err(AppError::Other("This request cannot allow AI access.".into()));
+        }
         let pending = waiting
             .remove(request_id)
             .ok_or_else(|| AppError::NotFound("MCP request already resolved or expired".into()))?;
@@ -366,11 +405,7 @@ impl McpRuntime {
         }
         pending
             .decision
-            .try_send(if allow {
-                ApprovalDecision::Allow
-            } else {
-                ApprovalDecision::Deny
-            })
+            .try_send(decision)
             .map_err(|_| AppError::Other("MCP client disconnected".into()))
     }
     fn wait_approval(
@@ -557,6 +592,26 @@ fn change_host_permission(
     let mut next = policy.clone();
     if allowed { next.allowed_hosts.insert(target.into()); }
     else { next.allowed_hosts.remove(target); }
+    persist(&next)?;
+    *policy = next;
+    Ok(())
+}
+
+/// Allows a host in the answer that saved it. Refused unless AI access is on and each command is still reviewed, whatever the
+/// request said when it was made, and unless the request is still `live`: a change of AI access ends what was under way,
+/// also one that has since been undone.
+fn allow_reviewed_host(
+    policy: &Mutex<McpPolicy>,
+    id: &str,
+    live: impl FnOnce() -> bool,
+    persist: impl FnOnce(&McpPolicy) -> Result<(), AppError>,
+) -> Result<(), AppError> {
+    let mut policy = policy.lock().unwrap();
+    if !live() || !policy.enabled || policy.approval_mode != ApprovalMode::Ask {
+        return Err(AppError::Other("AI access changed while the host was saved.".into()));
+    }
+    let mut next = policy.clone();
+    next.allowed_hosts.insert(id.into());
     persist(&next)?;
     *policy = next;
     Ok(())
@@ -778,7 +833,12 @@ impl McpRuntime {
 
     /// The person's answer to a request that waits for them.
     pub(crate) fn resolve(&self, request_id: &str, allow: bool) -> Result<(), AppError> {
-        self.resolve_approval(request_id, allow)
+        self.resolve_approval(request_id, if allow { ApprovalDecision::Allow } else { ApprovalDecision::Deny })
+    }
+
+    /// The person's approval of a request to save a new host, with their word that AI clients may use it.
+    pub(crate) fn resolve_with_access(&self, request_id: &str) -> Result<(), AppError> {
+        self.resolve_approval(request_id, ApprovalDecision::AllowWithAccess)
     }
 
     /// The requests that wait for the person, oldest first.
@@ -911,7 +971,7 @@ fn handle_mcp_message(message: Value) -> Option<Value> {
                 "protocolVersion": MCP_PROTOCOL_VERSION,
                 "capabilities": { "tools": { "listChanged": false } },
                 "serverInfo": { "name": "lunport", "version": env!("CARGO_PKG_VERSION") },
-                "instructions": "Existing hosts are exposed when allowed individually or through an explicitly allowed Group and its descendants in Lunport AI Access. Records create_host always needs native human approval; a saved host can inherit access from an already allowed Group. verify_host_key requests native human review of a new or changed server fingerprint without destination login. ssh_exec, scp_upload and scp_download follow Ask or Auto-log; Auto-log skips per-operation approval. ssh_sudo_exec always asks the person to approve one command, even in Auto-log, and asks for a sudo password only in Lunport's native window when needed. SCP transfers one file at a time, with an absolute local path, and never overwrites an existing local download target. Lunport follows links in the local path and always asks the person, in Auto-log too, when the file is hidden, in a hidden folder or the application data of the home folder, in a Git repository's own files, or outside the home and temporary folders. In both modes, credentials, a new or changed server key and a Privileged Access Manager grant the host needs are asked in Lunport's native windows, which name the AI client, and the call continues once the user agrees. Tools that may need a grant accept an optional grant argument ({justification, minutes}) that Lunport only prefills in its Request-a-grant window, capped at the entitlement's maximum; the user reviews it and presses Request, and Lunport never returns the justification the user sent or remembers. Tunnels through permitted hosts can be listed; create_tunnel, update_tunnel and delete_tunnel always need native human approval; start_tunnel follows Ask or Auto-log like ssh_exec, and stop_tunnel never asks. Remote tmux uses the allowed host's saved SSH route. list_tmux_sessions, list_tmux_panes and read_tmux_pane follow Ask or Auto-log; create_tmux_session and send_tmux_input always require native human approval. Copy the discovered session and pane targets rather than guessing IDs. Lunport never retries tmux writes automatically. Never ask for or send passwords, passphrases, private keys or secrets in tool arguments. Databases on a public IP, and databases reached through permitted hosts, can be listed; create_database, update_database and delete_database always need native human approval; start_database follows Ask or Auto-log like start_tunnel, and stop_database never asks. No tool returns or accepts a database port password."
+                "instructions": "Existing hosts are exposed when allowed individually or through an explicitly allowed Group and its descendants in Lunport AI Access. Records create_host always needs native human approval; a saved host can inherit access from an already allowed Group, or the person can allow it in the approval window. Its answer's ai_access_allowed says whether the host can be used; no argument asks for access. verify_host_key requests native human review of a new or changed server fingerprint without destination login. ssh_exec, scp_upload and scp_download follow Ask or Auto-log; Auto-log skips per-operation approval. ssh_sudo_exec always asks the person to approve one command, even in Auto-log, and asks for a sudo password only in Lunport's native window when needed. SCP transfers one file at a time, with an absolute local path, and never overwrites an existing local download target. Lunport follows links in the local path and always asks the person, in Auto-log too, when the file is hidden, in a hidden folder or the application data of the home folder, in a Git repository's own files, or outside the home and temporary folders. In both modes, credentials, a new or changed server key and a Privileged Access Manager grant the host needs are asked in Lunport's native windows, which name the AI client, and the call continues once the user agrees. Tools that may need a grant accept an optional grant argument ({justification, minutes}) that Lunport only prefills in its Request-a-grant window, capped at the entitlement's maximum; the user reviews it and presses Request, and Lunport never returns the justification the user sent or remembers. Tunnels through permitted hosts can be listed; create_tunnel, update_tunnel and delete_tunnel always need native human approval; start_tunnel follows Ask or Auto-log like ssh_exec, and stop_tunnel never asks. Remote tmux uses the allowed host's saved SSH route. list_tmux_sessions, list_tmux_panes and read_tmux_pane follow Ask or Auto-log; create_tmux_session and send_tmux_input always require native human approval. Copy the discovered session and pane targets rather than guessing IDs. Lunport never retries tmux writes automatically. Never ask for or send passwords, passphrases, private keys or secrets in tool arguments. Databases on a public IP, and databases reached through permitted hosts, can be listed; create_database, update_database and delete_database always need native human approval; start_database follows Ask or Auto-log like start_tunnel, and stop_database never asks. No tool returns or accepts a database port password."
             }
         })),
         "ping" => Some(json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
@@ -1063,6 +1123,56 @@ mod tests {
         assert!(policy.lock().unwrap().allowed_databases.contains(key));
         change_database_permission(&policy, key, false, || panic!("revocation needs no library read"), |_| Ok(())).unwrap();
         assert!(policy.lock().unwrap().allowed_databases.is_empty());
+    }
+
+    #[test]
+    fn an_answer_that_allows_ai_is_taken_only_by_a_request_that_offers_it() {
+        let runtime = McpRuntime::default();
+        let waiting = |id: &str, access: Option<McpNewHostAccess>| {
+            let (sender, receiver) = mpsc::sync_channel(1);
+            runtime.pending.lock().unwrap().insert(id.into(), PendingApproval {
+                deadline: InteractionDeadline::after(APPROVAL_TIMEOUT),
+                request: McpPendingRequest { id: id.into(), new_host_access: access, ..Default::default() },
+                decision: sender,
+            });
+            receiver
+        };
+        let access = |allowed, mode| Some(McpNewHostAccess { allowed, group: None, mode });
+        // A command, a host that an allowed Group covers and a host proposed under Auto-log have nothing to allow. The answer
+        // is refused, and the request keeps waiting for a plain one.
+        for (id, access) in [("command", None), ("inherited", access(true, ApprovalMode::Ask)), ("auto-log", access(false, ApprovalMode::AutoLog))] {
+            let receiver = waiting(id, access);
+            assert!(runtime.resolve_with_access(id).is_err(), "{id}");
+            assert!(receiver.try_recv().is_err(), "{id}");
+            assert!(runtime.pending.lock().unwrap().contains_key(id), "{id}");
+            runtime.resolve(id, true).unwrap();
+            assert!(matches!(receiver.try_recv(), Ok(ApprovalDecision::Allow)), "{id}");
+        }
+        let receiver = waiting("new-host", access(false, ApprovalMode::Ask));
+        runtime.resolve_with_access("new-host").unwrap();
+        assert!(matches!(receiver.try_recv(), Ok(ApprovalDecision::AllowWithAccess)));
+        assert!(runtime.pending.lock().unwrap().is_empty());
+        assert!(runtime.resolve_with_access("new-host").is_err());
+    }
+
+    #[test]
+    fn a_host_is_allowed_with_its_approval_only_while_commands_are_reviewed_and_once_the_policy_is_saved() {
+        let policy = |enabled, mode| Mutex::new(McpPolicy { enabled, approval_mode: mode, ..Default::default() });
+        for refused in [policy(false, ApprovalMode::Ask), policy(true, ApprovalMode::AutoLog)] {
+            assert!(allow_reviewed_host(&refused, "id-web", || true, |_| panic!("nothing is saved")).is_err());
+            assert!(refused.lock().unwrap().allowed_hosts.is_empty());
+        }
+        let reviewed = policy(true, ApprovalMode::Ask);
+        // A request that has ended allows nothing, also when commands are reviewed again.
+        assert!(allow_reviewed_host(&reviewed, "id-web", || false, |_| panic!("nothing is saved")).is_err());
+        assert!(allow_reviewed_host(&reviewed, "id-web", || true, |_| Err(AppError::Other("disk full".into()))).is_err());
+        assert!(reviewed.lock().unwrap().allowed_hosts.is_empty());
+        allow_reviewed_host(&reviewed, "id-web", || true, |next| {
+            assert!(next.allowed_hosts.contains("id-web"));
+            Ok(())
+        })
+        .unwrap();
+        assert!(reviewed.lock().unwrap().allowed_hosts.contains("id-web"));
     }
 
     #[test]

@@ -213,6 +213,7 @@ pub(super) fn execute_context(
     let request = McpPendingRequest {
         host_proposal: Some(McpHostProposal { kind: kind.method().into(), settings }),
         database_id: None,
+        new_host_access: None,
         id: context.id.clone(),
         alias: destination.alias.clone(),
         host_id: Some(host_id.clone()),
@@ -259,7 +260,7 @@ pub(super) fn execute_context(
                 decision = Some(decided);
                 match decided {
                     ApprovalDecision::Allow => {}
-                    ApprovalDecision::Deny => return Err("MCP request was denied".into()),
+                    ApprovalDecision::Deny | ApprovalDecision::AllowWithAccess => return Err("MCP request was denied".into()),
                     ApprovalDecision::TimedOut => return Err("MCP approval timed out".into()),
                     ApprovalDecision::Cancel => {
                         cancel.cancel();
