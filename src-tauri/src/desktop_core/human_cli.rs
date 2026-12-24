@@ -28,6 +28,9 @@ pub enum Event {
     Admission(u64, Option<ConnectRequest>),
     /// The AI requests that wait for the person changed.
     Requests,
+    /// An AI client's request saved a host, perhaps with AI access of its own: what the library shows of its hosts may have
+    /// changed after the library itself did.
+    HostSaved,
 }
 
 struct Client {
@@ -589,8 +592,37 @@ mod tests {
         assert!(core.answer_ai_request(&waiting[0].id, true).is_err());
         assert_eq!(core.snapshot().unwrap().hosts.len(), 1);
 
+        // The person may allow a proposed host with the answer that saves it; the client then uses it without another step.
+        let propose = |alias: &str| {
+            let (proposal, alias) = (call.clone(), alias.to_owned());
+            std::thread::spawn(move || {
+                proposal("create_host", json!({"alias": alias, "hostname": format!("{alias}.example.com"), "user": "frank", "port": 22}))
+            })
+        };
+        let proposing = propose("web-2");
+        let waiting = next_request();
+        assert!(waiting[0].new_host_access.as_ref().is_some_and(|access| !access.allowed && access.offers_access()));
+        core.answer_ai_request_allowing_host(&waiting[0].id).unwrap();
+        let saved = proposing.join().unwrap().unwrap();
+        assert_eq!(saved["ai_access_allowed"], true);
+        // The library hears of the host once its access is saved too.
+        assert!(std::iter::from_fn(|| events.recv_timeout(Duration::from_secs(10)).ok()).any(|event| matches!(event, Event::HostSaved)));
+        assert!(core.ai_access_rows().unwrap().hosts.iter().any(|row| row.name == "web-2" && row.allowed));
+        let listed = call("list_hosts", json!({})).unwrap();
+        assert!(listed["hosts"].as_array().unwrap().iter().any(|host| host["alias"] == "web-2"), "{listed}");
+
         // Input goes to an existing interactive program, even when ordinary SSH commands run under Auto-log.
         core.set_ai_approval_mode(crate::mcp::ApprovalMode::AutoLog, true).unwrap();
+        // Under Auto-log the same answer is refused and the request keeps waiting: a host is allowed there only from its details.
+        let proposing = propose("web-3");
+        let waiting = next_request();
+        assert!(waiting[0].new_host_access.as_ref().is_some_and(|access| !access.offers_access()));
+        assert!(core.answer_ai_request_allowing_host(&waiting[0].id).is_err());
+        assert_eq!(core.ai_requests().len(), 1);
+        core.answer_ai_request(&waiting[0].id, true).unwrap();
+        assert_eq!(proposing.join().unwrap().unwrap()["ai_access_allowed"], false);
+        assert!(core.ai_access_rows().unwrap().hosts.iter().any(|row| row.name == "web-3" && !row.allowed && !row.inherited));
+        while events.try_recv().is_ok() {}
         let send_input = call.clone();
         let input = std::thread::spawn(move || send_input("send_tmux_input", json!({
             "alias": "web-1",

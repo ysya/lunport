@@ -8,11 +8,12 @@ use gpui::{
     prelude::*, relative, rems,
 };
 use gpui_component::{ActiveTheme, Disableable, button::ButtonVariants};
+use gpui_component::{Sizable, checkbox::Checkbox};
 use lunport_service::desktop_core::{DesktopCore, ai::McpPendingRequest};
-use lunport_service::mcp::ApprovalMode;
+use lunport_service::mcp::{ApprovalMode, McpNewHostAccess};
 use std::{
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 /// How long a request waits before the owner withdraws it.
@@ -196,47 +197,85 @@ fn words(kind: Option<&str>) -> Words {
 /// The row the owner adds to a host it is asked to save, saying whether AI clients could use it.
 const ACCESS_ROW: &str = "AI access";
 
+/// How long a request is on screen before it can be approved, and again after the person changed what approving does.
+const ARMS_AFTER: Duration = Duration::from_millis(700);
+
 /// What saving a proposed host means for AI clients, as the owner worked it out when the request was made.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum NewHostAccess {
-    /// AI clients cannot use the host once it is saved.
-    Off,
-    /// An allowed Group covers the host from the moment it is saved. The mode says whether its commands are still reviewed;
-    /// none when it could not be read.
-    Inherited(Option<ApprovalMode>),
-    /// The owner did not say, or said it in words this version does not know. This is never read as off.
+    /// AI clients cannot use the host once it is saved. `offered`: the person may allow it with the answer that saves it.
+    Off { offered: bool },
+    /// AI clients can use the host from the moment it is saved, through the named Group when the owner named one.
+    On { group: Option<String>, mode: ApprovalMode },
+    /// The owner did not say, or contradicted itself. This is never read as off.
     Unknown,
 }
 
+/// A sentence of the window: its words in the catalogue, the name they are about, and whether it is a warning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Sentence {
+    words: &'static str,
+    name: Option<String>,
+    caution: bool,
+}
+
 impl NewHostAccess {
-    fn of(settings: &[(String, String)], mode: Option<ApprovalMode>) -> Self {
-        let mut rows = settings.iter().filter(|(label, _)| label == ACCESS_ROW).map(|(_, value)| value.as_str());
-        match (rows.next(), rows.next()) {
-            (Some("Not allowed"), None) => Self::Off,
-            (Some("Allowed by existing Group permission"), None) => Self::Inherited(mode),
+    fn of(access: Option<&McpNewHostAccess>) -> Self {
+        match access {
+            Some(access) if access.allowed => Self::On { group: access.group.clone(), mode: access.mode },
+            // The owner names a Group only for a host that the Group allows.
+            Some(access) if access.group.is_none() => Self::Off { offered: access.offers_access() },
             _ => Self::Unknown,
         }
     }
 
-    /// The sentence the window shows, and whether it is a warning.
-    fn sentence(self) -> (&'static str, bool) {
+    /// What the window says under the host's address. `ticked`: the person chose to let AI clients use the host.
+    fn sentences(&self, ticked: bool) -> Vec<Sentence> {
+        let sentence = |words, caution| Sentence { words, name: None, caution };
         match self {
-            Self::Off => ("AI access: off. Saving does not let AI clients use this host. You can allow it in Settings → AI access.", false),
-            Self::Inherited(Some(ApprovalMode::Ask)) => (
-                "AI access: on as soon as this host is saved, through an allowed Group. Lunport still asks you before each command and file transfer.",
+            Self::Off { offered: true } if ticked => {
+                vec![sentence("AI access: on as soon as this host is saved, as you chose below.", false)]
+            }
+            Self::Off { offered: true } => vec![sentence(
+                "AI access: off. Saving alone does not let AI clients use this host. You can allow it below, or later in the host's details.",
                 false,
-            ),
-            Self::Inherited(Some(ApprovalMode::AutoLog)) => (
-                "AI access: on as soon as this host is saved, through an allowed Group. Auto-log is on, so commands and file transfers on this host run without asking you.",
-                true,
-            ),
-            Self::Inherited(None) => (
-                "AI access: on as soon as this host is saved, through an allowed Group. Lunport could not read whether commands are reviewed first.",
-                true,
-            ),
-            Self::Unknown => ("AI access: status unavailable. Check Settings → AI access after saving.", true),
+            )],
+            Self::Off { offered: false } => vec![sentence(
+                "AI access: off. Saving does not let AI clients use this host. Auto-log is on, so you can allow it only in the host's details, after saving.",
+                false,
+            )],
+            Self::On { group, mode } => vec![
+                match group {
+                    Some(group) => Sentence {
+                        words: "AI access: on as soon as this host is saved, via the Group {0}.",
+                        name: Some(group.clone()),
+                        caution: false,
+                    },
+                    None => sentence("AI access: on as soon as this host is saved.", false),
+                },
+                match mode {
+                    ApprovalMode::Ask => sentence(REVIEWED, false),
+                    ApprovalMode::AutoLog => sentence(
+                        "Auto-log is on: AI clients' commands and file transfers on this host run without asking you.",
+                        true,
+                    ),
+                },
+            ],
+            Self::Unknown => vec![sentence("AI access: status unavailable. Check the host's details after saving.", true)],
         }
     }
+}
+
+/// What reviewing each command means for a host AI clients can use.
+const REVIEWED: &str = "Lunport still asks you before each command and file transfer.";
+
+/// The answer the window sends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Answer {
+    Deny,
+    Allow,
+    /// Saves the proposed host and lets AI clients use it.
+    AllowWithAccess,
 }
 
 /// Text from outside Lunport on one line, with every character that could hide or reorder it written out.
@@ -297,27 +336,79 @@ struct RequestView {
     /// The owner that answers the request; none for a preview, whose answer goes nowhere.
     core: Option<Arc<DesktopCore>>,
     request: McpPendingRequest,
-    /// How AI commands were reviewed when the window opened; none when it was not read. The owner refuses to save a host
-    /// under another mode than the one the request was made in, so the window never understates what allowing does.
-    mode: Option<ApprovalMode>,
+    /// Whether the person ticked that AI clients may use the host the request saves.
+    allow_ai: bool,
     ticking: bool,
-    armed: bool,
+    /// Since when the window shows what approving does: its opening, or the last change of the option above.
+    shown_since: Instant,
     sent: bool,
     error: Option<String>,
 }
 
 impl RequestView {
+    fn new(core: Option<Arc<DesktopCore>>, request: McpPendingRequest) -> Self {
+        Self {
+            core,
+            request,
+            allow_ai: false,
+            ticking: false,
+            shown_since: Instant::now(),
+            sent: false,
+            error: None,
+        }
+    }
+
     fn expired(&self) -> bool {
         now_ms() >= self.request.requested_at_ms.saturating_add(EXPIRES_AFTER_MS)
     }
 
+    /// What saving the host means for AI clients, for a request to save a host that is not saved yet.
+    fn access(&self) -> Option<NewHostAccess> {
+        let kind = self.request.host_proposal.as_ref().map(|proposal| proposal.kind.as_str());
+        (words(kind).subject == Subject::NewHost).then(|| NewHostAccess::of(self.request.new_host_access.as_ref()))
+    }
+
+    /// Whether the owner lets the person allow the host with the answer that saves it.
+    fn offered(&self) -> bool {
+        self.access() == Some(NewHostAccess::Off { offered: true })
+    }
+
+    /// Whether approving counts at `now`: what it does has been on screen for a moment.
+    fn armed(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.shown_since) >= ARMS_AFTER
+    }
+
+    /// Ticks or clears the option to let AI clients use the host, where it is offered. Approving then waits again, so
+    /// that the button is not pressed for what it said a moment ago.
+    fn set_allow_ai(&mut self, ticked: bool, now: Instant) {
+        if self.offered() && self.allow_ai != ticked {
+            self.allow_ai = ticked;
+            self.shown_since = now;
+        }
+    }
+
+    /// The words of the button that approves.
+    fn approve_label(&self, plain: &'static str) -> &'static str {
+        if self.allow_ai && self.offered() { tr("Add host and allow AI") } else { plain }
+    }
+
+    /// The answer a press of Deny or of the button that approves sends.
+    fn decision(&self, allow: bool) -> Answer {
+        match (allow, self.allow_ai && self.offered()) {
+            (false, _) => Answer::Deny,
+            (true, false) => Answer::Allow,
+            (true, true) => Answer::AllowWithAccess,
+        }
+    }
+
     fn answer(&mut self, allow: bool, cx: &mut Context<Self>) {
-        if self.sent || (allow && (!self.armed || self.expired())) {
+        if self.sent || (allow && (!self.armed(Instant::now()) || self.expired())) {
             return;
         }
-        let answered = match &self.core {
-            Some(core) => core.answer_ai_request(&self.request.id, allow),
-            None => Ok(()),
+        let answered = match (&self.core, self.decision(allow)) {
+            (None, _) => Ok(()),
+            (Some(core), Answer::AllowWithAccess) => core.answer_ai_request_allowing_host(&self.request.id),
+            (Some(core), answer) => core.answer_ai_request(&self.request.id, answer == Answer::Allow),
         };
         match answered {
             Ok(()) => self.sent = true,
@@ -343,24 +434,15 @@ impl Render for RequestView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.ticking {
             self.ticking = true;
-            // A request is answered only after it has been on screen for a moment, and the window follows its expiry.
+            // The window is drawn again once it can be approved, and then follows its expiry.
             cx.spawn(async move |view, cx| {
-                cx.background_executor()
-                    .timer(Duration::from_millis(700))
-                    .await;
+                let mut wait = ARMS_AFTER;
                 loop {
-                    if view
-                        .update(cx, |this, cx| {
-                            this.armed = true;
-                            cx.notify();
-                        })
-                        .is_err()
-                    {
+                    cx.background_executor().timer(wait).await;
+                    if view.update(cx, |_, cx| cx.notify()).is_err() {
                         break;
                     }
-                    cx.background_executor()
-                        .timer(Duration::from_millis(250))
-                        .await;
+                    wait = Duration::from_millis(250);
                 }
             })
             .detach();
@@ -399,8 +481,8 @@ impl Render for RequestView {
             .rounded(rems(0.5))
             .bg(theme.muted.opacity(0.3));
         // A host that is not saved yet says once, under its address, what saving it means for AI clients.
-        let access = (words.subject == Subject::NewHost)
-            .then(|| NewHostAccess::of(proposal.map(|p| p.settings.as_slice()).unwrap_or_default(), self.mode));
+        let access = self.access();
+        let armed = self.armed(Instant::now());
         if words.subject == Subject::Database {
             target = target.child(line(message("Database: {0}", &[&reveal(&request.alias)]), foreground));
         } else {
@@ -417,9 +499,14 @@ impl Render for RequestView {
                     message("Resolved: {0}{1}{2}", &[&user, &reveal(request.hostname.as_deref().unwrap_or(&request.alias)), &port]),
                     foreground,
                 ))
-                .when_some(access, |target, access| {
-                    let (sentence, caution) = access.sentence();
-                    target.child(line(tr(sentence), if caution { warning } else { foreground }))
+                .when_some(access.as_ref(), |target, access| {
+                    target.children(access.sentences(self.allow_ai).into_iter().map(|sentence| {
+                        let text = match &sentence.name {
+                            Some(name) => message(sentence.words, &[&reveal(name)]),
+                            None => tr(sentence.words).to_owned(),
+                        };
+                        line(text, if sentence.caution { warning } else { foreground })
+                    }))
                 });
         }
         if proposal.is_none() || transfer || sudo || tmux {
@@ -468,7 +555,7 @@ impl Render for RequestView {
             .child(target);
         let settings = proposal.filter(|_| !sudo).map(|p| p.settings.as_slice()).unwrap_or_default();
         // The sentence above has said what the owner's row says. A row it could not read stays, as the owner wrote it.
-        let said = access.is_some_and(|access| access != NewHostAccess::Unknown);
+        let said = access.as_ref().is_some_and(|access| *access != NewHostAccess::Unknown);
         if proposal.is_some() && !sudo && !sql && !tmux_input {
             // A record's settings, a label beside each value.
             body = body.when(!tmux || !settings.is_empty(), |body| body.child(
@@ -572,6 +659,37 @@ impl Render for RequestView {
                     .text_color(muted)
                     .child(words.description),
             );
+        // The option to let AI clients use the host stays above the buttons, where the settings cannot scroll it out of sight.
+        let option = self.offered().then(|| {
+            div()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .gap(rems(0.25))
+                .px(rems(ui::EDITOR_INSET))
+                .pt(rems(0.75))
+                .pb(rems(0.875))
+                .border_t_1()
+                .border_color(border)
+                .child(
+                    Checkbox::new("allow-ai-host")
+                        .small()
+                        .checked(self.allow_ai)
+                        .disabled(self.sent || expired)
+                        .label(tr("Allow AI clients to use this host"))
+                        .on_click(cx.listener(|this, ticked: &bool, _, cx| {
+                            this.set_allow_ai(*ticked, Instant::now());
+                            cx.notify();
+                            // The button comes back as soon as it can be pressed again.
+                            cx.spawn(async move |view, cx| {
+                                cx.background_executor().timer(ARMS_AFTER).await;
+                                let _ = view.update(cx, |_, cx| cx.notify());
+                            })
+                            .detach();
+                        })),
+                )
+                .child(line(tr(REVIEWED), muted).pl(rems(1.375)))
+        });
         let footer = ui::dialog_footer(
             div()
                 .child(
@@ -581,9 +699,9 @@ impl Render for RequestView {
                         .on_click(cx.listener(|this, _, _, cx| this.answer(false, cx))),
                 )
                 .child(
-                    ui::button("allow-ai-request", None, if self.sent { tr("Sending…") } else { words.button })
+                    ui::button("allow-ai-request", None, if self.sent { tr("Sending…") } else { self.approve_label(words.button) })
                         .primary()
-                        .disabled(self.sent || !self.armed || expired)
+                        .disabled(self.sent || !armed || expired)
                         .on_click(cx.listener(|this, _, _, cx| this.answer(true, cx))),
                 ),
             cx,
@@ -600,6 +718,7 @@ impl Render for RequestView {
             .text_size(rems(0.875))
             .child(header)
             .child(body)
+            .children(option)
             .child(footer)
     }
 }
@@ -631,20 +750,18 @@ pub(crate) fn sync(cx: &mut App) {
         return;
     };
     let id = request.id.clone();
-    // Only the window of a host that is not saved yet says how commands are reviewed.
-    let new_host = words(request.host_proposal.as_ref().map(|p| p.kind.as_str())).subject == Subject::NewHost;
-    let mode = new_host.then(|| core.ai_status().ok()).flatten().map(|status| status.approval_mode);
-    if let Ok(handle) = open(Some(core), request, mode, true, cx) {
+    if let Ok(handle) = open(Some(core), request, false, true, cx) {
         cx.global_mut::<Shown>().0 = Some((id, handle));
         crate::system::question::present(handle, cx);
     }
 }
 
-/// Opens the window of one request. Closing it answers no. `outside` opens it for a person who works in another application.
+/// Opens the window of one request. Closing it answers no. `ticked` opens it with the option to let AI clients use the host
+/// chosen, as a preview shows it. `outside` opens it for a person who works in another application.
 fn open(
     core: Option<Arc<DesktopCore>>,
     request: McpPendingRequest,
-    mode: Option<ApprovalMode>,
+    ticked: bool,
     outside: bool,
     cx: &mut App,
 ) -> Result<AnyWindowHandle, String> {
@@ -671,14 +788,10 @@ fn open(
                 }
                 true
             });
-            let view = cx.new(|_| RequestView {
-                core,
-                request,
-                mode,
-                ticking: false,
-                armed: false,
-                sent: false,
-                error: None,
+            let view = cx.new(|_| {
+                let mut view = RequestView::new(core, request);
+                view.set_allow_ai(ticked, Instant::now());
+                view
             });
             cx.new(|cx| gpui_component::Root::new(view, window, cx))
         },
@@ -715,17 +828,22 @@ pub(crate) fn preview(state: &str, cx: &mut App) {
         requested_at_ms: now_ms(),
         ..Default::default()
     };
-    let mut mode = None;
     match state {
-        // A host to save: outside every allowed Group, then inside one under each way of reviewing commands, then with a
-        // row about AI access that this version cannot read.
-        "ai-request" | "ai-request-inherited" | "ai-request-auto-log" | "ai-request-unknown" => {
+        // A host to save: outside every allowed Group with the option to allow it, plain and ticked, and without it under
+        // Auto-log; inside an allowed Group under each way of reviewing commands; and with nothing said about AI access.
+        "ai-request" | "ai-request-allow" | "ai-request-auto-log-off" | "ai-request-inherited" | "ai-request-auto-log"
+        | "ai-request-unknown" => {
+            let inherited = matches!(state, "ai-request-inherited" | "ai-request-auto-log");
             let (access, group) = match state {
-                "ai-request" => ("Not allowed", "Ungrouped"),
                 "ai-request-unknown" => ("Decided by a newer rule", "Operations (00000000000000b1)"),
-                _ => ("Allowed by existing Group permission", "Operations (00000000000000b1)"),
+                _ if inherited => ("Allowed by existing Group permission", "Operations (00000000000000b1)"),
+                _ => ("Not allowed", "Ungrouped"),
             };
-            mode = Some(if state == "ai-request-auto-log" { ApprovalMode::AutoLog } else { ApprovalMode::Ask });
+            request.new_host_access = (state != "ai-request-unknown").then(|| McpNewHostAccess {
+                allowed: inherited,
+                group: inherited.then(|| "Operations".into()),
+                mode: if state.starts_with("ai-request-auto-log") { ApprovalMode::AutoLog } else { ApprovalMode::Ask },
+            });
             request.command = String::new();
             request.host_proposal = proposal(
                 "create_host",
@@ -784,7 +902,7 @@ pub(crate) fn preview(state: &str, cx: &mut App) {
         _ => {}
     }
     let outside = crate::system::question::preview_delay().is_some();
-    match open(None, request, mode, outside, cx) {
+    match open(None, request, state == "ai-request-allow", outside, cx) {
         Ok(handle) if outside => crate::system::question::present(handle, cx),
         // In front of the library window, so that it is drawn as it changes.
         Ok(handle) => {
@@ -810,36 +928,65 @@ pub(crate) fn smoke(window: &mut Window, cx: &mut App) {
         ..Default::default()
     };
     let owner = core.clone();
-    let view = cx.new(|_| RequestView {
-        core: Some(owner),
-        request,
-        mode: None,
-        ticking: false,
-        armed: false,
-        sent: false,
-        error: None,
-    });
+    let view = cx.new(|_| RequestView::new(Some(owner), request));
     let shown = view.clone();
     window.replace_root(cx, |window, cx| gpui_component::Root::new(shown, window, cx));
     window.on_next_frame(move |window, cx| {
         view.update(cx, |view, cx| {
             // Allowing is ignored until the request has been on screen; then the owner answers that nothing waits under this id.
+            view.shown_since = Instant::now();
             view.answer(true, cx);
             assert!(!view.sent && view.error.is_none());
-            view.armed = true;
+            view.shown_since = Instant::now().checked_sub(ARMS_AFTER).unwrap();
             view.answer(true, cx);
             assert!(!view.sent && view.error.is_some());
         });
-        let page = crate::settings::smoke_ai_access(core.clone(), window, cx);
-        window.replace_root(cx, |window, cx| gpui_component::Root::new(page, window, cx));
+        // A host to save, with the option to let AI clients use it ticked.
+        let proposed = cx.new(|_| {
+            let mut view = RequestView::new(
+                Some(core.clone()),
+                McpPendingRequest {
+                    id: "smoke-host".into(),
+                    alias: "web-2".into(),
+                    hostname: Some("web-2.example.com".into()),
+                    host_proposal: Some(lunport_service::desktop_core::ai::McpHostProposal {
+                        kind: "create_host".into(),
+                        settings: vec![("Alias".into(), "web-2".into())],
+                    }),
+                    new_host_access: Some(McpNewHostAccess { allowed: false, group: None, mode: ApprovalMode::Ask }),
+                    requested_at_ms: now_ms(),
+                    ..Default::default()
+                },
+            );
+            view.set_allow_ai(true, Instant::now());
+            view
+        });
+        let shown = proposed.clone();
+        window.replace_root(cx, |window, cx| gpui_component::Root::new(shown, window, cx));
         window.on_next_frame(move |window, cx| {
-            let status = core.ai_status().unwrap();
-            assert!(status.enabled && status.max_transfer_mib == 64);
-            let rows = core.ai_access_rows().unwrap();
-            assert!(rows.hosts.iter().any(|host| host.name == "web-1" && host.allowed));
-            println!("Rendered an AI request that only its own window answers, and changed AI access on an isolated library.");
-            drop(directory);
-            crate::settings::smoke(window, cx);
+            proposed.update(cx, |view, cx| {
+                // Changing the option makes approving wait again; then the answer that also allows the host goes to the
+                // owner, which has no such request.
+                assert_eq!(view.decision(true), Answer::AllowWithAccess);
+                view.set_allow_ai(false, Instant::now());
+                view.set_allow_ai(true, Instant::now());
+                view.answer(true, cx);
+                assert!(!view.sent && view.error.is_none());
+                view.shown_since = Instant::now().checked_sub(ARMS_AFTER).unwrap();
+                view.answer(true, cx);
+                assert!(!view.sent && view.error.is_some());
+            });
+            let page = crate::settings::smoke_ai_access(core.clone(), window, cx);
+            window.replace_root(cx, |window, cx| gpui_component::Root::new(page, window, cx));
+            window.on_next_frame(move |window, cx| {
+                let status = core.ai_status().unwrap();
+                assert!(status.enabled && status.max_transfer_mib == 64);
+                let rows = core.ai_access_rows().unwrap();
+                assert!(rows.hosts.iter().any(|host| host.name == "web-1" && host.allowed));
+                println!("Rendered an AI request that only its own window answers, and changed AI access on an isolated library.");
+                drop(directory);
+                crate::settings::smoke(window, cx);
+            });
         });
     });
 }
@@ -859,47 +1006,138 @@ mod tests {
         assert_eq!(reveal("a\u{202E}b\nc"), "a⟨U+202E⟩b⟨U+000A⟩c");
     }
 
+    fn said(allowed: bool, group: Option<&str>, mode: ApprovalMode) -> McpNewHostAccess {
+        McpNewHostAccess { allowed, group: group.map(Into::into), mode }
+    }
+
+    /// The window of a request of this kind, with what the owner said about the host's AI access.
+    fn window(kind: &str, access: Option<McpNewHostAccess>) -> RequestView {
+        use lunport_service::desktop_core::ai::McpHostProposal;
+        RequestView::new(
+            None,
+            McpPendingRequest {
+                id: "request".into(),
+                alias: "web-1".into(),
+                host_proposal: Some(McpHostProposal { kind: kind.into(), settings: Vec::new() }),
+                new_host_access: access,
+                requested_at_ms: now_ms(),
+                ..Default::default()
+            },
+        )
+    }
+
     #[test]
     fn a_proposed_host_says_what_saving_it_means_for_ai_clients() {
-        let rows = |access: &[&str]| -> Vec<(String, String)> {
-            std::iter::once(("Group".to_owned(), "Operations (00000000000000b1)".to_owned()))
-                .chain(access.iter().map(|value| (ACCESS_ROW.to_owned(), value.to_string())))
-                .collect()
-        };
-        let (ask, auto) = (Some(ApprovalMode::Ask), Some(ApprovalMode::AutoLog));
-        // Outside every allowed Group the host stays closed to AI clients, however commands are reviewed.
-        for mode in [ask, auto, None] {
-            assert_eq!(NewHostAccess::of(&rows(&["Not allowed"]), mode), NewHostAccess::Off);
-        }
-        assert!(!NewHostAccess::Off.sentence().1);
+        let (ask, auto) = (ApprovalMode::Ask, ApprovalMode::AutoLog);
+        let text = |access: &NewHostAccess| access.sentences(false).iter().map(|sentence| sentence.words).collect::<Vec<_>>().join(" ");
+        let caution = |access: &NewHostAccess| access.sentences(false).iter().any(|sentence| sentence.caution);
 
-        // Inside an allowed Group the sentence follows the way commands are reviewed, and Auto-log is a warning.
-        let inherited = rows(&["Allowed by existing Group permission"]);
-        assert_eq!(NewHostAccess::of(&inherited, ask), NewHostAccess::Inherited(ask));
-        assert_eq!(NewHostAccess::of(&inherited, auto), NewHostAccess::Inherited(auto));
-        let (asked, caution) = NewHostAccess::Inherited(ask).sentence();
-        assert!(asked.contains("still asks you") && !caution);
-        let (unasked, caution) = NewHostAccess::Inherited(auto).sentence();
-        assert!(unasked.contains("without asking you") && caution);
-        // A mode that could not be read does not promise a review.
-        let (unread, caution) = NewHostAccess::Inherited(None).sentence();
-        assert!(!unread.contains("still asks you") && caution);
+        // Outside every allowed Group the host stays closed. The person can allow it here only while commands are reviewed.
+        let offered = NewHostAccess::of(Some(&said(false, None, ask)));
+        assert_eq!(offered, NewHostAccess::Off { offered: true });
+        assert!(text(&offered).contains("AI access: off") && text(&offered).contains("allow it below") && !caution(&offered));
+        let closed = NewHostAccess::of(Some(&said(false, None, auto)));
+        assert_eq!(closed, NewHostAccess::Off { offered: false });
+        assert!(text(&closed).contains("AI access: off") && text(&closed).contains("Auto-log is on"), "{}", text(&closed));
+        assert!(!text(&closed).contains("below") && text(&closed).contains("host's details"));
+        // Once the person ticks the option, the window says what saving now means. Nothing else can be ticked.
+        let chosen = offered.sentences(true);
+        assert!(chosen[0].words.contains("AI access: on as soon as") && chosen[0].words.contains("below"), "{chosen:?}");
+        assert!(chosen.iter().all(|sentence| !sentence.caution));
+        assert_eq!(closed.sentences(true), closed.sentences(false));
 
-        // No row, a row in other words and two rows that disagree are not read as off.
-        for unreadable in [rows(&[]), rows(&["Allowed"]), rows(&["not allowed"]), rows(&["Not allowed", "Allowed by existing Group permission"])] {
-            let access = NewHostAccess::of(&unreadable, ask);
+        // Inside an allowed Group the window names it, and says how commands are reviewed. Auto-log is a warning.
+        let reviewed = NewHostAccess::of(Some(&said(true, Some("Operations"), ask)));
+        assert_eq!(reviewed, NewHostAccess::On { group: Some("Operations".into()), mode: ask });
+        assert_eq!(reviewed.sentences(false)[0].name.as_deref(), Some("Operations"));
+        assert!(reviewed.sentences(false)[0].words.contains("{0}"));
+        assert_eq!(reviewed.sentences(true), reviewed.sentences(false));
+        assert!(text(&reviewed).contains("still asks you") && !caution(&reviewed));
+        let unreviewed = NewHostAccess::of(Some(&said(true, Some("Operations"), auto)));
+        assert!(text(&unreviewed).contains("without asking you") && caution(&unreviewed));
+        // A host the owner allows without naming a Group is on all the same.
+        let unnamed = NewHostAccess::of(Some(&said(true, None, auto)));
+        assert_eq!(unnamed, NewHostAccess::On { group: None, mode: auto });
+        assert!(unnamed.sentences(false)[0].name.is_none() && !unnamed.sentences(false)[0].words.contains("{0}"));
+        assert!(text(&unnamed).contains("on as soon as") && text(&unnamed).contains("without asking you") && caution(&unnamed));
+
+        // The owner's silence, and an answer that names a Group for a host it does not allow, are not read as off.
+        for unreadable in [None, Some(said(false, Some("Operations"), ask))] {
+            let access = NewHostAccess::of(unreadable.as_ref());
             assert_eq!(access, NewHostAccess::Unknown, "{unreadable:?}");
-            assert!(access.sentence().0.contains("status unavailable") && access.sentence().1);
+            assert!(text(&access).contains("status unavailable") && caution(&access));
         }
-        // A value that only looks like the label of the row is one of the host's own settings.
-        let named = vec![("Alias".to_owned(), ACCESS_ROW.to_owned()), (ACCESS_ROW.to_owned(), "Not allowed".to_owned())];
-        assert_eq!(NewHostAccess::of(&named, ask), NewHostAccess::Off);
 
         // Every sentence is in the catalogue of the other languages.
-        for access in [NewHostAccess::Off, NewHostAccess::Inherited(ask), NewHostAccess::Inherited(auto), NewHostAccess::Inherited(None), NewHostAccess::Unknown] {
-            let sentence = access.sentence().0;
-            assert_ne!(crate::i18n::Language::Traditional.translate(sentence), sentence, "{sentence}");
+        for access in [offered, closed, reviewed, unreviewed, unnamed, NewHostAccess::Unknown] {
+            for sentence in access.sentences(false).into_iter().chain(access.sentences(true)) {
+                assert_ne!(crate::i18n::Language::Traditional.translate(sentence.words), sentence.words, "{}", sentence.words);
+            }
         }
+    }
+
+    #[test]
+    fn allowing_ai_goes_with_the_answer_only_where_the_owner_offers_it_and_the_person_ticked_it() {
+        let (ask, auto) = (ApprovalMode::Ask, ApprovalMode::AutoLog);
+        let now = Instant::now();
+        let mut view = window("create_host", Some(said(false, None, ask)));
+        assert!(view.offered() && !view.allow_ai);
+        assert_eq!(view.approve_label("Add host"), "Add host");
+        assert_eq!((view.decision(true), view.decision(false)), (Answer::Allow, Answer::Deny));
+        view.set_allow_ai(true, now);
+        assert!(view.allow_ai);
+        assert_eq!(view.approve_label("Add host"), "Add host and allow AI");
+        assert_eq!((view.decision(true), view.decision(false)), (Answer::AllowWithAccess, Answer::Deny));
+        assert_ne!(crate::i18n::Language::Traditional.translate("Add host and allow AI"), "Add host and allow AI");
+        assert_ne!(
+            crate::i18n::Language::Traditional.translate("Allow AI clients to use this host"),
+            "Allow AI clients to use this host"
+        );
+        view.set_allow_ai(false, now);
+        assert_eq!((view.approve_label("Add host"), view.decision(true)), ("Add host", Answer::Allow));
+
+        // Under Auto-log, in an allowed Group, with nothing said, and in any other request there is nothing to tick.
+        for (kind, access) in [
+            ("create_host", Some(said(false, None, auto))),
+            ("create_host", Some(said(true, Some("Operations"), ask))),
+            ("create_host", None),
+            ("update_host", Some(said(false, None, ask))),
+            ("start_tunnel", Some(said(false, None, ask))),
+        ] {
+            let mut view = window(kind, access.clone());
+            assert!(!view.offered(), "{kind} {access:?}");
+            view.set_allow_ai(true, now);
+            assert!(!view.allow_ai, "{kind} {access:?}");
+            assert_eq!((view.approve_label("Add host"), view.decision(true)), ("Add host", Answer::Allow), "{kind} {access:?}");
+        }
+    }
+
+    #[test]
+    fn approving_waits_a_moment_after_the_window_opens_and_after_the_option_changes() {
+        let short = ARMS_AFTER - Duration::from_millis(1);
+        let mut view = window("create_host", Some(said(false, None, ApprovalMode::Ask)));
+        let opened = view.shown_since;
+        assert!(!view.armed(opened) && !view.armed(opened + short));
+        assert!(view.armed(opened + ARMS_AFTER));
+
+        // The button says something else once the option is ticked or cleared, so it waits again each time.
+        let ticked = opened + Duration::from_secs(5);
+        view.set_allow_ai(true, ticked);
+        assert!(!view.armed(ticked) && !view.armed(ticked + short));
+        assert!(view.armed(ticked + ARMS_AFTER));
+        let cleared = ticked + Duration::from_secs(5);
+        view.set_allow_ai(false, cleared);
+        assert!(!view.armed(cleared + short) && view.armed(cleared + ARMS_AFTER));
+        // Choosing what is already chosen changes nothing on screen, and nothing waits.
+        let again = cleared + Duration::from_secs(5);
+        view.set_allow_ai(false, again);
+        assert!(view.armed(again));
+
+        // Where nothing can be ticked, nothing waits either.
+        let mut plain = window("create_host", Some(said(false, None, ApprovalMode::AutoLog)));
+        let later = plain.shown_since + Duration::from_secs(5);
+        plain.set_allow_ai(true, later);
+        assert!(plain.armed(later));
     }
 
     #[test]

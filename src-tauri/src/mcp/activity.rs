@@ -124,7 +124,7 @@ pub(crate) fn reason_text(error: &str) -> String {
 /// How the approval window's decision reviewed a request; `None` when the request was withdrawn before anyone answered.
 pub(super) fn review_of(decision: ApprovalDecision) -> Option<McpReview> {
     match decision {
-        ApprovalDecision::Allow => Some(McpReview::Approved),
+        ApprovalDecision::Allow | ApprovalDecision::AllowWithAccess => Some(McpReview::Approved),
         ApprovalDecision::Deny => Some(McpReview::Refused),
         ApprovalDecision::TimedOut => Some(McpReview::NoAnswer),
         ApprovalDecision::Cancel => None,

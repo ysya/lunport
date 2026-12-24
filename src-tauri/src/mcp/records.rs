@@ -712,6 +712,7 @@ fn execute_command_context(
     let request = McpPendingRequest {
         host_proposal: proposal,
         database_id: None,
+        new_host_access: None,
         id: context.id.clone(),
         alias: destination.alias.clone(),
         host_id: Some(host_id.clone()),
@@ -780,7 +781,7 @@ fn execute_command_context(
                 decision = Some(decided);
                 match decided {
                     ApprovalDecision::Allow => {}
-                    ApprovalDecision::Deny => return Err("MCP request was denied".into()),
+                    ApprovalDecision::Deny | ApprovalDecision::AllowWithAccess => return Err("MCP request was denied".into()),
                     ApprovalDecision::TimedOut => return Err("MCP approval timed out".into()),
                     ApprovalDecision::Cancel => {
                         cancel.cancel();
@@ -3161,7 +3162,7 @@ mod approval_deadline_tests {
                             "simulate a suspended waiter with pending still registered"
                         );
                         assert!(
-                            r.resolve_approval(&request.id, true).is_err(),
+                            r.resolve_approval(&request.id, ApprovalDecision::Allow).is_err(),
                             "late resolve must fail at the command boundary"
                         );
                     },
@@ -3233,7 +3234,7 @@ mod approval_deadline_tests {
                             deadline.utc = SystemTime::now() - Duration::from_secs(1);
                         }
                         assert!(
-                            runtime.resolve_approval(&request.id, true).is_err(),
+                            runtime.resolve_approval(&request.id, ApprovalDecision::Allow).is_err(),
                             "UTC-expired Allow must fail even while monotonic clock is live"
                         );
                     },

@@ -1311,8 +1311,9 @@ pub(crate) fn preview(state: &str, cx: &mut App) {
         // A terminal outside the app, the AI client's own request, the library migrations and the installation rename have windows
         // of their own.
         "connect" | "connect-once" | "connect-unknown" => return crate::connect_request::preview(state, cx),
-        "ai-approval" | "ai-request" | "ai-request-inherited" | "ai-request-auto-log" | "ai-request-unknown" | "ai-sudo"
-        | "ai-long-command" | "ai-sql" | "ai-transfer" | "ai-tunnel" => {
+        "ai-approval" | "ai-request" | "ai-request-allow" | "ai-request-auto-log-off" | "ai-request-inherited"
+        | "ai-request-auto-log" | "ai-request-unknown" | "ai-sudo" | "ai-long-command" | "ai-sql" | "ai-transfer"
+        | "ai-tunnel" => {
             return crate::ai_request::preview(state, cx);
         }
         migration if migration.starts_with("migration") => {

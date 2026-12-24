@@ -323,6 +323,93 @@ pub(super) fn live(runtime: &McpRuntime, mode: ApprovalMode, cancel: &CancelToke
     Ok(())
 }
 
+/// What saving the host `id` of `state` means for AI clients under `policy`.
+fn new_host_access(state: &SyncStateV3, policy: &McpPolicy, id: &str) -> McpNewHostAccess {
+    let host = repo::get_host(state, id).ok();
+    McpNewHostAccess {
+        allowed: host.as_ref().is_some_and(|host| permissions::record_allowed(policy, state, host)),
+        group: host.as_ref().and_then(|host| permissions::allowing_group(policy, state, host)),
+        mode: policy.approval_mode,
+    }
+}
+
+/// Where a host leads an AI client that may use it: every hop to it and the host itself, each with its own settings, what
+/// its Groups make of them and its transport. The words the window shows for a route leave out a hop's transport.
+#[derive(Debug, PartialEq, Eq)]
+struct Reached(Vec<Hop>);
+
+#[derive(Debug, PartialEq, Eq)]
+struct Hop {
+    id: String,
+    payload: HostPayload,
+    effective: HostPayload,
+    transport: Option<TransportKind>,
+}
+
+fn reached(state: &SyncStateV3, id: &str) -> Result<Reached, String> {
+    let chain = repo::resolve_host_chain(state, id).map_err(|e| e.to_string())?;
+    Ok(Reached(
+        chain
+            .into_iter()
+            .map(|hop| Hop {
+                transport: transports::get(state, &hop.host.id).map(|transport| transport.kind),
+                id: hop.host.id,
+                payload: hop.host.payload,
+                effective: hop.effective_payload,
+            })
+            .collect(),
+    ))
+}
+
+/// Lets AI clients use the host the person approved with access, when it is saved as they approved it, each command is
+/// still reviewed and the request has not ended meanwhile.
+fn allow_saved(env: &SyncEnv, runtime: &McpRuntime, id: &str, approved: &Reached, cancel: &CancelToken) -> Result<(), String> {
+    // No edit of the library, by a person or by a sync, comes between this reading of the host and the policy's change.
+    let _lifecycle = env.runtime.lifecycle.lock().unwrap();
+    let state = record_runtime::snapshot(env).map_err(|e| e.to_string())?.0;
+    if reached(&state, id)? != *approved {
+        return Err("The host changed after it was saved.".into());
+    }
+    // The client is not told where this computer keeps its settings, or why the system refused to write them.
+    let persist = |policy: &McpPolicy| {
+        runtime.persist(policy).map_err(|_| AppError::Other("Lunport could not save its AI access settings.".into()))
+    };
+    allow_reviewed_host(&runtime.policy, id, || !cancel.is_cancelled(), persist).map_err(|e| e.to_string())
+}
+
+/// The library and the AI access the answer about a saved host describes: those of one moment, with no edit of the library
+/// between the two readings.
+fn saved_now(env: &SyncEnv, runtime: &McpRuntime) -> Result<(SyncStateV3, McpPolicy), String> {
+    let _lifecycle = env.runtime.lifecycle.lock().unwrap();
+    let state = record_runtime::snapshot(env).map_err(|e| e.to_string())?.0;
+    let policy = runtime.policy.lock().unwrap().clone();
+    Ok((state, policy))
+}
+
+/// Whether AI clients can use the saved host now.
+fn usable(policy: &McpPolicy, state: &SyncStateV3, host: &repo::HostView) -> bool {
+    policy.enabled && permissions::record_allowed(policy, state, host)
+}
+
+/// What the client is told about the host it proposed, once it is saved. `refused`: why the access the person gave with
+/// their answer was not saved. `allowed`: whether the client can use the host now, and `through_group` whether a Group
+/// makes it so.
+fn saved_message(refused: Option<&str>, allowed: bool, with_access: bool, through_group: bool) -> String {
+    const DETAILS: &str = "The user can allow it in the host's details in Lunport.";
+    let reason = refused.map(|error| error.trim_end_matches('.'));
+    match (reason, allowed) {
+        (Some(reason), false) => format!("Host saved, but AI access could not be allowed: {reason}. {DETAILS}"),
+        (None, false) => format!("Host saved. AI clients cannot use it yet. {DETAILS}"),
+        (None, true) if with_access => "Host saved, and the user allowed AI clients to use it.".into(),
+        (reason, true) => {
+            let through = if through_group { " through an allowed Group" } else { "" };
+            // Usable all the same: the person's own choice for the host is what was not saved.
+            let unsaved = reason.map(|reason| format!(" The access the user chose for the host itself was not saved: {reason}.")).unwrap_or_default();
+            format!("Host saved. AI clients can use it{through}.{unsaved}")
+        }
+    }
+}
+
 pub(super) fn create(
     env: &SyncEnv,
     runtime: &McpRuntime,
@@ -343,12 +430,16 @@ pub(super) fn create(
     let (candidate_state, mut proposal) = candidate(&state, &id, &payload, kind.as_ref(), env.now())?;
     let profile_row = profile.as_ref().map(ProfileChoice::row);
     proposal.settings.extend(profile_row.clone());
-    let access = |s: &SyncStateV3, policy: &McpPolicy| repo::get_host(s, &id).is_ok_and(|host| permissions::record_allowed(policy, s, &host));
-    proposal.settings.push(("AI access".into(), if access(&candidate_state, &policy) { "Allowed by existing Group permission" } else { "Not allowed" }.into()));
+    let access = new_host_access(&candidate_state, &policy, &id);
+    let access_row = |access: &McpNewHostAccess| ("AI access".to_string(), if access.allowed { "Allowed by existing Group permission" } else { "Not allowed" }.to_string());
+    proposal.settings.push(access_row(&access));
+    // Every hop to the host, as the request shows it to the person.
+    let approved = reached(&candidate_state, &id)?;
     let _active = active(runtime, &mut context, &id, cancel)?;
     live(runtime, policy.approval_mode, cancel)?;
     let request = McpPendingRequest {
         host_proposal: Some(proposal.clone()),
+        new_host_access: Some(access.clone()),
         id: context.id.clone(),
         alias: payload.alias.clone(),
         host_id: Some(id.clone()),
@@ -366,12 +457,15 @@ pub(super) fn create(
         // Saving connection data is never covered by Auto-log's execution permission.
         let decided = approve(&request);
         decision = Some(decided);
-        match decided {
-            ApprovalDecision::Allow => {}
+        let with_access = match decided {
+            ApprovalDecision::Allow => false,
+            ApprovalDecision::AllowWithAccess if access.offers_access() => true,
+            // An answer the window did not offer approves nothing.
+            ApprovalDecision::AllowWithAccess => return Err("AI access cannot be allowed with this request. Request creation again.".into()),
             ApprovalDecision::TimedOut => return Err("Host creation approval timed out.".into()),
             ApprovalDecision::Cancel => return Err("Host creation was canceled.".into()),
             ApprovalDecision::Deny => return Err("Host creation was denied.".into()),
-        }
+        };
         if let Some((aws, profile)) = aws.as_ref().zip(profile.as_ref().and_then(ProfileChoice::change)) {
             aws.verify(profile)?;
         }
@@ -381,15 +475,24 @@ pub(super) fn create(
             let (next,mut current)=candidate(state,&id,&payload,kind.as_ref(),now).map_err(AppError::Other)?;
             current.settings.extend(profile_row.clone());
             let current_policy = runtime.policy.lock().unwrap().clone();
-            current.settings.push(("AI access".into(), if access(&next, &current_policy) { "Allowed by existing Group permission" } else { "Not allowed" }.into()));
-            if current!=proposal{return Err(AppError::Other("Connection settings or storage changed while awaiting approval. Request creation again.".into()));}
+            let current_access = new_host_access(&next, &current_policy, &id);
+            current.settings.push(access_row(&current_access));
+            // A host that is allowed with the answer is saved only as it was shown, hop by hop: the route's words leave out
+            // what a hop's transport is.
+            let moved = with_access && reached(&next, &id).map_err(AppError::Other)? != approved;
+            if current!=proposal || current_access!=access || moved{return Err(AppError::Other("Connection settings or storage changed while awaiting approval. Request creation again.".into()));}
             Ok(next)
         }).map_err(|e|e.to_string())?;
         let note = aws.as_ref().zip(profile.as_ref()).map(|(aws, profile)| profile.bind(aws)).unwrap_or_default();
-        let state = record_runtime::snapshot(env).map_err(|e| e.to_string())?.0;
+        // The host is saved. Access the person gave with their answer is saved after it, for the host as they approved it.
+        let refused = with_access.then(|| allow_saved(env, runtime, &id, &approved, cancel)).and_then(Result::err);
+        // The answer is read after both, so that it says what is saved now.
+        let (state, policy) = saved_now(env, runtime)?;
         let host = repo::get_host(&state, &id).map_err(|e| e.to_string())?;
+        let allowed = usable(&policy, &state, &host);
+        let said = saved_message(refused.as_deref(), allowed, with_access, permissions::allowing_group(&policy, &state, &host).is_some());
         Ok(
-            json!({"host":records::metadata(&state,&host)?,"ai_access_allowed":permissions::record_allowed(&runtime.policy.lock().unwrap(), &state, &host),"message":format!("Host saved. AI access follows existing individual and Group permissions; server trust is still verified separately.{note}")}),
+            json!({"host":records::metadata(&state,&host)?,"ai_access_allowed":allowed,"message":format!("{said} Server trust is still verified separately.{note}")}),
         )
     })();
     runtime.record(McpAuditEntry {
@@ -648,7 +751,7 @@ pub(super) fn update(
             ApprovalDecision::Allow => {}
             ApprovalDecision::TimedOut => return Err("Host update approval timed out.".into()),
             ApprovalDecision::Cancel => return Err("Host update was canceled.".into()),
-            ApprovalDecision::Deny => return Err("Host update was denied.".into()),
+            ApprovalDecision::Deny | ApprovalDecision::AllowWithAccess => return Err("Host update was denied.".into()),
         }
         live(runtime, policy.approval_mode, cancel)?;
         crate::sync::record_commands::edit_records(env, |state, now| {
@@ -972,7 +1075,7 @@ fn transport_change(
             ApprovalDecision::Allow => {}
             ApprovalDecision::TimedOut => return Err(words.timed_out.into()),
             ApprovalDecision::Cancel => return Err(words.canceled.into()),
-            ApprovalDecision::Deny => return Err(words.denied.into()),
+            ApprovalDecision::Deny | ApprovalDecision::AllowWithAccess => return Err(words.denied.into()),
         }
         if let Some((aws, profile)) = binding {
             aws.verify(profile)?;
@@ -1140,7 +1243,7 @@ pub(super) fn tool_definitions() -> Vec<Value> {
     let aws_ssm = json!({"type":"object","description":"An EC2 instance reached through AWS Session Manager. No AWS keys are accepted.","properties":{
         "account_id":{"type":"string","pattern":"^[0-9]{12}$"},"region":{"type":"string","description":"The instance's region, such as ap-northeast-1."},"instance":{"type":"string","description":"The EC2 instance ID, starting with i-."},"profile":{"type":"string","maxLength":256,"description":"Optional name of an AWS profile on the user's computer; it does not sync. Without it Lunport keeps the profile already chosen for the instance, or takes the only SSO profile saved for the account. A profile not yet in use for the instance is checked with AWS after the user approves."}},"required":["account_id","region","instance"],"additionalProperties":false});
     vec![
-        json!({"name":"create_host","title":"Propose a new SSH host","description":"Propose public connection settings. Give hostname, or aws_ssm for an EC2 instance reached through AWS Session Manager. Lunport always asks the user before saving, including in Auto-log mode. Does not connect, trust a host key or import private keys. A host in an explicitly allowed Group inherits its AI access.","inputSchema":{"type":"object","properties":{
+        json!({"name":"create_host","title":"Propose a new SSH host","description":"Propose public connection settings. Give hostname, or aws_ssm for an EC2 instance reached through AWS Session Manager. Lunport always asks the user before saving, including in Auto-log mode. Does not connect, trust a host key or import private keys. A host in an explicitly allowed Group inherits its AI access. Only the user can allow any other host, in the approval window or in the host's details in Lunport; ai_access_allowed in the answer says whether you can use it.","inputSchema":{"type":"object","properties":{
         "alias":{"type":"string","maxLength":128},"hostname":{"type":"string","maxLength":255,"description":"The address to connect to. Leave it out with aws_ssm."},"aws_ssm":aws_ssm.clone(),"port":{"type":"integer","minimum":1,"maximum":65535,"default":22},"user":{"type":"string","maxLength":128},"auth":{"type":"string","enum":["password","key","interactive"],"default":"password"},"key_id":{"type":"string","description":"Existing Lunport key ID; no private key or password."},"group_id":{"type":"string","description":"Optional existing Group ID; settings remain explicit overrides."},"jump":{"type":"array","items":{"type":"string"},"maxItems":5},"keepalive_secs":{"type":"integer","minimum":0},"keepalive_max_missed":{"type":"integer","minimum":0},"connect_timeout_secs":{"type":"integer","minimum":1},"tags":{"type":"array","maxItems":32,"items":{"type":"string","maxLength":64}}},"required":["alias"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}}),
         json!({"name":"verify_host_key","title":"Verify and review a server fingerprint","description":"For an AI-approved host, perform the SSH handshake and show Lunport's native trust window for a new or changed server key. New or changed keys always need a human trust decision; never authenticates to the destination or runs a command. Jump hosts may require login, and a Privileged Access Manager grant the route needs is asked for in Lunport's Request a grant window. ssh_exec and start_tunnel open the same trust window for a new or changed key.","inputSchema":{"type":"object","properties":{"alias":{"type":"string","description":"AI-approved stable host ID or exact unambiguous alias."}},"required":["alias"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":true,"openWorldHint":true}}),
         json!({"name":"update_host","title":"Change an SSH host's connection settings","description":"Propose changes to the public connection settings of a host this client may use. Only the fields given change; a field the host takes from its Group becomes the host's own. Lunport always asks the user before saving, including in Auto-log mode, and shows each change as old → new. Never changes the server key, passwords or private keys; changing the hostname or port clears the pinned server key, which the next connection verifies again (run verify_host_key). Does not move the host between Groups.","inputSchema":{"type":"object","properties":{

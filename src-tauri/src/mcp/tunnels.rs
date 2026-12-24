@@ -439,7 +439,7 @@ fn save(
             ApprovalDecision::Allow => {}
             ApprovalDecision::TimedOut => return Err(words.timed_out.into()),
             ApprovalDecision::Cancel => return Err(words.canceled.into()),
-            ApprovalDecision::Deny => return Err(words.denied.into()),
+            ApprovalDecision::Deny | ApprovalDecision::AllowWithAccess => return Err(words.denied.into()),
         }
         live(runtime, policy.approval_mode, cancel)?;
         let keys = env.runtime.core.lock().unwrap().account_keys.clone();
@@ -673,7 +673,7 @@ fn start_within(
                 ApprovalDecision::Allow => {}
                 ApprovalDecision::TimedOut => return Err("Tunnel start approval timed out.".to_string()),
                 ApprovalDecision::Cancel => return Err("Tunnel start was canceled.".into()),
-                ApprovalDecision::Deny => return Err("Tunnel start was denied.".into()),
+                ApprovalDecision::Deny | ApprovalDecision::AllowWithAccess => return Err("Tunnel start was denied.".into()),
             }
         }
         live(runtime, mode, cancel)?;
