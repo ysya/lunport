@@ -392,6 +392,7 @@ impl Connections {
                     .child(div().mt(rems(0.35)).child(super::attention_note(editable, host.problem.as_deref().map(reveal).as_deref()))),
             );
         }
+        body = body.children(self.host_ai_access(host, cx).map(|access| access.when(!host.ready, |access| access.mt(rems(0.75)))));
         let connection = match route {
             Some(TransportKind::GcpIap { project, zone, instance, account, os_login, pam, .. }) => {
                 let checks = [os_login.then_some(tr("OS Login")), pam.as_ref().map(|_| tr("PAM grant"))]
@@ -403,11 +404,19 @@ impl Connections {
                     .child(field(tr("Google account"), reveal(account.as_deref().unwrap_or(tr("System default account"))), false))
                     .children((!checks.is_empty()).then(|| field(tr("Checks"), checks, false)))
             }
-            Some(TransportKind::AwsSsm { account_id, region, instance }) => section(tr("Connection"))
-                .child(field(tr("Connect via"), "AWS SSM".into(), false))
-                .child(field(tr("Instance ID"), reveal(instance), true))
-                .child(field(tr("AWS account"), reveal(account_id), true))
-                .child(field(tr("Region"), reveal(region), true)),
+            Some(TransportKind::AwsSsm { account_id, region, instance }) => {
+                // The profile is this computer's own choice, so a host saved on another device has none here yet.
+                let profile = match &host.cloud {
+                    Some(super::CloudRoute::Ssm { profile: Some(profile), .. }) => reveal(profile),
+                    _ => tr("Not chosen on this computer").to_owned(),
+                };
+                section(tr("Connection"))
+                    .child(field(tr("Connect via"), "AWS SSM".into(), false))
+                    .child(field(tr("Instance ID"), reveal(instance), true))
+                    .child(field(tr("AWS account"), reveal(account_id), true))
+                    .child(field(tr("Region"), reveal(region), true))
+                    .child(field(tr("AWS profile"), profile, false))
+            }
             None => section(tr("Connection")).child(field(tr("Address"), reveal(&host.address), true)),
         };
         body = body.child(connection

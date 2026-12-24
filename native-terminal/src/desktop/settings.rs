@@ -9,7 +9,7 @@ pub(crate) use preferences::external_terminal;
 #[cfg(feature = "owned-core")]
 mod tools;
 #[cfg(feature = "owned-core")]
-pub(crate) use tools::{RouteAccess, access_block, migration_card, sql_status};
+pub(crate) use tools::{access, migration_card};
 
 use super::paint::TerminalStyle;
 use crate::ui;
@@ -67,9 +67,26 @@ impl Default for Preferences {
     }
 }
 
-/// A one-shot search jump, measured after layout so custom font sizes and wrapped rows work.
+/// A host, a Group or a database of the library, as the AI access settings list it.
+#[cfg(feature = "owned-core")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AiTarget {
+    Host(String),
+    Group(String),
+    Database(String),
+}
+
+/// What a jump goes to: a section or a control the search found, by its name, or a row of the AI access lists.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum JumpTarget {
+    Found(&'static str),
+    #[cfg(feature = "owned-core")]
+    Row(AiTarget),
+}
+
+/// A one-shot jump, measured after layout so custom font sizes and wrapped rows work.
 struct SearchJump {
-    target: &'static str,
+    target: JumpTarget,
     marker: FocusHandle,
     scroll: gpui::ScrollHandle,
     pending: bool,
@@ -212,6 +229,18 @@ pub(crate) fn toggle_theme(cx: &mut App) -> Result<(), String> {
 #[cfg(feature = "owned-core")]
 pub(crate) fn open_ai_access(cx: &mut App) {
     open_at(Some(Category::Ai), cx);
+}
+
+/// Opens the Settings window on AI access with the row of `target` in view and marked, whatever the window showed before.
+#[cfg(feature = "owned-core")]
+pub(crate) fn open_ai_access_at(target: AiTarget, cx: &mut App) {
+    open_at(Some(Category::Ai), cx);
+    // The window, when this opens it, exists once the step `open_at` deferred has run.
+    cx.defer(move |cx| {
+        if let Some(view) = cx.global::<Settings>().view.as_ref().and_then(WeakEntity::upgrade) {
+            view.update(cx, |view, cx| view.reveal_row(target, cx));
+        }
+    });
 }
 
 /// Opens the Settings window on its Connections category, which holds the file transfer limit.
@@ -413,6 +442,18 @@ pub(crate) fn activity_page(window: &mut Window, cx: &mut App) -> gpui::AnyView 
 pub(crate) fn preview(state: &str, cx: &mut App) {
     if state.starts_with("ai-") {
         return tools::preview_ai(state, cx);
+    }
+    // The AI access lists opened on a row of the preview library, as "Manage AI access" opens them from the library window.
+    if let Some(row) = state.strip_prefix("row-") {
+        return open_ai_access_at(
+            match row {
+                "host" => AiTarget::Host("00000000000000a2".into()),
+                "group" => AiTarget::Group("00000000000000b1".into()),
+                "database" => AiTarget::Database("00000000000000d1".into()),
+                _ => AiTarget::Host("gone".into()),
+            },
+            cx,
+        );
     }
     let category = match state {
         "appearance" => Category::Appearance,
@@ -800,14 +841,29 @@ impl SettingsView {
         self.navigate(entry.category, cx);
         let target = navigation::target(entry, query);
         self.show_themes = lunport_terminal_replay::colors::presets().any(|(id, _)| id == target);
-        let marker = cx.focus_handle();
-        cx.global_mut::<Settings>().jump = Some(SearchJump {
-            target, marker: marker.clone(), scroll: self.content_scroll.clone(), pending: true,
-        });
         #[cfg(feature = "owned-core")]
         if entry.category == Category::Ai && let Some(tools) = &self.tools {
             tools.update(cx, |tools, _| tools.ai_target = Some(entry.title));
         }
+        self.jump_to(JumpTarget::Found(target), cx);
+    }
+
+    /// Shows the AI access lists on the row of `target`, leaving any search of the settings.
+    #[cfg(feature = "owned-core")]
+    fn reveal_row(&mut self, target: AiTarget, cx: &mut Context<Self>) {
+        self.navigate(Category::Ai, cx);
+        if let Some(tools) = &self.tools {
+            tools.update(cx, |tools, _| tools.ai_row = Some(target.clone()));
+        }
+        self.jump_to(JumpTarget::Row(target), cx);
+    }
+
+    /// Marks `target` for a moment and scrolls to it once it has been laid out.
+    fn jump_to(&mut self, target: JumpTarget, cx: &mut Context<Self>) {
+        let marker = cx.focus_handle();
+        cx.global_mut::<Settings>().jump = Some(SearchJump {
+            target, marker: marker.clone(), scroll: self.content_scroll.clone(), pending: true,
+        });
         cx.spawn(async move |_, cx| {
             cx.background_executor().timer(std::time::Duration::from_millis(1600)).await;
             let _ = cx.update(|cx| {

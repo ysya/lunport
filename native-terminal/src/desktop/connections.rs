@@ -225,6 +225,15 @@ pub(crate) fn open_in_library(action: Open, cx: &mut App) {
     when_read(move |view, window, cx| view.launch(action.clone(), window, cx), cx);
 }
 
+/// Reads the library again in the library window, when one is open: something outside the library changed what its cards say,
+/// such as the AI access of a host.
+pub(crate) fn reread(cx: &mut App) {
+    let view = cx.try_global::<Windows>().and_then(|windows| windows.connections.as_ref()?.1.upgrade());
+    if let Some(view) = view {
+        view.update(cx, |view, cx| view.refresh(cx));
+    }
+}
+
 /// Shows the library window on its Hosts page, every host listed, with the host `id` chosen and its details open.
 pub(crate) fn show_host_in_library(id: String, cx: &mut App) {
     open(None, cx);
@@ -535,6 +544,38 @@ pub(crate) fn preview(document: &str, cx: &mut App) {
                 cx,
             );
         }
+        // A host's AI access in each state its details and its card say.
+        name if name.starts_with("details-ai") || name.starts_with("hosts-ai") => {
+            let state = name.to_owned();
+            return when_read(move |view, _, cx| view.preview_ai(&state, HOST, GROUP, cx), cx);
+        }
+        // A host reached through AWS Session Manager, with the AWS profile this computer uses for it or with none chosen yet.
+        "details-ssm" | "details-ssm-unbound" => {
+            let bound = document == "details-ssm";
+            return when_read(
+                move |view, _, cx| {
+                    use lunport_service::desktop_core::cloud::{HostTransport, TransportKind};
+                    let kind = TransportKind::AwsSsm {
+                        account_id: "123456789012".into(),
+                        region: "us-east-1".into(),
+                        instance: "i-0123456789abcdef0".into(),
+                    };
+                    if let Some(entries) = &mut view.entries
+                        && let Some(snapshot) = &mut entries.snapshot
+                        && let Some(host) = snapshot.hosts.iter_mut().find(|host| host.id == HOST)
+                    {
+                        host.route = Some(HostTransport { host_id: HOST.into(), kind: kind.clone() });
+                        if let Some(card) = entries.hosts.iter_mut().find(|card| card.id == HOST) {
+                            card.cloud = Some(CloudRoute::from_kind(&kind, bound.then(|| "default".into())));
+                        }
+                        view.selected = Some(HOST.into());
+                        view.inspected = Some(HOST.into());
+                        cx.notify();
+                    }
+                },
+                cx,
+            );
+        }
         "hosts-move" => return when_read(|view, window, cx| {
             view.open_organize(vec![HOST.into()], hosts::Kind::Move, window, cx);
         }, cx),
@@ -652,7 +693,7 @@ pub(crate) fn preview(document: &str, cx: &mut App) {
     let action = match document {
         name if name.starts_with("workspace") => Open::Workspace,
         _ => {
-            eprintln!("Preview documents: ai-migration-toast, details, details-iap, collapsed, hosts-iap, hosts-group, hosts-move, hosts-selecting, hosts-attention, hosts-attention-route, hosts-recent, hosts-recent-empty; host, host-end, host-iap, host-iap-options, host-duplicate, new-host, new-iap-host, new-ssm-host, aws, aws-sso, aws-ec2, aws-rds, new-key, group, new-group; keys…, key-…, databases, databases-empty, databases-earlier, database, database-server, database-unsupported, database-grant, database-server-grant, database-create-tunnel, ports, new-database…, database-edit…, activity…, tunnels, new-tunnel, cloud…, sync…, import…, settings-…, ask-…, workspace-….");
+            eprintln!("Preview documents: ai-migration-toast, details, details-iap, details-ssm, details-ssm-unbound, details-ai, details-ai-direct, details-ai-group, details-ai-both, details-ai-paused, details-ai-off, details-ai-auto-log, details-ai-auto-log-allowed, details-ai-down, details-ai-unavailable, collapsed, hosts-ai, hosts-ai-paused, hosts-iap, hosts-group, hosts-move, hosts-selecting, hosts-attention, hosts-attention-route, hosts-recent, hosts-recent-empty; host, host-end, host-iap, host-iap-options, host-duplicate, new-host, new-iap-host, new-ssm-host, aws, aws-sso, aws-ec2, aws-rds, new-key, group, new-group; keys…, key-…, databases, databases-empty, databases-earlier, database, database-server, database-unsupported, database-grant, database-server-grant, database-create-tunnel, ports, new-database…, database-edit…, activity…, tunnels, new-tunnel, cloud…, sync…, import…, settings-…, ask-…, workspace-….");
             return;
         }
     };
@@ -866,6 +907,8 @@ struct HostCard {
     notes: String,
     /// When the last connection to it opened, in milliseconds since the Unix epoch, when it is one of the recent ones.
     recent: Option<u64>,
+    /// How the host stands for AI clients, when AI access was read and lists it.
+    ai: Option<settings::access::HostAccess>,
 }
 
 /// A Group as the browse column lists it.
@@ -904,6 +947,9 @@ struct Entries {
     sync_status: Option<lunport_service::desktop_core::sync_ui::Status>,
     /// The library the cards were read from, which an editor opens on. A library read through another program has none.
     snapshot: Option<lunport_service::desktop_core::LibrarySnapshot>,
+    /// Whether AI clients are served on this device and how their requests are reviewed, read with the library so that every
+    /// card and the details say the same. A library read through another program has neither.
+    ai: Option<(settings::access::Service, lunport_service::desktop_core::ai::ApprovalMode)>,
 }
 
 /// The editor open over the window's right edge, and what follows its saving and closing.
@@ -959,6 +1005,20 @@ impl Entries {
                     names_outward.reverse();
                     names_outward.join(" / ")
                 };
+                // The Groups a host is in, nearest first: the first of them that is allowed is where its access comes from.
+                let chain = |group: Option<&str>| {
+                    let mut inward: Vec<(&str, &str)> = Vec::new();
+                    let mut next = group;
+                    while let Some((id, (name, parent))) = next.and_then(|id| names.get_key_value(id)) {
+                        if inward.len() > names.len() {
+                            break;
+                        }
+                        inward.push((*id, *name));
+                        next = *parent;
+                    }
+                    inward
+                };
+                let access = settings::access::Reading::take(core);
                 let hosts = snapshot
                     .hosts
                     .iter()
@@ -986,6 +1046,9 @@ impl Entries {
                         authentication: host.auth_label.clone(),
                         notes: host.details.notes.clone(),
                         recent: recent.get(&host.id).copied(),
+                        ai: access.as_ref().ok().and_then(|access| {
+                            settings::access::HostAccess::of(&access.rows, &host.id, &chain(host.group_id.as_deref()))
+                        }),
                     })
                     .collect();
                 let groups = snapshot
@@ -1026,6 +1089,10 @@ impl Entries {
                         })
                         .collect(),
                     snapshot: Some(snapshot),
+                    ai: Some(access.map_or(
+                        (settings::access::Service::Unknown, Default::default()),
+                        |access| (access.service, access.mode),
+                    )),
                 })
             }
             Source::Backend(path) => Ok(Self::of_catalog(backend::catalog(path)?)),
@@ -1062,6 +1129,7 @@ impl Entries {
                     authentication: String::new(),
                     notes: String::new(),
                     recent: None,
+                    ai: None,
                 })
                 .collect(),
             catalog,
@@ -1071,6 +1139,7 @@ impl Entries {
             sync: None,
             sync_status: None,
             snapshot: None,
+            ai: None,
         }
     }
 
@@ -1197,6 +1266,11 @@ struct Connections {
     inspected: Option<String>,
     host_check: Option<hosts::HostCheck>,
     next_host_check: u64,
+    /// The change to a host's AI access the details last made: under way, or what went wrong with it.
+    ai_change: Option<hosts::AiChange>,
+    /// A state of AI access the interface preview shows in place of what the owner says, with the host it shows it for.
+    #[cfg(debug_assertions)]
+    ai_preview: Option<(settings::access::Service, String)>,
     /// The Groups of the browse column whose subgroups are shown.
     expanded: std::collections::HashSet<String>,
     /// Whether the cards are being chosen to organise several hosts at once, and which are.
@@ -1285,6 +1359,9 @@ impl Connections {
             inspected: None,
             host_check: None,
             next_host_check: 0,
+            ai_change: None,
+            #[cfg(debug_assertions)]
+            ai_preview: None,
             expanded: Default::default(),
             selecting: false,
             checked: Default::default(),
@@ -1396,12 +1473,15 @@ impl Connections {
                         }
                         view.checked.retain(|id| entries.hosts.iter().any(|host| &host.id == id));
                         view.entries = Some(entries);
+                        #[cfg(debug_assertions)]
+                        view.make_up_ai();
                     }
                     Err(error) => {
                         view.entries = None;
                         view.error = Some(error);
                     }
                 }
+                view.settle_ai_change();
                 cx.notify();
             });
         })
@@ -1972,6 +2052,7 @@ mod tests {
             authentication: "SSH key".into(),
             notes: String::new(),
             recent: None,
+            ai: None,
         }
     }
 
@@ -2038,6 +2119,7 @@ mod tests {
             sync: None,
             sync_status: None,
             snapshot: None,
+            ai: None,
         };
         assert_eq!(entries.tags(), [("prod", 2), ("web", 1)]);
     }
