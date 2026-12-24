@@ -56,6 +56,8 @@ pub(crate) enum Open {
     EditRds(String, Box<crate::workspace::RdsDraft>),
     OpenRdsConsole(String),
     BrowseRds,
+    /// The EC2 tab of the AWS page.
+    BrowseEc2,
     Key(String),
     NewKey,
     HostFiles(String),
@@ -244,6 +246,21 @@ pub(crate) fn show_host_in_library(id: String, cx: &mut App) {
             view.selected = Some(id.clone());
             view.inspected = Some(id.clone());
             cx.notify();
+        },
+        cx,
+    );
+}
+
+/// Opens the host editor in the library window on the host with this id, scrolled to where its route is chosen: what an AWS
+/// instance's host still needs is there.
+pub(crate) fn edit_host_route_in_library(id: String, cx: &mut App) {
+    open(None, cx);
+    when_read(
+        move |view, window, cx| {
+            view.launch(Open::EditHost(id.clone()), window, cx);
+            if let Some(drawer) = &view.drawer {
+                drawer.editor.read(cx).show_route();
+            }
         },
         cx,
     );
@@ -671,6 +688,12 @@ pub(crate) fn preview(document: &str, cx: &mut App) {
         "host-duplicate" => Some(Open::DuplicateHost(HOST.into())),
         "new-host" => Some(Open::NewHost),
         "new-ssm-host" => Some(Open::NewSsmHost(aws::preview_draft())),
+        // An instance with no profile chosen and no account yet: with profiles to choose from, and on a computer that has none.
+        "new-ssm-host-unchosen" | "new-ssm-host-no-profiles" => Some(Open::NewSsmHost(SsmDraft {
+            profile: String::new(),
+            account_id: String::new(),
+            ..aws::preview_draft()
+        })),
         "new-iap-host" => Some(Open::NewIapHost),
         "new-key" => Some(Open::NewKey),
         "group" => Some(Open::EditGroup(GROUP.into())),
@@ -679,11 +702,17 @@ pub(crate) fn preview(document: &str, cx: &mut App) {
     };
     if let Some(action) = editor {
         let end = document.ends_with("-end");
+        let route = document.starts_with("new-ssm-host-");
         when_read(
             move |view, window, cx| {
                 view.launch(action.clone(), window, cx);
-                if let Some(drawer) = view.drawer.as_ref().filter(|_| end) {
-                    drawer.editor.read(cx).show_end();
+                if let Some(drawer) = &view.drawer {
+                    let editor = drawer.editor.read(cx);
+                    if end {
+                        editor.show_end();
+                    } else if route {
+                        editor.show_route();
+                    }
                 }
             },
             cx,
@@ -693,7 +722,7 @@ pub(crate) fn preview(document: &str, cx: &mut App) {
     let action = match document {
         name if name.starts_with("workspace") => Open::Workspace,
         _ => {
-            eprintln!("Preview documents: ai-migration-toast, details, details-iap, details-ssm, details-ssm-unbound, details-ai, details-ai-direct, details-ai-group, details-ai-both, details-ai-paused, details-ai-off, details-ai-auto-log, details-ai-auto-log-allowed, details-ai-down, details-ai-unavailable, collapsed, hosts-ai, hosts-ai-paused, hosts-iap, hosts-group, hosts-move, hosts-selecting, hosts-attention, hosts-attention-route, hosts-recent, hosts-recent-empty; host, host-end, host-iap, host-iap-options, host-duplicate, new-host, new-iap-host, new-ssm-host, aws, aws-sso, aws-ec2, aws-rds, new-key, group, new-group; keys…, key-…, databases, databases-empty, databases-earlier, database, database-server, database-unsupported, database-grant, database-server-grant, database-create-tunnel, ports, new-database…, database-edit…, activity…, tunnels, new-tunnel, cloud…, sync…, import…, settings-…, ask-…, workspace-….");
+            eprintln!("Preview documents: ai-migration-toast, details, details-iap, details-ssm, details-ssm-unbound, details-ai, details-ai-direct, details-ai-group, details-ai-both, details-ai-paused, details-ai-off, details-ai-auto-log, details-ai-auto-log-allowed, details-ai-down, details-ai-unavailable, collapsed, hosts-ai, hosts-ai-paused, hosts-iap, hosts-group, hosts-move, hosts-selecting, hosts-attention, hosts-attention-route, hosts-recent, hosts-recent-empty; host, host-end, host-iap, host-iap-options, host-duplicate, new-host, new-iap-host, new-ssm-host, new-ssm-host-unchosen, new-ssm-host-no-profiles, aws, aws-none, aws-unchecked, aws-enrolled, aws-signing-in, aws-sso, aws-ec2, aws-ec2-expanded, aws-ec2-unbound, aws-ec2-new, aws-ec2-reading, aws-ec2-empty, aws-ec2-failed, aws-ec2-many, aws-rds, aws-rds-expanded, aws-rds-empty, aws-rds-failed, new-key, group, new-group; keys…, key-…, databases, databases-empty, databases-earlier, database, database-server, database-unsupported, database-grant, database-server-grant, database-create-tunnel, ports, new-database…, database-edit…, activity…, tunnels, new-tunnel, cloud…, sync…, import…, settings-…, ask-…, workspace-….");
             return;
         }
     };
@@ -880,7 +909,7 @@ pub(crate) fn check_label(host: &lunport_service::desktop_core::EditableHost, bu
     }
     match host.route.as_ref().map(|route| &route.kind) {
         Some(TransportKind::GcpIap { .. }) => tr("Check through IAP"),
-        Some(TransportKind::AwsSsm { .. }) => tr("Check through SSM"),
+        Some(TransportKind::AwsSsm { .. }) => tr("Check SSH via SSM"),
         None => tr("Check port"),
     }
 }
@@ -1790,10 +1819,14 @@ impl Connections {
             }
             return None;
         }
-        if owned && matches!(action, Open::BrowseRds) {
+        if owned && matches!(action, Open::BrowseRds | Open::BrowseEc2) {
             self.show(Page::Aws, window, cx);
             if let Some(page) = self.pages.get(&Page::Aws) {
-                aws::browse_rds(page, window, cx);
+                if matches!(action, Open::BrowseRds) {
+                    aws::browse_rds(page, window, cx);
+                } else {
+                    aws::browse_ec2(page, window, cx);
+                }
             }
             return None;
         }

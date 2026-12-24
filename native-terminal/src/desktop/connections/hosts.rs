@@ -1236,6 +1236,7 @@ impl Connections {
                 );
         }
         let view = cx.entity().downgrade();
+        let owned = matches!(cx.global::<Windows>().source, Source::Owned { .. });
         Some(
             actions
                 .child(
@@ -1255,6 +1256,12 @@ impl Connections {
                                 PopupMenuItem::new(label)
                                     .icon(ui::icon(icon))
                                     .on_click(move |_, window, cx| launch(&view, open.clone(), window, cx))
+                            };
+                            // Instances are browsed on the AWS page, which only the application's own library has.
+                            let menu = if owned {
+                                menu.item(item(tr("Browse AWS EC2"), "globe", Open::BrowseEc2)).separator()
+                            } else {
+                                menu
                             };
                             menu.item(item(tr("Import hosts and Groups"), "upload", Open::LibraryFiles))
                                 .item(item(tr("Export hosts and Groups…"), "download", Open::ExportLibrary))

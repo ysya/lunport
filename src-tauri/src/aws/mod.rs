@@ -14,7 +14,7 @@ pub use binding::{
     bind, bind_rds, bound_profile, bound_rds_profile, hostname, refuse_rds_proxy, validate_account,
     validate_rds_endpoint, validate_target,
 };
-pub use credentials::Account;
+pub use credentials::{Account, ProfileKind, ProfileSummary};
 pub use inventory::Instance;
 pub use rds::{rds, RdsInstance};
 pub(crate) use rds::{rds_ca, rds_password};
@@ -98,6 +98,12 @@ pub fn profiles() -> Result<Vec<String>, String> {
     run(REQUEST_LIMIT, credentials::profiles())
 }
 
+/// The same profiles with what this computer's files say of each: how it signs in and, when they name them, its account and
+/// role. Nothing is asked of AWS, so an account that only its keys decide is not known here.
+pub fn profile_summaries() -> Result<Vec<ProfileSummary>, String> {
+    run(REQUEST_LIMIT, credentials::profile_summaries())
+}
+
 /// The one SSO profile this computer enrolled for the account; none when there are several to choose from.
 pub(crate) fn only_sso_profile(account_id: &str) -> Option<String> {
     credentials::only_sso_profile(account_id)
@@ -144,15 +150,17 @@ pub fn sso_roles(
     )
 }
 
+/// `account_name` is what IAM Identity Center called the account. It is kept with the profile on this computer, to label it.
 pub fn save_sso_profile(
     start_url: &str,
     sso_region: &str,
     account_id: &str,
+    account_name: &str,
     role: &str,
 ) -> Result<String, String> {
     let result = run(
         REQUEST_LIMIT,
-        credentials::save_sso_profile(start_url, sso_region, account_id, role),
+        credentials::save_sso_profile(start_url, sso_region, account_id, account_name, role),
     );
     forget_identities();
     result

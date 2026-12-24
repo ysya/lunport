@@ -26,19 +26,35 @@ pub(super) struct Form {
     start_url: Entity<InputState>,
     region: Entity<InputState>,
     account: Option<Entity<SelectState<SearchableVec<AccountChoice>>>>,
+    /// The accounts the sign-in listed, for the name of the one that is chosen.
+    accounts: Vec<aws::Account>,
     role: Option<Entity<SelectState<Vec<String>>>>,
 }
 
 enum Step {
     SignIn,
     Roles(String),
-    Save(String, String),
+    Save(aws::Account, String),
 }
 
 enum Response {
     Accounts(Vec<aws::Account>),
     Roles(Vec<String>),
-    Saved(String, Result<Vec<String>, String>),
+    /// The profile that was saved, and the profiles this computer has now.
+    Saved(ProfileSummary, Result<Vec<ProfileSummary>, String>),
+}
+
+/// The profile an enrollment saved, as the list of profiles will describe it once it is read again.
+fn saved(name: String, account: &aws::Account, role: &str) -> ProfileSummary {
+    let label = account.name.trim();
+    ProfileSummary {
+        name,
+        kind: ProfileKind::Sso,
+        enrolled: true,
+        account_id: Some(account.account_id.clone()),
+        account_name: (!label.is_empty()).then(|| label.to_owned()),
+        role: Some(role.to_owned()),
+    }
 }
 
 impl Step {
@@ -52,8 +68,8 @@ impl Step {
             Self::SignIn => aws::sso_accounts(url, region, cancelled).map(Response::Accounts),
             Self::Roles(account) => aws::sso_roles(url, region, &account).map(Response::Roles),
             Self::Save(account, role) => {
-                let profile = aws::save_sso_profile(url, region, &account, &role)?;
-                Ok(Response::Saved(profile, aws::profiles()))
+                let name = aws::save_sso_profile(url, region, &account.account_id, &account.name, &role)?;
+                Ok(Response::Saved(saved(name, &account, &role), aws::profile_summaries()))
             }
         }
     }
@@ -66,10 +82,13 @@ impl Step {
                 name: "Acme".into(),
             }]),
             Self::Roles(_) => Response::Roles(vec!["ops".into()]),
-            Self::Save(_, _) => Response::Saved(
-                "acme-ops".into(),
-                Ok(vec!["default".into(), "ops".into(), "acme-ops".into()]),
-            ),
+            Self::Save(account, role) => {
+                let name = format!("SSO {}/{role} (0123456789ab)", account.account_id);
+                let profile = saved(name, &account, &role);
+                let mut profiles = AwsPage::preview_profiles();
+                profiles.push(profile.clone());
+                Response::Saved(profile, Ok(profiles))
+            }
         }
     }
 }
@@ -84,9 +103,10 @@ impl Form {
         let Some(accounts) = &self.account else {
             return Some(Step::SignIn);
         };
-        let account = accounts.read(cx).selected_value()?.clone();
+        let chosen = accounts.read(cx).selected_value()?;
+        let account = self.accounts.iter().find(|account| account.account_id == *chosen)?.clone();
         match &self.role {
-            None => Some(Step::Roles(account)),
+            None => Some(Step::Roles(account.account_id)),
             Some(roles) => Some(Step::Save(
                 account,
                 roles.read(cx).selected_value()?.clone(),
@@ -154,10 +174,11 @@ impl Form {
                     ui::button("aws-sso-cancel", None, tr("Cancel"))
                         .outline()
                         .disabled(busy && self.account.is_some())
-                        .on_click(cx.listener(|page, _, _, cx| {
-                            page.clear_probe();
+                        .on_click(cx.listener(|page, _, window, cx| {
+                            page.stop_step();
                             page.enrollment = None;
-                            page.error = None;
+                            // A resource tab the form was opened over reads what it lost when the sign-in began.
+                            page.read(false, window, cx);
                             cx.notify();
                         })),
                 )
@@ -176,8 +197,15 @@ impl Form {
 }
 
 impl AwsPage {
+    /// Ends the step of an enrollment that is under way, and with it the wait for a sign-in in the browser.
+    fn stop_step(&mut self) {
+        self.pending = None;
+        self.signing_in = None;
+        self.error = None;
+    }
+
     pub(super) fn open_sso(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.pending.is_some() {
+        if self.pending.is_some() || self.checking.is_some() {
             return;
         }
         let start_url =
@@ -194,10 +222,12 @@ impl AwsPage {
         }
         start_url.update(cx, |input, cx| input.focus(window, cx));
         self.error = None;
+        self.enrolled = None;
         self.enrollment = Some(Form {
             start_url,
             region,
             account: None,
+            accounts: Vec::new(),
             role: None,
         });
         cx.notify();
@@ -206,8 +236,9 @@ impl AwsPage {
     fn reset_sso(&mut self) {
         if let Some(form) = &mut self.enrollment {
             form.account = None;
+            form.accounts.clear();
             form.role = None;
-            self.clear_probe();
+            self.stop_step();
         }
     }
 
@@ -222,7 +253,7 @@ impl AwsPage {
         // Signing in can replace the token shared by existing profiles even
         // if account discovery fails or the user leaves without saving.
         if matches!(step, Step::SignIn) {
-            self.clear_scope();
+            self.forget();
         }
         self.error = None;
         #[cfg(debug_assertions)]
@@ -264,6 +295,7 @@ impl AwsPage {
             }
             Ok(Response::Accounts(accounts)) => {
                 let selected = (accounts.len() == 1).then(|| IndexPath::new(0));
+                form.accounts = accounts.clone();
                 let options: Vec<_> = accounts.into_iter().map(AccountChoice).collect();
                 let account = cx.new(|cx| {
                     SelectState::new(SearchableVec::new(options), selected, window, cx)
@@ -274,7 +306,7 @@ impl AwsPage {
                     |page, _, _: &SelectEvent<SearchableVec<AccountChoice>>, cx| {
                         if let Some(form) = &mut page.enrollment {
                             form.role = None;
-                            page.clear_probe();
+                            page.stop_step();
                             cx.notify();
                         }
                     },
@@ -287,24 +319,28 @@ impl AwsPage {
                 let selected = (roles.len() == 1).then(|| IndexPath::new(0));
                 let role = cx.new(|cx| SelectState::new(roles, selected, window, cx));
                 cx.subscribe(&role, |page, _, _: &SelectEvent<Vec<String>>, cx| {
-                    page.clear_probe();
+                    page.stop_step();
                     cx.notify();
                 })
                 .detach();
                 form.role = Some(role);
             }
-            Ok(Response::Saved(name, profiles)) => {
+            Ok(Response::Saved(profile, profiles)) => {
                 self.enrollment = None;
-                self.clear_scope();
+                self.forget();
                 // A failed refresh must not hide a successful save or select another account.
                 let mut profiles = profiles.unwrap_or_else(|error| {
                     self.error = Some(error);
-                    Vec::new()
+                    self.profiles.clone()
                 });
-                if !profiles.contains(&name) {
-                    profiles.push(name.clone());
+                let name = profile.name.clone();
+                if !profiles.iter().any(|known| known.name == name) {
+                    profiles.push(profile);
                 }
                 self.set_profiles(profiles, Some(&name), window, cx);
+                // The list of profiles says what the new one is for, on its own row.
+                self.tab = Tab::Profiles;
+                self.enrolled = Some(name);
             }
             Err(error) => self.error = Some(error),
         }
@@ -324,7 +360,7 @@ pub(super) fn smoke(doc: &Entity<AwsPage>, launcher: AnyWindowHandle, cx: &mut g
             .unwrap();
     };
     frame(|page, window, cx| {
-        page.tab = Tab::Accounts;
+        page.tab = Tab::Profiles;
         page.open_sso(window, cx);
         let form = page.enrollment.as_ref().unwrap();
         assert!(form.step(cx).is_none());
@@ -335,9 +371,10 @@ pub(super) fn smoke(doc: &Entity<AwsPage>, launcher: AnyWindowHandle, cx: &mut g
             .update(cx, |input, cx| input.set_value("us-east-1", window, cx));
     });
     frame(|page, window, cx| {
-        assert!(page.identity.is_some() && page.instances.is_some());
+        assert!(page.ec2.is_some() && !page.checks.is_empty());
+        // A sign-in may replace the session other profiles share, so what AWS said before it is forgotten.
         page.advance_sso(window, cx);
-        assert!(page.identity.is_none() && page.instances.is_none());
+        assert!(page.ec2.is_none() && page.rds.is_none() && page.checks.is_empty());
         assert!(matches!(
             page.enrollment.as_ref().unwrap().step(cx),
             Some(Step::Roles(_))
@@ -391,10 +428,16 @@ pub(super) fn smoke(doc: &Entity<AwsPage>, launcher: AnyWindowHandle, cx: &mut g
         page.advance_sso(window, cx);
         page.advance_sso(window, cx);
         assert!(page.enrollment.is_none());
-        assert!(page.identity.is_none() && page.instances.is_none());
-        let draft = page.draft(None, cx);
-        assert_eq!(draft.profile, "acme-ops");
-        assert_eq!(draft.region, "ap-northeast-1");
+        assert!(page.ec2.is_none() && page.checks.is_empty());
+        let saved = "SSO 210987654321/ops (0123456789ab)";
+        let query = page.query(cx);
+        assert_eq!(query.profile, saved);
+        assert_eq!(query.region, "ap-northeast-1");
+        assert_eq!(page.enrolled.as_deref(), Some(saved));
+        assert!(page.tab == Tab::Profiles);
+        // The account's name came with the sign-in, and the profile is chosen by it from now on.
+        assert_eq!(page.profile_words(saved), "ops · Acme");
+        assert_eq!(page.account_of(saved), Some("210987654321"));
     });
 }
 

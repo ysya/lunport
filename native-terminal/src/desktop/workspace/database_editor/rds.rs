@@ -254,7 +254,7 @@ impl Form {
         if fields.iam || fields.ssm {
             scope = scope.child(ui::field(tr("AWS profile"), ui::field_size(Select::new(&fields.profile)).disabled(busy))
                 .child(ui::hint(if fields.profile(cx).is_none() {
-                    tr("Add an SSO profile in AWS → Accounts.")
+                    tr("Choose an AWS profile, or add an SSO profile in AWS → Profiles.")
                 } else {
                     tr("This profile is used on this computer for the same AWS account, region, endpoint and port.")
                 }, cx)));

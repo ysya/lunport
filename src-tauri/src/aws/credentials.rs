@@ -92,6 +92,42 @@ struct Assignment {
     region: String,
     account_id: String,
     role: String,
+    /// What IAM Identity Center called the account when it was enrolled. It only labels the profile on this computer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account_name: Option<String>,
+}
+
+/// An account name worth showing: trimmed, of a sensible length and without control characters.
+fn account_label(name: &str) -> Option<String> {
+    let name = name.trim();
+    (!name.is_empty() && name.chars().count() <= 128 && !name.chars().any(char::is_control))
+        .then(|| name.to_owned())
+}
+
+/// How a profile gets its credentials, as far as this computer's files say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProfileKind {
+    /// IAM Identity Center. It can be signed in to again.
+    Sso,
+    /// Shared access keys.
+    Keys,
+    /// Its settings cannot be used as they are.
+    Unavailable,
+}
+
+/// A profile as this computer's files describe it. Nothing in it was asked of AWS.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProfileSummary {
+    pub name: String,
+    pub kind: ProfileKind,
+    /// Whether it was enrolled here, and so was named by the application and not by the person.
+    pub enrolled: bool,
+    /// The account it signs in to, when its settings name one.
+    pub account_id: Option<String>,
+    /// The account's name as IAM Identity Center gave it at enrollment.
+    pub account_name: Option<String>,
+    /// The role it takes in that account, when its settings name one.
+    pub role: Option<String>,
 }
 
 impl Assignment {
@@ -146,6 +182,63 @@ pub(super) async fn profiles() -> Result<Vec<String>, String> {
     available_profiles(shared_profiles().await, directory())
 }
 
+pub(super) async fn profile_summaries() -> Result<Vec<ProfileSummary>, String> {
+    summaries(shared_profiles().await, directory())
+}
+
+// The account and role an IAM role's name states, as in arn:aws:iam::123456789012:role/path/Name.
+fn assumed(arn: &str) -> Option<(String, String)> {
+    let mut parts = arn.splitn(6, ':');
+    let ("arn", _, "iam", "", account, resource) = (
+        parts.next()?,
+        parts.next()?,
+        parts.next()?,
+        parts.next()?,
+        parts.next()?,
+        parts.next()?,
+    ) else {
+        return None;
+    };
+    let role = resource.strip_prefix("role/")?.rsplit('/').next()?;
+    sso::validate_assignment(account, role).ok()?;
+    Some((account.to_owned(), role.to_owned()))
+}
+
+// Resolving reads the profile's keys. They are dropped here: only what the files say of the profile leaves.
+fn shared_summary(profiles: &ProfileSet, name: &str) -> ProfileSummary {
+    let mut summary = ProfileSummary {
+        name: name.to_owned(),
+        kind: ProfileKind::Unavailable,
+        enrolled: false,
+        account_id: None,
+        account_name: None,
+        role: None,
+    };
+    let Ok((source, roles)) = resolve(profiles, name) else {
+        return summary;
+    };
+    let signed_in = match source {
+        Source::Sso(_, account, role) => {
+            summary.kind = ProfileKind::Sso;
+            Some((account, role))
+        }
+        Source::Keys(_) => {
+            summary.kind = ProfileKind::Keys;
+            None
+        }
+    };
+    // A profile that assumes roles ends in the role it names itself, whatever it signed in as.
+    let ends_as = match roles.first() {
+        Some(role) => role.get("role_arn").and_then(assumed),
+        None => signed_in,
+    };
+    if let Some((account, role)) = ends_as {
+        summary.account_id = Some(account);
+        summary.role = Some(role);
+    }
+    summary
+}
+
 pub(super) fn only_sso_profile(account_id: &str) -> Option<String> {
     let enrolled = available_profiles(Err(UNAVAILABLE.into()), directory()).ok()?;
     let prefix = format!("{LOCAL}{account_id}/");
@@ -160,14 +253,24 @@ fn available_profiles(
     shared: Result<ProfileSet, String>,
     dir: Result<PathBuf, String>,
 ) -> Result<Vec<String>, String> {
-    let mut names = Vec::new();
+    Ok(summaries(shared, dir)?
+        .into_iter()
+        .map(|profile| profile.name)
+        .collect())
+}
+
+fn summaries(
+    shared: Result<ProfileSet, String>,
+    dir: Result<PathBuf, String>,
+) -> Result<Vec<ProfileSummary>, String> {
+    let mut found = Vec::new();
     let mut error = None;
     match shared {
-        Ok(profiles) => names.extend(
+        Ok(profiles) => found.extend(
             profiles
                 .profiles()
                 .filter(|name| validate_profile(name).is_ok() && !name.starts_with(LOCAL))
-                .map(str::to_owned),
+                .map(|name| shared_summary(&profiles, name)),
         ),
         Err(err) => error = Some(err),
     }
@@ -189,8 +292,15 @@ fn available_profiles(
                 };
                 let path = file.path();
                 if path.extension().is_some_and(|ext| ext == "json") {
-                    match Assignment::read(&path).and_then(|a| a.name()) {
-                        Ok(name) => names.push(name),
+                    match Assignment::read(&path).and_then(|a| Ok((a.name()?, a))) {
+                        Ok((name, assignment)) => found.push(ProfileSummary {
+                            name,
+                            kind: ProfileKind::Sso,
+                            enrolled: true,
+                            account_name: assignment.account_name.as_deref().and_then(account_label),
+                            account_id: Some(assignment.account_id),
+                            role: Some(assignment.role),
+                        }),
                         Err(err) => error = Some(err),
                     }
                 }
@@ -199,20 +309,21 @@ fn available_profiles(
         Err(err) => error = Some(err),
         Ok(None) => {}
     }
-    if names.is_empty() {
+    if found.is_empty() {
         if let Some(err) = error {
             return Err(err);
         }
     }
-    names.sort();
-    names.dedup();
-    Ok(names)
+    found.sort_by(|a, b| a.name.cmp(&b.name));
+    found.dedup_by(|a, b| a.name == b.name);
+    Ok(found)
 }
 
 pub(super) async fn save_sso_profile(
     start_url: &str,
     sso_region: &str,
     account_id: &str,
+    account_name: &str,
     role: &str,
 ) -> Result<String, String> {
     let assignment = Assignment {
@@ -220,6 +331,7 @@ pub(super) async fn save_sso_profile(
         region: sso_region.into(),
         account_id: account_id.into(),
         role: role.into(),
+        account_name: account_label(account_name),
     };
     // Confirm this assignment is still accessible before saving it.
     assignment
