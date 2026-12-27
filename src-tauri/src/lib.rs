@@ -29,6 +29,7 @@ mod secrets;
 mod session;
 mod settings_io;
 mod ssh;
+mod tailscale;
 mod tray;
 mod websocket_tls;
 pub mod vault;
