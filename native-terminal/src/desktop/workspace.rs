@@ -959,10 +959,7 @@ impl Workspace {
             cx.notify();
             return false;
         }
-        let sessions = self
-            .tabs
-            .iter()
-            .any(|tab| self.confirm_disconnect(tab.id, cx));
+        let sessions = self.sessions_to_end(cx);
         // Closing the last window quits Lunport, which also stops the tunnels and database ports that run.
         #[cfg(feature = "owned-core")]
         if crate::system::last_window(window, cx) {
@@ -972,6 +969,7 @@ impl Workspace {
                 tunnels,
                 databases,
                 unsaved: false,
+                installs_update: false,
             };
             if ending.stops_connections()
                 && let Some(question) = ending.question(true)
@@ -980,7 +978,7 @@ impl Workspace {
                 return false;
             }
         }
-        if !sessions {
+        if sessions == 0 {
             return true;
         }
         if !self.confirming {
@@ -989,20 +987,29 @@ impl Workspace {
         false
     }
 
-    /// Whether quitting would end sessions that are open here. `None` while a file transfer runs, which quitting waits for
-    /// and the window then says, and while the window is already asking about a tab or its own closing.
+    /// How many sessions open here end when the window closes, and are asked about first.
+    fn sessions_to_end(&self, cx: &App) -> usize {
+        self.tabs.iter().filter(|tab| self.confirm_disconnect(tab.id, cx)).count()
+    }
+
+    /// How many sessions that are open here quitting would end. `None` while a file transfer runs, which quitting waits for,
+    /// and while the window is already asking about a tab or its own closing.
     #[cfg(feature = "owned-core")]
-    pub(crate) fn held_at_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<bool> {
-        if self.confirming {
+    pub(crate) fn sessions_at_quit(&self, cx: &App) -> Option<usize> {
+        if self.confirming || self.tabs.iter().any(|tab| tab.content.busy(cx)) {
             return None;
         }
-        if self.tabs.iter().any(|tab| tab.content.busy(cx)) {
+        Some(self.sessions_to_end(cx))
+    }
+
+    /// Says that a running file transfer is what quitting waits for. A question that is open here speaks for itself.
+    #[cfg(feature = "owned-core")]
+    pub(crate) fn say_what_holds_quitting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.confirming && self.tabs.iter().any(|tab| tab.content.busy(cx)) {
             crate::system::reveal(window, cx);
             self.notice = Some(tr("Wait for the file transfer to finish before quitting.").into());
             cx.notify();
-            return None;
         }
-        Some(self.tabs.iter().any(|tab| self.confirm_disconnect(tab.id, cx)))
     }
 
     fn confirm(&mut self, id: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {

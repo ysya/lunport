@@ -791,10 +791,41 @@ pub(crate) fn last_window_may_close(window: &mut Window, cx: &mut App) -> bool {
 /// changes an editor holds.
 pub(crate) fn request_quit(cx: &mut App) {
     // The command can arrive while the window in front is being updated, when that window can be neither read nor asked.
-    cx.defer(quit_when_agreed);
+    cx.defer(|cx| when_agreed(crate::updates::installs_on_quit(cx), |_, cx| cx.quit(), cx));
 }
 
-fn quit_when_agreed(cx: &mut App) {
+/// Runs `then` with what a restart for an update ends, once the person has agreed to that. The restart comes later, so
+/// `ends_only` says then whether it still ends no more.
+pub(crate) fn agree_to_update(then: impl FnOnce(Ending, &mut App) + 'static, cx: &mut App) {
+    cx.defer(|cx| when_agreed(true, then, cx));
+}
+
+/// Whether quitting now ends nothing beyond what was `agreed`, and nothing has to finish first.
+pub(crate) fn ends_only(agreed: &Ending, cx: &App) -> bool {
+    ending(cx).is_some_and(|ending| !ending.exceeds(agreed))
+}
+
+/// What quitting now would end. `None` while a file transfer runs, which quitting waits for, and while a window is already
+/// asking about its own closing.
+fn ending(cx: &App) -> Option<Ending> {
+    let windows = cx.global::<Windows>();
+    let mut ending = Ending::default();
+    (ending.tunnels, ending.databases) = running(cx);
+    if let Some(view) = windows.workspace.as_ref().and_then(|(_, view)| view.upgrade()) {
+        ending.sessions = view.read(cx).sessions_at_quit(cx)?;
+    }
+    if let Some(view) = windows.connections.as_ref().and_then(|(_, view)| view.upgrade()) {
+        let view = view.read(cx);
+        // The library window is already asking whether its changes may be dropped.
+        if view.closing {
+            return None;
+        }
+        ending.unsaved = view.unsaved(cx);
+    }
+    Some(ending)
+}
+
+fn when_agreed(installs_update: bool, then: impl FnOnce(Ending, &mut App) + 'static, cx: &mut App) {
     let (workspace, library) = {
         let windows = cx.global::<Windows>();
         (
@@ -802,53 +833,38 @@ fn quit_when_agreed(cx: &mut App) {
             windows.connections.clone().filter(|(_, view)| view.upgrade().is_some()),
         )
     };
-    let mut ending = Ending::default();
-    (ending.tunnels, ending.databases) = running(cx);
-    if let Some((handle, view)) = &workspace {
-        // The Workspace finishes a file transfer before anything quits.
-        let held = handle.update(cx, |_, window, cx| {
-            view.update(cx, |this, cx| this.held_at_quit(window, cx))
-        });
-        match held {
-            Ok(Ok(Some(sessions))) => ending.sessions = sessions,
-            Ok(Ok(None)) => return,
-            _ => {}
+    let Some(mut ending) = ending(cx) else {
+        if let Some((handle, view)) = &workspace {
+            let _ = handle.update(cx, |_, window, cx| {
+                view.update(cx, |this, cx| this.say_what_holds_quitting(window, cx))
+            });
         }
-    }
-    if let Some((_, view)) = &library
-        && let Some(view) = view.upgrade()
-    {
-        let view = view.read(cx);
-        // The library window is already asking whether its changes may be dropped.
-        if view.closing {
-            return;
-        }
-        ending.unsaved |= view.unsaved(cx);
-    }
-    let Some(question) = ending.question(false) else {
-        cx.quit();
         return;
     };
-    // The Workspace answers for its sessions; otherwise the window in front asks.
+    ending.installs_update = installs_update;
+    let Some(question) = ending.question(false) else {
+        then(ending, cx);
+        return;
+    };
+    // The Workspace answers for its sessions; otherwise the window in front asks, as it does for an update, which is
+    // chosen there.
     let asked = workspace
         .as_ref()
-        .filter(|_| ending.sessions)
+        .filter(|_| ending.sessions > 0 && !installs_update)
         .map(|(handle, _)| *handle)
         .or_else(|| cx.active_window())
         .or(library.map(|(handle, _)| handle))
         .or(workspace.map(|(handle, _)| handle))
-        .or_else(|| cx.windows().into_iter().next());
-    let shown = asked.is_some_and(|handle| {
-        handle
-            .update(cx, |_, window, cx| {
-                crate::system::reveal(window, cx);
-                quit::ask(question, window, cx);
-            })
-            .is_ok()
+        .or_else(|| cx.windows().into_iter().next())
+        .filter(|handle| cx.windows().contains(handle));
+    let Some(asked) = asked else {
+        then(ending, cx);
+        return;
+    };
+    let _ = asked.update(cx, |_, window, cx| {
+        crate::system::reveal(window, cx);
+        quit::ask_then(question, window, cx, move |cx| then(ending, cx));
     });
-    if !shown {
-        cx.quit();
-    }
 }
 
 fn show_workspace(action: Open, display: Option<DisplayId>, cx: &mut App) -> Result<(), String> {
@@ -1697,10 +1713,11 @@ impl Connections {
         if crate::system::last_window(window, cx) {
             let (tunnels, databases) = running(cx);
             let ending = Ending {
-                sessions: false,
+                sessions: 0,
                 tunnels,
                 databases,
                 unsaved,
+                installs_update: false,
             };
             if ending.stops_connections()
                 && let Some(question) = ending.question(true)

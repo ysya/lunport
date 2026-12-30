@@ -28,14 +28,16 @@ impl Question {
 #[cfg(feature = "owned-core")]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Ending {
-    /// Whether the Workspace holds terminals, tmux sessions or SQL consoles that closing it would end.
-    pub(crate) sessions: bool,
+    /// How many terminals, tmux sessions and SQL consoles the Workspace holds that closing it would end.
+    pub(crate) sessions: usize,
     /// How many tunnels run on this device.
     pub(crate) tunnels: usize,
     /// How many databases have a local port open on this device.
     pub(crate) databases: usize,
     /// Whether an editor holds changes that are not saved.
     pub(crate) unsaved: bool,
+    /// Whether quitting installs an update, after which Lunport opens again. Alone it is no reason to ask.
+    pub(crate) installs_update: bool,
 }
 
 #[cfg(feature = "owned-core")]
@@ -45,10 +47,18 @@ impl Ending {
         self.tunnels > 0 || self.databases > 0
     }
 
+    /// Whether this ends something that `agreed` did not.
+    pub(crate) fn exceeds(&self, agreed: &Self) -> bool {
+        self.sessions > agreed.sessions
+            || self.tunnels > agreed.tunnels
+            || self.databases > agreed.databases
+            || self.unsaved && !agreed.unsaved
+    }
+
     /// The question to ask before quitting, or `None` when quitting loses nothing. `last_window` is whether closing the last
     /// window is what quits, which the question then says.
     pub(crate) fn question(&self, last_window: bool) -> Option<Question> {
-        if !self.sessions && !self.stops_connections() && !self.unsaved {
+        if self.sessions == 0 && !self.stops_connections() && !self.unsaved {
             return None;
         }
         let running = |count: usize, thing: &str| match count {
@@ -71,13 +81,14 @@ impl Ending {
             detail.push(tr("Unsaved changes in an open editor will be lost.").to_owned());
         }
         Some(Question {
-            title: if self.sessions {
-                tr("Disconnect open sessions and quit Lunport?")
-            } else {
-                tr("Quit Lunport?")
+            title: match (self.sessions > 0, self.installs_update) {
+                (true, true) => tr("Disconnect open sessions and restart to update?"),
+                (true, false) => tr("Disconnect open sessions and quit Lunport?"),
+                (false, true) => tr("Restart Lunport to update?"),
+                (false, false) => tr("Quit Lunport?"),
             },
             detail: (!detail.is_empty()).then(|| detail.join(" ")),
-            answers: [tr("Cancel"), tr("Quit")],
+            answers: [tr("Cancel"), if self.installs_update { tr("Restart") } else { tr("Quit") }],
         })
     }
 }
@@ -91,6 +102,12 @@ impl Global for Asking {}
 /// Asks `question` on `window` and quits Lunport on a yes.
 #[cfg(feature = "owned-core")]
 pub(crate) fn ask(question: Question, window: &mut Window, cx: &mut App) {
+    ask_then(question, window, cx, |cx| cx.quit());
+}
+
+/// Asks `question` on `window` and runs `then` on a yes.
+#[cfg(feature = "owned-core")]
+pub(crate) fn ask_then(question: Question, window: &mut Window, cx: &mut App, then: impl FnOnce(&mut App) + 'static) {
     if cx.has_global::<Asking>() {
         return;
     }
@@ -103,11 +120,11 @@ pub(crate) fn ask(question: Question, window: &mut Window, cx: &mut App) {
         cx,
     );
     cx.spawn(async move |cx| {
-        let quit = answer.await.ok() == Some(1);
+        let agreed = answer.await.ok() == Some(1);
         let _ = cx.update(|cx| {
             cx.remove_global::<Asking>();
-            if quit {
-                cx.quit();
+            if agreed {
+                then(cx);
             }
         });
     })
@@ -132,9 +149,55 @@ mod tests {
     }
 
     #[test]
+    fn quitting_to_install_an_update_asks_only_when_something_ends_and_calls_it_a_restart() {
+        let update = Ending {
+            installs_update: true,
+            ..Default::default()
+        };
+        assert_eq!(update.question(false), None);
+        assert_eq!(
+            Ending { sessions: 1, ..update }.question(false),
+            Some(Question {
+                title: "Disconnect open sessions and restart to update?",
+                detail: None,
+                answers: ["Cancel", "Restart"],
+            })
+        );
+        assert_eq!(
+            Ending { tunnels: 1, ..update }.question(false),
+            Some(Question {
+                title: "Restart Lunport to update?",
+                detail: Some("1 running tunnel will stop.".into()),
+                answers: ["Cancel", "Restart"],
+            })
+        );
+    }
+
+    #[test]
+    fn a_restart_agreed_to_earlier_covers_no_more_than_it_named() {
+        let agreed = Ending {
+            sessions: 1,
+            tunnels: 1,
+            installs_update: true,
+            ..Default::default()
+        };
+        assert!(!Ending::default().exceeds(&agreed));
+        assert!(!Ending { installs_update: false, ..agreed }.exceeds(&agreed));
+        for more in [
+            Ending { sessions: 2, ..agreed },
+            Ending { tunnels: 2, ..agreed },
+            Ending { databases: 1, ..agreed },
+            Ending { unsaved: true, ..agreed },
+        ] {
+            assert!(more.exceeds(&agreed), "{more:?}");
+        }
+        assert!(agreed.exceeds(&Ending::default()));
+    }
+
+    #[test]
     fn quitting_with_open_sessions_alone_asks_what_it_always_asked() {
         let ending = Ending {
-            sessions: true,
+            sessions: 1,
             ..Default::default()
         };
         assert_eq!(
@@ -163,7 +226,7 @@ mod tests {
         };
         assert_eq!(detail(ports, false), "2 running databases will stop.");
         let both = Ending {
-            sessions: true,
+            sessions: 1,
             tunnels: 3,
             databases: 1,
             ..Default::default()
