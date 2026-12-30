@@ -1199,7 +1199,8 @@ impl Connections {
                     cx.notify();
                 }));
             toggle = if selecting { toggle } else { toggle.ghost() };
-            bar = bar.child(div().ml_auto().child(toggle));
+            // Growing keeps the row's gaps, which the layout drops beside an automatic margin. A compact row's search grows.
+            bar = bar.child(div().when(!compact, |end| end.flex_grow()).flex().justify_end().child(toggle));
         }
         bar
     }
@@ -1445,7 +1446,8 @@ impl Connections {
             .text_size(rems(0.8))
             .child(
                 div()
-                    .mr_auto()
+                    // Growing keeps the row's gaps, which the layout drops beside an automatic margin.
+                    .flex_grow()
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(message("{0} selected", &[&self.checked.len()])),
             )
@@ -1487,7 +1489,8 @@ impl Connections {
                     .gap(rems(0.5))
                     .child(
                         div()
-                            .mr_auto()
+                            // Not an automatic margin, beside which the layout drops the gaps between the buttons.
+                            .flex_grow()
                             .text_size(rems(0.875))
                             .font_weight(FontWeight::MEDIUM)
                             .child(message("{0} selected", &[&self.checked.len()])),

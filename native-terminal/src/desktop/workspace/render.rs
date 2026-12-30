@@ -187,8 +187,13 @@ impl Workspace {
             .border_b_1()
             .border_color(theme.border)
             .child(
+                // Two shares of the free width go before Quick connect and one after it. They are grown into, because the
+                // layout drops the gaps of a row that holds an automatic margin.
                 div()
-                    .mr_auto()
+                    .map(|mut title| {
+                        title.style().flex_grow = Some(2.);
+                        title
+                    })
                     .flex()
                     .items_center()
                     .gap(gpui::rems(0.5))
@@ -217,7 +222,6 @@ impl Workspace {
                 .child(
                     div()
                         .id("quick-connect-button")
-                        .mx_auto()
                         .w(gpui::rems(22.))
                         .max_w(gpui::relative(0.45))
                         .min_w_0()
@@ -244,35 +248,44 @@ impl Workspace {
                         .on_click(cx.listener(|this, _, window, cx| this.open_palette(window, cx))),
                 )
                 .child(
-                    Button::new("show-connections")
-                        .outline()
-                        .small()
-                        .h(gpui::rems(1.75))
-                        .px(gpui::rems(0.625))
+                    div()
+                        .flex_grow()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap(gpui::rems(0.75))
                         .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(gpui::rems(0.25))
-                                .text_size(gpui::rems(0.8))
-                                .line_height(gpui::relative(1.))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .child(crate::ui::icon("library").size(gpui::rems(0.875)))
-                                .child(tr("Connections"))
-                                .child(crate::ui::icon("arrow-up-right").size(gpui::rems(0.875))),
+                            Button::new("show-connections")
+                                .outline()
+                                .small()
+                                .h(gpui::rems(1.75))
+                                .px(gpui::rems(0.625))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(gpui::rems(0.25))
+                                        .text_size(gpui::rems(0.8))
+                                        .line_height(gpui::relative(1.))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .child(crate::ui::icon("library").size(gpui::rems(0.875)))
+                                        .child(tr("Connections"))
+                                        .child(crate::ui::icon("arrow-up-right").size(gpui::rems(0.875))),
+                                )
+                                .on_click(|_, window, cx| {
+                                    crate::connections::open(window.display(cx).map(|d| d.id()), cx);
+                                }),
                         )
-                        .on_click(|_, window, cx| {
-                            crate::connections::open(window.display(cx).map(|d| d.id()), cx);
-                        }),
-                )
-                .child(
-                    Button::new("open-settings")
-                        .ghost()
-                        .small()
-                        .size(gpui::rems(1.75))
-                        .icon(crate::ui::icon("settings").size(gpui::rems(1.)))
-                        .tooltip(tr("Settings"))
-                        .on_click(|_, _, cx| crate::settings::open(cx)),
+                        .child(
+                            Button::new("open-settings")
+                                .ghost()
+                                .small()
+                                .size(gpui::rems(1.75))
+                                .icon(crate::ui::icon("settings").size(gpui::rems(1.)))
+                                .tooltip(tr("Settings"))
+                                .on_click(|_, _, cx| crate::settings::open(cx)),
+                        )
                 );
         }
         header
