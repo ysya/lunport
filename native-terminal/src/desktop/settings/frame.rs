@@ -353,10 +353,10 @@ pub(super) fn navigation_item(
         .when(!current, |item| item.text_color(theme.muted_foreground).hover(move |item| item.bg(hover)))
         .group(ui::HOVER)
         .child(ui::hover_tint((!current).then_some(foreground), move || ui::icon(icon).size(rems(1.))).flex_none())
-        .child(div().min_w_0().truncate().child(ui::hover_tint((!current).then_some(foreground), move || label)))
-        .when(attention, |item| {
-            item.child(div().ml_auto().child(ui::dot(theme.primary)))
-        })
+        // The name takes the free width. An automatic margin on the dot would do so too, but the layout drops the gaps of a row
+        // that holds one.
+        .child(div().flex_1().min_w_0().truncate().child(ui::hover_tint((!current).then_some(foreground), move || label)))
+        .when(attention, |item| item.child(div().flex_none().child(ui::dot(theme.primary))))
 }
 
 /// The heading above a group of the category column.

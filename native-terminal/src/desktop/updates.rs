@@ -1,4 +1,5 @@
 use crate::i18n::{message, tr};
+use crate::quit::Ending;
 use crate::ui;
 use gpui::{
     Animation, AnimationExt, App, Context, Div, Entity, FontWeight, Global, Hsla, SharedString,
@@ -29,6 +30,7 @@ enum State {
     Current(Channel),
     Available(Channel, Offer),
     Downloading(Channel),
+    /// Verified and waiting for Lunport to quit, however it quits.
     OnQuit(Channel, Staged),
     Failed(Stage, String),
 }
@@ -97,6 +99,12 @@ pub(crate) fn cancel_workspace_change(cx: &mut App) {
         controller.changing_workspace = false;
         cx.notify();
     });
+}
+
+/// Whether a verified update waits to be installed, so that quitting installs it and opens Lunport again.
+pub(crate) fn installs_on_quit(cx: &App) -> bool {
+    cx.try_global::<Updates>()
+        .is_some_and(|updates| matches!(updates.0.read(cx).state, State::OnQuit(..)))
 }
 
 /// Whether an update is available or under way, which the Settings window marks beside Updates.
@@ -184,7 +192,10 @@ impl Controller {
         cx.notify();
     }
 
-    fn download(&mut self, cx: &mut Context<Self>) {
+    /// Downloads and verifies the offered update, then quits to install it if that ends no more than the person `agreed` to.
+    /// Otherwise the update stays ready, to be installed by the next quit: a question that opened at the end of the download
+    /// could take a key typed into a terminal for its answer.
+    fn download_and_restart(&mut self, agreed: Ending, cx: &mut Context<Self>) {
         if self.changing_workspace {
             return;
         }
@@ -214,6 +225,21 @@ impl Controller {
                 };
                 cx.notify();
             });
+            // A save or a query that runs when the download ends finishes first.
+            while let Ok(false) = controller.update(cx, |this, cx| {
+                if !matches!(this.state, State::OnQuit(..)) {
+                    return true;
+                }
+                if crate::connections::workspace_is_saving(cx) {
+                    return false;
+                }
+                if crate::connections::ends_only(&agreed, cx) {
+                    cx.defer(|cx| cx.quit());
+                }
+                true
+            }) {
+                cx.background_executor().timer(Duration::from_millis(200)).await;
+            }
         })
         .detach();
         cx.notify();
@@ -371,7 +397,7 @@ impl UpdatePanel {
                 State::Downloading(c) => {
                     message("Downloading and verifying the {0} update…", &[&channel_label(*c)]).into()
                 }
-                State::OnQuit(..) => tr("Ready to install when you quit").into(),
+                State::OnQuit(..) => tr("Ready to install").into(),
                 State::Failed(Stage::Install, _) => tr("Couldn’t install the update").into(),
                 State::Failed(Stage::Check, _) => tr("Couldn’t check for updates").into(),
                 State::Idle => tr("Check for a new version").into(),
@@ -379,10 +405,10 @@ impl UpdatePanel {
         };
         let description: Option<SharedString> = allowed.then(|| match state {
             State::Available(..) => {
-                tr("The update installs when you quit Lunport, which ends active SSH sessions.").into()
+                tr("Lunport downloads the update, then restarts to install it, which ends active SSH sessions.").into()
             }
-            State::Downloading(_) => tr("Lunport keeps working while the update downloads.").into(),
-            State::OnQuit(c, _) => message("The verified {0} update will install and reopen Lunport when you quit.", &[&channel_label(*c)])
+            State::Downloading(_) => tr("Lunport keeps working while the update downloads, then restarts to install it.").into(),
+            State::OnQuit(c, _) => message("The verified {0} update installs when Lunport restarts, or the next time you quit it.", &[&channel_label(*c)])
             .into(),
             State::Failed(..) => tr("Check your connection and try again.").into(),
             State::Current(c) => {
@@ -477,26 +503,36 @@ impl UpdatePanel {
             let mut buttons = div().flex().flex_wrap().items_center().gap(rems(0.5));
             match state {
                 State::OnQuit(..) => {
-                    buttons = buttons.child(
-                        ui::small_button("cancel-update", None, tr("Cancel installation"))
-                            .outline()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.controller.update(cx, |manager, cx| {
-                                    manager.state = State::Idle;
-                                    cx.notify();
-                                });
-                            })),
-                    );
+                    buttons = buttons
+                        .child(
+                            ui::small_button("restart-update", None, tr("Restart and update"))
+                                .primary()
+                                .on_click(cx.listener(|_, _, _, cx| crate::connections::request_quit(cx))),
+                        )
+                        .child(
+                            ui::small_button("cancel-update", None, tr("Cancel installation"))
+                                .outline()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.controller.update(cx, |manager, cx| {
+                                        manager.state = State::Idle;
+                                        cx.notify();
+                                    });
+                                })),
+                        );
                 }
                 State::Downloading(_) => {}
                 _ => {
                     let available = matches!(state, State::Available(..));
                     if available {
                         buttons = buttons.child(
-                            ui::small_button("prepare-update", None, tr("Download and install on quit"))
+                            ui::small_button("prepare-update", None, tr("Update and restart"))
                                 .primary()
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.controller.update(cx, |manager, cx| manager.download(cx))
+                                    let manager = this.controller.clone();
+                                    crate::connections::agree_to_update(
+                                        move |agreed, cx| manager.update(cx, |manager, cx| manager.download_and_restart(agreed, cx)),
+                                        cx,
+                                    );
                                 })),
                         );
                     }

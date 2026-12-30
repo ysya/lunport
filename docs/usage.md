@@ -569,7 +569,7 @@ Connections use Lunport's engine and bundled console helper. They need neither W
 
 ## Updates and help
 
-**Settings → Updates** shows the installed version, release notes, the download's state and Stable/Beta channel. Switching from Beta to Stable keeps the installed version until a newer stable version is available. Choose **Download and install on quit**: the update installs when you quit Lunport, which ends active sessions, and Lunport reopens.
+**Settings → Updates** shows the installed version, release notes, the download's state and Stable/Beta channel. Switching from Beta to Stable keeps the installed version until a newer stable version is available. Choose **Update and restart**: Lunport downloads and verifies the update, then quits, installs it and opens again, which ends active sessions. It asks before the download when open sessions, running tunnels or database ports, or unsaved changes would be lost. If you start something else that would be lost, or a file transfer, while it downloads, Lunport does not restart: choose **Restart and update** when you are ready, or the update installs the next time you quit.
 
 Lunport asks `lunport.ysya.dev` for updates first, which redirects to the release manifests on GitHub, and asks GitHub directly when that address cannot be reached or answers with an error. Either way, an update installs only with Lunport's signature.
 
