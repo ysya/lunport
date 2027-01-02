@@ -469,13 +469,12 @@ fn run_account_action(
     }
     gcloud::perform(action, path, profile, dir, tokens, cancel, on_url)
         .map(|v| v.message)
-        .map_err(|_| {
+        .map_err(|why| {
             if cancel.load(Ordering::Acquire) {
-                "Google account action cancelled."
+                "Google account action cancelled.".to_owned()
             } else {
-                "gcloud could not finish this account action. Check the sign-in and retry."
+                why
             }
-            .to_owned()
         })
 }
 

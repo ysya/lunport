@@ -201,7 +201,7 @@ fn pam_requests_use_the_reviewed_account_scope_and_duration() {
 
 #[cfg(unix)]
 #[test]
-fn desktop_account_actions_use_only_listed_accounts_and_hide_cli_failure_output() {
+fn desktop_account_actions_use_only_listed_accounts_and_hide_what_gcloud_does_not_call_an_error() {
     use std::{fs, os::unix::fs::PermissionsExt};
     let _serial = cli::TEST_RUNS.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
@@ -247,6 +247,34 @@ fn desktop_account_actions_use_only_listed_accounts_and_hide_cli_failure_output(
         account: ACCOUNT.into(),
     })
     .unwrap_err();
-    assert!(!result.contains("private diagnostic"));
+    assert_eq!(result, "gcloud could not remove frank@example.com.");
     assert_eq!(urls, ["https://accounts.google.com/signin"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_gcloud_that_does_not_load_says_why_and_a_cancelled_action_says_only_that() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let _serial = cli::TEST_RUNS.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("gcloud");
+    fs::write(&path, "#!/bin/sh\necho 'ERROR: gcloud failed to load. You are running gcloud with Python 3.9, which is no longer supported by gcloud.' >&2\necho 'private diagnostic text' >&2\nexit 1\n").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    let add = |cancelled: bool| {
+        run_account_action(
+            &AccountAction::Add,
+            path.clone(),
+            Some("acme"),
+            dir.path(),
+            &auth::StaticToken("fixture".into()),
+            &AtomicBool::new(cancelled),
+            &mut |_| {},
+        )
+        .unwrap_err()
+    };
+    assert_eq!(
+        add(false),
+        "gcloud could not sign in: gcloud failed to load. You are running gcloud with Python 3.9, which is no longer supported by gcloud."
+    );
+    assert_eq!(add(true), "Google account action cancelled.");
 }

@@ -6,6 +6,7 @@
 //! places gcloud's installers use and, last, asks the login shell once. `run` starts it with an argument list (never through a shell),
 //! with stdin closed and prompts off, bounded and cancellable, one run at a time. Its output is never logged.
 
+use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
@@ -168,6 +169,19 @@ fn overrides_sign_in(name: &str) -> bool {
     matches!(name, "CLOUDSDK_ACTIVE_CONFIG_NAME" | "CLOUDSDK_CORE_ACCOUNT" | "CLOUDSDK_CORE_PROJECT" | "GOOGLE_APPLICATION_CREDENTIALS") || name.starts_with("CLOUDSDK_AUTH_")
 }
 
+/// The `PATH` for the gcloud at `gcloud`, away from Windows: `inherited`, Lunport's own, in its order, then the directory gcloud is in and
+/// the places its installers use (`known_places`). gcloud is a script that looks for a Python on `PATH`; an app started from the macOS Dock
+/// has only the system's directories there, whose Python gcloud refuses as too old. `None` leaves `PATH` as it is.
+fn child_path(inherited: Option<&OsStr>, gcloud: &Path, home: Option<&Path>) -> Option<OsString> {
+    let mut dirs: Vec<PathBuf> = std::env::split_paths(inherited?).collect();
+    for dir in gcloud.parent().map(Path::to_path_buf).into_iter().chain(known_places(&|_| None, home, false)) {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    std::env::join_paths(dirs).ok()
+}
+
 /// What a finished run printed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Output {
@@ -208,12 +222,11 @@ impl CliError {
 /// The longest line `failure_line` keeps, in characters.
 const MAX_LINE: usize = 300;
 
-/// What gcloud said about a failure: its last `ERROR:` line (without the prefix), else its last non-empty line, cut to `MAX_LINE`
-/// characters.
+/// What gcloud said about a failure: its last `ERROR:` line, without the prefix and cut to `MAX_LINE` characters. The page shows it, so
+/// nothing else gcloud printed is taken; empty when it named no error.
 pub fn failure_line(stderr: &str) -> String {
-    let lines: Vec<&str> = stderr.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
-    let line = lines.iter().rev().find_map(|line| line.strip_prefix("ERROR:")).map(str::trim).or_else(|| lines.last().copied()).unwrap_or("");
-    line.chars().take(MAX_LINE).collect()
+    let line = stderr.lines().rev().find_map(|line| line.trim().strip_prefix("ERROR:")).unwrap_or("");
+    line.trim().chars().take(MAX_LINE).collect()
 }
 
 /// The sign-in page gcloud asks the browser to open, when `line` names one: its first `https://accounts.google.com/` word.
@@ -251,6 +264,11 @@ pub fn run(run: &Run, cancel: &AtomicBool, on_line: &mut dyn FnMut(&str)) -> Res
     let _turn = Turn::take().ok_or(CliError::Busy)?;
     let mut command = crate::process::background_command(&run.path);
     command.args(&run.args).env("CLOUDSDK_CORE_DISABLE_PROMPTS", "1").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if !cfg!(windows) {
+        if let Some(path) = child_path(std::env::var_os("PATH").as_deref(), &run.path, dirs::home_dir().as_deref()) {
+            command.env("PATH", path);
+        }
+    }
     if let Some(dir) = &run.config_dir {
         for (name, _) in std::env::vars_os() {
             if name.to_str().is_some_and(overrides_sign_in) {
@@ -428,11 +446,44 @@ mod tests {
     }
 
     #[test]
-    fn the_failure_line_is_gclouds_error_else_its_last_line() {
+    fn the_failure_line_is_gclouds_error_and_nothing_else_it_printed() {
         assert_eq!(failure_line("Revoking...\nERROR: (gcloud.auth.revoke) No credentials available to revoke.\n"), "(gcloud.auth.revoke) No credentials available to revoke.");
-        assert_eq!(failure_line("one\n\ntwo\n"), "two");
+        assert_eq!(failure_line("one\n\ntwo\n"), "", "a line gcloud does not call an error is not shown");
         assert_eq!(failure_line(""), "");
-        assert_eq!(failure_line(&"x".repeat(400)).chars().count(), MAX_LINE);
+        assert_eq!(failure_line(&format!("ERROR: {}", "x".repeat(400))).chars().count(), MAX_LINE);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gcloud_gets_lunports_path_first_then_the_places_its_python_may_be() {
+        let (home, gcloud) = (PathBuf::from("/home/frank"), PathBuf::from("/opt/tools/bin/gcloud"));
+        let dirs = |path: &str| -> Vec<PathBuf> { std::env::split_paths(&child_path(Some(OsStr::new(path)), &gcloud, Some(&home)).unwrap()).collect() };
+        let started_by_the_desktop = dirs("/usr/bin:/bin:/usr/sbin:/sbin");
+        assert_eq!(started_by_the_desktop[..5], ["/usr/bin", "/bin", "/usr/sbin", "/sbin", "/opt/tools/bin"].map(PathBuf::from));
+        for place in ["/opt/homebrew/bin", "/usr/local/bin", "/home/frank/google-cloud-sdk/bin"] {
+            assert!(started_by_the_desktop.contains(&PathBuf::from(place)), "{place}");
+        }
+        let from_a_terminal = dirs("/opt/homebrew/bin:/usr/bin:/opt/tools/bin");
+        assert_eq!(from_a_terminal[..3], ["/opt/homebrew/bin", "/usr/bin", "/opt/tools/bin"].map(PathBuf::from), "the terminal's order stays");
+        for dir in &from_a_terminal {
+            assert_eq!(from_a_terminal.iter().filter(|other| *other == dir).count(), 1, "{} once", dir.display());
+        }
+        assert_eq!(child_path(None, &gcloud, Some(&home)), None, "without a PATH the system's own default stands");
+    }
+
+    /// gcloud is a script that looks for its Python on `PATH`, for the default profile's folder as for a named one's.
+    #[cfg(unix)]
+    #[test]
+    fn gcloud_finds_a_program_beside_it_that_lunports_path_does_not_have() {
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        let root = tempfile::tempdir().unwrap();
+        script(root.path(), "python-only-here", "echo loaded");
+        let gcloud = script(root.path(), "gcloud", "python-only-here");
+        for config_dir in [None, Some(root.path().join("acme"))] {
+            let run_here = Run { config_dir: config_dir.clone(), ..quick(gcloud.clone(), &[], Duration::from_secs(10)) };
+            let output = run(&run_here, &AtomicBool::new(false), &mut |_| {});
+            assert_eq!(output.map(|output| output.stdout), Ok("loaded\n".into()), "{config_dir:?}");
+        }
     }
 
     #[test]
