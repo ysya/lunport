@@ -17,6 +17,7 @@ use super::grants::{ACTIVE_WITHIN, POLL_EVERY};
 use super::transports::{self as commands, PamStatusView, Standing};
 use crate::gcp::pam::{self, EntitlementInfo, EntitlementName};
 use crate::gcp::rest::GcpClient;
+use crate::gcp::GoogleIdentity;
 use crate::sync::pam_records::{self, GrantRequestMemory, PamScope};
 use crate::sync::record_commands::RecordOverview;
 use crate::sync::transports::{self, HostTransport, TransportKind};
@@ -31,7 +32,7 @@ const LATE: &str = "Google did not answer in time.";
 const DEFAULT_SECS: u32 = 30 * 60;
 
 /// One place the Access tab looks: a scope routes use (`from_routes`, the hosts whose routes use it, no id) or one the person added (its
-/// id, the account as saved: none is gcloud's active account), and the search's sentence when it failed.
+/// id, the account as saved: none is the profile's active account), and the search's sentence when it failed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(test, ts(export, export_to = "../../src/bindings/"))]
@@ -39,6 +40,10 @@ pub struct PamScopeView {
     pub id: Option<String>,
     pub parent: String,
     pub location: String,
+    /// The Google Cloud profile the account is in; none is the default one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub profile: Option<String>,
     pub account: Option<String>,
     pub from_routes: bool,
     pub host_ids: Vec<String>,
@@ -54,11 +59,15 @@ pub struct PamRoleView {
     pub resource: String,
 }
 
-/// One entitlement the person may request, as one account (none: gcloud's active account, when it has none either).
+/// One entitlement the person may request, as one account of a profile (none: the profile's active account, when it has none either).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(test, ts(export, export_to = "../../src/bindings/"))]
 pub struct PamEntitlementView {
+    /// The Google Cloud profile the account is in; none is the default one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub profile: Option<String>,
     pub account: Option<String>,
     /// The full name, `<parent>/locations/<location>/entitlements/<id>`.
     pub name: String,
@@ -91,9 +100,13 @@ pub struct PamOverview {
     pub entitlements: Vec<PamEntitlementView>,
 }
 
-/// Where a search is made: the account it is made as (resolved: a route's or scope's own, else gcloud's active one), the parent and the
-/// location.
-type Place = (Option<String>, String, String);
+/// Where a search is made: who it is made as (resolved: a route's or scope's own account, else its profile's active one), the parent and
+/// the location.
+type Place = (GoogleIdentity, String, String);
+
+/// The active account of a profile on this computer; none when it has none or the profile is not set up here, which the call to Google
+/// then says.
+pub type Active<'a> = &'a dyn Fn(Option<&str>) -> Option<String>;
 
 /// `f` of every item, at most `PARALLEL` at once, starting none after `deadline` (those are `late()`), in the items' order.
 fn bounded<T: Sync, R: Send>(items: &[T], deadline: Instant, f: &(dyn Fn(&T) -> R + Sync), late: &(dyn Fn() -> R + Sync)) -> Vec<R> {
@@ -117,17 +130,23 @@ fn bounded<T: Sync, R: Send>(items: &[T], deadline: Instant, f: &(dyn Fn(&T) -> 
     results.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner()).into_iter().map(|result| result.unwrap_or_else(late)).collect()
 }
 
-/// The resolved account of a route or scope: its own, else gcloud's active one.
-fn resolved(account: Option<&str>, active: Option<&str>) -> Option<String> {
-    account.or(active).map(str::to_string)
+/// Who a route or scope looks as: its own account, else its profile's active one.
+fn resolved(google: GoogleIdentity, active: Active) -> GoogleIdentity {
+    let account = google.account.or_else(|| active(google.profile.as_deref()));
+    GoogleIdentity { profile: google.profile, account }
 }
 
-/// The places routes look in: one per account, project and location among the routes that require a grant, with their hosts.
-fn route_places(routes: &[HostTransport], active: Option<&str>) -> Vec<(Place, Vec<String>)> {
+/// The place a scope the person added looks in.
+fn scope_place(scope: &PamScope, active: Active) -> Place {
+    (resolved(scope.google(), active), scope.parent.clone(), scope.location.clone())
+}
+
+/// The places routes look in: one per profile and account, project and location among the routes that require a grant, with their hosts.
+fn route_places(routes: &[HostTransport], active: Active) -> Vec<(Place, Vec<String>)> {
     let mut places: Vec<(Place, Vec<String>)> = vec![];
     for route in routes {
-        let TransportKind::GcpIap { project, account, pam: Some(pam), .. } = &route.kind else { continue };
-        let place = (resolved(account.as_deref(), active), format!("projects/{project}"), pam.location.clone());
+        let (TransportKind::GcpIap { project, pam: Some(pam), .. }, Some(google)) = (&route.kind, route.kind.google()) else { continue };
+        let place = (resolved(google, active), format!("projects/{project}"), pam.location.clone());
         match places.iter_mut().find(|(known, _)| *known == place) {
             Some((_, hosts)) if !hosts.contains(&route.host_id) => hosts.push(route.host_id.clone()),
             Some(_) => {}
@@ -139,11 +158,11 @@ fn route_places(routes: &[HostTransport], active: Option<&str>) -> Vec<(Place, V
 
 /// The Access tab's overview: the places to look (`routes`' and `added`), and every entitlement
 /// found there or named by a route, with its state. Blocks; at most `PARALLEL` calls at once, none started after `deadline`.
-pub fn overview(gcp: &dyn GcpClient, active: Option<&str>, routes: &[HostTransport], added: &[PamScope], memories: &[GrantRequestMemory], deadline: Instant) -> PamOverview {
+pub fn overview(gcp: &dyn GcpClient, active: Active, routes: &[HostTransport], added: &[PamScope], memories: &[GrantRequestMemory], deadline: Instant) -> PamOverview {
     let from_routes = route_places(routes, active);
     let mut places: Vec<Place> = from_routes.iter().map(|(place, _)| place.clone()).collect();
     for scope in added {
-        let place = (resolved(scope.account.as_deref(), active), scope.parent.clone(), scope.location.clone());
+        let place = scope_place(scope, active);
         if !places.contains(&place) {
             places.push(place);
         }
@@ -151,48 +170,50 @@ pub fn overview(gcp: &dyn GcpClient, active: Option<&str>, routes: &[HostTranspo
     let searched: Vec<Result<Vec<EntitlementInfo>, String>> = bounded(
         &places,
         deadline,
-        &|(account, parent, location)| gcp.search_entitlements(account.as_deref(), &format!("{parent}/locations/{location}")).map_err(|error| error.to_string()),
+        &|(who, parent, location)| gcp.search_entitlements(who, &format!("{parent}/locations/{location}")).map_err(|error| error.to_string()),
         &|| Err(LATE.to_string()),
     );
     let outcome = |place: &Place| searched[places.iter().position(|known| known == place).expect("searched")].as_ref().err().cloned();
     let mut scopes: Vec<PamScopeView> = from_routes
         .iter()
-        .map(|(place, hosts)| PamScopeView { id: None, parent: place.1.clone(), location: place.2.clone(), account: place.0.clone(), from_routes: true, host_ids: hosts.clone(), message: outcome(place) })
+        .map(|(place, hosts)| PamScopeView { id: None, parent: place.1.clone(), location: place.2.clone(), profile: place.0.profile.clone(), account: place.0.account.clone(), from_routes: true, host_ids: hosts.clone(), message: outcome(place) })
         .collect();
     scopes.extend(added.iter().map(|scope| PamScopeView {
         id: Some(scope.id.clone()),
         parent: scope.parent.clone(),
         location: scope.location.clone(),
+        profile: scope.profile.clone(),
         account: scope.account.clone(),
         from_routes: false,
         host_ids: vec![],
-        message: outcome(&(resolved(scope.account.as_deref(), active), scope.parent.clone(), scope.location.clone())),
+        message: outcome(&scope_place(scope, active)),
     }));
 
-    // One row per account and entitlement: what the searches found, then what the routes name.
-    let mut rows: BTreeMap<(Option<String>, String), (Option<EntitlementInfo>, Vec<String>, Option<u32>)> = BTreeMap::new();
+    // One row per profile and account, and entitlement: what the searches found, then what the routes name.
+    let mut rows: BTreeMap<(GoogleIdentity, String), (Option<EntitlementInfo>, Vec<String>, Option<u32>)> = BTreeMap::new();
     for (place, found) in places.iter().zip(&searched) {
         for info in found.iter().flatten() {
             rows.entry((place.0.clone(), info.name.clone())).or_insert((None, vec![], None)).0 = Some(info.clone());
         }
     }
     for route in routes {
-        let TransportKind::GcpIap { project, account, pam: Some(pam), .. } = &route.kind else { continue };
+        let (TransportKind::GcpIap { project, pam: Some(pam), .. }, Some(google)) = (&route.kind, route.kind.google()) else { continue };
+        let who = resolved(google, active);
         for id in &pam.entitlements {
             let name = EntitlementName::in_project(project, &pam.location, id).full();
-            let row = rows.entry((resolved(account.as_deref(), active), name)).or_insert((None, vec![], None));
+            let row = rows.entry((who.clone(), name)).or_insert((None, vec![], None));
             if !row.1.contains(&route.host_id) {
                 row.1.push(route.host_id.clone());
             }
             row.2.get_or_insert(pam.duration_secs);
         }
     }
-    let keys: Vec<(Option<String>, String)> = rows.keys().cloned().collect();
+    let keys: Vec<(GoogleIdentity, String)> = rows.keys().cloned().collect();
     let now = SystemTime::now();
     let states: Vec<(String, Option<u64>, Option<String>)> = bounded(
         &keys,
         deadline,
-        &|(account, name)| match gcp.grants(account.as_deref(), name) {
+        &|(who, name)| match gcp.grants(who, name) {
             Ok(grants) => {
                 let (state, until) = Standing::of(&grants, now).view();
                 (state.to_string(), until, None)
@@ -204,13 +225,14 @@ pub fn overview(gcp: &dyn GcpClient, active: Option<&str>, routes: &[HostTranspo
     let entitlements = keys
         .into_iter()
         .zip(states)
-        .filter_map(|((account, name), (state, active_until_ms, message))| {
+        .filter_map(|((who, name), (state, active_until_ms, message))| {
             let parts = EntitlementName::parse(&name)?;
-            let (info, host_ids, route_default) = rows.remove(&(account.clone(), name.clone()))?;
+            let (info, host_ids, route_default) = rows.remove(&(who.clone(), name.clone()))?;
             let max_duration_secs = info.as_ref().and_then(|info| info.max_duration_secs);
             let default_duration_secs = route_default.unwrap_or(DEFAULT_SECS).min(max_duration_secs.map_or(u32::MAX, |max| max / 60 * 60).max(60));
             Some(PamEntitlementView {
-                account,
+                profile: who.profile,
+                account: who.account,
                 parent: parts.parent,
                 location: parts.location,
                 entitlement: parts.id,
@@ -230,25 +252,25 @@ pub fn overview(gcp: &dyn GcpClient, active: Option<&str>, routes: &[HostTranspo
     PamOverview { scopes, entitlements }
 }
 
-/// Whether the Access tab lists `name` for `account` (resolved): an entitlement a route names, or one in a place a route uses or the
-/// person added, as that account. `gcp_pam_request` asks for nothing else.
-pub fn listed(name: &str, account: Option<&str>, active: Option<&str>, routes: &[HostTransport], added: &[PamScope]) -> bool {
+/// Whether the Access tab lists `name` for `who` (resolved): an entitlement a route names, or one in a place a route uses or the person
+/// added, as that account of that profile. `gcp_pam_request` asks for nothing else.
+pub fn listed(name: &str, who: &GoogleIdentity, active: Active, routes: &[HostTransport], added: &[PamScope]) -> bool {
     let Some(parts) = EntitlementName::parse(name) else { return false };
-    let who = resolved(account, active);
+    let who = resolved(who.clone(), active);
     let named = routes.iter().any(|route| {
-        let TransportKind::GcpIap { project, account, pam: Some(pam), .. } = &route.kind else { return false };
-        resolved(account.as_deref(), active) == who && pam.entitlements.iter().any(|id| EntitlementName::in_project(project, &pam.location, id).full() == name)
+        let (TransportKind::GcpIap { project, pam: Some(pam), .. }, Some(google)) = (&route.kind, route.kind.google()) else { return false };
+        resolved(google, active) == who && pam.entitlements.iter().any(|id| EntitlementName::in_project(project, &pam.location, id).full() == name)
     });
-    let place = (who.clone(), parts.parent.clone(), parts.location.clone());
+    let place = (who, parts.parent.clone(), parts.location.clone());
     named
         || route_places(routes, active).iter().any(|(known, _)| *known == place)
-        || added.iter().any(|scope| (resolved(scope.account.as_deref(), active), scope.parent.clone(), scope.location.clone()) == place)
+        || added.iter().any(|scope| scope_place(scope, active) == place)
 }
 
-/// The entitlement ids `account` may request in `project`'s `location`, for the host editor's suggestions; none when the search fails.
-pub fn suggestions(gcp: &dyn GcpClient, account: Option<&str>, project: &str, location: &str) -> Vec<String> {
+/// The entitlement ids `who` may request in `project`'s `location`, for the host editor's suggestions; none when the search fails.
+pub fn suggestions(gcp: &dyn GcpClient, who: &GoogleIdentity, project: &str, location: &str) -> Vec<String> {
     let mut ids: Vec<String> = gcp
-        .search_entitlements(account, &format!("projects/{project}/locations/{location}"))
+        .search_entitlements(who, &format!("projects/{project}/locations/{location}"))
         .unwrap_or_default()
         .into_iter()
         .filter_map(|info| EntitlementName::parse(&info.name).map(|name| name.id))
@@ -259,17 +281,18 @@ pub fn suggestions(gcp: &dyn GcpClient, account: Option<&str>, project: &str, lo
 }
 
 
-/// Refuses an account that is not an email address: it names a directory under gcloud's config, so it is checked before any call is made.
-pub(crate) fn checked_account(account: Option<&str>) -> Result<(), String> {
-    if account.is_some_and(|account| !transports::is_email(account)) {
+/// Refuses a profile name no record could hold and an account that is not an email address: an account names a directory under gcloud's
+/// config, so both are checked before any call is made.
+pub(crate) fn checked_google(who: &GoogleIdentity) -> Result<(), String> {
+    if let Some(profile) = &who.profile {
+        crate::gcp::profiles::validate_name(profile)?;
+    }
+    if who.account.as_deref().is_some_and(|account| !transports::is_email(account)) {
         return Err("Enter the Google account as an email address.".into());
     }
     Ok(())
 }
 
-fn active_account() -> Option<String> {
-    crate::gcp::auth::active_account(&commands::gcloud_config_dir())
-}
 
 
 

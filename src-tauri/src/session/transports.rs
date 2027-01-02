@@ -20,6 +20,7 @@ use crate::gcp::auth;
 use crate::gcp::iap::{self, IapError};
 use crate::gcp::pam;
 use crate::gcp::rest::GcpClient;
+use crate::gcp::GoogleIdentity;
 use crate::ssh::IapTarget;
 use crate::sync::record_repository as repo;
 use crate::sync::records_v3::{self, SyncStateV3};
@@ -36,10 +37,10 @@ pub struct OsLoginProfileView {
     pub key_registered: Option<bool>,
 }
 
-/// The view for `account` on `project`; `label` is the account as shown (the email, resolved by the caller when `account` is `None`),
+/// The view for `who` on `project`; `label` is the account as shown (the email, resolved by the caller when `who` names none),
 /// `public_key` the host's key as an OpenSSH line. Reads only: the first connection registers a missing key.
-pub fn os_login_profile(gcp: &dyn GcpClient, label: &str, account: Option<&str>, project: &str, public_key: Option<&str>) -> Result<OsLoginProfileView, String> {
-    let profile = gcp.login_profile(account, project).map_err(|error| error.to_string())?;
+pub fn os_login_profile(gcp: &dyn GcpClient, label: &str, who: &GoogleIdentity, project: &str, public_key: Option<&str>) -> Result<OsLoginProfileView, String> {
+    let profile = gcp.login_profile(who, project).map_err(|error| error.to_string())?;
     Ok(OsLoginProfileView {
         account: label.to_string(),
         username: profile.username().map(str::to_string),
@@ -121,15 +122,15 @@ impl Standing {
 
 /// The grant state of `transport`, over every entitlement it lists (`pam_status_for`).
 pub fn pam_status(gcp: &dyn GcpClient, transport: &HostTransport) -> PamStatusView {
-    let TransportKind::GcpIap { project, account, pam, .. } = &transport.kind else { return PamStatusView::none() };
-    pam_status_for(gcp, account.as_deref(), project, pam.as_ref())
+    let (TransportKind::GcpIap { project, pam, .. }, Some(google)) = (&transport.kind, transport.kind.google()) else { return PamStatusView::none() };
+    pam_status_for(gcp, &google, project, pam.as_ref())
 }
 
-/// The grant state of whatever asks for the grants `pam` names in `project` (a host's route, a saved database), as `account` holds them
-/// (`None`: gcloud's active account), over every entitlement `pam` lists: a connection passes while any holds a grant, so the entitlement
+/// The grant state of whatever asks for the grants `pam` names in `project` (a host's route, a saved database), as `who` holds them, over
+/// every entitlement `pam` lists: a connection passes while any holds a grant, so the entitlement
 /// whose grant lasts longest is named, with its end; else one that is activating; else none, or the API's sentence when a search failed
 /// and no entitlement answered with a grant. With no `pam` nothing is asked for and the state is none.
-pub(crate) fn pam_status_for(gcp: &dyn GcpClient, account: Option<&str>, project: &str, pam: Option<&PamCheck>) -> PamStatusView {
+pub(crate) fn pam_status_for(gcp: &dyn GcpClient, who: &GoogleIdentity, project: &str, pam: Option<&PamCheck>) -> PamStatusView {
     let Some(pam) = pam else { return PamStatusView::none() };
     let now = SystemTime::now();
     // The longest-lasting active grant, the first activating one, the first refusal.
@@ -138,7 +139,7 @@ pub(crate) fn pam_status_for(gcp: &dyn GcpClient, account: Option<&str>, project
     let mut awaiting: Option<String> = None;
     let mut refused: Option<String> = None;
     for entitlement in &pam.entitlements {
-        match gcp.grants(account, &pam::EntitlementName::in_project(project, &pam.location, entitlement).full()) {
+        match gcp.grants(who, &pam::EntitlementName::in_project(project, &pam.location, entitlement).full()) {
             Ok(grants) => match Standing::of(&grants, now) {
                 Standing::Active(until) => {
                     if active.as_ref().is_none_or(|(_, best)| until > *best) {
@@ -201,7 +202,7 @@ pub fn pam_request_with(
     poll_every: Duration,
     wait: Duration,
 ) -> Result<PamStatusView, String> {
-    let TransportKind::GcpIap { project, account, pam: Some(pam), .. } = &transport.kind else {
+    let (TransportKind::GcpIap { project, pam: Some(pam), .. }, Some(google)) = (&transport.kind, transport.kind.google()) else {
         return Err("This host's route requires no grant.".into());
     };
     let entitlement = match entitlement {
@@ -209,17 +210,17 @@ pub fn pam_request_with(
         None => pam.entitlements.first().ok_or("This host's route names no PAM entitlement.")?,
     };
     let name = pam::EntitlementName::in_project(project, &pam.location, entitlement).full();
-    request_on(gcp, account.as_deref(), &name, entitlement, justification, duration_secs, remember, cancelled, poll_every, wait)
+    request_on(gcp, &google, &name, entitlement, justification, duration_secs, remember, cancelled, poll_every, wait)
 }
 
-/// Requests a grant on the entitlement `name` (whose id is `id`) as `account` and waits for it (`pam::request_and_wait`, with an
+/// Requests a grant on the entitlement `name` (whose id is `id`) as `who` and waits for it (`pam::request_and_wait`, with an
 /// approver allowed: the Google Cloud page and a host's details ask for approval entitlements too). A request made is
 /// remembered through `remember`; a failed memory write does not fail the request, since the grant exists either way. The answer is
 /// `active` with its end, or `approval_awaited`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn request_on(
     gcp: &dyn GcpClient,
-    account: Option<&str>,
+    who: &GoogleIdentity,
     name: &str,
     id: &str,
     justification: &str,
@@ -229,7 +230,7 @@ pub(crate) fn request_on(
     poll_every: Duration,
     wait: Duration,
 ) -> Result<PamStatusView, String> {
-    let place = pam::Entitlement { account, name };
+    let place = pam::Entitlement { who, name };
     let remembered = || {
         let _ = remember(name, justification, duration_secs);
     };
@@ -265,28 +266,28 @@ pub struct GcloudAccountView {
 
 impl GcloudAccountView {
     /// The line for `account` given how asking for its token went: a token had is `signed_in`; a refresh token Google refused is `expired`
-    /// (the page words the cure itself, `gcloud auth login <account>`); anything else is `unknown` with the error's own sentence, which
+    /// (the page words the cure itself); anything else is `unknown` with the error's own sentence, which
     /// names no secret.
     fn from_check(account: &str, check: Result<(), auth::AuthError>) -> GcloudAccountView {
         let (state, message) = match check {
             Ok(()) => ("signed_in", None),
-            Err(auth::AuthError::SignInExpired { .. }) => ("expired", None),
+            Err(error) if matches!(error.cause(), auth::AuthError::SignInExpired { .. }) => ("expired", None),
             Err(error) => ("unknown", Some(error.to_string())),
         };
         GcloudAccountView { account: account.to_string(), state: state.to_string(), message }
     }
 }
 
-/// Whether gcloud's sign-in for `account` works: its token is asked for by name, which refreshes it against Google unless the source holds
+/// Whether the sign-in of `who`, which names an account, works: its token is asked for by name, which refreshes it against Google unless the source holds
 /// a fresh one, and dropped at once. Blocks like the source does (a plain thread or `spawn_blocking`, never async code).
-pub fn account_state(tokens: &dyn auth::TokenSource, account: &str) -> GcloudAccountView {
-    GcloudAccountView::from_check(account, tokens.access_token(Some(account)).map(drop))
+pub fn account_state(tokens: &dyn auth::TokenSource, who: &GoogleIdentity) -> GcloudAccountView {
+    GcloudAccountView::from_check(who.account.as_deref().unwrap_or_default(), tokens.access_token(who).map(drop))
 }
 
 /// How long `gcp_accounts` waits for Google before it answers with what it has.
 pub(crate) const ACCOUNTS_BOUND: Duration = Duration::from_secs(20);
 
-/// gcloud's directory `dir` as the page and the account picker see it: whether it is there, its active account, and each account that
+/// gcloud's directory `dir`, the one of `profile` (none: the default one), as the page and the account picker see it: whether it is there, its active account, and each account that
 /// holds credentials with its sign-in checked through `tokens`. Only an email address is an account here:
 /// a route can name nothing else (`is_email`, the rule the route editor applies) and the picker must never offer one the editor would
 /// then refuse, so a folder named otherwise, such as `default` (gcloud's folder for an empty account), is neither listed nor checked.
@@ -295,7 +296,7 @@ pub(crate) const ACCOUNTS_BOUND: Duration = Duration::from_secs(20);
 /// Everything blocking runs off the async runtime, and all of it within `bound`: the checks run at once, one thread each, and a check
 /// that has not come back when the bound is up is `unknown` with the token service's "timed out" sentence while the others keep their
 /// answers. A check still running then ends on its own, within the token source's own timeout.
-pub async fn gcloud_accounts(dir: PathBuf, tokens: Arc<dyn auth::TokenSource>, bound: Duration) -> Result<GcloudAccountsView, String> {
+pub async fn gcloud_accounts(profile: Option<String>, dir: PathBuf, tokens: Arc<dyn auth::TokenSource>, bound: Duration) -> Result<GcloudAccountsView, String> {
     let deadline = tokio::time::Instant::now() + bound;
     let listing = tokio::task::spawn_blocking(move || (dir.is_dir(), auth::active_account(&dir), auth::credentialed_accounts(&dir)));
     let (config_found, active, mut names) = tokio::time::timeout_at(deadline, listing)
@@ -306,8 +307,8 @@ pub async fn gcloud_accounts(dir: PathBuf, tokens: Arc<dyn auth::TokenSource>, b
     let checks: Vec<_> = names
         .iter()
         .map(|name| {
-            let (tokens, name) = (Arc::clone(&tokens), name.clone());
-            tokio::task::spawn_blocking(move || account_state(&*tokens, &name))
+            let (tokens, who) = (Arc::clone(&tokens), GoogleIdentity { profile: profile.clone(), account: Some(name.clone()) });
+            tokio::task::spawn_blocking(move || account_state(&*tokens, &who))
         })
         .collect();
     let mut accounts = Vec::with_capacity(checks.len());
@@ -370,7 +371,7 @@ fn millis(duration: Duration) -> u64 {
 /// is sent through the tunnel: no SSH, so no host key and no login.
 pub async fn probe_iap(target: &IapTarget, port: u16, tokens: Arc<dyn auth::TokenSource>, deadline: Duration) -> IapProbeView {
     let started = Instant::now();
-    let opened = tokio::time::timeout(deadline, iap::open(target.endpoint(port), tokens, target.account.clone(), auth::user_agent())).await;
+    let opened = tokio::time::timeout(deadline, iap::open(target.endpoint(port), tokens, target.google.clone(), auth::user_agent())).await;
     let opening = started.elapsed();
     let (status, message) = match opened {
         Ok(Ok(tunnel)) => {
@@ -405,14 +406,14 @@ pub(crate) struct Probe {
 /// may supply and a connection dials. A host whose group settings need review has no effective port to trust, so the check, like the
 /// port check, declines.
 pub(crate) fn probe_target(records: &SyncStateV3, host_id: &str) -> Result<Probe, String> {
-    let Some(TransportKind::GcpIap { project, zone, instance, interface, account, pam, .. }) = transports::get(records, host_id).map(|route| route.kind) else {
+    let Some(TransportKind::GcpIap { project, zone, instance, interface, profile, account, pam, .. }) = transports::get(records, host_id).map(|route| route.kind) else {
         return Err("This host has no Google Cloud IAP route.".into());
     };
     let host = repo::get_host(records, host_id).map_err(|error| error.to_string())?;
     if host.group_error.is_some() {
         return Err("Review the host’s group settings before checking it through IAP.".into());
     }
-    Ok(Probe { target: IapTarget { project, zone, instance, interface, account, url_root: None }, port: host.effective_payload.port, requires_grant: pam.is_some() })
+    Ok(Probe { target: IapTarget { project, zone, instance, interface, google: GoogleIdentity { profile, account }, url_root: None }, port: host.effective_payload.port, requires_grant: pam.is_some() })
 }
 
 /// One of the places for connection checks at once, which the port check takes from too; with none free, the port check's sentence.
@@ -449,17 +450,6 @@ fn checked_host_id(host_id: &str) -> Result<(), String> {
 
 
 
-/// gcloud's config directory on this computer, where the token source looks too (`CLOUDSDK_CONFIG`, `~/.config/gcloud`,
-/// `%APPDATA%\gcloud`).
-pub(crate) fn gcloud_config_dir() -> PathBuf {
-    auth::config_dir(&|name| std::env::var(name).ok(), dirs::home_dir().as_deref(), cfg!(windows))
-}
-
-/// gcloud's active account, for the view's label when the transport names none.
-fn active_account_label() -> String {
-    auth::active_account(&gcloud_config_dir()).unwrap_or_else(|| "the active gcloud account".to_string())
-}
-
 
 
 
@@ -491,6 +481,11 @@ mod tests {
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     const HOST: &str = "0000000000000001";
+
+    fn frank() -> GoogleIdentity {
+        GoogleIdentity::new(None, Some("frank@example.com"))
+    }
+
     const KEY_LINE: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGvBwpCj0GQWLW0hG8bQ4qJ8r7ZcXx9x2nH0f0e3Q1aB";
 
     fn state() -> SyncStateV3 {
@@ -505,6 +500,7 @@ mod tests {
                 zone: "asia-east1-b".into(),
                 instance: "jumpbox".into(),
                 interface: "nic0".into(),
+                profile: None,
                 account: None,
                 os_login: false,
                 pam: None,
@@ -515,19 +511,19 @@ mod tests {
     struct Profile(LoginProfile);
 
     impl GcpClient for Profile {
-        fn login_profile(&self, _: Option<&str>, _: &str) -> Result<LoginProfile, GcpError> {
+        fn login_profile(&self, _: &crate::gcp::GoogleIdentity, _: &str) -> Result<LoginProfile, GcpError> {
             Ok(self.0.clone())
         }
-        fn import_ssh_public_key(&self, _: Option<&str>, _: &str, _: &str) -> Result<LoginProfile, GcpError> {
+        fn import_ssh_public_key(&self, _: &crate::gcp::GoogleIdentity, _: &str, _: &str) -> Result<LoginProfile, GcpError> {
             panic!("the editor's lookup never imports")
         }
-        fn grants(&self, _: Option<&str>, _: &str) -> Result<Vec<Grant>, GcpError> {
+        fn grants(&self, _: &crate::gcp::GoogleIdentity, _: &str) -> Result<Vec<Grant>, GcpError> {
             panic!("the editor's lookup never searches grants")
         }
-        fn create_grant(&self, _: Option<&str>, _: &str, _: u32, _: &str) -> Result<Grant, GcpError> {
+        fn create_grant(&self, _: &crate::gcp::GoogleIdentity, _: &str, _: u32, _: &str) -> Result<Grant, GcpError> {
             panic!("the editor's lookup never requests grants")
         }
-        fn get_grant(&self, _: Option<&str>, _: &str) -> Result<Grant, GcpError> {
+        fn get_grant(&self, _: &crate::gcp::GoogleIdentity, _: &str) -> Result<Grant, GcpError> {
             panic!("the editor's lookup never reads grants")
         }
     }
@@ -592,13 +588,14 @@ mod tests {
     }
 
     impl GcpClient for Pam {
-        fn login_profile(&self, _: Option<&str>, _: &str) -> Result<LoginProfile, GcpError> {
+        fn login_profile(&self, _: &crate::gcp::GoogleIdentity, _: &str) -> Result<LoginProfile, GcpError> {
             panic!("the panel's grant state never reads OS Login")
         }
-        fn import_ssh_public_key(&self, _: Option<&str>, _: &str, _: &str) -> Result<LoginProfile, GcpError> {
+        fn import_ssh_public_key(&self, _: &crate::gcp::GoogleIdentity, _: &str, _: &str) -> Result<LoginProfile, GcpError> {
             panic!("the panel never imports a key")
         }
-        fn grants(&self, account: Option<&str>, name: &str) -> Result<Vec<Grant>, GcpError> {
+        fn grants(&self, who: &crate::gcp::GoogleIdentity, name: &str) -> Result<Vec<Grant>, GcpError> {
+            let account = who.account.as_deref();
             let (project, location, entitlement) = parts(name);
             assert_eq!((account, project.as_str(), location.as_str()), (Some("frank@example.com"), "acme-dev-654321", "global"));
             let entitlement = entitlement.as_str();
@@ -608,12 +605,12 @@ mod tests {
                 None => Ok(Vec::new()),
             }
         }
-        fn create_grant(&self, _: Option<&str>, name: &str, duration_secs: u32, justification: &str) -> Result<Grant, GcpError> {
+        fn create_grant(&self, _: &crate::gcp::GoogleIdentity, name: &str, duration_secs: u32, justification: &str) -> Result<Grant, GcpError> {
             let (_, _, entitlement) = parts(name);
             self.created.lock().unwrap().push((entitlement, duration_secs, justification.into()));
             Ok(grant(&format!("{name}/grants/g1"), "ACTIVATING", None, duration_secs))
         }
-        fn get_grant(&self, _: Option<&str>, name: &str) -> Result<Grant, GcpError> {
+        fn get_grant(&self, _: &crate::gcp::GoogleIdentity, name: &str) -> Result<Grant, GcpError> {
             self.read.lock().unwrap().push(name.into());
             let state = self.states.lock().unwrap().pop_front().expect("a state to read");
             Ok(grant(name, state, (state == "ACTIVE").then(SystemTime::now), 2700))
@@ -666,13 +663,14 @@ mod tests {
     }
 
     impl GcpClient for FakeGcp {
-        fn login_profile(&self, _: Option<&str>, _: &str) -> Result<LoginProfile, GcpError> {
+        fn login_profile(&self, _: &crate::gcp::GoogleIdentity, _: &str) -> Result<LoginProfile, GcpError> {
             panic!("grants never read OS Login")
         }
-        fn import_ssh_public_key(&self, _: Option<&str>, _: &str, _: &str) -> Result<LoginProfile, GcpError> {
+        fn import_ssh_public_key(&self, _: &crate::gcp::GoogleIdentity, _: &str, _: &str) -> Result<LoginProfile, GcpError> {
             panic!("grants never import a key")
         }
-        fn grants(&self, account: Option<&str>, name: &str) -> Result<Vec<Grant>, GcpError> {
+        fn grants(&self, who: &crate::gcp::GoogleIdentity, name: &str) -> Result<Vec<Grant>, GcpError> {
+            let account = who.account.as_deref();
             let (project, location, entitlement) = parts(name);
             self.searched.lock().unwrap().push(call(account, &project, &location, &entitlement));
             match self.answers.lock().unwrap().get(&entitlement) {
@@ -681,12 +679,13 @@ mod tests {
                 None => Ok(Vec::new()),
             }
         }
-        fn create_grant(&self, account: Option<&str>, name: &str, duration_secs: u32, justification: &str) -> Result<Grant, GcpError> {
+        fn create_grant(&self, who: &crate::gcp::GoogleIdentity, name: &str, duration_secs: u32, justification: &str) -> Result<Grant, GcpError> {
+            let account = who.account.as_deref();
             let (project, location, entitlement) = parts(name);
             self.created.lock().unwrap().push((call(account, &project, &location, &entitlement), duration_secs, justification.into()));
             Ok(grant(&format!("{name}/grants/g1"), "ACTIVE", Some(SystemTime::now()), duration_secs))
         }
-        fn get_grant(&self, _: Option<&str>, _: &str) -> Result<Grant, GcpError> {
+        fn get_grant(&self, _: &crate::gcp::GoogleIdentity, _: &str) -> Result<Grant, GcpError> {
             panic!("a grant requested is active at once, so none is read back")
         }
     }
@@ -880,17 +879,17 @@ mod tests {
             posix_accounts: vec![PosixAccount { username: "frank_example_com".into(), primary: true, operating_system_type: Some("LINUX".into()) }],
             ssh_public_keys: vec![format!("{KEY_LINE} frank@laptop")],
         };
-        let view = os_login_profile(&Profile(profile.clone()), "frank@example.com", Some("frank@example.com"), "acme-dev-654321", Some(KEY_LINE)).unwrap();
+        let view = os_login_profile(&Profile(profile.clone()), "frank@example.com", &frank(), "acme-dev-654321", Some(KEY_LINE)).unwrap();
         assert_eq!(
             serde_json::to_value(&view).unwrap(),
             json!({"account": "frank@example.com", "username": "frank_example_com", "key_registered": true})
         );
-        let view = os_login_profile(&Profile(profile.clone()), "frank@example.com", Some("frank@example.com"), "acme-dev-654321", None).unwrap();
+        let view = os_login_profile(&Profile(profile.clone()), "frank@example.com", &frank(), "acme-dev-654321", None).unwrap();
         assert_eq!(view.key_registered, None, "without a key there is nothing to check");
         let other_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOtherBlobOtherBlobOtherBlobOtherBlobOtherBlob";
-        let view = os_login_profile(&Profile(profile), "frank@example.com", Some("frank@example.com"), "acme-dev-654321", Some(other_key)).unwrap();
+        let view = os_login_profile(&Profile(profile), "frank@example.com", &frank(), "acme-dev-654321", Some(other_key)).unwrap();
         assert_eq!(view.key_registered, Some(false));
-        let empty = os_login_profile(&Profile(LoginProfile::default()), "frank@example.com", None, "acme-dev-654321", None).unwrap();
+        let empty = os_login_profile(&Profile(LoginProfile::default()), "frank@example.com", &GoogleIdentity::default(), "acme-dev-654321", None).unwrap();
         assert_eq!((empty.username, empty.account.as_str()), (None, "frank@example.com"));
     }
 
@@ -929,10 +928,11 @@ mod tests {
     }
 
     impl TokenSource for Answers {
-        fn access_token(&self, account: Option<&str>) -> Result<Token, AuthError> {
+        fn access_token(&self, who: &crate::gcp::GoogleIdentity) -> Result<Token, AuthError> {
+            let account = who.account.as_deref();
             self.asked.lock().unwrap().push(account.map(str::to_string));
             let answer = account.and_then(|account| self.answers.get(account)).unwrap_or(&self.otherwise);
-            answer.clone().and_then(|()| StaticToken(TOKEN.into()).access_token(account))
+            answer.clone().and_then(|()| StaticToken(TOKEN.into()).access_token(who))
         }
     }
 
@@ -945,11 +945,12 @@ mod tests {
     }
 
     impl TokenSource for Stalls {
-        fn access_token(&self, account: Option<&str>) -> Result<Token, AuthError> {
+        fn access_token(&self, who: &crate::gcp::GoogleIdentity) -> Result<Token, AuthError> {
+            let account = who.account.as_deref();
             if account == Some(self.hung) {
                 let _ = self.release.lock().unwrap().recv_timeout(Duration::from_secs(5));
             }
-            self.inner.access_token(account)
+            self.inner.access_token(who)
         }
     }
 
@@ -960,9 +961,10 @@ mod tests {
     }
 
     impl TokenSource for Breaks {
-        fn access_token(&self, account: Option<&str>) -> Result<Token, AuthError> {
+        fn access_token(&self, who: &crate::gcp::GoogleIdentity) -> Result<Token, AuthError> {
+            let account = who.account.as_deref();
             assert_ne!(account, Some(self.broken), "a check that dies");
-            self.inner.access_token(account)
+            self.inner.access_token(who)
         }
     }
 
@@ -990,9 +992,9 @@ mod tests {
 
     #[test]
     fn account_state_maps_token_outcomes() {
-        assert_eq!(account_state(&Answers::ok(), "a@example.com").state, "signed_in");
-        assert_eq!(account_state(&Answers::err(AuthError::SignInExpired { account: "a@example.com".into() }), "a@example.com").state, "expired");
-        let unknown = account_state(&Answers::err(AuthError::Network("offline".into())), "a@example.com");
+        assert_eq!(account_state(&Answers::ok(), &GoogleIdentity::new(None, Some("a@example.com"))).state, "signed_in");
+        assert_eq!(account_state(&Answers::err(AuthError::SignInExpired { account: "a@example.com".into() }), &GoogleIdentity::new(None, Some("a@example.com"))).state, "expired");
+        let unknown = account_state(&Answers::err(AuthError::Network("offline".into())), &GoogleIdentity::new(None, Some("a@example.com")));
         assert_eq!((unknown.state.as_str(), unknown.message.is_some()), ("unknown", true));
     }
 
@@ -1001,10 +1003,10 @@ mod tests {
     #[test]
     fn a_view_names_the_account_asks_for_it_by_name_and_carries_no_token() {
         let answers = Answers::ok();
-        let signed_in = account_state(&answers, "a@example.com");
+        let signed_in = account_state(&answers, &GoogleIdentity::new(None, Some("a@example.com")));
         assert_eq!(signed_in, line("a@example.com", "signed_in", None));
         assert_eq!(answers.asked(), [Some("a@example.com".to_string())], "the named account, never the default one");
-        let expired = account_state(&Answers::err(AuthError::SignInExpired { account: "a@example.com".into() }), "a@example.com");
+        let expired = account_state(&Answers::err(AuthError::SignInExpired { account: "a@example.com".into() }), &GoogleIdentity::new(None, Some("a@example.com")));
         assert_eq!(expired, line("a@example.com", "expired", None));
         let file = PathBuf::from("/d/legacy_credentials/a@example.com/adc.json");
         for error in [
@@ -1015,7 +1017,7 @@ mod tests {
             AuthError::Unsupported { path: file, kind: "service_account".into() },
         ] {
             let sentence = error.to_string();
-            let unknown = account_state(&Answers::err(error), "a@example.com");
+            let unknown = account_state(&Answers::err(error), &GoogleIdentity::new(None, Some("a@example.com")));
             assert_eq!(unknown, line("a@example.com", "unknown", Some(&sentence)));
         }
         let wire = serde_json::to_string(&signed_in).unwrap();
@@ -1042,7 +1044,7 @@ mod tests {
                 .with("ops@example.com", Err(AuthError::SignInExpired { account: "ops@example.com".into() }))
                 .with("late@example.com", Err(AuthError::Network("offline".into()))),
         );
-        let view = gcloud_accounts(dir.path().to_path_buf(), answers.clone(), Duration::from_secs(10)).await.unwrap();
+        let view = gcloud_accounts(None, dir.path().to_path_buf(), answers.clone(), Duration::from_secs(10)).await.unwrap();
         assert_eq!(
             view,
             GcloudAccountsView {
@@ -1082,18 +1084,18 @@ mod tests {
         let parent = tempfile::tempdir().unwrap();
         let missing = parent.path().join("gcloud");
         let answers = Arc::new(Answers::err(AuthError::Network("never asked".into())));
-        let view = gcloud_accounts(missing.clone(), answers.clone(), Duration::from_secs(10)).await.unwrap();
+        let view = gcloud_accounts(None, missing.clone(), answers.clone(), Duration::from_secs(10)).await.unwrap();
         assert_eq!(view, GcloudAccountsView { config_found: false, active: None, accounts: Vec::new() });
         assert!(!missing.exists(), "nothing was created");
 
         let bare = tempfile::tempdir().unwrap();
-        let view = gcloud_accounts(bare.path().to_path_buf(), answers.clone(), Duration::from_secs(10)).await.unwrap();
+        let view = gcloud_accounts(None, bare.path().to_path_buf(), answers.clone(), Duration::from_secs(10)).await.unwrap();
         assert_eq!(view, GcloudAccountsView { config_found: true, active: None, accounts: Vec::new() });
 
         let signed_out = gcloud_dir(&[], Some("ghost@example.com"));
         std::fs::create_dir_all(signed_out.path().join("legacy_credentials/robot")).unwrap();
         std::fs::write(signed_out.path().join("legacy_credentials/robot/adc.json"), r#"{"type":"service_account"}"#).unwrap();
-        let view = gcloud_accounts(signed_out.path().to_path_buf(), answers.clone(), Duration::from_secs(10)).await.unwrap();
+        let view = gcloud_accounts(None, signed_out.path().to_path_buf(), answers.clone(), Duration::from_secs(10)).await.unwrap();
         assert_eq!(view, GcloudAccountsView { config_found: true, active: Some("ghost@example.com".into()), accounts: Vec::new() });
         assert!(answers.asked().is_empty(), "no account, so nothing was asked of Google");
     }
@@ -1111,7 +1113,7 @@ mod tests {
             release: Mutex::new(wait),
         });
         let started = Instant::now();
-        let view = gcloud_accounts(dir.path().to_path_buf(), tokens, Duration::from_millis(500)).await;
+        let view = gcloud_accounts(None, dir.path().to_path_buf(), tokens, Duration::from_millis(500)).await;
         let waited = started.elapsed();
         drop(release); // lets the stalled call go, whatever the assertions below say
         let view = view.unwrap();
@@ -1131,7 +1133,7 @@ mod tests {
     async fn a_check_that_dies_is_unknown_and_holds_back_no_other() {
         let dir = gcloud_dir(&["a@example.com", "b@example.com", "c@example.com"], None);
         let tokens = Arc::new(Breaks { inner: Answers::ok(), broken: "b@example.com" });
-        let view = gcloud_accounts(dir.path().to_path_buf(), tokens, Duration::from_secs(10)).await.unwrap();
+        let view = gcloud_accounts(None, dir.path().to_path_buf(), tokens, Duration::from_secs(10)).await.unwrap();
         assert_eq!(
             view.accounts,
             [
@@ -1165,7 +1167,7 @@ mod tests {
             zone: "asia-east1-b".into(),
             instance: "jumpbox".into(),
             interface: "nic0".into(),
-            account: account.map(str::to_string),
+            google: GoogleIdentity::new(None, account),
             url_root: Some(relay.url_root.clone()),
         }
     }
@@ -1234,7 +1236,7 @@ mod tests {
             zone: "asia-east1-b".into(),
             instance: "jumpbox".into(),
             interface: "nic1".into(),
-            account: None,
+            google: GoogleIdentity::default(),
             url_root: Some(url_root),
         };
         let view = probe_iap(&target, 2222, tokens(), Duration::from_secs(5)).await;
@@ -1363,7 +1365,7 @@ mod tests {
             zone: "asia-east1-b".into(),
             instance: "jumpbox".into(),
             interface: "nic0".into(),
-            account: account.map(str::to_string),
+            google: GoogleIdentity::new(None, account),
             url_root: None,
         };
         assert_eq!(probe.target, instance(Some("frank@example.com")));

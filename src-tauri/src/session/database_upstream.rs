@@ -25,9 +25,12 @@ use super::databases::DatabaseStep;
 use super::grants::GrantGates;
 use super::protocol::{AiAsker, QuestionKind};
 use crate::error::AppError;
+use crate::gcp::auth::AuthError;
 use crate::gcp::cloudsql::SqlAdmin;
 use crate::gcp::cloudsql_tls::{self, client_config, server_name, ServerIdentity};
+use crate::gcp::profiles::{Profiles, SignIn};
 use crate::gcp::rest::GcpClient;
+use crate::gcp::GoogleIdentity;
 use crate::ssh::forward;
 use crate::sync::databases::SavedDatabase;
 use crate::sync::records_v3::SyncStateV3;
@@ -50,6 +53,8 @@ const NOT_CLOUD_SQL: &str = "This is not a Cloud SQL database.";
 /// Makes the owner that asks the person on behalf of a connection that `cancel` cancels, in the name of the AI client whose request starts
 /// the database (`None`: the person's start, and an app's connection).
 type MakeOwner = Arc<dyn Fn(&CancelToken, Option<&AiAsker>) -> Box<dyn Owner + Send> + Send + Sync>;
+/// Resolves who a database signs in as; an error for a profile this computer does not have.
+type SignsIn = Arc<dyn Fn(&GoogleIdentity) -> Result<SignIn, AuthError> + Send + Sync>;
 /// Dials an instance: the address to dial, the TLS configuration of the connection, and the name its certificate must be made out to.
 type Dialer = Arc<dyn Fn(SocketAddr, Arc<ClientConfig>, ServerName<'static>) -> BoxFuture<'static, io::Result<BoxStream>> + Send + Sync>;
 
@@ -91,8 +96,8 @@ impl Owner for Refusing {
 /// How the app's ports reach Cloud SQL. The grant a database asks for is requested through the gates hosts use, so that a host and a
 /// database that need the same grant ask the person once; the connection material comes from the Cloud SQL Admin API. Both are kept for a
 /// database's next connections while they last: a check that the grant is held for five minutes at most and never past the grant's end,
-/// the material until `REFRESH_AHEAD` before its certificate stops being useful. Both are for the Google account the connections sign in
-/// as, and go when it changes; a grant that ended takes the material had under it along. A database reached through a host shares one
+/// the material until `REFRESH_AHEAD` before its certificate stops being useful. Both are for the sign-in the connections use (the
+/// gcloud directory and the Google account), and go when it changes; a grant that ended takes the material had under it along. A database reached through a host shares one
 /// session to that host among its connections, opened as the database starts once the grant is had, opened again when it dies, and closed
 /// when the database stops; the connections dial the loopback end of a forward on it to the instance's private address.
 pub(crate) struct CloudSqlUpstream {
@@ -101,8 +106,9 @@ pub(crate) struct CloudSqlUpstream {
     gates: Arc<GrantGates>,
     make_owner: MakeOwner,
     now: Arc<dyn Fn() -> SystemTime + Send + Sync>,
-    /// gcloud's active account as it is now, which a database saved without an account signs in as.
-    active_account: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    /// The sign-in a database's profile and account stand for on this computer now: the gcloud directory the profile has here, and that
+    /// directory's active account for a database saved without one.
+    sign_in: SignsIn,
     /// The library as it is now, whose grant memory a grant question starts from.
     library: Arc<dyn Fn() -> Result<SyncStateV3, String> + Send + Sync>,
     /// Remembers a grant the person asked for: the entitlement's full name, the justification and the length in seconds.
@@ -160,10 +166,10 @@ struct Kept {
 }
 
 impl Kept {
-    /// Lets go of what was had for another account than `account`, the one the connections sign in as now (`None`: gcloud has no active
-    /// account, and the token source falls back to its default credentials).
-    fn keep_for(&mut self, account: &Option<String>) {
-        let other = self.grant.as_ref().is_some_and(|check| check.for_account != *account) || self.dial.as_ref().is_some_and(|dial| dial.for_account != *account);
+    /// Lets go of what was had for another sign-in than `who`, the one the connections use now: another account, or the same email in
+    /// another gcloud directory.
+    fn keep_for(&mut self, who: &SignIn) {
+        let other = self.grant.as_ref().is_some_and(|check| check.signed_in != *who) || self.dial.as_ref().is_some_and(|dial| dial.signed_in != *who);
         if other {
             *self = Kept::default();
         }
@@ -173,8 +179,8 @@ impl Kept {
 /// A check that found the grant held. One that found it given moments before is not kept: every connection checks such a grant again, so
 /// that the time Google is given to see it ends when the grant is no longer that fresh.
 struct CheckedGrant {
-    /// The account the connections signed in as when it was checked.
-    for_account: Option<String>,
+    /// How the connections signed in when it was checked.
+    signed_in: SignIn,
     until: Option<SystemTime>,
     checked_at: SystemTime,
 }
@@ -190,8 +196,8 @@ impl CheckedGrant {
 struct Dial {
     /// Which material this is: a connection that failed with it takes back this one only.
     generation: u64,
-    /// The account the connections signed in as when it was fetched.
-    for_account: Option<String>,
+    /// How the connections signed in when it was fetched.
+    signed_in: SignIn,
     iam_user: String,
     /// When the certificate stops being useful (`EphemeralCert::expires_at`).
     expires_at: SystemTime,
@@ -240,7 +246,10 @@ impl CloudSqlUpstream {
         Self {
             gcp, sql, gates, make_owner, library, remember, link,
             now: Arc::new(SystemTime::now),
-            active_account: Arc::new(|| crate::gcp::auth::active_account(&super::transports::gcloud_config_dir())),
+            sign_in: {
+                let profiles = Profiles::of_this_computer();
+                Arc::new(move |who| profiles.sign_in(who))
+            },
             dial: Arc::new(|address: SocketAddr, config: Arc<ClientConfig>, name: ServerName<'static>| -> BoxFuture<'static, io::Result<BoxStream>> {
                 Box::pin(async move { cloudsql_tls::dial(address, config, name).await.map(|stream| Box::new(stream) as BoxStream) })
             }),
@@ -263,15 +272,15 @@ impl CloudSqlUpstream {
         route
     }
 
-    /// Whether the grant `db` asks for is held for `account`; PAM is asked when the last check no longer stands. When none is, the material
+    /// Whether the grant `db` asks for is held for `who`; PAM is asked when the last check no longer stands. When none is, the material
     /// had under the grant that ended goes, and a grant is asked for as `asking` says: in Lunport's window, in the AI client's name when its
     /// request starts the database, or of nobody, which refuses it. Answers whether the grant was given moments ago.
-    fn grant(&self, db: &SavedDatabase, route: &Route, account: &Option<String>, cancel: &CancelToken, asking: Asking<'_>) -> Result<bool, NotReady> {
+    fn grant(&self, db: &SavedDatabase, route: &Route, who: &SignIn, cancel: &CancelToken, asking: Asking<'_>) -> Result<bool, NotReady> {
         if db.pam.is_none() {
             return Ok(false);
         }
         let now = (self.now)();
-        if locked(&route.kept).grant.as_ref().is_some_and(|check| check.for_account == *account && check.stands(now)) {
+        if locked(&route.kept).grant.as_ref().is_some_and(|check| check.signed_in == *who && check.stands(now)) {
             return Ok(false);
         }
         match grant_state(self.gcp.as_ref(), db, now)? {
@@ -281,7 +290,7 @@ impl CloudSqlUpstream {
             }
             GrantState::Held { recent, until } => {
                 let mut kept = locked(&route.kept);
-                kept.grant = (!recent).then(|| CheckedGrant { for_account: account.clone(), until, checked_at: now });
+                kept.grant = (!recent).then(|| CheckedGrant { signed_in: who.clone(), until, checked_at: now });
                 kept.grant_ends = Some(until);
                 Ok(recent)
             }
@@ -317,17 +326,17 @@ impl CloudSqlUpstream {
         let library = (self.library)()?;
         let owner = self.owner(cancel, asking);
         let remember = |name: &str, justification: &str, duration_secs: u32| (self.remember)(name, justification, duration_secs);
-        let max_secs = |account: Option<&str>, name: &str| super::grants::entitlement_max_secs(self.gcp.clone(), account, name, super::grants::MAX_LOOKUP_WAIT);
+        let max_secs = |who: &GoogleIdentity, name: &str| super::grants::entitlement_max_secs(self.gcp.clone(), who, name, super::grants::MAX_LOOKUP_WAIT);
         obtain_grant(&self.gates, self.gcp.as_ref(), owner.as_ref(), &library, db, &max_secs, &remember, cancel)
     }
 
-    /// The database user of `db`'s connections as `account`, the number of the material to dial it with and the instance address it dials,
+    /// The database user of `db`'s connections as `who`, the number of the material to dial it with and the instance address it dials,
     /// kept until `REFRESH_AHEAD` before its certificate stops being useful and fetched anew after that (`recent_grant`: the grant it relies
-    /// on was given moments ago). Also answers whether the new certificate is for another account than the last one although `account`
+    /// on was given moments ago). Also answers whether the new certificate is for another account than the last one although `who`
     /// reads the same: the token source's credentials changed under it, and the grant was checked for the other account.
-    fn material(&self, db: &SavedDatabase, route: &Route, account: &Option<String>, recent_grant: bool, cancel: &CancelToken) -> Result<(String, u64, IpAddr, bool), NotReady> {
+    fn material(&self, db: &SavedDatabase, route: &Route, who: &SignIn, recent_grant: bool, cancel: &CancelToken) -> Result<(String, u64, IpAddr, bool), NotReady> {
         let _fetching = locked(&route.fetching);
-        let usable = |dial: &&Dial| dial.for_account == *account && (self.now)() + REFRESH_AHEAD < dial.expires_at;
+        let usable = |dial: &&Dial| dial.signed_in == *who && (self.now)() + REFRESH_AHEAD < dial.expires_at;
         if let Some(dial) = locked(&route.kept).dial.as_ref().filter(usable) {
             return Ok((dial.iam_user.clone(), dial.generation, dial.ip, false));
         }
@@ -343,7 +352,7 @@ impl CloudSqlUpstream {
         let generation = self.generations.fetch_add(1, Ordering::Relaxed);
         kept.dial = Some(Dial {
             generation,
-            for_account: account.clone(),
+            signed_in: who.clone(),
             iam_user: material.iam_user.clone(),
             expires_at: material.cert.expires_at,
             ip: material.ip,
@@ -430,15 +439,17 @@ impl CloudSqlUpstream {
     /// put as `asking` says.
     fn ready(&self, db: &SavedDatabase, cancel: &CancelToken, asking: Asking<'_>, step: &(dyn Fn(DatabaseStep) + Sync)) -> Result<Prepared, NotReady> {
         let route = self.route(db);
-        // The account the connection signs in as: the database's own, else gcloud's active one, which the person can switch at any time.
-        let account = db.account.clone().or_else(|| (self.active_account)());
-        locked(&route.kept).keep_for(&account);
+        // How the connection signs in: the directory the database's profile has here, and the database's own account, else the profile's
+        // active one. The person can change either at any time. A profile this computer does not have ends the way here, before anything
+        // kept is used and before Google or the person is asked.
+        let who = (self.sign_in)(&db.google()).map_err(|error| NotReady::Refused(error.to_string()))?;
+        locked(&route.kept).keep_for(&who);
         let mut checked_for_new_account = false;
         loop {
             if db.pam.is_some() {
                 step(DatabaseStep::Grant);
             }
-            let recent_grant = self.grant(db, &route, &account, cancel, asking)?;
+            let recent_grant = self.grant(db, &route, &who, cancel, asking)?;
             // Through a host, the session to it comes after the grant and before the material, and `opening` is held until the forward is
             // had.
             let through = match db.route_host() {
@@ -449,7 +460,7 @@ impl CloudSqlUpstream {
                 None => None,
             };
             step(DatabaseStep::Certificate);
-            let (iam_user, material, ip, other_account) = self.material(db, &route, &account, recent_grant, cancel)?;
+            let (iam_user, material, ip, other_account) = self.material(db, &route, &who, recent_grant, cancel)?;
             // A certificate for another account than the last one is used once the grant was checked for its account.
             if other_account && db.pam.is_some() && !checked_for_new_account {
                 checked_for_new_account = true;

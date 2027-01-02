@@ -445,6 +445,7 @@ pub(super) fn execute_context(
         review,
         stop,
         tunnel: None,
+        google_cloud_profile: None,
         database: None,
         rows_returned: None,
         rows_affected: None,

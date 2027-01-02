@@ -647,21 +647,25 @@ mod gcp_transport {
     }
 
     impl GcpClient for Handle {
-        fn login_profile(&self, account: Option<&str>, project: &str) -> Result<LoginProfile, GcpError> {
+        fn login_profile(&self, who: &crate::gcp::GoogleIdentity, project: &str) -> Result<LoginProfile, GcpError> {
+            let account = who.account.as_deref();
             self.0.calls.lock().unwrap().push(format!("profile {} {project}", account.unwrap_or("-")));
             Ok(self.0.profile.lock().unwrap().clone())
         }
-        fn import_ssh_public_key(&self, account: Option<&str>, project: &str, key_line: &str) -> Result<LoginProfile, GcpError> {
+        fn import_ssh_public_key(&self, who: &crate::gcp::GoogleIdentity, project: &str, key_line: &str) -> Result<LoginProfile, GcpError> {
+            let account = who.account.as_deref();
             self.0.calls.lock().unwrap().push(format!("import {} {project} {key_line}", account.unwrap_or("-")));
             let after = self.0.after_import.lock().unwrap().clone();
             Ok(after.unwrap_or_else(|| self.0.profile.lock().unwrap().clone()))
         }
-        fn grants(&self, account: Option<&str>, name: &str) -> Result<Vec<Grant>, GcpError> {
+        fn grants(&self, who: &crate::gcp::GoogleIdentity, name: &str) -> Result<Vec<Grant>, GcpError> {
+            let account = who.account.as_deref();
             let (project, location, entitlement) = parts(name);
             self.0.calls.lock().unwrap().push(format!("grants {} {project} {location} {entitlement}", account.unwrap_or("-")));
             Ok(self.0.grants.lock().unwrap().clone())
         }
-        fn create_grant(&self, account: Option<&str>, name: &str, duration_secs: u32, justification: &str) -> Result<Grant, GcpError> {
+        fn create_grant(&self, who: &crate::gcp::GoogleIdentity, name: &str, duration_secs: u32, justification: &str) -> Result<Grant, GcpError> {
+            let account = who.account.as_deref();
             let (project, location, entitlement) = parts(name);
             self.0.calls.lock().unwrap().push(format!("create {} {project} {location} {entitlement} {duration_secs} {justification}", account.unwrap_or("-")));
             Ok(Grant {
@@ -672,7 +676,8 @@ mod gcp_transport {
                 justification: Some(justification.to_string()),
             })
         }
-        fn get_grant(&self, account: Option<&str>, name: &str) -> Result<Grant, GcpError> {
+        fn get_grant(&self, who: &crate::gcp::GoogleIdentity, name: &str) -> Result<Grant, GcpError> {
+            let account = who.account.as_deref();
             self.0.calls.lock().unwrap().push(format!("get {} {name}", account.unwrap_or("-")));
             let mut states = self.0.states.lock().unwrap();
             let state = if states.len() > 1 { states.pop_front().unwrap() } else { states.front().copied().unwrap_or("ACTIVE") };
@@ -705,6 +710,7 @@ mod gcp_transport {
                 zone: "asia-east1-b".into(),
                 instance: "jumpbox".into(),
                 interface: "nic0".into(),
+                profile: None,
                 account: Some(ACCOUNT.into()),
                 os_login,
                 pam,
@@ -796,7 +802,7 @@ mod gcp_transport {
                 zone: "asia-east1-b".into(),
                 instance: "jumpbox".into(),
                 interface: "nic0".into(),
-                account: Some(ACCOUNT.into()),
+                google: GoogleIdentity::new(None, Some(ACCOUNT)),
                 url_root: None,
             })
         );
@@ -925,7 +931,7 @@ mod gcp_transport {
             need,
             GrantNeed {
                 host: GATE.into(),
-                account: Some(ACCOUNT.into()),
+                google: GoogleIdentity::new(None, Some(ACCOUNT)),
                 project: "acme-prod-123456".into(),
                 location: "global".into(),
                 entitlement: "prod-operate".into(),

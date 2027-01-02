@@ -21,4 +21,8 @@ tunnel: string | null,
 /**
  * The database's name, for a database request (`alias` is the host it is reached through, empty for one on its public IP).
  */
-database?: string | null, rows_returned?: number | null, rows_affected?: number | null, };
+database?: string | null,
+/**
+ * The Google Cloud profile's name, for a request about one of this computer's profiles (`alias` is empty).
+ */
+google_cloud_profile?: string | null, rows_returned?: number | null, rows_affected?: number | null, };

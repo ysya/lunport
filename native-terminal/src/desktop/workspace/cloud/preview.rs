@@ -10,24 +10,35 @@ pub(super) fn previewing() -> bool {
 const FRANK: &str = "frank@example.com";
 const OPS: &str = "ops@example.com";
 
-fn gcloud(found: bool) -> CloudAccounts {
+/// The preview's named profiles: one with its folder here, one the library names that this computer has not set up.
+const ACME: &str = "acme";
+const PARTNER: &str = "partner";
+
+fn sign_ins(found: bool) -> CloudSignIns {
     let account = |account: &str, state: &str| GcloudAccountView {
         account: account.into(),
         state: state.into(),
         message: None,
     };
-    CloudAccounts {
-        cli: found.then(|| "/opt/homebrew/bin/gcloud".into()),
-        accounts: GcloudAccountsView {
-            config_found: found,
-            active: found.then(|| FRANK.into()),
-            accounts: if found {
-                vec![account(OPS, "expired"), account(FRANK, "signed_in")]
-            } else {
-                Vec::new()
-            },
-        },
+    let profile = |name: Option<&str>, folder, uses, accounts: Option<Vec<GcloudAccountView>>, active: &str| ProfileAccounts {
+        profile: CloudProfile { name: name.map(str::to_owned), folder, uses },
+        accounts: accounts.map(|accounts| {
+            Ok(GcloudAccountsView {
+                config_found: !accounts.is_empty(),
+                active: (!accounts.is_empty()).then(|| active.to_owned()),
+                accounts,
+            })
+        }),
+    };
+    let default = if found { vec![account(OPS, "expired"), account(FRANK, "signed_in")] } else { Vec::new() };
+    let mut profiles = vec![profile(None, ProfileFolder::Ready("/home/frank/.config/gcloud".into()), 0, Some(default), FRANK)];
+    if found {
+        // The same account is signed in under both profiles, each with credentials of its own.
+        let held = vec![account(OPS, "signed_in")];
+        profiles.push(profile(Some(ACME), ProfileFolder::Ready("/home/frank/acme/gcloud".into()), 2, Some(held), OPS));
+        profiles.push(profile(Some(PARTNER), ProfileFolder::NotSetUp, 1, None, ""));
     }
+    CloudSignIns { cli: found.then(|| "/opt/homebrew/bin/gcloud".into()), profiles }
 }
 
 /// The preview's library, with a route on each host when `routes`: the first synced, the second kept on this computer.
@@ -45,6 +56,7 @@ fn library(core: &DesktopCore, routes: bool) -> Option<CloudLibrary> {
                     zone: "asia-east1-b".into(),
                     instance: host.host.draft.alias.clone(),
                     interface: "nic0".into(),
+                    profile: (!first).then(|| ACME.into()),
                     account: first.then(|| FRANK.into()),
                     os_login: first,
                     pam: first.then(|| PamCheck {
@@ -66,6 +78,7 @@ fn library(core: &DesktopCore, routes: bool) -> Option<CloudLibrary> {
         id: "00000000000000c1".into(),
         parent: "projects/acme-dev-654321".into(),
         location: "global".into(),
+        profile: Some(ACME.into()),
         account: Some(OPS.into()),
     }];
     Some(library)
@@ -81,6 +94,7 @@ fn overview(library: Option<&CloudLibrary>) -> PamOverview {
         resource: "projects/acme-prod-123456".into(),
     };
     let entitlement = |name: &str, state: &str| PamEntitlementView {
+        profile: None,
         account: Some(FRANK.into()),
         name: format!("projects/acme-prod-123456/locations/global/entitlements/{name}"),
         parent: "projects/acme-prod-123456".into(),
@@ -103,6 +117,7 @@ fn overview(library: Option<&CloudLibrary>) -> PamOverview {
     admin.max_duration_secs = Some(7200);
     admin.roles.push(role("roles/iap.tunnelResourceAccessor"));
     let mut debug = entitlement("dev-debug", "error");
+    debug.profile = Some(ACME.into());
     debug.account = Some(OPS.into());
     debug.name = "projects/acme-dev-654321/locations/global/entitlements/dev-debug".into();
     debug.parent = "projects/acme-dev-654321".into();
@@ -115,6 +130,7 @@ fn overview(library: Option<&CloudLibrary>) -> PamOverview {
                 id: None,
                 parent: "projects/acme-prod-123456".into(),
                 location: "global".into(),
+                profile: None,
                 account: Some(FRANK.into()),
                 from_routes: true,
                 host_ids: first.clone(),
@@ -124,6 +140,7 @@ fn overview(library: Option<&CloudLibrary>) -> PamOverview {
                 id: Some("00000000000000c1".into()),
                 parent: "projects/acme-dev-654321".into(),
                 location: "global".into(),
+                profile: Some(ACME.into()),
                 account: Some(OPS.into()),
                 from_routes: false,
                 host_ids: Vec::new(),
@@ -147,7 +164,7 @@ fn waiting(cancellable: bool, url: Option<&str>) -> Pending {
 pub(super) fn load(doc: &mut CloudDocument, page: Page, cx: &mut Context<CloudDocument>) {
     doc.library = library(&doc.core, true);
     match page {
-        Page::Accounts => doc.accounts = Some(gcloud(true)),
+        Page::Accounts => doc.accounts = Some(sign_ins(true)),
         Page::Pam => doc.overview = Some(overview(doc.library.as_ref())),
         Page::Hosts => {}
     }
@@ -167,11 +184,11 @@ pub(super) fn show(doc: &mut CloudDocument, state: &str, w: &mut Window, cx: &mu
         name if name.starts_with("hosts") => Page::Hosts,
         _ => Page::Accounts,
     };
-    doc.accounts = Some(gcloud(true));
+    doc.accounts = Some(sign_ins(true));
     doc.library = library(&doc.core, state != "hosts-empty");
     doc.overview = Some(overview(doc.library.as_ref()));
     match state {
-        "no-gcloud" => doc.accounts = Some(gcloud(false)),
+        "no-gcloud" => doc.accounts = Some(sign_ins(false)),
         "loading" => {
             doc.accounts = None;
             doc.pending = Some(waiting(false, None));
@@ -183,6 +200,7 @@ pub(super) fn show(doc: &mut CloudDocument, state: &str, w: &mut Window, cx: &mu
         "signing-in" => {
             doc.running = Some(Running {
                 action: AccountAction::SignIn { account: OPS.into() },
+                profile: None,
                 ended: None,
             });
             doc.pending = Some(waiting(true, Some("https://accounts.google.com/o/oauth2/auth")));
@@ -190,6 +208,7 @@ pub(super) fn show(doc: &mut CloudDocument, state: &str, w: &mut Window, cx: &mu
         "signed-in" => {
             doc.running = Some(Running {
                 action: AccountAction::SignIn { account: OPS.into() },
+                profile: None,
                 ended: Some(Ok(format!("Signed in as {OPS}."))),
             });
         }
@@ -213,8 +232,19 @@ pub(super) fn show(doc: &mut CloudDocument, state: &str, w: &mut Window, cx: &mu
             }
         }
         "scope" => {
-            let form = Form::scope(doc.accounts.as_ref().map(|a| &a.accounts), w, cx);
+            let form = Form::scope(w, cx);
+            if let (Form::Scope { google, .. }, Some(held)) = (&form, &doc.accounts) {
+                let profiles: Vec<_> = held.profiles.iter().map(|held| held.profile.clone()).collect();
+                if let Some(Ok(accounts)) = &held.profiles[0].accounts {
+                    google.update(cx, |google, cx| google.show(&profiles, accounts, w, cx));
+                }
+            }
             doc.open_form(form, w, cx);
+        }
+        "profile" => doc.edit_profile(None, w, cx),
+        "profile-folder" => {
+            let profile = doc.accounts.as_ref().map(|held| held.profiles[1].profile.clone());
+            doc.edit_profile(profile.as_ref(), w, cx);
         }
         "grant" | "grant-requested" => {
             let Some(row) = doc.overview.as_ref().and_then(|o| o.entitlements.get(1)).cloned() else {

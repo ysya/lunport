@@ -620,7 +620,7 @@ async fn connect_hop(hop: &Hop, via: Option<&Established>, host_keys: &dyn HostK
                 let Some(tokens) = options.gcp_tokens.clone() else {
                     return Err(ConnectError::Tunnel { hop: reference.clone(), text: "Google Cloud credentials are not configured.".to_string(), code: None });
                 };
-                let tunnel = iap::open(target.endpoint(hop.port), tokens, target.account.clone(), user_agent())
+                let tunnel = iap::open(target.endpoint(hop.port), tokens, target.google.clone(), user_agent())
                     .await
                     .map_err(|error| iap_failure(&reference, target, hop.port, error))?;
                 *locked(&shared.tunnel) = Some(tunnel.end_record());
@@ -684,7 +684,7 @@ where
 /// The account named is the target's; without one, gcloud's active account was used.
 fn iap_failure(hop: &HopRef, target: &IapTarget, port: u16, error: IapError) -> ConnectError {
     let instance = target.instance.as_str();
-    let account = target.account.as_deref().unwrap_or("the active gcloud account");
+    let account = target.google.label();
     let code = match &error {
         IapError::Closed { code, .. } => Some(*code),
         _ => None,

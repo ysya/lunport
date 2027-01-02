@@ -435,12 +435,10 @@ impl PortRow {
         let db = &self.view.database;
         let port = self.address().ok_or("This database has no local port.")?;
         let active = if db.is_cloud_sql() && db.account.is_none() {
-            let dir = crate::gcp::auth::config_dir(
-                &|key| std::env::var(key).ok(),
-                dirs::home_dir().as_deref(),
-                cfg!(windows),
-            );
-            crate::gcp::auth::active_account(&dir)
+            crate::gcp::profiles::Profiles::of_this_computer()
+                .active_account(db.profile.as_deref())
+                .ok()
+                .flatten()
         } else {
             None
         };

@@ -42,6 +42,7 @@ pub(crate) fn database(id: &str) -> SavedDatabase {
         environment: DatabaseEnvironment::Prod,
         network: DatabaseNetwork::Public,
         via_host: None,
+        profile: None,
         account: Some("frank@example.com".into()),
         default_database: "postgres".into(),
         pam: None,
@@ -696,6 +697,7 @@ pub(crate) fn postgres(id: &str) -> SavedDatabase {
         environment: DatabaseEnvironment::Prod,
         network: DatabaseNetwork::Public,
         via_host: None,
+        profile: None,
         account: None,
         default_database: "orders".into(),
         pam: None,
@@ -1028,4 +1030,30 @@ fn the_library_names_its_live_and_deleted_databases() {
     assert!(library_database(&own, OTHER).is_none(), "a database kept on this device is not the library's");
     assert!(!deleted_in_library(&own, OTHER));
     assert!(library_database(&library, THIRD).is_none() && !deleted_in_library(&library, THIRD), "an id no row names");
+}
+
+/// A database saved before there were profiles is written back as it was, at the version it needed; one that names a profile needs its own.
+#[test]
+fn a_named_google_cloud_profile_is_a_cloud_sql_field_that_needs_its_own_state_version() {
+    let plain = database(ID);
+    assert!(serde_json::to_value(&plain).unwrap().get("profile").is_none(), "nothing is written for the default profile");
+    assert_eq!(set(&state(), ID, None, Some(plain.clone()), 1).unwrap().version, STATE_VERSION);
+
+    let named = changed(|database| database.profile = Some("acme".into()));
+    assert_eq!(named.google(), GoogleIdentity::new(Some("acme"), Some("frank@example.com")));
+    let mut own = set(&state(), ID, None, Some(named.clone()), 1).unwrap();
+    let mut library = library_of(&named);
+    assert_eq!(version_for([&plain, &named]), records_v3::GOOGLE_PROFILE_STATE_VERSION);
+    for saved in [&mut own, &mut library] {
+        assert_eq!(saved.version, records_v3::GOOGLE_PROFILE_STATE_VERSION);
+        assert_eq!(view(&reload(saved)).into_iter().map(|row| row.database).collect::<Vec<_>>(), [named.clone()]);
+        saved.version = records_v3::AWS_RDS_STATE_VERSION;
+        assert!(validate_state(saved).is_err(), "a release that does not know profiles refuses it");
+    }
+
+    for name in ["", "default", "acme "] {
+        assert!(changed(|database| database.profile = Some(name.into())).validate().is_err(), "{name:?}");
+    }
+    let server = SavedDatabase { profile: Some("acme".into()), ..postgres(ID) };
+    assert!(server.validate().unwrap_err().contains("has no Google Cloud profile"));
 }

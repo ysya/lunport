@@ -89,6 +89,8 @@ fn done(outcome: &str) -> Option<&'static str> {
         "database_queried" => tr("Query completed"),
         "database_executed" => tr("Write completed"),
         "tmux_succeeded" => tr("Succeeded"),
+        "google_profile_set" => tr("Profile saved"),
+        "google_profile_removed" => tr("Profile removed"),
         _ => return None,
     })
 }
@@ -209,6 +211,7 @@ pub(super) fn action(entry: &McpAuditEntry) -> Action {
     } else if outcome.starts_with("host_key_") {
         Action::ServerKey
     } else if outcome.starts_with("transport_")
+        || outcome.starts_with("google_profile_")
         || matches!(
             outcome,
             "host_created"
@@ -257,6 +260,23 @@ fn host_titles(outcome: &str) -> Option<Columns> {
     })
 }
 
+/// The words before the name of a Google Cloud profile.
+fn profile_titles(outcome: &str) -> Option<Columns> {
+    Some(match outcome {
+        "google_profile_set" | "google_profile_not_set" => [
+            tr("Saved Google Cloud profile {0}"),
+            tr("Proposed Google Cloud profile {0}"),
+            tr("Could not save Google Cloud profile {0}"),
+        ],
+        "google_profile_removed" | "google_profile_not_removed" => [
+            tr("Removed Google Cloud profile {0}"),
+            tr("Proposed removing Google Cloud profile {0}"),
+            tr("Could not remove Google Cloud profile {0}"),
+        ],
+        _ => return None,
+    })
+}
+
 /// The verb before "tunnel" or "database".
 fn named_verbs(outcome: &str) -> Option<Columns> {
     let action = outcome
@@ -300,6 +320,11 @@ pub(super) fn title(entry: &McpAuditEntry, kind: Kind) -> (String, String) {
             [tr("Completed a tmux operation on "), tr("Asked to use tmux on "), tr("Could not complete a tmux operation on ")][column]
         };
         return (word.to_owned(), host);
+    }
+    // A profile is this computer's own: no host is part of the title.
+    if let Some(words) = profile_titles(&entry.outcome) {
+        let name = shown(entry.google_cloud_profile.as_deref().unwrap_or_default());
+        return (message(words[column], &[&name]), String::new());
     }
     if let Some(verbs) = named_verbs(&entry.outcome) {
         if action(entry) == Action::Database {
@@ -530,6 +555,7 @@ fn matches(entry: &McpAuditEntry, search: &str, filters: &Filters, ignore_kind: 
         &entry.alias,
         entry.tunnel.as_deref().unwrap_or(""),
         entry.database.as_deref().unwrap_or(""),
+        entry.google_cloud_profile.as_deref().unwrap_or(""),
         &observed_client(entry),
         &format!("{before}{host}"),
     ]
@@ -1757,6 +1783,18 @@ mod tests {
             title(&query, Kind::Succeeded),
             ("Queried database Orders".into(), String::new())
         );
+        let mut profile = entry("google_profile_set");
+        profile.google_cloud_profile = Some("acme\u{202e}".into());
+        profile.alias.clear();
+        for (kind, said) in [
+            (Kind::Succeeded, "Saved Google Cloud profile acme\\u{202e}"),
+            (Kind::NotRun, "Proposed Google Cloud profile acme\\u{202e}"),
+            (Kind::Error, "Could not save Google Cloud profile acme\\u{202e}"),
+        ] {
+            assert_eq!(title(&profile, kind), (said.into(), String::new()));
+        }
+        profile.outcome = "google_profile_not_removed".into();
+        assert_eq!(title(&profile, Kind::NotRun).0, "Proposed removing Google Cloud profile acme\\u{202e}");
         assert_eq!(
             title(&entry("host_creation_not_completed"), Kind::NotRun).0,
             "Proposed a new host "
@@ -1770,6 +1808,11 @@ mod tests {
         assert_eq!(action(&entry("host_key_verified")), Action::ServerKey);
         assert_eq!(action(&entry("transport_set")), Action::Change);
         assert_eq!(action(&entry("host_updated")), Action::Change);
+        let mut profile = entry("google_profile_removed");
+        profile.google_cloud_profile = Some("acme".into());
+        assert_eq!(action(&profile), Action::Change);
+        assert_eq!(result(&profile), (Kind::Succeeded, "Profile removed".into()));
+        assert!(matches(&profile, "ACME", &Filters::default(), false));
         assert_eq!(action(&entry("database_queried")), Action::Database);
         assert_eq!(action(&entry("allowed")), Action::Command);
         let saved = entry("tunnel_started");

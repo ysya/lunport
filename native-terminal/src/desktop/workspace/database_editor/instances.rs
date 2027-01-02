@@ -1,5 +1,6 @@
 //! The Cloud SQL instances of the project the form names, to pick one instead of typing where it is.
 use crate::i18n::{message, tr};
+use super::super::cloud::IdentityChanged;
 use super::{
     DatabaseEditor,
     form::{Form, segmented},
@@ -39,7 +40,7 @@ pub(super) struct Instances {
     generation: u64,
     /// The smoke run lists synthetic instances and never asks Google.
     fixture: bool,
-    _events: [Subscription; 3],
+    _events: [Subscription; 4],
 }
 
 impl Instances {
@@ -50,15 +51,19 @@ impl Instances {
         window: &mut Window,
         cx: &mut Context<DatabaseEditor>,
     ) -> Option<Self> {
-        let inputs = form.cloud_lookup_inputs()?;
-        let [project, account] = inputs.map(|input| {
-            cx.subscribe_in(&input, window, |editor, _, event: &InputEvent, _, cx| {
-                if matches!(event, InputEvent::Change) {
-                    editor.list_instances(LOOKUP_DELAY, cx);
-                    editor.suggest_entitlements(LOOKUP_DELAY, cx);
-                }
-            })
+        let (project, google) = form.cloud_lookup_inputs()?;
+        let project = cx.subscribe_in(&project, window, |editor, _, event: &InputEvent, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                editor.list_instances(LOOKUP_DELAY, cx);
+                editor.suggest_entitlements(LOOKUP_DELAY, cx);
+            }
         });
+        // Another profile or account may see other instances, so those of the one before go at once.
+        let signed_in = cx.subscribe(&google, |editor, _, _: &IdentityChanged, cx| {
+            editor.list_instances(LOOKUP_DELAY, cx);
+            editor.suggest_entitlements(LOOKUP_DELAY, cx);
+        });
+        let drawn = cx.observe(&google, |_, _, cx| cx.notify());
         let connection = form.connection_input()?;
         // Only what the person types moves the form: the field is also filled when an instance is picked or the mode changes.
         let typed = cx.subscribe_in(
@@ -79,7 +84,7 @@ impl Instances {
             read: Read::Waiting,
             generation: 0,
             fixture: false,
-            _events: [project, account, typed],
+            _events: [project, signed_in, drawn, typed],
         })
     }
 }
@@ -95,7 +100,7 @@ impl DatabaseEditor {
         }
         list.generation += 1;
         let generation = list.generation;
-        let Some((project, account)) = form
+        let Some((project, who)) = form
             .cloud_lookup(cx)
             .filter(|(project, _)| is_project_id(project))
         else {
@@ -119,7 +124,7 @@ impl DatabaseEditor {
             let asked = project.clone();
             let found = cx
                 .background_executor()
-                .spawn(async move { core.cloud_sql_instances(account.as_deref(), &asked) })
+                .spawn(async move { core.cloud_sql_instances(&who, &asked) })
                 .await;
             let _ = editor.update(cx, |editor, cx| {
                 let Some(list) = editor

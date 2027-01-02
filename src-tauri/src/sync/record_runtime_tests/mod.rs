@@ -251,7 +251,7 @@ fn invalid_state_save_preserves_existing_bytes_and_creates_no_other_files() {
     let path = temp.path().join("sync-state.json");
     fs::write(&path, b"source").unwrap();
     let mut invalid = state();
-    invalid.version = crate::sync::records_v3::AWS_RDS_STATE_VERSION + 1;
+    invalid.version = crate::sync::records_v3::GOOGLE_PROFILE_STATE_VERSION + 1;
     assert!(save_active(&path, &invalid).is_err());
     assert_eq!(fs::read(&path).unwrap(), b"source");
     assert_eq!(names(temp.path()), vec!["sync-state.json"]);
@@ -426,6 +426,7 @@ fn a_transport_promotes_the_state_version_when_persisted() {
             zone: "asia-east1-b".into(),
             instance: "jumpbox".into(),
             interface: "nic0".into(),
+            profile: None,
             account: None,
             os_login: true,
             pam: None,

@@ -151,12 +151,21 @@ pub fn relocate() {
     *LOCATED.lock().unwrap_or_else(PoisonError::into_inner) = None;
 }
 
-/// One gcloud run: the executable, its arguments (never one string a shell would split) and how long it may take.
+/// One gcloud run: the executable, its arguments (never one string a shell would split), how long it may take and the configuration
+/// directory it works on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Run {
     pub path: PathBuf,
     pub args: Vec<String>,
     pub bound: Duration,
+    /// A named profile's directory; `None` leaves gcloud to find its own, as in a terminal.
+    pub config_dir: Option<PathBuf>,
+}
+
+/// What of Lunport's own environment would have gcloud work as another account than the one the directory it is given holds: an active
+/// configuration, an account, project or credentials chosen for the default directory.
+fn overrides_sign_in(name: &str) -> bool {
+    matches!(name, "CLOUDSDK_ACTIVE_CONFIG_NAME" | "CLOUDSDK_CORE_ACCOUNT" | "CLOUDSDK_CORE_PROJECT" | "GOOGLE_APPLICATION_CREDENTIALS") || name.starts_with("CLOUDSDK_AUTH_")
 }
 
 /// What a finished run printed.
@@ -242,6 +251,14 @@ pub fn run(run: &Run, cancel: &AtomicBool, on_line: &mut dyn FnMut(&str)) -> Res
     let _turn = Turn::take().ok_or(CliError::Busy)?;
     let mut command = crate::process::background_command(&run.path);
     command.args(&run.args).env("CLOUDSDK_CORE_DISABLE_PROMPTS", "1").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if let Some(dir) = &run.config_dir {
+        for (name, _) in std::env::vars_os() {
+            if name.to_str().is_some_and(overrides_sign_in) {
+                command.env_remove(name);
+            }
+        }
+        command.env("CLOUDSDK_CONFIG", dir);
+    }
     let mut child = crate::process::spawn(&mut command).map_err(|error| CliError::Spawn(error.to_string()))?;
     let (Some(mut stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
         let _ = child.kill();
@@ -347,6 +364,16 @@ mod tests {
     }
 
     #[test]
+    fn a_named_profiles_gcloud_takes_no_sign_in_from_lunports_environment() {
+        for name in ["CLOUDSDK_ACTIVE_CONFIG_NAME", "CLOUDSDK_CORE_ACCOUNT", "CLOUDSDK_CORE_PROJECT", "CLOUDSDK_AUTH_ACCESS_TOKEN_FILE", "CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT", "GOOGLE_APPLICATION_CREDENTIALS"] {
+            assert!(overrides_sign_in(name), "{name}");
+        }
+        for name in ["CLOUDSDK_PYTHON", "CLOUDSDK_PROXY_ADDRESS", "HTTPS_PROXY", "PATH", "HOME"] {
+            assert!(!overrides_sign_in(name), "{name} is how gcloud runs, not who it is");
+        }
+    }
+
+    #[test]
     fn path_comes_before_the_installers_places_and_the_home_archive_is_one_of_them() {
         let home = PathBuf::from("/home/frank");
         let places = known_places(&|_| None, Some(&home), false);
@@ -429,7 +456,7 @@ mod tests {
 
     #[cfg(unix)]
     fn quick(path: PathBuf, args: &[&str], bound: Duration) -> Run {
-        Run { path, args: args.iter().map(|arg| arg.to_string()).collect(), bound }
+        Run { path, args: args.iter().map(|arg| arg.to_string()).collect(), bound, config_dir: None }
     }
 
     #[cfg(unix)]

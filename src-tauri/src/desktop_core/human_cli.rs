@@ -638,8 +638,24 @@ mod tests {
         core.answer_ai_request(&waiting[0].id, false).unwrap();
         assert!(input.join().unwrap().unwrap_err().to_lowercase().contains("denied"));
 
+        // A Google Cloud profile is this computer's: the client reads its name alone, and proposes its folder under Auto-log too.
+        let listed = call("list_google_cloud_profiles", json!({})).unwrap();
+        assert_eq!(listed["profiles"].as_array().unwrap().len(), 1, "{listed}");
+        assert_eq!(listed["profiles"][0]["name"], serde_json::Value::Null);
+        let folder = root.path().to_str().unwrap().to_owned();
+        while events.try_recv().is_ok() {}
+        let (propose_profile, proposed) = (call.clone(), folder.clone());
+        let proposing = std::thread::spawn(move || propose_profile("set_google_cloud_profile", json!({"name": "acme", "folder": proposed})));
+        let waiting = next_request();
+        assert_eq!((waiting.len(), waiting[0].alias.as_str()), (1, "acme"));
+        let proposal = waiting[0].host_proposal.as_ref().unwrap();
+        assert_eq!((proposal.kind.as_str(), &proposal.settings[0].1), ("add_google_cloud_profile", &folder));
+        core.answer_ai_request(&waiting[0].id, false).unwrap();
+        assert_eq!(proposing.join().unwrap().unwrap_err(), "The Google Cloud profile proposal was denied.");
+        assert!(call("remove_google_cloud_profile", json!({"name": "acme"})).unwrap_err().contains("no Google Cloud profile of that name"));
+
         core.set_ai_enabled(false).unwrap();
-        assert!(call("list_hosts", json!({})).is_err());
+        assert!(call("list_hosts", json!({})).is_err() && call("list_google_cloud_profiles", json!({})).is_err());
         clients.quit();
     }
 }

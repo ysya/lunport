@@ -11,10 +11,11 @@ use gpui_component::{
     select::Select,
     switch::Switch,
 };
-use lunport_service::desktop_core::database_editor::*;
+use lunport_service::desktop_core::{cloud::GoogleIdentity, database_editor::*};
 use std::{cell::Cell, rc::Rc};
 
 use super::super::choices::{Choices, choices};
+use super::super::cloud::{ACCOUNTS_HINT, IdentityPick};
 
 #[path = "rds.rs"]
 mod rds;
@@ -277,7 +278,7 @@ enum Target {
         instance: Text,
         /// Where the instance is, typed as Cloud SQL names it, while it is not picked from the list.
         connection: Text,
-        account: Text,
+        google: Entity<IdentityPick>,
         port: Text,
         entitlements: Text,
     },
@@ -463,6 +464,7 @@ impl Form {
             routes.push((tr("Saved route host unavailable").into(), Some(id.clone())));
         }
         let route = choices(routes, Some(&draft.via_host), window, cx);
+        let google = draft.is_cloud_sql().then(|| IdentityPick::new(draft.google(), window, cx));
         let tls = draft.server.as_ref().map(|server| {
             choices(
                 TLS_MODES.map(|mode| (tls_label(mode), mode)),
@@ -520,6 +522,7 @@ impl Form {
         } else {
             let pam = draft.pam.as_ref();
             Target::Cloud {
+                google: google.expect("a target that is neither a server nor a file is Cloud SQL"),
                 project: field(tr("Project"), &draft.project, "my-project-123456"),
                 region: field(tr("Region"), &draft.region, "asia-east1"),
                 instance: field(tr("Instance"), &draft.instance, "my-instance"),
@@ -534,11 +537,6 @@ impl Form {
                         String::new()
                     },
                     "my-project-123456:asia-east1:my-instance",
-                ),
-                account: field(
-                    tr("Google account"),
-                    draft.account.as_deref().unwrap_or_default(),
-                    tr("System default account"),
                 ),
                 port: field(
                     tr("Port on 127.0.0.1"),
@@ -694,7 +692,7 @@ impl Form {
                 project,
                 region,
                 instance,
-                account,
+                google,
                 port,
                 entitlements,
                 ..
@@ -702,7 +700,9 @@ impl Form {
                 draft.project = project.value(cx)?;
                 draft.region = region.value(cx)?;
                 draft.instance = instance.value(cx)?;
-                draft.account = optional(account.value(cx)?);
+                let GoogleIdentity { profile, account } = google.read(cx).value();
+                draft.profile = profile;
+                draft.account = account;
                 draft.local_port = self.read_port(port, cx)?;
                 let ids = entitlements.value(cx)?;
                 if !self.pam || ids.trim().is_empty() {
@@ -752,19 +752,18 @@ impl Form {
         self.database.fill(&url.database, window, cx);
     }
 
-    /// The project, account and PAM location a turned-on grant check's suggestions are read for; none otherwise.
-    pub(super) fn grant_lookup(&self, cx: &App) -> Option<(String, Option<String>, String)> {
-        let Target::Cloud { project, account, .. } = &self.target else {
+    /// The project, sign-in and PAM location a turned-on grant check's suggestions are read for; none otherwise.
+    pub(super) fn grant_lookup(&self, cx: &App) -> Option<(String, GoogleIdentity, String)> {
+        let Target::Cloud { project, google, .. } = &self.target else {
             return None;
         };
         if !self.pam {
             return None;
         }
-        let account = account.current(cx).trim().to_owned();
         let location = self.draft.pam.as_ref().map_or("global", |pam| pam.location.as_str());
         Some((
             project.current(cx).trim().to_owned(),
-            (!account.is_empty()).then_some(account),
+            google.read(cx).value(),
             location.to_owned(),
         ))
     }
@@ -812,27 +811,20 @@ impl Form {
         }
     }
 
-    /// The project and account fields a Cloud SQL instance list follows.
-    pub(super) fn cloud_lookup_inputs(&self) -> Option<[Entity<InputState>; 2]> {
+    /// The project field and the sign-in a Cloud SQL instance list follows.
+    pub(super) fn cloud_lookup_inputs(&self) -> Option<(Entity<InputState>, Entity<IdentityPick>)> {
         match &self.target {
-            Target::Cloud {
-                project, account, ..
-            } => Some([project.input.clone(), account.input.clone()]),
+            Target::Cloud { project, google, .. } => Some((project.input.clone(), google.clone())),
             _ => None,
         }
     }
 
-    /// The project and the account, none for the active one, whose instances are listed.
-    pub(super) fn cloud_lookup(&self, cx: &App) -> Option<(String, Option<String>)> {
-        let Target::Cloud {
-            project, account, ..
-        } = &self.target
-        else {
+    /// The project and the sign-in whose instances are listed.
+    pub(super) fn cloud_lookup(&self, cx: &App) -> Option<(String, GoogleIdentity)> {
+        let Target::Cloud { project, google, .. } = &self.target else {
             return None;
         };
-        let project = project.value(cx).ok()?.trim().to_owned();
-        let account = account.value(cx).ok()?.trim().to_owned();
-        Some((project, (!account.is_empty()).then_some(account)))
+        Some((project.value(cx).ok()?.trim().to_owned(), google.read(cx).value()))
     }
 
     /// The region and instance the form names now, and its route: a host, the public IP, or none chosen yet.
@@ -1331,7 +1323,7 @@ impl Form {
                 .child(self.environment_group(busy, cx)),
             Target::Cloud {
                 project,
-                account,
+                google,
                 port,
                 entitlements,
                 connection,
@@ -1346,10 +1338,7 @@ impl Form {
                             .child(group_label(tr("Instance")))
                             .children(extras.mode),
                     )
-                    .child(account.field(busy, false, cx).child(ui::hint(
-                        tr("Accounts come from gcloud on this computer; each computer signs in on its own."),
-                        cx,
-                    )));
+                    .child(google.read(cx).fields(busy, tr(ACCOUNTS_HINT), cx));
                 if extras.listing {
                     form = form
                         .child(project.field(busy, false, cx))

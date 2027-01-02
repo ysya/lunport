@@ -16,23 +16,24 @@ use http::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use http::Extensions;
 
 use super::auth::TokenSource;
+use super::profiles::GoogleIdentity;
 
 /// A `TokenSource` as the client library sees it: one `Authorization: Bearer` header per request. The source caches and refreshes the
 /// token itself, so every answer is a fresh resource (no entity-tag reuse).
 pub struct BearerCredentials {
     tokens: Arc<dyn TokenSource>,
-    account: Option<String>,
+    who: GoogleIdentity,
 }
 
 impl BearerCredentials {
-    pub fn new(tokens: Arc<dyn TokenSource>, account: Option<String>) -> BearerCredentials {
-        BearerCredentials { tokens, account }
+    pub fn new(tokens: Arc<dyn TokenSource>, who: GoogleIdentity) -> BearerCredentials {
+        BearerCredentials { tokens, who }
     }
 }
 
 impl fmt::Debug for BearerCredentials {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("BearerCredentials").field("account", &self.account).finish_non_exhaustive()
+        f.debug_struct("BearerCredentials").field("who", &self.who).finish_non_exhaustive()
     }
 }
 
@@ -40,8 +41,8 @@ impl CredentialsProvider for BearerCredentials {
     async fn headers(&self, _extensions: Extensions) -> Result<CacheableResource<HeaderMap>, CredentialsError> {
         // The source is synchronous (it may read files and call the token service): the blocking pool, as the tunnel does.
         let tokens = Arc::clone(&self.tokens);
-        let account = self.account.clone();
-        let token = tokio::task::spawn_blocking(move || tokens.access_token(account.as_deref()))
+        let who = self.who.clone();
+        let token = tokio::task::spawn_blocking(move || tokens.access_token(&who))
             .await
             .map_err(|_| CredentialsError::from_msg(true, "the token request was interrupted"))?
             .map_err(|error| CredentialsError::from_msg(error.is_retryable(), error.to_string()))?;
@@ -58,9 +59,9 @@ impl CredentialsProvider for BearerCredentials {
     }
 }
 
-/// The library's `Credentials` over Lunport's token source, for `account` (or the default account when `None`).
-pub fn credentials(tokens: Arc<dyn TokenSource>, account: Option<String>) -> Credentials {
-    Credentials::from(BearerCredentials::new(tokens, account))
+/// The library's `Credentials` over Lunport's token source, for `who`.
+pub fn credentials(tokens: Arc<dyn TokenSource>, who: GoogleIdentity) -> Credentials {
+    Credentials::from(BearerCredentials::new(tokens, who))
 }
 
 #[cfg(test)]
@@ -74,14 +75,14 @@ mod tests {
     struct Refusing(AuthError);
 
     impl TokenSource for Refusing {
-        fn access_token(&self, _account: Option<&str>) -> Result<Token, AuthError> {
+        fn access_token(&self, _who: &crate::gcp::GoogleIdentity) -> Result<Token, AuthError> {
             Err(self.0.clone())
         }
     }
 
     #[tokio::test]
     async fn the_provider_answers_a_bearer_header_from_the_token_source() {
-        let credentials = credentials(Arc::new(StaticToken("t0k".into())), Some("frank@example.com".into()));
+        let credentials = credentials(Arc::new(StaticToken("t0k".into())), GoogleIdentity::new(None, Some("frank@example.com")));
         let answer = credentials.headers(Extensions::new()).await.expect("a header");
         let google_cloud_auth::credentials::CacheableResource::New { data, .. } = answer else { panic!("a fresh header, not a cache hit") };
         let value = data.get("authorization").expect("an authorization header");
@@ -92,7 +93,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_token_failure_is_a_credentials_error_that_says_why() {
-        let credentials = credentials(Arc::new(Refusing(AuthError::SignInExpired { account: "frank@example.com".into() })), None);
+        let credentials = credentials(Arc::new(Refusing(AuthError::SignInExpired { account: "frank@example.com".into() })), GoogleIdentity::default());
         let error = credentials.headers(Extensions::new()).await.unwrap_err();
         assert!(error.to_string().contains("run `gcloud auth login frank@example.com`"), "{error}");
     }

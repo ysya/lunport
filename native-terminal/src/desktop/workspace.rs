@@ -52,6 +52,7 @@ pub(crate) use {
     },
     database_ports::{Action as PortAction, PortsDocument},
     tunnels::create_tunnel,
+    cloud::{account_label, identity_label},
 };
 
 use super::{

@@ -4,4 +4,8 @@
  * Where Lunport asks Google which entitlements an account may request: a parent (`projects/<id>`, `folders/<number>`,
  * `organizations/<number>`), a location, and the account (`None`: gcloud's active account on each computer).
  */
-export type PamScope = { id: string, parent: string, location: string, account: string | null, };
+export type PamScope = { id: string, parent: string, location: string,
+/**
+ * The Google Cloud profile the account is in, by name; `None`, and left out of the record, for gcloud's own directory.
+ */
+profile?: string, account: string | null, };

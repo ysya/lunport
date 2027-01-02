@@ -24,7 +24,8 @@ pub struct Prepared {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GrantNeed {
     pub host: HostId,
-    pub account: Option<String>,
+    /// Who needs it: the grant is the Google account's, in the profile the host is saved with.
+    pub google: crate::gcp::GoogleIdentity,
     pub project: String,
     pub location: String,
     pub entitlement: String,

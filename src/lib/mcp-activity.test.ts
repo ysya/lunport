@@ -77,6 +77,9 @@ describe("AI activity results", () => {
     [{ outcome: "database_stopped", command: "" }, "succeeded", "Database stopped"],
     [{ outcome: "database_queried", command: "SELECT 1" }, "succeeded", "Query completed"],
     [{ outcome: "database_executed", command: "UPDATE orders SET checked = true" }, "succeeded", "Write completed"],
+    [{ outcome: "google_profile_set", command: "" }, "succeeded", "Profile saved"],
+    [{ outcome: "google_profile_removed", command: "" }, "succeeded", "Profile removed"],
+    [{ outcome: "google_profile_not_set", command: "", stop: stop("refused", "approval") }, "not_run", "Refused by you"],
     [{ outcome: "database_write_uncertain", command: "UPDATE orders SET checked = true", stop: stop("error") }, "unknown", "Write outcome uncertain"],
     [{ outcome: "database_not_started", command: "", stop: stop("refused", "approval") }, "not_run", "Refused by you"],
     [{ outcome: "scp_uploaded", command: "Upload /tmp/report.txt → /srv/report.txt", ended: null, exit_code: null }, "succeeded", "Uploaded"],
@@ -121,6 +124,7 @@ describe("AI activity results", () => {
     ["host_key_verified", "server_key"], ["host_key_not_verified", "server_key"],
     ["host_created", "change"], ["host_creation_not_completed", "change"], ["host_updated", "change"], ["host_update_not_completed", "change"],
     ["transport_set", "change"], ["transport_not_removed", "change"],
+    ["google_profile_set", "change"], ["google_profile_not_removed", "change"],
   ])("files %s under %s", (outcome, kind) => {
     expect(actionKind(entry({ outcome }))).toBe(kind);
   });
@@ -199,6 +203,18 @@ describe("AI activity titles", () => {
     expect(titleText(activityTitle(onPublicIp, "succeeded"))).toBe(done);
     expect(titleText(activityTitle(onPublicIp, "not_run"))).toBe(notRun);
     expect(titleText(activityTitle(onPublicIp, "error"))).toBe(error);
+  });
+
+  it.each([
+    ["google_profile_set", "Saved Google Cloud profile acme", "Proposed Google Cloud profile acme", "Could not save Google Cloud profile acme"],
+    ["google_profile_not_set", "Saved Google Cloud profile acme", "Proposed Google Cloud profile acme", "Could not save Google Cloud profile acme"],
+    ["google_profile_removed", "Removed Google Cloud profile acme", "Proposed removing Google Cloud profile acme", "Could not remove Google Cloud profile acme"],
+    ["google_profile_not_removed", "Removed Google Cloud profile acme", "Proposed removing Google Cloud profile acme", "Could not remove Google Cloud profile acme"],
+  ])("titles %s by its result and names no host", (outcome, done, notRun, error) => {
+    const row = entry({ outcome, command: "", host_id: null, alias: "", google_cloud_profile: "acme" });
+    expect(titleText(activityTitle(row, "succeeded"))).toBe(done);
+    expect(titleText(activityTitle(row, "not_run"))).toBe(notRun);
+    expect(titleText(activityTitle(row, "error"))).toBe(error);
   });
 
   it("a database request without a recorded name still reads as one about a database", () => {

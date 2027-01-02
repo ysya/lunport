@@ -44,6 +44,9 @@ const DATABASE_SAVE_NOTE = "Saved databases hold no passwords: the port password
 const hostId = (request: McpPendingRequest) => `ID: ${request.host_id ?? "Legacy alias"}`;
 /** A database request carries the database's name as its alias; the host it goes through, if any, is a row among the settings. */
 const databaseLine = (request: McpPendingRequest) => `Database: ${revealHidden(request.alias)}`;
+const PROFILE_SAVE_NOTE = "The folder stays on this computer and never syncs. Check that it is the one you expect, with the account you expect. Requests expire after 120 seconds; a changed profile requires fresh approval.";
+/** A request about a Google Cloud profile of this computer carries the profile's name as its alias. */
+const profileLine = (request: McpPendingRequest) => `Google Cloud profile: ${revealHidden(request.alias)}`;
 const PROPOSAL_WORDS: Record<string, ProposalWords> = {
   create_host: {
     title: "Add this SSH host?",
@@ -115,6 +118,22 @@ const PROPOSAL_WORDS: Record<string, ProposalWords> = {
     description: "Lunport will execute this SQL once on the database. Review the full statement and database. This confirmation is required in Ask and Auto-log modes.",
     button: "Execute SQL", targetLine: databaseLine,
     note: "SQL text and outcome are saved in AI activity. A lost response may leave the write outcome uncertain; Lunport will not retry it.",
+  },
+  add_google_cloud_profile: {
+    title: "Add this Google Cloud profile?",
+    description: "Hosts and Cloud SQL databases that name this profile will use the gcloud sign-ins in this folder. Lunport copies and changes nothing in it. The AI client cannot approve this request.",
+    button: "Add profile", targetLine: profileLine, note: PROFILE_SAVE_NOTE,
+  },
+  change_google_cloud_profile: {
+    title: "Change the folder of this Google Cloud profile?",
+    description: "Hosts and Cloud SQL databases that name this profile will use the gcloud sign-ins in the new folder. Lunport copies and changes nothing in either folder. The AI client cannot approve this request.",
+    button: "Change folder", targetLine: profileLine, note: PROFILE_SAVE_NOTE,
+  },
+  remove_google_cloud_profile: {
+    title: "Remove this Google Cloud profile?",
+    description: "This computer forgets the profile's folder. The folder, its sign-ins and the hosts and databases that name the profile stay, but those cannot connect here until the profile has a folder again. The AI client cannot approve this request.",
+    button: "Remove profile", targetLine: profileLine,
+    note: "Requests expire after 120 seconds.",
   },
   scp_upload: {
     title: "Upload this file?",

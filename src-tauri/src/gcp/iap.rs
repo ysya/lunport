@@ -21,6 +21,7 @@ use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 
 use super::auth::{AuthError, TokenSource};
+use super::profiles::GoogleIdentity;
 use super::relay::{self, Bookkeeping, Endpoint, Frame, MAX_DATA_FRAME, MAX_FRAME_BYTES, MAX_UNSENT_FRAMES, ORIGIN, SUBPROTOCOL};
 use crate::ssh::Secret;
 
@@ -147,13 +148,13 @@ impl Drop for TunnelGuard {
 
 /// Opens a tunnel to `endpoint` with gcloud's reconnect pacing. The caller bounds the call with its own timeout (the engine spends the
 /// hop's connect budget on it); nothing here waits for a person.
-pub async fn open(endpoint: Endpoint, tokens: Arc<dyn TokenSource>, account: Option<String>, user_agent: String) -> Result<Tunnel, IapError> {
-    open_with(endpoint, tokens, account, user_agent, Backoff::GCLOUD).await
+pub async fn open(endpoint: Endpoint, tokens: Arc<dyn TokenSource>, who: GoogleIdentity, user_agent: String) -> Result<Tunnel, IapError> {
+    open_with(endpoint, tokens, who, user_agent, Backoff::GCLOUD).await
 }
 
 /// `open` with the reconnect pacing given.
-pub async fn open_with(endpoint: Endpoint, tokens: Arc<dyn TokenSource>, account: Option<String>, user_agent: String, backoff: Backoff) -> Result<Tunnel, IapError> {
-    let token = fetch_token(&tokens, account.as_deref()).await.map_err(IapError::Credentials)?;
+pub async fn open_with(endpoint: Endpoint, tokens: Arc<dyn TokenSource>, who: GoogleIdentity, user_agent: String, backoff: Backoff) -> Result<Tunnel, IapError> {
+    let token = fetch_token(&tokens, &who).await.map_err(IapError::Credentials)?;
     let mut socket = dial(&endpoint.connect_url(), &token, &user_agent).await?;
     let sid = match first_frame(&mut socket).await? {
         Frame::ConnectSuccess { sid } => sid,
@@ -161,16 +162,15 @@ pub async fn open_with(endpoint: Endpoint, tokens: Arc<dyn TokenSource>, account
     };
     let (ours, theirs) = tokio::io::duplex(DUPLEX_BUFFER);
     let ended: TunnelEnd = Arc::default();
-    let session = Session { endpoint, tokens, account, user_agent, sid, books: Bookkeeping::default(), backoff, ended: Arc::clone(&ended) };
+    let session = Session { endpoint, tokens, who, user_agent, sid, books: Bookkeeping::default(), backoff, ended: Arc::clone(&ended) };
     let pump = tokio::spawn(pump(session, socket, theirs));
     Ok(Tunnel { stream: ours, guard: TunnelGuard(Some(pump.abort_handle())), ended })
 }
 
 /// The access token, fetched on the blocking pool: `TokenSource` is synchronous (it may read files and call the token service).
-async fn fetch_token(tokens: &Arc<dyn TokenSource>, account: Option<&str>) -> Result<Secret, AuthError> {
-    let tokens = Arc::clone(tokens);
-    let account = account.map(str::to_string);
-    match tokio::task::spawn_blocking(move || tokens.access_token(account.as_deref())).await {
+async fn fetch_token(tokens: &Arc<dyn TokenSource>, who: &GoogleIdentity) -> Result<Secret, AuthError> {
+    let (tokens, who) = (Arc::clone(tokens), who.clone());
+    match tokio::task::spawn_blocking(move || tokens.access_token(&who)).await {
         Ok(result) => result.map(|token| token.value),
         Err(_) => Err(AuthError::Network("the token request was interrupted".to_string())),
     }
@@ -239,7 +239,7 @@ fn describe_frame(frame: &Frame) -> &'static str {
 struct Session {
     endpoint: Endpoint,
     tokens: Arc<dyn TokenSource>,
-    account: Option<String>,
+    who: GoogleIdentity,
     user_agent: String,
     sid: Vec<u8>,
     books: Bookkeeping,
@@ -417,7 +417,7 @@ async fn reconnect(session: &mut Session, local: &mut Pipe) -> Result<Socket, Op
         }
         let remaining = session.backoff.budget.saturating_sub(started.elapsed());
         let attempt = async {
-            let token = fetch_token(&session.tokens, session.account.as_deref()).await.map_err(IapError::Credentials)?;
+            let token = fetch_token(&session.tokens, &session.who).await.map_err(IapError::Credentials)?;
             let url = session.endpoint.reconnect_url(&session.sid, session.books.total_received());
             let mut socket = dial(&url, &token, &session.user_agent).await?;
             let frame = first_frame(&mut socket).await?;
@@ -492,7 +492,7 @@ mod tests {
     }
 
     async fn open_quick(relay: &FakeRelay, tokens: Arc<dyn TokenSource>) -> Result<Tunnel, IapError> {
-        open_with(endpoint(relay), tokens, Some("frank@example.com".into()), "lunport-test".into(), quick()).await
+        open_with(endpoint(relay), tokens, GoogleIdentity::new(None, Some("frank@example.com")), "lunport-test".into(), quick()).await
     }
 
     /// A TCP server that echoes everything, on the test's runtime.
@@ -546,7 +546,8 @@ mod tests {
     }
 
     impl TokenSource for Scripted {
-        fn access_token(&self, account: Option<&str>) -> Result<Token, AuthError> {
+        fn access_token(&self, who: &crate::gcp::GoogleIdentity) -> Result<Token, AuthError> {
+            let account = who.account.as_deref();
             self.calls.fetch_add(1, Ordering::SeqCst);
             let mut answers = self.answers.lock().unwrap();
             let answer = if answers.len() > 1 { answers.pop_front().unwrap() } else { answers.front().cloned().unwrap() };
@@ -744,7 +745,7 @@ mod tests {
         // A link that breaks and a relay that refuses every reconnect: the budget runs out, and the tunnel says so.
         let relay = FakeRelay::start(echo_server().await, TOKEN);
         let short = Backoff { initial: Duration::from_millis(200), multiplier: 1.1, ceiling: Duration::from_millis(300), budget: Duration::from_secs(1) };
-        let mut tunnel = open_with(endpoint(&relay), Arc::new(StaticToken(TOKEN.into())), Some("frank@example.com".into()), "lunport-test".into(), short)
+        let mut tunnel = open_with(endpoint(&relay), Arc::new(StaticToken(TOKEN.into())), GoogleIdentity::new(None, Some("frank@example.com")), "lunport-test".into(), short)
             .await
             .expect("the tunnel opens");
         relay.set(Behaviour::DropAfter(1));
@@ -764,7 +765,7 @@ mod tests {
     async fn a_reconnect_attempt_that_never_answers_is_bounded_by_the_budget() {
         let relay = FakeRelay::start(echo_server().await, TOKEN);
         let short = Backoff { initial: Duration::from_millis(200), multiplier: 1.1, ceiling: Duration::from_millis(300), budget: Duration::from_secs(1) };
-        let mut tunnel = open_with(endpoint(&relay), Arc::new(StaticToken(TOKEN.into())), Some("frank@example.com".into()), "lunport-test".into(), short)
+        let mut tunnel = open_with(endpoint(&relay), Arc::new(StaticToken(TOKEN.into())), GoogleIdentity::new(None, Some("frank@example.com")), "lunport-test".into(), short)
             .await
             .expect("the tunnel opens");
         relay.set(Behaviour::DropAfter(1));
@@ -785,7 +786,7 @@ mod tests {
         let relay = FakeRelay::start(echo_server().await, TOKEN);
         let slow = Backoff { initial: Duration::from_millis(200), multiplier: 1.0, ceiling: Duration::from_millis(200), budget: Duration::from_secs(30) };
         let tokens = Scripted::new(vec![Ok(TOKEN.into())]);
-        let Tunnel { mut stream, guard, .. } = open_with(endpoint(&relay), tokens.clone(), Some("frank@example.com".into()), "lunport-test".into(), slow).await.expect("the tunnel opens");
+        let Tunnel { mut stream, guard, .. } = open_with(endpoint(&relay), tokens.clone(), GoogleIdentity::new(None, Some("frank@example.com")), "lunport-test".into(), slow).await.expect("the tunnel opens");
         guard.release();
         relay.set(Behaviour::DropAfter(1));
         stream.write_all(b"x").await.unwrap();

@@ -408,6 +408,9 @@ fn records_tool_inventory_is_explicit() {
             "stop_database",
             "query_database",
             "execute_database",
+            "list_google_cloud_profiles",
+            "set_google_cloud_profile",
+            "remove_google_cloud_profile",
             "list_tmux_sessions",
             "list_tmux_panes",
             "read_tmux_pane",
@@ -1632,4 +1635,43 @@ fn proposals_record_their_review_and_stop_apart_from_errors() {
     assert_eq!(entry.review, Some(McpReview::Approved));
     assert_eq!(stop_of(&entry), Some((McpStopKind::Error, None)));
     assert_eq!(entry.stop.and_then(|stop| stop.reason).as_deref(), Some("The host changed while the request was open; read it again and retry."));
+}
+
+/// A route names the profile its account is in: the window shows both, the host's details carry the name, and nothing the folder.
+#[test]
+fn a_transport_can_name_a_google_cloud_profile_of_this_computer() {
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("acme-gcloud");
+    std::fs::create_dir(&folder).unwrap();
+    let profiles = crate::gcp::profiles::Profiles::at(root.path().join("default"), None, Some(&root.path().join("data")));
+    profiles.save("acme", &folder, false).unwrap();
+    profiles.stand_in();
+    let d = device();
+    let r = runtime(ApprovalMode::Ask);
+    let id = created(&d, &r);
+    set_transport(&d.env(), &r, &pam_transport(), RequestContext::default(), &CancelToken::default(), &|_| ApprovalDecision::Allow).unwrap();
+    let google = || transport_of(&d, &id).unwrap().kind.google().unwrap();
+    assert_eq!(google(), crate::gcp::GoogleIdentity::new(None, Some("frank@example.com")));
+
+    let to = |profile: Value| json!({"alias": "fixture-web", "google_cloud_profile": profile});
+    let error = set_transport(&d.env(), &r, &to(json!("other")), RequestContext::default(), &CancelToken::default(), &never).unwrap_err();
+    assert!(error.contains("“other” is not set up on this computer") && !error.contains("acme"), "{error}");
+    assert!(error.contains("set_google_cloud_profile"), "the client can propose it: {error}");
+    let account = ("Account".to_string(), "frank@example.com → frank@example.com (profile “acme”)".to_string());
+    let format = ("Library format".to_string(), "Upgraded; older versions of Lunport cannot open this library afterwards".to_string());
+    let value = set_transport(&d.env(), &r, &to(json!("acme")), RequestContext::default(), &CancelToken::default(), &|q| {
+        assert_eq!(rows(q), vec![account.clone(), format.clone()], "the first record with a named profile says what it costs");
+        ApprovalDecision::Allow
+    })
+    .unwrap();
+    assert_eq!(google(), crate::gcp::GoogleIdentity::new(Some("acme"), Some("frank@example.com")));
+    let shown = format!("{value} {}", crate::mcp::records::transport_view(&transport_of(&d, &id).unwrap()));
+    assert!(shown.contains("\"google_cloud_profile\":\"acme\"") && !shown.contains(root.path().to_str().unwrap()), "{shown}");
+    set_transport(&d.env(), &r, &to(Value::Null), RequestContext::default(), &CancelToken::default(), &|_| ApprovalDecision::Allow).unwrap();
+    assert_eq!(google().profile, None, "null is the default profile");
+    set_transport(&d.env(), &r, &to(json!("acme")), RequestContext::default(), &CancelToken::default(), &|q| {
+        assert_eq!(rows(q), vec![account.clone()], "the library is upgraded once");
+        ApprovalDecision::Allow
+    })
+    .unwrap();
 }

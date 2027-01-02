@@ -83,7 +83,7 @@ impl DesktopCore {
     pub fn database_grant_status(self: &Arc<Self>, id: &str) -> Result<PamStatusView, String> {
         let database = saved(&(self.sql().library)()?, id)?;
         let gcp = self.terminal_services().gcp.clone();
-        Ok(pam_status_for(&*gcp, database.account.as_deref(), &database.project, database.pam.as_ref()))
+        Ok(pam_status_for(&*gcp, &database.google(), &database.project, database.pam.as_ref()))
     }
 
     /// The state of the grant the route of host `host_id` needs, as a host's details read it. Blocks on a PAM call for each entitlement.
@@ -145,6 +145,7 @@ mod tests {
                 zone: "asia-east1-b".into(),
                 instance: "web-1".into(),
                 interface: "nic0".into(),
+                profile: None,
                 account: Some("frank@example.com".into()),
                 os_login: true,
                 pam,

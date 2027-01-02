@@ -2,6 +2,10 @@
 
 /**
  * One place the Access tab looks: a scope routes use (`from_routes`, the hosts whose routes use it, no id) or one the person added (its
- * id, the account as saved: none is gcloud's active account), and the search's sentence when it failed.
+ * id, the account as saved: none is the profile's active account), and the search's sentence when it failed.
  */
-export type PamScopeView = { id: string | null, parent: string, location: string, account: string | null, from_routes: boolean, host_ids: Array<string>, message: string | null, };
+export type PamScopeView = { id: string | null, parent: string, location: string,
+/**
+ * The Google Cloud profile the account is in; none is the default one.
+ */
+profile?: string, account: string | null, from_routes: boolean, host_ids: Array<string>, message: string | null, };

@@ -47,6 +47,7 @@ const DONE = new Map([
   ["database_started", "Database started"], ["database_stopped", "Database stopped"],
   ["database_queried", "Query completed"], ["database_executed", "Write completed"],
   ["tmux_succeeded", "Succeeded"],
+  ["google_profile_set", "Profile saved"], ["google_profile_removed", "Profile removed"],
 ]);
 /** The connection management outcomes that did not complete. */
 const NOT_DONE = new Set([
@@ -55,6 +56,7 @@ const NOT_DONE = new Set([
   "tunnel_not_created", "tunnel_not_updated", "tunnel_not_deleted", "tunnel_not_started",
   "database_not_created", "database_not_updated", "database_not_deleted", "database_not_started",
   "database_not_queried", "database_not_executed", "tmux_not_completed",
+  "google_profile_not_set", "google_profile_not_removed",
 ]);
 /** What an entry from before review and stop were recorded says when nothing ran; a command's own end is recorded as `allowed`. */
 const OLDER = new Map<string, ActivityResult>([
@@ -105,7 +107,7 @@ export function actionKind(entry: McpAuditEntry): ActionKind {
   if (entry.outcome.startsWith("database_")) return "database";
   if (entry.outcome.startsWith("tmux_")) return "tmux";
   if (entry.outcome.startsWith("host_key_")) return "server_key";
-  if (entry.outcome.startsWith("transport_") || CHANGES.has(entry.outcome)) return "change";
+  if (entry.outcome.startsWith("transport_") || entry.outcome.startsWith("google_profile_") || CHANGES.has(entry.outcome)) return "change";
   return "command";
 }
 
@@ -118,6 +120,11 @@ const HOST_TITLES = new Map<string, Columns>([
   ...both("transport_set", "transport_not_set", ["Saved the route of ", "Proposed a route for ", "Could not save the route of "]),
   ...both("transport_removed", "transport_not_removed", ["Removed the route of ", "Proposed removing the route of ", "Could not remove the route of "]),
   ...both("host_key_verified", "host_key_not_verified", ["Verified the server key of ", "Asked to verify the server key of ", "Could not verify the server key of "]),
+]);
+/** The words before the name of a Google Cloud profile, by the same columns. */
+const PROFILE_TITLES = new Map<string, Columns>([
+  ...both("google_profile_set", "google_profile_not_set", ["Saved", "Proposed", "Could not save"]),
+  ...both("google_profile_removed", "google_profile_not_removed", ["Removed", "Proposed removing", "Could not remove"]),
 ]);
 /** The verb before "tunnel" or "database", by the same columns. */
 const NAMED_VERBS = new Map<string, Columns>([
@@ -150,6 +157,9 @@ export function activityTitle(entry: McpAuditEntry, kind: ActivityKind): Activit
       : ["Completed a tmux operation on ", "Asked to use tmux on ", "Could not complete a tmux operation on "][column];
     return { before, host: entry.alias, after: "" };
   }
+  // A profile is this computer's own: no host is part of the title.
+  const profile = PROFILE_TITLES.get(entry.outcome);
+  if (profile) return { before: `${profile[column]} Google Cloud profile ${entry.google_cloud_profile ?? ""}`, host: "", after: "" };
   const verbs = NAMED_VERBS.get(entry.outcome);
   if (verbs && actionKind(entry) === "database") {
     const named = `${verbs[column]} database${entry.database ? ` ${entry.database}` : ""}`;
@@ -287,7 +297,7 @@ export function matchesFilters(entry: McpAuditEntry, filters: ActivityFilters, i
   if (!ignoreKind && filters.kind !== "all" && kind !== filters.kind) return false;
   const search = filters.search.trim().toLowerCase();
   if (!search) return true;
-  const fields = [entry.command, entry.alias, entry.tunnel ?? "", entry.database ?? "", observedClient(entry), titleText(activityTitle(entry, kind))];
+  const fields = [entry.command, entry.alias, entry.tunnel ?? "", entry.database ?? "", entry.google_cloud_profile ?? "", observedClient(entry), titleText(activityTitle(entry, kind))];
   return fields.some(field => field.toLowerCase().includes(search));
 }
 

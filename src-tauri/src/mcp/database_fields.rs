@@ -19,7 +19,7 @@ const SERVER_SETTINGS_ONLY: &str =
 const PASSWORD_ROW: &str = "asked in Lunport when you connect";
 
 /// The fields only a Cloud SQL instance has, as a client names them.
-const CLOUD_SQL_FIELDS: [&str; 4] = ["connection_name", "account", "pam", "local_port"];
+const CLOUD_SQL_FIELDS: [&str; 5] = ["connection_name", "google_cloud_profile", "account", "pam", "local_port"];
 /// The fields only a server has in `create_database`, and the ones a `url` stands for.
 const SERVER_CREATE_FIELDS: [&str; 8] = ["url", "host", "port", "user", "database", "tls", "ca_pem", "options"];
 /// The fields only a server has in `update_database`, where `database` names the saved database and `default_database` is the one to open.
@@ -246,6 +246,7 @@ impl ServerCreate {
             environment: self.environment,
             network,
             via_host,
+            profile: None,
             account: None,
             default_database,
             pam: None,

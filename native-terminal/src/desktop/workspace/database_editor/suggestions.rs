@@ -4,7 +4,7 @@ use crate::i18n::tr;
 use super::DatabaseEditor;
 use gpui::{AnyElement, Context, ElementId, div, prelude::*, rems};
 use gpui_component::{ActiveTheme, Disableable, Sizable, button::Button};
-use lunport_service::desktop_core::database_editor::is_project_id;
+use lunport_service::desktop_core::{cloud::GoogleIdentity, database_editor::is_project_id};
 use std::time::Duration;
 
 /// A grant check lists eight entitlements at most, so none is offered once it has that many.
@@ -12,8 +12,8 @@ const MOST_ENTITLEMENTS: usize = 8;
 
 #[derive(Default)]
 pub(super) struct Suggestions {
-    /// The project, account and location the offered entitlements were read for.
-    asked: Option<(String, Option<String>, String)>,
+    /// The project, sign-in and location the offered entitlements were read for.
+    asked: Option<(String, GoogleIdentity, String)>,
     found: Vec<String>,
     /// The preview offers synthetic entitlements and never asks Google.
     fixture: bool,
@@ -49,7 +49,7 @@ impl DatabaseEditor {
             }
             let found = cx
                 .background_executor()
-                .spawn(async move { core.cloud_pam_suggestions(&asked.0, &asked.2, asked.1.as_deref()) })
+                .spawn(async move { core.cloud_pam_suggestions(&asked.0, &asked.2, &asked.1) })
                 .await;
             let _ = editor.update(cx, |editor, cx| {
                 if editor.suggestions.asked.as_ref() == Some(&wanted) {

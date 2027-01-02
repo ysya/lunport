@@ -15,7 +15,7 @@ fn state() -> SyncStateV3 {
 }
 
 fn scope(id: &str, parent: &str) -> PamScope {
-    PamScope { id: id.into(), parent: parent.into(), location: "global".into(), account: Some("frank@example.com".into()) }
+    PamScope { id: id.into(), parent: parent.into(), location: "global".into(), profile: None, account: Some("frank@example.com".into()) }
 }
 
 fn memory_of(name: &str, justification: &str) -> GrantRequestMemory {
@@ -52,7 +52,7 @@ fn a_scope_is_checked_and_one_place_is_looked_at_once() {
         ("projects/acme-dev-654321", "Global", None),
         ("projects/acme-dev-654321", "global", Some("frank")),
     ] {
-        let bad = PamScope { id: S1.into(), parent: parent.into(), location: location.into(), account: account.map(str::to_string) };
+        let bad = PamScope { id: S1.into(), parent: parent.into(), location: location.into(), profile: None, account: account.map(str::to_string) };
         assert!(save_scope(&base, bad, 1).is_err(), "{parent} {location} {account:?}");
     }
     let one = save_scope(&base, scope(S1, "folders/123456789012"), 1).unwrap();
@@ -204,4 +204,22 @@ fn a_memorys_id_is_the_hash_of_its_name_on_every_device() {
     assert_ne!(request_wire_id(OPERATE), request_wire_id(DEV));
     assert!(is_request_id(&request_wire_id(OPERATE)));
     assert!(!is_id("pam_scope:xyz") && !is_id("transport:0000000000000001"));
+}
+
+#[test]
+fn a_scope_of_a_named_profile_is_a_place_of_its_own_and_needs_its_own_state_version() {
+    let parent = "projects/acme-dev-654321";
+    let named = PamScope { profile: Some("acme".into()), ..scope(S2, parent) };
+    assert!(serde_json::to_value(scope(S1, parent)).unwrap().get("profile").is_none(), "nothing is written for the default profile");
+    for base in [state(), central_with_host(HOST)] {
+        let one = save_scope(&base, scope(S1, parent), 1).unwrap();
+        assert_eq!(one.version, STATE_VERSION.max(base.version));
+        let mut both = save_scope(&one, named.clone(), 2).expect("the same email in another profile looks there as somebody else");
+        assert_eq!(both.version, records_v3::GOOGLE_PROFILE_STATE_VERSION);
+        assert_eq!(scopes(&reload(&both)), [scope(S1, parent), named.clone()]);
+        assert_eq!(save_scope(&both, PamScope { id: "00000000000000a3".into(), ..named.clone() }, 3).unwrap_err(), "Lunport already looks there.");
+        both.version = records_v3::AWS_RDS_STATE_VERSION;
+        assert!(validate_state(&both).is_err(), "a release that does not know profiles refuses it");
+    }
+    assert!(save_scope(&state(), PamScope { profile: Some("default".into()), ..named }, 1).is_err());
 }

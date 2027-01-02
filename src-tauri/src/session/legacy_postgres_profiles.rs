@@ -178,6 +178,7 @@ fn database_of(draft: &Draft) -> SavedDatabase {
         environment: DatabaseEnvironment::Prod,
         network: if draft.via_host.is_some() { DatabaseNetwork::Private } else { DatabaseNetwork::Public },
         via_host: draft.via_host.clone(),
+        profile: None,
         account: None,
         default_database: draft.database.clone(),
         pam: None,

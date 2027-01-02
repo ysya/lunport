@@ -394,14 +394,16 @@ impl Connections {
         }
         body = body.children(self.host_ai_access(host, cx).map(|access| access.when(!host.ready, |access| access.mt(rems(0.75)))));
         let connection = match route {
-            Some(TransportKind::GcpIap { project, zone, instance, account, os_login, pam, .. }) => {
+            Some(kind @ TransportKind::GcpIap { project, zone, instance, os_login, pam, .. }) => {
+                let who = kind.google().unwrap_or_default();
                 let checks = [os_login.then_some(tr("OS Login")), pam.as_ref().map(|_| tr("PAM grant"))]
                     .into_iter().flatten().collect::<Vec<_>>().join(" · ");
                 section(tr("Connection"))
                     .child(field(tr("Connect via"), tr("Google Cloud IAP").into(), false))
                     .child(field(tr("Instance"), reveal(&format!("{instance} · {zone}")), true))
                     .child(field(tr("Project"), reveal(project), true))
-                    .child(field(tr("Google account"), reveal(account.as_deref().unwrap_or(tr("System default account"))), false))
+                    .children(who.profile.as_deref().map(|profile| field(tr("Google Cloud profile"), reveal(profile), false)))
+                    .child(field(tr("Google account"), reveal(&crate::workspace::account_label(&who)), false))
                     .children((!checks.is_empty()).then(|| field(tr("Checks"), checks, false)))
             }
             Some(TransportKind::AwsSsm { account_id, region, instance }) => {

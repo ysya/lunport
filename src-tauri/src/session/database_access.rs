@@ -18,6 +18,7 @@ use super::protocol::{cap_minutes, max_minutes_of, GrantPrompt};
 use crate::gcp::cloudsql::{ConnectSettings, EphemeralCert, EphemeralKey, InstanceRef, SqlAdmin, POSTGRES_VERSION_PREFIX};
 use crate::gcp::pam::{Entitlement, EntitlementName};
 use crate::gcp::rest::{GcpClient, GcpError};
+use crate::gcp::GoogleIdentity;
 use crate::sync::databases::SavedDatabase;
 use crate::sync::pam_records;
 use crate::sync::records_v3::SyncStateV3;
@@ -42,7 +43,7 @@ pub(crate) enum GrantState {
 /// error is Google's sentence (`sentence`), of the kind `grant_failure` gives it.
 pub(crate) fn grant_state(gcp: &dyn GcpClient, db: &SavedDatabase, now: SystemTime) -> Result<GrantState, NotReady> {
     let Some(pam) = &db.pam else { return Ok(GrantState::NotNeeded) };
-    match current_grant(gcp, db.account.as_deref(), &db.project, pam, now).map_err(|error| grant_failure(&error))? {
+    match current_grant(gcp, &db.google(), &db.project, pam, now).map_err(|error| grant_failure(&error))? {
         Some(current) => Ok(GrantState::Held { recent: current.recent, until: current.until }),
         None => Ok(GrantState::Needed),
     }
@@ -62,11 +63,12 @@ pub(crate) fn obtain_grant(
     owner: &dyn Owner,
     state: &SyncStateV3,
     db: &SavedDatabase,
-    max_secs: &dyn Fn(Option<&str>, &str) -> Option<u32>,
+    max_secs: &dyn Fn(&GoogleIdentity, &str) -> Option<u32>,
     remember: &dyn Fn(&str, &str, u32),
     cancel: &CancelToken,
 ) -> Result<(), String> {
     let Some(pam) = &db.pam else { return Err("This database requires no grant.".to_string()) };
+    let who = db.google();
     let Some(first) = pam.entitlements.first() else { return Err("This database's grant check names no PAM entitlement.".to_string()) };
     let name = EntitlementName::in_project(&db.project, &pam.location, first).full();
     let memory = pam_records::memory(state, &name);
@@ -74,7 +76,7 @@ pub(crate) fn obtain_grant(
     let refusal = refusal_sentence(&pam.entitlements, first, &pam.location, &db.project);
     gates.obtain(key, owner, cancel, &refusal, || {
         // Only the connection that asks looks up the entitlement's maximum.
-        let max_minutes = max_minutes_of(max_secs(db.account.as_deref(), &name));
+        let max_minutes = max_minutes_of(max_secs(&who, &name));
         let prompt = GrantPrompt {
             project: db.project.clone(),
             entitlement: first.clone(),
@@ -89,7 +91,7 @@ pub(crate) fn obtain_grant(
             || refusal.clone(),
             |answer| {
                 let duration_secs = answer.minutes * 60;
-                let place = Entitlement { account: db.account.as_deref(), name: &name };
+                let place = Entitlement { who: &who, name: &name };
                 let remembered = || remember(&name, &answer.justification, duration_secs);
                 request_active_grant(gcp, &place, first, &answer.justification, duration_secs, &remembered, cancel, POLL_EVERY, ACTIVE_WITHIN)
                     .map_err(|error| error.sentence(first))
@@ -99,9 +101,9 @@ pub(crate) fn obtain_grant(
 }
 
 /// The gate of the grant `db` asks for on `entitlement` (one of `pam`'s, by its id): the very one a host's connection takes when its route
-/// names the same account, project, location and entitlement (`GateKey::of`), so that the two ask the person once.
+/// names the same profile, account, project, location and entitlement (`GateKey::of`), so that the two ask the person once.
 fn gate_key(db: &SavedDatabase, pam: &PamCheck, entitlement: &str) -> GateKey {
-    GateKey::new(db.account.as_deref(), &db.project, &pam.location, entitlement)
+    GateKey::new(&db.google(), &db.project, &pam.location, entitlement)
 }
 
 /// What a connection to the database needs from Google, fetched together.
@@ -166,9 +168,9 @@ impl Attempts<'_> {
 /// to try again, so it runs on a blocking thread.
 pub(crate) fn fetch_material(sql: &dyn SqlAdmin, db: &SavedDatabase, recent_grant: bool, grace: Grace, cancel: &CancelToken) -> Result<Material, NotReady> {
     let at = InstanceRef { project: db.project.clone(), region: db.region.clone(), instance: db.instance.clone() };
-    let account = db.account.as_deref();
+    let who = db.google();
     let mut attempts = Attempts { recent_grant, grace, refused_since: None, cancel };
-    let settings = attempts.run(|| sql.connect_settings(account, &at))?;
+    let settings = attempts.run(|| sql.connect_settings(&who, &at))?;
     if !settings.database_version.starts_with(POSTGRES_VERSION_PREFIX) {
         return Err(NotReady::Failed(format!("{} is not a PostgreSQL instance.", db.connection_name())));
     }
@@ -185,7 +187,7 @@ pub(crate) fn fetch_material(sql: &dyn SqlAdmin, db: &SavedDatabase, recent_gran
             .ok_or_else(|| NotReady::Failed(format!("{} has no public IP. Choose a host to connect through in its settings.", db.connection_name())))?,
     };
     let key = EphemeralKey::generate().map_err(NotReady::Failed)?;
-    let cert = attempts.run(|| sql.ephemeral_cert(account, &at, &key))?;
+    let cert = attempts.run(|| sql.ephemeral_cert(&who, &at, &key))?;
     let user = iam_user(&cert.account);
     Ok(Material { settings, ip, cert, key, iam_user: user })
 }
@@ -321,15 +323,16 @@ mod tests {
     }
 
     impl GcpClient for Google {
-        fn login_profile(&self, _: Option<&str>, _: &str) -> Result<crate::gcp::oslogin::LoginProfile, GcpError> {
+        fn login_profile(&self, _: &crate::gcp::GoogleIdentity, _: &str) -> Result<crate::gcp::oslogin::LoginProfile, GcpError> {
             Err(GcpError::Network("OS Login is not scripted".into()))
         }
 
-        fn import_ssh_public_key(&self, _: Option<&str>, _: &str, _: &str) -> Result<crate::gcp::oslogin::LoginProfile, GcpError> {
+        fn import_ssh_public_key(&self, _: &crate::gcp::GoogleIdentity, _: &str, _: &str) -> Result<crate::gcp::oslogin::LoginProfile, GcpError> {
             Err(GcpError::Network("OS Login is not scripted".into()))
         }
 
-        fn grants(&self, account: Option<&str>, entitlement: &str) -> Result<Vec<Grant>, GcpError> {
+        fn grants(&self, who: &crate::gcp::GoogleIdentity, entitlement: &str) -> Result<Vec<Grant>, GcpError> {
+            let account = who.account.as_deref();
             let id = id_of(entitlement);
             self.calls.lock().unwrap().push(format!("grants {} {id}", account.unwrap_or("-")));
             if let Some(error) = &self.broken {
@@ -338,7 +341,8 @@ mod tests {
             Ok(self.held.lock().unwrap().get(&id).cloned().unwrap_or_default())
         }
 
-        fn create_grant(&self, account: Option<&str>, entitlement: &str, duration_secs: u32, justification: &str) -> Result<Grant, GcpError> {
+        fn create_grant(&self, who: &crate::gcp::GoogleIdentity, entitlement: &str, duration_secs: u32, justification: &str) -> Result<Grant, GcpError> {
+            let account = who.account.as_deref();
             let id = id_of(entitlement);
             self.calls.lock().unwrap().push(format!("create {} {id} {duration_secs} {justification}", account.unwrap_or("-")));
             let created = Grant {
@@ -352,7 +356,8 @@ mod tests {
             Ok(created)
         }
 
-        fn get_grant(&self, account: Option<&str>, name: &str) -> Result<Grant, GcpError> {
+        fn get_grant(&self, who: &crate::gcp::GoogleIdentity, name: &str) -> Result<Grant, GcpError> {
+            let account = who.account.as_deref();
             self.calls.lock().unwrap().push(format!("get {} {name}", account.unwrap_or("-")));
             let held = self.held.lock().unwrap();
             held.values().flatten().find(|grant| grant.name == name).cloned().ok_or_else(|| GcpError::Network("no such grant".into()))
@@ -412,18 +417,20 @@ mod tests {
     }
 
     impl SqlAdmin for Admin {
-        fn connect_settings(&self, account: Option<&str>, at: &InstanceRef) -> Result<ConnectSettings, GcpError> {
+        fn connect_settings(&self, who: &crate::gcp::GoogleIdentity, at: &InstanceRef) -> Result<ConnectSettings, GcpError> {
+            let account = who.account.as_deref();
             self.calls.lock().unwrap().push(format!("settings {} {}:{}:{}", account.unwrap_or("-"), at.project, at.region, at.instance));
             next(&self.settings)
         }
 
-        fn ephemeral_cert(&self, account: Option<&str>, at: &InstanceRef, key: &EphemeralKey) -> Result<EphemeralCert, GcpError> {
+        fn ephemeral_cert(&self, who: &crate::gcp::GoogleIdentity, at: &InstanceRef, key: &EphemeralKey) -> Result<EphemeralCert, GcpError> {
+            let account = who.account.as_deref();
             self.calls.lock().unwrap().push(format!("cert {} {}:{}:{}", account.unwrap_or("-"), at.project, at.region, at.instance));
             self.keys.lock().unwrap().push(key.public_pem().to_string());
             next(&self.certs)
         }
 
-        fn list_instances(&self, _: Option<&str>, _: &str) -> Result<Vec<InstanceSummary>, GcpError> {
+        fn list_instances(&self, _: &crate::gcp::GoogleIdentity, _: &str) -> Result<Vec<InstanceSummary>, GcpError> {
             Ok(Vec::new())
         }
     }
@@ -604,14 +611,15 @@ mod tests {
     fn a_host_and_a_database_that_need_the_same_grant_take_the_same_gate() {
         let db = guarded();
         let pam = db.pam.clone().expect("a grant check");
-        // What a host's connection reports when its route names the same account, project, location and first entitlement (`prepare`).
-        let need = GrantNeed { account: db.account.clone(), location: pam.location.clone(), entitlements: pam.entitlements.clone(), ..grant_need("web", &db.project) };
+        // What a host's connection reports when its route names the same profile, account, project, location and first entitlement (`prepare`).
+        let need = GrantNeed { google: db.google(), location: pam.location.clone(), entitlements: pam.entitlements.clone(), ..grant_need("web", &db.project) };
         assert_eq!(need.entitlement, "prod-operate");
         assert_eq!(GateKey::of(&need), gate_key(&db, &pam, "prod-operate"));
         // Another account, project, location or entitlement is another grant.
         let others = [
             gate_key(&SavedDatabase { account: Some("ops@example.com".into()), ..db.clone() }, &pam, "prod-operate"),
             gate_key(&SavedDatabase { account: None, ..db.clone() }, &pam, "prod-operate"),
+            gate_key(&SavedDatabase { profile: Some("acme-ops".into()), ..db.clone() }, &pam, "prod-operate"),
             gate_key(&SavedDatabase { project: "acme-dev-654321".into(), ..db.clone() }, &pam, "prod-operate"),
             gate_key(&db, &PamCheck { location: "europe-west1".into(), ..pam.clone() }, "prod-operate"),
             gate_key(&db, &pam, "prod-admin"),
@@ -690,8 +698,8 @@ mod tests {
         let (gates, google, memory) = (GrantGates::default(), Google::default(), Memory::default());
         let owner = FakeOwner::answering(vec![Reply::Cancelled]);
         let looked = Mutex::new(vec![]);
-        let max_secs = |account: Option<&str>, name: &str| {
-            looked.lock().unwrap().push((account.map(str::to_string), name.to_string()));
+        let max_secs = |who: &GoogleIdentity, name: &str| {
+            looked.lock().unwrap().push((who.account.clone(), name.to_string()));
             Some(3600)
         };
         let _ = obtain_grant(&gates, &google, &owner, &remembered, &guarded(), &max_secs, &|name, justification, secs| memory.remember(name, justification, secs), &CancelToken::default());

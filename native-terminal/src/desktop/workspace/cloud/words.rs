@@ -3,8 +3,44 @@ use crate::i18n::{message, tr};
 use super::*;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// What a route or a scope that names no account signs in as.
-pub(super) const ACTIVE_ACCOUNT: &str = "System default account";
+/// What a record of `profile` that names no account signs in as: gcloud's active account on this computer, or the one of the named profile.
+pub(super) fn active_account(profile: Option<&str>) -> &'static str {
+    match profile {
+        None => tr("System default account"),
+        Some(_) => tr("Profile default account"),
+    }
+}
+
+/// The account of a sign-in in words, where its profile is said apart.
+pub(crate) fn account(who: &GoogleIdentity) -> String {
+    who.account.clone().unwrap_or_else(|| active_account(who.profile.as_deref()).to_owned())
+}
+
+/// A sign-in in words: its account, and its profile unless that is the default one. The same email can be in two profiles, so an account of a
+/// named profile is never shown without it.
+pub(crate) fn identity(who: &GoogleIdentity) -> String {
+    let account = account(who);
+    match &who.profile {
+        None => account,
+        Some(profile) => message("{0} · profile {1}", &[&account, profile]),
+    }
+}
+
+/// What keeps a profile from being used on this computer, with what to do about it.
+pub(super) fn folder_problem(profile: &CloudProfile) -> Option<String> {
+    let name = profile.name.as_ref()?;
+    match profile.folder {
+        ProfileFolder::Ready(_) => None,
+        ProfileFolder::Missing(_) => Some(message(
+            "The gcloud folder of the Google Cloud profile “{0}” is not available. Choose its folder again on the Google Cloud page.",
+            &[name],
+        )),
+        ProfileFolder::NotSetUp => Some(message(
+            "The Google Cloud profile “{0}” is not set up on this computer. Add it on the Google Cloud page and choose its gcloud folder.",
+            &[name],
+        )),
+    }
+}
 
 /// Now, in milliseconds after the epoch, as grants give their ends.
 pub(super) fn now_ms() -> u64 {
@@ -23,11 +59,13 @@ pub(super) enum SignIn {
 }
 
 impl SignIn {
-    pub(super) fn label(self) -> &'static str {
+    /// The words for it in the default profile, or in a `named` one, whose account may well be signed in under another.
+    pub(super) fn label(self, named: bool) -> &'static str {
         match self {
             SignIn::SignedIn => tr("Signed in"),
             SignIn::Expired => tr("Sign-in expired"),
             SignIn::Unknown => tr("Could not be checked"),
+            SignIn::Missing if named => tr("Not signed in to this profile"),
             SignIn::Missing => tr("Not signed in on this computer"),
         }
     }
@@ -48,24 +86,22 @@ pub(super) struct SignInRow {
     pub(super) routes: usize,
 }
 
-/// The routes' Google accounts: each route's own, `None` for one that uses gcloud's active account.
-pub(super) fn route_accounts(library: Option<&CloudLibrary>) -> Vec<Option<String>> {
+/// The Google accounts of the routes that use `profile`: each route's own, `None` for one that uses the profile's active account.
+pub(super) fn route_accounts(library: Option<&CloudLibrary>, profile: Option<&str>) -> Vec<Option<String>> {
     library.map_or_else(Vec::new, |library| {
         library
             .hosts
             .iter()
-            .filter_map(|host| host.route.as_ref())
-            .filter_map(|route| match &route.kind {
-                TransportKind::GcpIap { account, .. } => Some(account.clone()),
-                TransportKind::AwsSsm { .. } => None,
-            })
+            .filter_map(|host| host.route.as_ref()?.kind.google())
+            .filter(|who| who.profile.as_deref() == profile)
+            .map(|who| who.account)
             .collect()
     })
 }
 
-/// The rows of Google accounts: each account gcloud holds credentials for, then each account only a route names (this computer
-/// has no sign-in for it), in the order of their names. A route counts for the account it names, and a route that names none for
-/// gcloud's active account.
+/// The rows of a profile's Google accounts: each account gcloud holds credentials for there, then each account only a route names (the
+/// profile has no sign-in for it), in the order of their names. A route counts for the account it names, and a route that names none for
+/// the profile's active account.
 pub(super) fn sign_in_rows(gcloud: &GcloudAccountsView, routes: &[Option<String>]) -> Vec<SignInRow> {
     let routes_of = |account: &str| {
         routes
@@ -113,15 +149,35 @@ pub(super) fn route_count(count: usize) -> String {
     }
 }
 
-/// What a confirmation asks before an account action: its title, its paragraphs and its button, and whether the action destroys
-/// something. Signing in, and adding an account, are asked of no one: the browser is where they are agreed to.
+/// What is known of the account an action is for, in the profile it acts on.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Standing {
+    /// How many routes use it there.
+    pub(super) routes: usize,
+    /// Whether it is the profile's active account.
+    pub(super) active: bool,
+    /// Whether another profile of this computer holds the same account.
+    pub(super) elsewhere: bool,
+}
+
+/// What a confirmation asks before an account action in `profile`: its title, its paragraphs and its button, and whether the action
+/// destroys something. Signing in, and adding an account, are asked of no one: the browser is where they are agreed to.
 pub(super) fn confirmation(
     action: &AccountAction,
-    routes: usize,
-    active: bool,
+    profile: Option<&str>,
+    Standing { routes, active, elsewhere }: Standing,
 ) -> Option<(String, Vec<String>, &'static str, bool)> {
-    match action {
-        AccountAction::Activate { account } => Some((
+    match (action, profile) {
+        (AccountAction::Activate { account }, Some(profile)) => Some((
+            message("Set {0} as the default account of profile {1}?", &[account, &profile]),
+            vec![message(
+                "Tools and connections that use this profile's default account on this computer will use {0}. Other profiles are not changed.",
+                &[account],
+            )],
+            tr("Set as default"),
+            false,
+        )),
+        (AccountAction::Activate { account }, None) => Some((
             message("Set {0} as the default gcloud account?", &[&account]),
             vec![message(
                 "Tools that use the gcloud default on this computer will use {0}. Connections with a specific account keep using it.",
@@ -130,27 +186,37 @@ pub(super) fn confirmation(
             tr("Set as default"),
             false,
         )),
-        AccountAction::Remove { account } => {
+        (AccountAction::Remove { account }, profile) => {
             let using = if routes == 0 {
                 String::new()
             } else {
                 message(", and the routes that use it ({0}) cannot connect until you sign in again", &[&routes])
             };
-            let mut body = vec![message(
-                "gcloud revokes this sign-in at Google and deletes its credentials here. Every tool on this computer that uses gcloud loses this account{0}. Google may also end this account's gcloud sign-in on your other computers.",
-                &[&using],
-            )];
+            let what = match profile {
+                None => "gcloud revokes this sign-in at Google and deletes its credentials here. Every tool on this computer that uses gcloud loses this account{0}. Google may also end this account's gcloud sign-in on your other computers.",
+                Some(_) => "gcloud revokes this sign-in at Google and deletes its credentials in this profile's folder. Every tool that uses the folder loses this account{0}. Google may also end this account's gcloud sign-in on your other computers.",
+            };
+            let mut body = vec![message(what, &[&using])];
+            if elsewhere {
+                body.push(tr("Another profile on this computer is signed in to the same account. Google may end that gcloud sign-in too.").into());
+            }
             if active {
-                body.push(tr("gcloud will have no default account until you choose one.").into());
+                body.push(match profile {
+                    None => tr("gcloud will have no default account until you choose one.").into(),
+                    Some(_) => tr("The profile will have no default gcloud account until you choose one.").into(),
+                });
             }
             Some((
-                message("Remove {0} from gcloud on this computer?", &[&account]),
+                match profile {
+                    None => message("Remove {0} from gcloud on this computer?", &[&account]),
+                    Some(profile) => message("Remove {0} from profile {1}?", &[account, &profile]),
+                },
                 body,
                 tr("Remove account"),
                 true,
             ))
         }
-        AccountAction::SignIn { .. } | AccountAction::Add => None,
+        (AccountAction::SignIn { .. } | AccountAction::Add, _) => None,
     }
 }
 
@@ -164,9 +230,23 @@ pub(super) fn running_title(action: &AccountAction) -> &'static str {
     }
 }
 
+/// What the running dialog says an account action reaches.
+pub(super) fn running_reach(profile: Option<&str>) -> String {
+    match profile {
+        None => tr("Lunport runs gcloud on this computer; the change applies to every tool that uses gcloud.").into(),
+        Some(profile) => message(
+            "Lunport runs gcloud on this computer in the folder of profile {0}. Other profiles are not changed.",
+            &[&profile],
+        ),
+    }
+}
+
 /// What the running dialog says while gcloud works.
-pub(super) fn running_line(action: &AccountAction) -> String {
+pub(super) fn running_line(action: &AccountAction, profile: Option<&str>) -> String {
     match action {
+        AccountAction::Activate { account } if let Some(profile) = profile => {
+            message("Setting {0} as the default account of profile {1}…", &[account, &profile])
+        }
         AccountAction::SignIn { account } => message("Finish signing in to {0} in your browser.", &[&account]),
         AccountAction::Add => tr("Finish signing in to the new account in your browser.").into(),
         AccountAction::Activate { account } => message("Setting {0} as the default gcloud account…", &[&account]),
@@ -273,9 +353,30 @@ pub(super) fn max_minutes(row: &PamEntitlementView) -> u32 {
         .map_or(480, |seconds| (seconds / 60).clamp(1, 480))
 }
 
-/// What makes an entitlement row one: its account and its full name.
-pub(super) fn entitlement_key(row: &PamEntitlementView) -> String {
-    format!("{}\n{}", row.account.as_deref().unwrap_or_default(), row.name)
+/// What a question asks before this computer forgets the folder of `profile`: its title and its paragraphs.
+pub(super) fn forgetting(profile: &str, uses: usize) -> (String, Vec<String>) {
+    let mut body = vec![tr("Lunport forgets which gcloud folder this profile is on this computer. The folder and its sign-ins stay as they are.").to_owned()];
+    if uses > 0 {
+        body.push(message(
+            "Saved hosts, databases and search scopes that use it ({0}) stay, and cannot connect from this computer until you choose its folder again.",
+            &[&uses],
+        ));
+    }
+    (message("Remove profile {0} from this computer?", &[&profile]), body)
+}
+
+/// Who a row of the Access tab looks as.
+pub(super) fn scope_identity(scope: &PamScopeView) -> GoogleIdentity {
+    GoogleIdentity { profile: scope.profile.clone(), account: scope.account.clone() }
+}
+
+pub(super) fn entitlement_identity(row: &PamEntitlementView) -> GoogleIdentity {
+    GoogleIdentity { profile: row.profile.clone(), account: row.account.clone() }
+}
+
+/// What makes an entitlement row one: its sign-in and its full name.
+pub(super) fn entitlement_key(row: &PamEntitlementView) -> (GoogleIdentity, String) {
+    (entitlement_identity(row), row.name.clone())
 }
 
 #[cfg(test)]
@@ -329,10 +430,36 @@ mod tests {
         let remove = AccountAction::Remove {
             account: "ops@example.com".into(),
         };
-        let (title, body, button, destructive) = confirmation(&remove, 2, true).unwrap();
+        let standing = Standing { routes: 2, active: true, elsewhere: false };
+        let (title, body, button, destructive) = confirmation(&remove, None, standing).unwrap();
         assert_eq!(title, "Remove ops@example.com from gcloud on this computer?");
         assert!(body[0].contains("(2) cannot connect") && body.len() == 2);
         assert!(button == "Remove account" && destructive);
-        assert!(confirmation(&AccountAction::Add, 0, false).is_none());
+        assert!(confirmation(&AccountAction::Add, None, Standing::default()).is_none());
+    }
+
+    #[test]
+    fn what_is_done_in_a_named_profile_names_it() {
+        let account = "ops@example.com".to_owned();
+        let standing = Standing { routes: 0, active: true, elsewhere: true };
+        let (title, body, ..) = confirmation(&AccountAction::Remove { account: account.clone() }, Some("acme"), standing).unwrap();
+        assert_eq!(title, "Remove ops@example.com from profile acme?");
+        assert!(body[0].contains("this profile's folder") && body[1].starts_with("Another profile") && body.len() == 3);
+        let activate = AccountAction::Activate { account: account.clone() };
+        let (title, body, ..) = confirmation(&activate, Some("acme"), Standing::default()).unwrap();
+        assert!(title.ends_with("of profile acme?") && body[0].ends_with("Other profiles are not changed."));
+        assert!(running_line(&activate, Some("acme")).ends_with("of profile acme…"));
+        assert!(!running_line(&activate, None).contains("profile"));
+        assert_eq!(forgetting("acme", 0).1.len(), 1);
+        assert!(forgetting("acme", 3).1[1].contains("(3) stay"));
+    }
+
+    #[test]
+    fn a_sign_in_of_a_named_profile_is_never_worded_as_that_of_another() {
+        let who = |profile, account| GoogleIdentity::new(profile, account);
+        assert_eq!(identity(&who(None, Some("ops@example.com"))), "ops@example.com");
+        assert_eq!(identity(&who(Some("acme"), Some("ops@example.com"))), "ops@example.com · profile acme");
+        assert_eq!(identity(&who(None, None)), "System default account");
+        assert_eq!(identity(&who(Some("acme"), None)), "Profile default account · profile acme");
     }
 }

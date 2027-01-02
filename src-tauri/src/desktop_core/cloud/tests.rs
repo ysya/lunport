@@ -20,6 +20,7 @@ fn route() -> TransportKind {
         zone: "asia-east1-b".into(),
         instance: "web-1".into(),
         interface: "nic1".into(),
+        profile: None,
         account: Some(ACCOUNT.into()),
         os_login: true,
         pam: Some(PamCheck {
@@ -85,12 +86,12 @@ struct Google {
     requests: Mutex<Vec<(String, String, u32, String)>>,
 }
 impl GcpClient for Google {
-    fn login_profile(&self, _: Option<&str>, _: &str) -> Result<LoginProfile, GcpError> {
+    fn login_profile(&self, _: &GoogleIdentity, _: &str) -> Result<LoginProfile, GcpError> {
         unreachable!()
     }
     fn import_ssh_public_key(
         &self,
-        _: Option<&str>,
+        _: &GoogleIdentity,
         _: &str,
         _: &str,
     ) -> Result<LoginProfile, GcpError> {
@@ -98,10 +99,10 @@ impl GcpClient for Google {
     }
     fn search_entitlements(
         &self,
-        account: Option<&str>,
+        who: &GoogleIdentity,
         scope: &str,
     ) -> Result<Vec<EntitlementInfo>, GcpError> {
-        assert_eq!(account, Some(ACCOUNT));
+        assert_eq!(who.account.as_deref(), Some(ACCOUNT));
         assert_eq!(scope, format!("{PARENT}/locations/global"));
         Ok(vec![EntitlementInfo {
             name: NAME.into(),
@@ -110,20 +111,20 @@ impl GcpClient for Google {
             roles: vec![],
         }])
     }
-    fn grants(&self, account: Option<&str>, name: &str) -> Result<Vec<Grant>, GcpError> {
-        assert_eq!(account, Some(ACCOUNT));
+    fn grants(&self, who: &GoogleIdentity, name: &str) -> Result<Vec<Grant>, GcpError> {
+        assert_eq!(who.account.as_deref(), Some(ACCOUNT));
         assert_eq!(name, NAME);
         Ok(vec![])
     }
     fn create_grant(
         &self,
-        account: Option<&str>,
+        who: &GoogleIdentity,
         name: &str,
         duration: u32,
         reason: &str,
     ) -> Result<Grant, GcpError> {
         self.requests.lock().unwrap().push((
-            account.unwrap().into(),
+            who.account.clone().unwrap(),
             name.into(),
             duration,
             reason.into(),
@@ -136,7 +137,7 @@ impl GcpClient for Google {
             justification: None,
         })
     }
-    fn get_grant(&self, _: Option<&str>, _: &str) -> Result<Grant, GcpError> {
+    fn get_grant(&self, _: &GoogleIdentity, _: &str) -> Result<Grant, GcpError> {
         unreachable!()
     }
 }
@@ -146,15 +147,16 @@ fn pam_requests_use_the_reviewed_account_scope_and_duration() {
     let dir = tempfile::tempdir().unwrap();
     let owner = open_fixture(dir.path(), Arc::new(MemKeychain::default())).unwrap();
     let google = Google::default();
-    assert!(owner.save_cloud_scope("invalid", "global", None).is_err());
-    owner.save_cloud_scope(PARENT, "global", None).unwrap();
-    let catalog = owner.pam_overview_with(&google, Some(ACCOUNT)).unwrap();
+    let active = |account: &'static str| move |_: Option<&str>| Some(account.to_owned());
+    assert!(owner.save_cloud_scope("invalid", "global", GoogleIdentity::default()).is_err());
+    owner.save_cloud_scope(PARENT, "global", GoogleIdentity::default()).unwrap();
+    let catalog = owner.pam_overview_with(&google, &active(ACCOUNT)).unwrap();
     let row = &catalog.overview.entitlements[0];
     let cancel = AtomicBool::new(false);
-    let request = |active, seconds| {
+    let request = |account, seconds| {
         owner.request_grant_with(
             &google,
-            active,
+            &active(account),
             &catalog,
             row,
             "Scheduled maintenance",
@@ -162,14 +164,14 @@ fn pam_requests_use_the_reviewed_account_scope_and_duration() {
             &cancel,
         )
     };
-    assert!(request(Some(ACCOUNT), 3600).is_err());
-    assert!(request(Some("ops@example.com"), 600).is_err());
+    assert!(request(ACCOUNT, 3600).is_err());
+    assert!(request("ops@example.com", 600).is_err());
     cancel.store(true, Ordering::Release);
-    assert!(request(Some(ACCOUNT), 600).is_err());
+    assert!(request(ACCOUNT, 600).is_err());
     assert!(google.requests.lock().unwrap().is_empty());
     cancel.store(false, Ordering::Release);
     assert_eq!(
-        request(Some(ACCOUNT), 600).unwrap().state,
+        request(ACCOUNT, 600).unwrap().state,
         "approval_awaited"
     );
     assert_eq!(
@@ -181,7 +183,7 @@ fn pam_requests_use_the_reviewed_account_scope_and_duration() {
             "Scheduled maintenance".into()
         )]
     );
-    let checked = owner.pam_overview_with(&google, Some(ACCOUNT)).unwrap();
+    let checked = owner.pam_overview_with(&google, &active(ACCOUNT)).unwrap();
     assert_eq!(
         checked.overview.entitlements[0]
             .memory
@@ -193,7 +195,7 @@ fn pam_requests_use_the_reviewed_account_scope_and_duration() {
     let saved = owner.cloud_library().unwrap().scopes.remove(0);
     owner.remove_cloud_scope(&saved).unwrap();
     assert!(owner.remove_cloud_scope(&saved).is_err());
-    assert!(request(Some(ACCOUNT), 600).is_err());
+    assert!(request(ACCOUNT, 600).is_err());
     assert_eq!(google.requests.lock().unwrap().len(), 1);
 }
 
@@ -221,6 +223,7 @@ fn desktop_account_actions_use_only_listed_accounts_and_hide_cli_failure_output(
         run_account_action(
             &action,
             path.clone(),
+            None,
             &config,
             &tokens,
             &cancel,

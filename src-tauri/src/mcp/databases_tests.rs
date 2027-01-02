@@ -70,6 +70,7 @@ fn orders(id: &str, name: &str, environment: DatabaseEnvironment, via: Option<&s
         environment,
         network: if via.is_some() { DatabaseNetwork::Private } else { DatabaseNetwork::Public },
         via_host: via.map(str::to_owned),
+        profile: None,
         account: Some("frank@example.com".into()),
         default_database: "postgres".into(),
         pam: None,
@@ -933,7 +934,7 @@ fn the_tools_are_listed_with_their_words_and_hints() {
         listed,
         vec![
             ("list_databases", "List the saved databases this client may use, with their kind: a Cloud SQL instance with its connection name, status and local address, or a PostgreSQL server with its host, port, user, database and tls. A database reached through a host is listed only when that host is allowed for AI access. Never returns passwords or CA certificates."),
-            ("create_database", "Propose a new saved database: name, environment (dev, staging or prod) and, to connect through an allowed host, via_host. kind cloud_sql (the default) takes connection_name (project:region:instance), default_database, account, pam and local_port; kind postgres takes either url or host and user, with port, database, tls, ca_pem and options. Never send a password: Lunport asks the person for it when they connect. Lunport always asks the user before saving, including in Auto-log mode. Does not start the database or connect."),
+            ("create_database", "Propose a new saved database: name, environment (dev, staging or prod) and, to connect through an allowed host, via_host. kind cloud_sql (the default) takes connection_name (project:region:instance), default_database, google_cloud_profile, account, pam and local_port; kind postgres takes either url or host and user, with port, database, tls, ca_pem and options. Never send a password: Lunport asks the person for it when they connect. Lunport always asks the user before saving, including in Auto-log mode. Does not start the database or connect."),
             ("update_database", "Propose changes to a saved database this client may use, with the fields of its kind as create_database takes them; default_database is the database to open for either kind. A field given replaces that field only: via_host null connects directly, pam, ca_pem or options null removes it. A url replaces the server's host, port, user, database and tls with what it says, a part it leaves out taking its default (port 5432, the database named after the user, tls prefer); it keeps ca_pem, and keeps options unless it gives some, and it cannot come with those fields. The kind cannot change. Lunport always asks the user before saving and shows each change as old → new. A running database must be stopped first."),
             ("delete_database", "Propose deleting a saved database this client may use, with its port password on this computer and its saved sign-in password. Lunport always asks the user. A running database must be stopped first."),
             ("start_database", "Start a saved Cloud SQL database's local port. MCP controls local ports for Cloud SQL only. Lunport requests the grants it needs, connects through its host and gets the Cloud SQL certificate, asking the user in its own windows. Follows Ask or Auto-log like start_tunnel. Answers when the port runs or fails, or after 90 seconds while it is still starting. Apps connect with the port password, which no tool returns."),
@@ -988,6 +989,7 @@ fn server(id: &str, name: &str, via: Option<&str>) -> SavedDatabase {
         environment: DatabaseEnvironment::Dev,
         network: if via.is_some() { DatabaseNetwork::Private } else { DatabaseNetwork::Public },
         via_host: via.map(str::to_owned),
+        profile: None,
         account: None,
         default_database: "orders".into(),
         pam: None,
@@ -1008,6 +1010,7 @@ fn sqlite_file() -> SavedDatabase {
         environment: DatabaseEnvironment::Dev,
         network: DatabaseNetwork::Public,
         via_host: None,
+        profile: None,
         account: None,
         default_database: String::new(),
         pam: None,
@@ -1553,4 +1556,75 @@ fn deleting_a_postgres_connection_does_not_speak_of_a_port() {
     .unwrap();
     assert_eq!(value["message"], "Database deleted.");
     assert!(saved(&d).is_empty());
+}
+
+/// Has this computer keep the profile `acme`, for the tools called on this thread; answers the temporary folder that holds it.
+fn acme_profile() -> tempfile::TempDir {
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("acme-gcloud");
+    std::fs::create_dir(&folder).unwrap();
+    let profiles = crate::gcp::profiles::Profiles::at(root.path().join("default"), None, Some(&root.path().join("data")));
+    profiles.save("acme", &folder, false).unwrap();
+    profiles.stand_in();
+    root
+}
+
+#[test]
+fn a_google_cloud_profile_is_named_in_the_window_and_its_folder_nowhere() {
+    let root = acme_profile();
+    let d = device();
+    let r = runtime(ApprovalMode::Ask);
+    let (ports, _) = ports();
+    library(&d, &r);
+    let to = |profile: Value| json!({"database": "orders-dev", "google_cloud_profile": profile});
+    // A profile only the person can add: refused before any window, saying what to do and not what there is.
+    let error = update(&d.env(), &r, &ports, &to(json!("other")), RequestContext::default(), &CancelToken::default(), &never).unwrap_err();
+    assert!(error.contains("“other” is not set up on this computer") && !error.contains("acme"), "{error}");
+    assert!(error.contains("set_google_cloud_profile"), "the client can propose it: {error}");
+    assert!(update(&d.env(), &r, &ports, &to(json!("default")), RequestContext::default(), &CancelToken::default(), &never).is_err());
+
+    let value = update(&d.env(), &r, &ports, &to(json!("acme")), RequestContext::default(), &CancelToken::default(), &|q| {
+        assert_eq!(
+            rows_of(q),
+            vec![
+                row("Google account", "frank@example.com → frank@example.com (profile “acme”)"),
+                row("Library format", "Upgraded; older versions of Lunport cannot open this library afterwards"),
+            ],
+            "the first record with a named profile says what it costs",
+        );
+        ApprovalDecision::Allow
+    })
+    .unwrap();
+    assert_eq!(saved_one(&d, DEV), SavedDatabase { profile: Some("acme".into()), ..orders_dev() }, "only the profile changed");
+    assert_eq!(value["database"]["google_cloud_profile"], "acme");
+    assert!(!value.to_string().contains(root.path().to_str().unwrap()), "the folder is this computer's own: {value}");
+
+    // A change of something else keeps the profile, on a computer that has no folder for it too.
+    crate::gcp::profiles::Profiles::at(root.path().join("default"), None, None).stand_in();
+    update(&d.env(), &r, &ports, &json!({"database": "orders-dev", "environment": "staging"}), RequestContext::default(), &CancelToken::default(), &allow).unwrap();
+    assert_eq!(saved_one(&d, DEV).profile.as_deref(), Some("acme"));
+    let value = update(&d.env(), &r, &ports, &to(Value::Null), RequestContext::default(), &CancelToken::default(), &allow).unwrap();
+    assert_eq!(saved_one(&d, DEV).profile, None, "null is the default profile");
+    assert!(value["database"].get("google_cloud_profile").is_none());
+}
+
+#[test]
+fn a_new_database_can_name_a_google_cloud_profile_of_this_computer() {
+    let _root = acme_profile();
+    let d = device();
+    let r = runtime(ApprovalMode::Ask);
+    let (ports, _) = ports();
+    let input = json!({
+        "name": "orders-prod", "connection_name": "acme-prod-123456:asia-east1:orders-pg", "environment": "prod",
+        "google_cloud_profile": "acme", "account": null,
+    });
+    create(&d.env(), &r, &ports, &input, RequestContext::default(), &CancelToken::default(), &|q| {
+        assert!(rows_of(q).contains(&row("Google account", "the active account of profile “acme”")), "{:?}", rows_of(q));
+        ApprovalDecision::Allow
+    })
+    .unwrap();
+    assert_eq!(saved(&d)[0].google(), crate::gcp::GoogleIdentity::new(Some("acme"), None));
+    // A PostgreSQL server signs in to no Google account.
+    let server = json!({"name": "stock", "kind": "postgres", "environment": "dev", "host": "db.example.com", "user": "stock", "google_cloud_profile": "acme"});
+    assert!(create(&d.env(), &r, &ports, &server, RequestContext::default(), &CancelToken::default(), &never).is_err());
 }

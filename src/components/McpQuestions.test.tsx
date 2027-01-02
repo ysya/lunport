@@ -287,6 +287,22 @@ describe("AI database proposals", () => {
     expect(text(publicIp)).not.toContain("Host:");
   });
 
+  it.each([
+    ["add_google_cloud_profile", "Add this Google Cloud profile?", "Add profile", "The folder stays on this computer and never syncs."],
+    ["change_google_cloud_profile", "Change the folder of this Google Cloud profile?", "Change folder", "The folder stays on this computer and never syncs."],
+    ["remove_google_cloud_profile", "Remove this Google Cloud profile?", "Remove profile", "Requests expire after 120 seconds."],
+  ])("words a %s request and names the profile instead of a host", (kind, title, button, note) => {
+    const hidden = String.fromCharCode(0x202e);
+    const settings: [string, string][] = [["gcloud folder", "/srv/gcloud/acme"], ["Active account", "ops@example.com"]];
+    const html = renderReview({ request: proposal(kind, settings, { alias: `acme${hidden}`, host_id: null }) });
+    const page = text(html);
+    for (const said of [title, note, "The AI client cannot approve this request.", ...settings.flat()]) expect(page).toContain(said);
+    expect(html).toContain("<p>Google Cloud profile: acme\u27e8U+202E\u27e9</p>");
+    for (const other of ["Host:", "Resolved:", "Database:", "New record"]) expect(page).not.toContain(other);
+    expect(disabled(html, button)).toBe(false);
+    expect(html).toMatch(/<button[^>]*autofocus=""[^>]*>Deny</);
+  });
+
   it("reveals hidden characters in the database's name", () => {
     const hidden = String.fromCharCode(0x202e);
     const html = renderReview({ request: proposal("create_database", rows, { alias: `orders${hidden}-dev` }) });

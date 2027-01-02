@@ -427,10 +427,10 @@ fn v3_state_decodes_local_hosts_public_metadata_and_tombstones() {
     ));
 }
 
-/// State versions 12 through 16 are known to every place that lists the versions a state may carry (the decoder, the validator and the
+/// State versions 12 through 17 are known to every place that lists the versions a state may carry (the decoder, the validator and the
 /// repository's header check), and the version after them is not.
 #[test]
-fn state_versions_twelve_to_sixteen_are_known_everywhere_and_the_next_one_is_not() {
+fn state_versions_twelve_to_seventeen_are_known_everywhere_and_the_next_one_is_not() {
     assert_eq!(DATABASE_STATE_VERSION, PAM_STATE_VERSION + 1);
     assert_eq!(DATABASE_ROUTE_STATE_VERSION, DATABASE_STATE_VERSION + 1);
     assert_eq!(DATABASE_SOURCE_STATE_VERSION, DATABASE_ROUTE_STATE_VERSION + 1);
@@ -438,20 +438,28 @@ fn state_versions_twelve_to_sixteen_are_known_everywhere_and_the_next_one_is_not
     let mut s = state();
     assert_eq!(AWS_SSM_STATE_VERSION, DATABASE_SOURCE_STATE_VERSION + 1);
     assert_eq!(AWS_RDS_STATE_VERSION, AWS_SSM_STATE_VERSION + 1);
-    for known in [DATABASE_STATE_VERSION, DATABASE_ROUTE_STATE_VERSION, DATABASE_SOURCE_STATE_VERSION, AWS_SSM_STATE_VERSION, AWS_RDS_STATE_VERSION] {
+    assert_eq!(GOOGLE_PROFILE_STATE_VERSION, AWS_RDS_STATE_VERSION + 1);
+    for known in [
+        DATABASE_STATE_VERSION,
+        DATABASE_ROUTE_STATE_VERSION,
+        DATABASE_SOURCE_STATE_VERSION,
+        AWS_SSM_STATE_VERSION,
+        AWS_RDS_STATE_VERSION,
+        GOOGLE_PROFILE_STATE_VERSION,
+    ] {
         s.version = known;
         assert!(validate_state(&s).is_ok());
         assert!(matches!(decode_state(&serde_json::to_string(&s).unwrap()), Ok(DecodedState::V3(got)) if *got == s));
         assert!(crate::sync::record_repository::snapshot(&s).is_ok());
     }
-    s.version = AWS_RDS_STATE_VERSION + 1;
+    s.version = GOOGLE_PROFILE_STATE_VERSION + 1;
     assert!(matches!(
         validate_state(&s),
-        Err(RecordValidationError::UnsupportedSchema { kind: "state", found: 17 })
+        Err(RecordValidationError::UnsupportedSchema { kind: "state", found: 18 })
     ));
     assert!(matches!(
         decode_state(&serde_json::to_string(&s).unwrap()),
-        Err(RecordValidationError::UnsupportedSchema { kind: "state", found: 17 })
+        Err(RecordValidationError::UnsupportedSchema { kind: "state", found: 18 })
     ));
     assert!(crate::sync::record_repository::snapshot(&s).is_err());
 }

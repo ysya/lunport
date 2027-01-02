@@ -145,6 +145,7 @@ fn what_connecting_or_locking_reads_marks_a_running_database_changed() {
         SavedDatabase { instance: "billing-pg".into(), ..running.clone() },
         SavedDatabase { account: Some("ops@example.com".into()), ..running.clone() },
         SavedDatabase { account: None, ..running.clone() },
+        SavedDatabase { profile: Some("acme".into()), ..running.clone() },
         SavedDatabase { environment: DatabaseEnvironment::Staging, ..running.clone() },
         SavedDatabase { pam: None, ..running.clone() },
         SavedDatabase { pam: Some(PamCheck { duration_secs: 3600, ..running.pam.clone().unwrap() }), ..running.clone() },
@@ -724,15 +725,16 @@ impl Pam {
 }
 
 impl GcpClient for Pam {
-    fn login_profile(&self, _: Option<&str>, _: &str) -> Result<LoginProfile, GcpError> {
+    fn login_profile(&self, _: &crate::gcp::GoogleIdentity, _: &str) -> Result<LoginProfile, GcpError> {
         panic!("a grant read never reads OS Login")
     }
 
-    fn import_ssh_public_key(&self, _: Option<&str>, _: &str, _: &str) -> Result<LoginProfile, GcpError> {
+    fn import_ssh_public_key(&self, _: &crate::gcp::GoogleIdentity, _: &str, _: &str) -> Result<LoginProfile, GcpError> {
         panic!("a grant read never imports a key")
     }
 
-    fn grants(&self, account: Option<&str>, entitlement: &str) -> Result<Vec<Grant>, GcpError> {
+    fn grants(&self, who: &crate::gcp::GoogleIdentity, entitlement: &str) -> Result<Vec<Grant>, GcpError> {
+        let account = who.account.as_deref();
         self.searched.lock().unwrap().push((account.map(str::to_string), entitlement.to_string()));
         let id = entitlement.rsplit('/').next().unwrap();
         match self.answers.lock().unwrap().get(id) {
@@ -742,11 +744,11 @@ impl GcpClient for Pam {
         }
     }
 
-    fn create_grant(&self, _: Option<&str>, _: &str, _: u32, _: &str) -> Result<Grant, GcpError> {
+    fn create_grant(&self, _: &crate::gcp::GoogleIdentity, _: &str, _: u32, _: &str) -> Result<Grant, GcpError> {
         panic!("a grant read never requests a grant")
     }
 
-    fn get_grant(&self, _: Option<&str>, _: &str) -> Result<Grant, GcpError> {
+    fn get_grant(&self, _: &crate::gcp::GoogleIdentity, _: &str) -> Result<Grant, GcpError> {
         panic!("a grant read never reads a grant back")
     }
 }
@@ -776,6 +778,7 @@ fn a_databases_grant_is_read_the_way_a_hosts_is() {
             zone: "asia-east1-b".into(),
             instance: "jumpbox".into(),
             interface: "nic0".into(),
+            profile: None,
             account: database.account.clone(),
             os_login: false,
             pam: database.pam.clone(),
@@ -856,15 +859,16 @@ impl Instances {
 }
 
 impl SqlAdmin for Instances {
-    fn connect_settings(&self, _: Option<&str>, _: &InstanceRef) -> Result<ConnectSettings, GcpError> {
+    fn connect_settings(&self, _: &crate::gcp::GoogleIdentity, _: &InstanceRef) -> Result<ConnectSettings, GcpError> {
         panic!("listing instances never reads connect settings")
     }
 
-    fn ephemeral_cert(&self, _: Option<&str>, _: &InstanceRef, _: &EphemeralKey) -> Result<EphemeralCert, GcpError> {
+    fn ephemeral_cert(&self, _: &crate::gcp::GoogleIdentity, _: &InstanceRef, _: &EphemeralKey) -> Result<EphemeralCert, GcpError> {
         panic!("listing instances never asks for a certificate")
     }
 
-    fn list_instances(&self, account: Option<&str>, project: &str) -> Result<Vec<InstanceSummary>, GcpError> {
+    fn list_instances(&self, who: &crate::gcp::GoogleIdentity, project: &str) -> Result<Vec<InstanceSummary>, GcpError> {
+        let account = who.account.as_deref();
         self.asked.lock().unwrap().push((account.map(str::to_string), project.to_string()));
         self.answer.clone()
     }
@@ -878,19 +882,19 @@ fn instance(name: &str, iam_authentication: bool) -> InstanceSummary {
 fn the_instance_picker_lists_what_the_api_lists_for_the_account_and_project() {
     let found = vec![instance("orders-pg", true), instance("reports-pg", false)];
     let sql = Instances::answering(Ok(found.clone()));
-    assert_eq!(list_instances(&sql, Some("frank@example.com"), "acme-prod-123456"), Ok(found.clone()));
+    assert_eq!(list_instances(&sql, &GoogleIdentity::new(None, Some("frank@example.com")), "acme-prod-123456"), Ok(found.clone()));
     // No account asks for gcloud's active one.
-    assert_eq!(list_instances(&sql, None, "acme-dev-654321"), Ok(found));
+    assert_eq!(list_instances(&sql, &GoogleIdentity::new(None, None), "acme-dev-654321"), Ok(found));
     assert_eq!(sql.asked(), vec![(Some("frank@example.com".to_string()), "acme-prod-123456".to_string()), (None, "acme-dev-654321".to_string())]);
     // A project with no PostgreSQL instance lists none.
-    assert_eq!(list_instances(&Instances::answering(Ok(Vec::new())), None, "acme-dev-654321"), Ok(Vec::new()));
+    assert_eq!(list_instances(&Instances::answering(Ok(Vec::new())), &GoogleIdentity::new(None, None), "acme-dev-654321"), Ok(Vec::new()));
 }
 
 #[test]
 fn a_project_that_is_not_one_lists_none_and_asks_google_nothing() {
     let sql = Instances::answering(Ok(vec![instance("orders-pg", true)]));
     for project in ["", "acme", "ACME-PROD-123456", "acme-prod-", "acme prod 123456", "../acme-prod-123456", "acme-prod-123456/instances", "projects/acme-prod-123456", "acme-prod-123456?x=1"] {
-        assert_eq!(list_instances(&sql, Some("frank@example.com"), project), Ok(Vec::new()), "{project:?}");
+        assert_eq!(list_instances(&sql, &GoogleIdentity::new(None, Some("frank@example.com")), project), Ok(Vec::new()), "{project:?}");
     }
     assert!(sql.asked().is_empty());
 }
@@ -901,16 +905,16 @@ fn an_account_that_is_not_an_address_is_refused_before_google_is_asked() {
     let refusal = Err("Enter the Google account as an email address.".to_string());
     // The account names a directory under gcloud's config, so only an address can be one.
     for account in ["", "frank", "frank@example", "../frank@example.com", " frank@example.com", "frank/ops@example.com"] {
-        assert_eq!(list_instances(&sql, Some(account), "acme-prod-123456"), refusal, "{account:?}");
+        assert_eq!(list_instances(&sql, &GoogleIdentity::new(None, Some(account)), "acme-prod-123456"), refusal, "{account:?}");
     }
     // The account is judged first, as for the entitlement suggestions.
-    assert_eq!(list_instances(&sql, Some("frank"), "acme"), refusal);
+    assert_eq!(list_instances(&sql, &GoogleIdentity::new(None, Some("frank")), "acme"), refusal);
     assert!(sql.asked().is_empty());
 }
 
 #[test]
 fn a_listing_that_fails_reads_as_the_sentence_that_says_why_the_list_is_empty() {
-    let failing = |error: GcpError| list_instances(&Instances::answering(Err(error)), Some("frank@example.com"), "acme-dev-654321");
+    let failing = |error: GcpError| list_instances(&Instances::answering(Err(error)), &GoogleIdentity::new(None, Some("frank@example.com")), "acme-dev-654321");
     let disabled = "The Cloud SQL Admin API is not enabled in acme-dev-654321. Enable it in the Google Cloud console, then try again.";
     assert_eq!(
         failing(GcpError::Refused { api: "Cloud SQL Admin", message: disabled.into() }),

@@ -53,7 +53,7 @@ pub(in crate::sync) fn candidate_version(candidate: &SyncStateV3) -> u32 {
         version = transports::SYNC_STATE_VERSION.max(transports::state_version(candidate));
     }
     if crate::sync::pam_records::has_data(candidate) {
-        version = version.max(crate::sync::pam_records::STATE_VERSION);
+        version = version.max(crate::sync::pam_records::state_version(candidate));
     }
     if crate::sync::databases::has_data(candidate) {
         version = version.max(crate::sync::databases::state_version(candidate));

@@ -12,6 +12,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use zeroize::Zeroizing;
 
+use super::profiles::{GoogleIdentity, Profiles};
 use crate::ssh::Secret;
 
 /// Google's OAuth 2.0 token endpoint.
@@ -35,10 +36,10 @@ impl fmt::Debug for Token {
     }
 }
 
-/// Where access tokens come from. `account` names a Google account (an email) or asks for the default one. Called from blocking
+/// Where access tokens come from. `who` names a profile's Google account (an email) or asks for the profile's default one. Called from blocking
 /// code (the broker's threads, `spawn_blocking` in the engine); may take a network round trip.
 pub trait TokenSource: Send + Sync {
-    fn access_token(&self, account: Option<&str>) -> Result<Token, AuthError>;
+    fn access_token(&self, who: &GoogleIdentity) -> Result<Token, AuthError>;
 
     /// Drops every token kept for later: gcloud's credentials changed (an account signed in, removed or made active from the Google
     /// Cloud page), so a token kept from before may belong to a sign-in that is gone.
@@ -62,6 +63,15 @@ pub enum AuthError {
     Http { status: u16 },
     /// The token service could not be reached, or answered nonsense.
     Network(String),
+    /// A record names a profile this computer has no gcloud directory for. Nothing else is tried in its place.
+    ProfileNotSetUp { profile: String },
+    /// The gcloud directory chosen for the profile is not there.
+    ProfileFolderMissing { profile: String },
+    /// The profiles kept on this computer could not be read.
+    ProfilesUnreadable,
+    /// What went wrong in the named profile `profile`. Its sentence names the profile and not its directory, which stays on this computer,
+    /// nor a gcloud command, which would act on the default profile.
+    InProfile { profile: String, error: Box<AuthError> },
 }
 
 impl AuthError {
@@ -70,7 +80,26 @@ impl AuthError {
         match self {
             AuthError::Network(_) => true,
             AuthError::Http { status } => *status >= 500,
+            AuthError::InProfile { error, .. } => error.is_retryable(),
             _ => false,
+        }
+    }
+
+    /// The failure itself, whichever profile it happened in.
+    pub fn cause(&self) -> &AuthError {
+        match self {
+            AuthError::InProfile { error, .. } => error.cause(),
+            error => error,
+        }
+    }
+
+    /// The failure as it reads for `profile` (the default one needs no naming; the network is no profile's fault).
+    fn in_profile(self, profile: Option<&str>) -> AuthError {
+        match (profile, &self) {
+            (Some(profile), AuthError::NoCredentials { .. } | AuthError::NoAccount { .. } | AuthError::Unsupported { .. } | AuthError::Malformed { .. } | AuthError::SignInExpired { .. }) => {
+                AuthError::InProfile { profile: profile.to_string(), error: Box::new(self) }
+            }
+            _ => self,
         }
     }
 }
@@ -98,6 +127,32 @@ impl fmt::Display for AuthError {
             }
             AuthError::Http { status } => write!(f, "Google's token service answered {status}."),
             AuthError::Network(text) => write!(f, "Google's token service could not be reached: {text}."),
+            AuthError::ProfileNotSetUp { profile } => {
+                write!(f, "The Google Cloud profile “{profile}” is not set up on this computer. Add it on the Google Cloud page and choose its gcloud folder.")
+            }
+            AuthError::ProfileFolderMissing { profile } => {
+                write!(f, "The gcloud folder of the Google Cloud profile “{profile}” is not available. Choose its folder again on the Google Cloud page.")
+            }
+            AuthError::ProfilesUnreadable => f.write_str("Lunport could not read the Google Cloud profiles saved on this computer."),
+            AuthError::InProfile { profile, error } => match error.cause() {
+                AuthError::NoCredentials { account: Some(account), .. } => {
+                    write!(f, "{account} is not signed in to the Google Cloud profile “{profile}”. Sign in to that profile on the Google Cloud page.")
+                }
+                AuthError::NoCredentials { account: None, .. } => {
+                    write!(f, "Nobody is signed in to the Google Cloud profile “{profile}”. Sign in to that profile on the Google Cloud page.")
+                }
+                AuthError::NoAccount { .. } => {
+                    write!(f, "The Google Cloud profile “{profile}” names no Google account. Sign in to that profile, or choose its Google account where the profile is chosen.")
+                }
+                AuthError::Unsupported { kind, .. } => {
+                    write!(f, "The Google Cloud profile “{profile}” holds {kind} credentials, which Lunport does not use. Sign in to that profile on the Google Cloud page.")
+                }
+                AuthError::Malformed { .. } => write!(f, "Lunport cannot read the credentials in the Google Cloud profile “{profile}”."),
+                AuthError::SignInExpired { account } => {
+                    write!(f, "Google sign-in for {account} in the profile “{profile}” has expired or was revoked. Sign in again on the Google Cloud page and connect again.")
+                }
+                error => write!(f, "{error}"),
+            },
         }
     }
 }
@@ -263,47 +318,49 @@ impl Cached {
     }
 }
 
-/// Tokens from gcloud's credential files, refreshed through Google's token endpoint and cached per file.
+/// Tokens from gcloud's credential files, refreshed through Google's token endpoint and cached per file: two profiles signed in as the
+/// same account have a file each, and so a token each.
 pub struct FileStore {
-    config_dir: PathBuf,
-    /// `GOOGLE_APPLICATION_CREDENTIALS`.
-    adc_override: Option<PathBuf>,
+    profiles: Profiles,
     token_url: String,
     http: reqwest::blocking::Client,
     cache: Mutex<HashMap<PathBuf, Cached>>,
 }
 
 impl FileStore {
-    /// The store for this process: gcloud's directory from the environment and the home directory, Google's token endpoint.
+    /// The store for this process: this computer's profiles, Google's token endpoint.
     pub fn from_environment() -> FileStore {
-        let var = |name: &str| std::env::var(name).ok();
-        let home = dirs::home_dir();
-        let dir = config_dir(&var, home.as_deref(), cfg!(windows));
-        let adc = var("GOOGLE_APPLICATION_CREDENTIALS").filter(|value| !value.is_empty()).map(PathBuf::from);
-        FileStore::new(dir, adc, TOKEN_URL)
+        FileStore::over(Profiles::of_this_computer(), TOKEN_URL)
     }
 
+    /// A store over one gcloud directory, with no named profile.
+    #[cfg(test)]
     pub fn new(config_dir: PathBuf, adc_override: Option<PathBuf>, token_url: &str) -> FileStore {
+        FileStore::over(Profiles::at(config_dir, adc_override, None), token_url)
+    }
+
+    pub fn over(profiles: Profiles, token_url: &str) -> FileStore {
         let http = reqwest::blocking::Client::builder()
             .timeout(HTTP_TIMEOUT)
             .user_agent(user_agent())
             .build()
             .expect("the token client builds from fixed options");
-        FileStore { config_dir, adc_override, token_url: token_url.to_string(), http, cache: Mutex::new(HashMap::new()) }
+        FileStore { profiles, token_url: token_url.to_string(), http, cache: Mutex::new(HashMap::new()) }
     }
 
-    /// The credentials file for `account`: its legacy file; or, for the default, the active account's legacy file, then the ADC override,
-    /// then the ADC file. The first that exists decides.
-    fn credentials_file(&self, account: Option<&str>) -> Result<PathBuf, AuthError> {
-        let missing = || AuthError::NoCredentials { account: account.map(str::to_string), config_dir: self.config_dir.clone() };
-        if let Some(account) = account {
-            let path = legacy_credentials_path(&self.config_dir, account);
+    /// The credentials file for `who`, in its profile's directory: the account's legacy file; or, for the default account, the active
+    /// account's legacy file, then (for the default profile alone) the ADC override, then the ADC file. The first that exists decides.
+    fn credentials_file(&self, who: &GoogleIdentity) -> Result<PathBuf, AuthError> {
+        let config_dir = self.profiles.dir(who.profile.as_deref())?;
+        let missing = || AuthError::NoCredentials { account: who.account.clone(), config_dir: config_dir.clone() };
+        if let Some(account) = &who.account {
+            let path = legacy_credentials_path(&config_dir, account);
             return path.is_file().then_some(path).ok_or_else(missing);
         }
         let candidates = [
-            active_account(&self.config_dir).map(|active| legacy_credentials_path(&self.config_dir, &active)),
-            self.adc_override.clone(),
-            Some(self.config_dir.join(ADC_FILE)),
+            active_account(&config_dir).map(|active| legacy_credentials_path(&config_dir, &active)),
+            self.profiles.adc_override().filter(|_| who.profile.is_none()).map(Path::to_path_buf),
+            Some(config_dir.join(ADC_FILE)),
         ];
         candidates.into_iter().flatten().find(|path| path.is_file()).ok_or_else(missing)
     }
@@ -373,8 +430,14 @@ impl TokenSource for FileStore {
         self.cache.lock().unwrap_or_else(PoisonError::into_inner).clear();
     }
 
-    fn access_token(&self, account: Option<&str>) -> Result<Token, AuthError> {
-        let path = self.credentials_file(account)?;
+    fn access_token(&self, who: &GoogleIdentity) -> Result<Token, AuthError> {
+        self.token(who).map_err(|error| error.in_profile(who.profile.as_deref()))
+    }
+}
+
+impl FileStore {
+    fn token(&self, who: &GoogleIdentity) -> Result<Token, AuthError> {
+        let path = self.credentials_file(who)?;
         {
             let cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(cached) = cache.get(&path) {
@@ -383,7 +446,7 @@ impl TokenSource for FileStore {
                 }
             }
         }
-        let credentials = read_credentials(&path, account)?;
+        let credentials = read_credentials(&path, who.account.as_deref())?;
         let (token, lifetime) = self.refresh(&credentials)?;
         let account = credentials.account;
         let expires_at = Instant::now() + lifetime;
@@ -399,8 +462,8 @@ pub struct StaticToken(pub String);
 
 #[cfg(test)]
 impl TokenSource for StaticToken {
-    fn access_token(&self, account: Option<&str>) -> Result<Token, AuthError> {
-        Ok(Token { value: Zeroizing::new(self.0.clone()), account: account.unwrap_or("static@example.com").to_string(), expires_at: None })
+    fn access_token(&self, who: &GoogleIdentity) -> Result<Token, AuthError> {
+        Ok(Token { value: Zeroizing::new(self.0.clone()), account: who.account.as_deref().unwrap_or("static@example.com").to_string(), expires_at: None })
     }
 }
 
@@ -415,6 +478,10 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, text).unwrap();
         path
+    }
+
+    fn who(account: &str) -> GoogleIdentity {
+        GoogleIdentity::new(None, Some(account))
     }
 
     fn authorized_user(account: &str, refresh_token: &str) -> String {
@@ -544,7 +611,7 @@ mod tests {
         write(dir.path(), "legacy_credentials/frank@example.com/adc.json", &authorized_user("frank@example.com", "rt-frank"));
         let mut server = mockito::Server::new();
         let mock = token_mock(&mut server, "rt-frank", "ya29.frank");
-        let token = store(dir.path(), None, &server).access_token(Some("frank@example.com")).unwrap();
+        let token = store(dir.path(), None, &server).access_token(&who("frank@example.com")).unwrap();
         assert_eq!((token.account.as_str(), token.value.as_str()), ("frank@example.com", "ya29.frank"));
         mock.assert();
     }
@@ -556,11 +623,11 @@ mod tests {
         let mut server = mockito::Server::new();
         let mock = token_mock(&mut server, "rt-frank", "ya29.frank").expect(2);
         let store = store(dir.path(), None, &server);
-        store.access_token(Some("frank@example.com")).unwrap();
-        store.access_token(Some("frank@example.com")).unwrap();
+        store.access_token(&who("frank@example.com")).unwrap();
+        store.access_token(&who("frank@example.com")).unwrap();
         assert!(!mock.matched(), "the second call was answered from the cache");
         store.set_cached_expiry(&path, Instant::now() + Duration::from_secs(4 * 60));
-        store.access_token(Some("frank@example.com")).unwrap();
+        store.access_token(&who("frank@example.com")).unwrap();
         mock.assert();
     }
 
@@ -575,15 +642,15 @@ mod tests {
         let store = store(dir.path(), None, &server);
 
         let asked = SystemTime::now();
-        let fresh = store.access_token(Some("frank@example.com")).unwrap();
+        let fresh = store.access_token(&who("frank@example.com")).unwrap();
         let lifetime = fresh.expires_at.expect("a token from the token service has an end").duration_since(asked).expect("the end is ahead");
         assert!((Duration::from_secs(3598)..=Duration::from_secs(3601)).contains(&lifetime), "{lifetime:?}");
 
-        let cached = store.access_token(Some("frank@example.com")).unwrap();
+        let cached = store.access_token(&who("frank@example.com")).unwrap();
         assert_eq!(cached.expires_at, fresh.expires_at, "the cache answers with the end it was given, not with a new hour");
         let later = SystemTime::now() + Duration::from_secs(1000);
         store.set_cached_wall_expiry(&path, later);
-        let cached = store.access_token(Some("frank@example.com")).unwrap();
+        let cached = store.access_token(&who("frank@example.com")).unwrap();
         assert_eq!(cached.expires_at, Some(later), "the end is the cache's own");
         assert_eq!(cached.value.as_str(), "ya29.frank", "the cached token is the one that was refreshed");
     }
@@ -597,14 +664,14 @@ mod tests {
         let mut server = mockito::Server::new();
         let mock = token_mock(&mut server, "rt-frank", "ya29.frank").expect(2);
         let store = store(dir.path(), None, &server);
-        store.access_token(Some("frank@example.com")).unwrap();
+        store.access_token(&who("frank@example.com")).unwrap();
         // The monotonic clock was not touched, and still puts the end an hour away; the wall clock says the token ended an hour ago.
         store.set_cached_wall_expiry(&path, SystemTime::now() - Duration::from_secs(3600));
-        let again = store.access_token(Some("frank@example.com")).unwrap();
+        let again = store.access_token(&who("frank@example.com")).unwrap();
         let lifetime = again.expires_at.expect("the new token has an end").duration_since(SystemTime::now()).expect("the end is ahead");
         assert!(lifetime > Duration::from_secs(3000), "{lifetime:?}");
         // The new token is fresh by both clocks: this one comes from the cache.
-        store.access_token(Some("frank@example.com")).unwrap();
+        store.access_token(&who("frank@example.com")).unwrap();
         mock.assert();
     }
 
@@ -616,12 +683,12 @@ mod tests {
         let mut server = mockito::Server::new();
         let mock = token_mock(&mut server, "rt-frank", "ya29.frank").expect(2);
         let store = store(dir.path(), None, &server);
-        store.access_token(Some("frank@example.com")).unwrap();
+        store.access_token(&who("frank@example.com")).unwrap();
         store.set_cached_wall_expiry(&path, SystemTime::now() + Duration::from_secs(10 * 60));
-        store.access_token(Some("frank@example.com")).unwrap();
+        store.access_token(&who("frank@example.com")).unwrap();
         assert!(!mock.matched(), "ten minutes left: answered from the cache");
         store.set_cached_wall_expiry(&path, SystemTime::now() + Duration::from_secs(4 * 60));
-        store.access_token(Some("frank@example.com")).unwrap();
+        store.access_token(&who("frank@example.com")).unwrap();
         mock.assert();
     }
 
@@ -640,12 +707,12 @@ mod tests {
         write(dir.path(), "legacy_credentials/ops@example.com/adc.json", &authorized_user("ops@example.com", "rt-active"));
 
         // gcloud's active account first, as the editor promises, even when an ADC override and an ADC file exist.
-        let token = store(dir.path(), Some(override_file.clone()), &server).access_token(None).unwrap();
+        let token = store(dir.path(), Some(override_file.clone()), &server).access_token(&GoogleIdentity::default()).unwrap();
         assert_eq!((token.account.as_str(), token.value.as_str()), ("ops@example.com", "ya29.active"));
         std::fs::remove_file(dir.path().join("active_config")).unwrap();
-        let token = store(dir.path(), Some(override_file), &server).access_token(None).unwrap();
+        let token = store(dir.path(), Some(override_file), &server).access_token(&GoogleIdentity::default()).unwrap();
         assert_eq!((token.account.as_str(), token.value.as_str()), ("override@example.com", "ya29.override"));
-        let token = store(dir.path(), None, &server).access_token(None).unwrap();
+        let token = store(dir.path(), None, &server).access_token(&GoogleIdentity::default()).unwrap();
         assert_eq!((token.account.as_str(), token.value.as_str()), ("adc@example.com", "ya29.adc"));
     }
 
@@ -658,7 +725,7 @@ mod tests {
             r#"{"client_id":"cid.apps.googleusercontent.com","client_secret":"csecret","refresh_token":"rt-anon","type":"authorized_user"}"#,
         );
         let server = mockito::Server::new();
-        let error = store(dir.path(), None, &server).access_token(None).unwrap_err();
+        let error = store(dir.path(), None, &server).access_token(&GoogleIdentity::default()).unwrap_err();
         assert_eq!(error, AuthError::NoAccount { path: path.clone() });
         assert_eq!(
             error.to_string(),
@@ -673,8 +740,8 @@ mod tests {
         write(dir.path(), "legacy_credentials/other@example.com/adc.json", &authorized_user("other@example.com", "rt-other"));
         let server = mockito::Server::new();
         let store = store(dir.path(), None, &server);
-        assert_eq!(store.access_token(None).unwrap_err(), AuthError::NoCredentials { account: None, config_dir: dir.path().to_path_buf() });
-        let named = store.access_token(Some("frank@example.com")).unwrap_err();
+        assert_eq!(store.access_token(&GoogleIdentity::default()).unwrap_err(), AuthError::NoCredentials { account: None, config_dir: dir.path().to_path_buf() });
+        let named = store.access_token(&who("frank@example.com")).unwrap_err();
         assert_eq!(named, AuthError::NoCredentials { account: Some("frank@example.com".into()), config_dir: dir.path().to_path_buf() });
         assert!(named.to_string().contains("gcloud auth login frank@example.com"), "{named}");
         assert!(!named.is_retryable());
@@ -695,10 +762,10 @@ mod tests {
             .create();
         server.mock("POST", "/token").match_body(mockito::Matcher::UrlEncoded("refresh_token".into(), "rt-down".into())).with_status(503).create();
         let store = store(dir.path(), None, &server);
-        let expired = store.access_token(Some("expired@example.com")).unwrap_err();
+        let expired = store.access_token(&who("expired@example.com")).unwrap_err();
         assert_eq!(expired, AuthError::SignInExpired { account: "expired@example.com".into() });
         assert!(!expired.is_retryable());
-        let down = store.access_token(Some("down@example.com")).unwrap_err();
+        let down = store.access_token(&who("down@example.com")).unwrap_err();
         assert_eq!(down, AuthError::Http { status: 503 });
         assert!(down.is_retryable());
         assert!(!AuthError::Http { status: 400 }.is_retryable());
@@ -712,8 +779,8 @@ mod tests {
         let broken = write(dir.path(), "legacy_credentials/broken@example.com/adc.json", "{not json");
         let server = mockito::Server::new();
         let store = store(dir.path(), None, &server);
-        assert_eq!(store.access_token(Some("sa@example.com")).unwrap_err(), AuthError::Unsupported { path: service, kind: "service_account".into() });
-        assert_eq!(store.access_token(Some("broken@example.com")).unwrap_err(), AuthError::Malformed { path: broken });
+        assert_eq!(store.access_token(&who("sa@example.com")).unwrap_err(), AuthError::Unsupported { path: service, kind: "service_account".into() });
+        assert_eq!(store.access_token(&who("broken@example.com")).unwrap_err(), AuthError::Malformed { path: broken });
     }
 
     #[test]
@@ -737,7 +804,7 @@ mod tests {
         );
         assert_eq!(AuthError::Network("timed out".into()).to_string(), "Google's token service could not be reached: timed out.");
         assert_eq!(AuthError::Malformed { path: file.clone() }.to_string(), format!("{} is not a credentials file Lunport can read.", file.display()));
-        let token = StaticToken("ya29.secret".into()).access_token(None).unwrap();
+        let token = StaticToken("ya29.secret".into()).access_token(&GoogleIdentity::default()).unwrap();
         assert_eq!(token.account, "static@example.com");
         assert!(!format!("{token:?}").contains("ya29.secret"), "a token never prints its value");
     }
