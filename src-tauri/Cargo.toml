@@ -108,6 +108,9 @@ russh-sftp = "=3.0.1"
 # `signal`: `lunport connect` follows the terminal's size (SIGWINCH), stops cleanly on SIGINT, SIGTERM, SIGHUP and SIGQUIT, and puts the
 # terminal back for Ctrl-Z (SIGTSTP) and sets it again when it continues (SIGCONT) (src/cli/run.rs).
 tokio = { version = "1.52", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal"] }
+# Lunport's own device in a tailnet (src/tailscale/), from a fork with the fixes Lunport needs. Pinned to a commit. Its `ssh` feature
+# stays off: it brings another russh.
+tailscale = { git = "https://github.com/ysya/tailscale-rs", rev = "239c1e5c9d929313b50cba74ae936e177306c371", default-features = false }
 bytes = "1"
 postgres-protocol = "0.6"
 tokio-postgres = { version = "0.7.18", default-features = false }
@@ -121,6 +124,9 @@ mockito = "1"
 # Certificate authorities and certificates for the Cloud SQL TLS tests, made when a test runs; aws-lc-rs as rustls uses, not rcgen's
 # default ring.
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+# The desktop compiles in ring beside aws-lc-rs (GPUI's HTTP client brings it), and with two providers rustls has no default. Tests get
+# both too, so that a connection that names no provider fails in them and not first in the app.
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 
 [target.'cfg(any(target_os = "macos", windows, target_os = "linux"))'.dependencies]
 # Use the same login item format in the native desktop.
