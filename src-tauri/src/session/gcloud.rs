@@ -129,7 +129,7 @@ pub fn finished(action: &AccountAction, before: &[String], after: &[String], std
 pub fn perform(action: &AccountAction, path: PathBuf, profile: Option<&str>, dir: &Path, tokens: &dyn auth::TokenSource, cancel: &AtomicBool, on_url: &mut dyn FnMut(String)) -> Result<AccountActionView, String> {
     let args = action.args()?;
     let before = listed_accounts(dir);
-    let run = cli::Run { path, args, bound: action.bound(), config_dir: profile.map(|_| dir.to_path_buf()) };
+    let run = cli::Run { path, args, bound: action.bound(), config_dir: profile.map(|_| dir.to_path_buf()), env: &[] };
     let output = cli::run(&run, cancel, &mut |line| {
         if let Some(url) = cli::sign_in_url(line) {
             on_url(url);

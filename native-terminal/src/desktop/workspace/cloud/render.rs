@@ -152,6 +152,22 @@ fn link(id: impl Into<ElementId>, label: &'static str, disabled: bool, cx: &App)
         .child(label)
 }
 
+/// What to do about a gcloud that is missing or does not start.
+fn install_hint(cx: &App) -> Div {
+    div()
+        .min_w_0()
+        .flex()
+        .flex_wrap()
+        .items_baseline()
+        .text_size(rems(0.875))
+        .child(
+            link("cloud-install-gcloud", tr("Install the Google Cloud CLI"), false, cx)
+                .hover(|link| link.underline())
+                .on_click(|_, _, cx| cx.open_url(INSTALL_URL)),
+        )
+        .child(tr(", then press Check again."))
+}
+
 impl CloudDocument {
     fn tab_index(&self) -> usize {
         TABS.iter().position(|(page, _)| *page == self.page).unwrap_or(0)
@@ -161,7 +177,8 @@ impl CloudDocument {
     fn accounts_panel(&self, cx: &mut Context<Self>) -> Div {
         let data = self.accounts.as_ref();
         let gcloud = data.and_then(|data| data.cli.clone());
-        let usable = gcloud.is_some() && !self.busy() && self.running.is_none();
+        let starts = gcloud.as_ref().is_some_and(|gcloud| gcloud.starts.is_ok());
+        let usable = starts && !self.busy() && self.running.is_none();
         let failed = data
             .is_none()
             .then(|| self.error.clone())
@@ -183,34 +200,39 @@ impl CloudDocument {
             (None, None) => quiet(tr("Looking for gcloud…"), cx),
             (None, Some(_)) => {
                 let place = match &gcloud {
-                    Some(path) => div()
-                        .min_w_0()
-                        .flex()
-                        .flex_wrap()
-                        .items_baseline()
-                        .gap(rems(0.3))
-                        .text_size(rems(0.875))
-                        .child(tr("gcloud found at"))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .font_family(ui::mono(cx))
-                                .text_size(rems(0.75))
-                                .child(path.clone()),
-                        ),
+                    Some(gcloud) => {
+                        let at = div()
+                            .min_w_0()
+                            .flex()
+                            .flex_wrap()
+                            .items_baseline()
+                            .gap(rems(0.3))
+                            .text_size(rems(0.875))
+                            .child(tr("gcloud found at"))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .font_family(ui::mono(cx))
+                                    .text_size(rems(0.75))
+                                    .child(gcloud.path.display().to_string()),
+                            );
+                        let found = div().min_w_0().flex().flex_col().gap(rems(0.25)).child(at);
+                        match &gcloud.starts {
+                            Ok(version) => found.children(version.clone().map(|version| small(version, cx))),
+                            Err(why) => found
+                                .child(failure(tr("It does not start, so Lunport cannot sign in or change accounts.").to_owned(), 0.875, cx))
+                                .children((!why.is_empty()).then(|| small(why.clone(), cx)))
+                                .child(install_hint(cx)),
+                        }
+                    }
                     None => div()
                         .min_w_0()
                         .flex()
                         .flex_wrap()
                         .items_baseline()
                         .text_size(rems(0.875))
-                        .child("Lunport could not find gcloud on this computer.\u{a0}")
-                        .child(
-                            link("cloud-install-gcloud", tr("Install the Google Cloud CLI"), false, cx)
-                                .hover(|link| link.underline())
-                                .on_click(|_, _, cx| cx.open_url(INSTALL_URL)),
-                        )
-                        .child(tr(", then press Check again.")),
+                        .child(format!("{}\u{a0}", tr("Lunport could not find gcloud on this computer.")))
+                        .child(install_hint(cx)),
                 };
                 div()
                     .flex()

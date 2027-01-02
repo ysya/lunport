@@ -17,6 +17,9 @@ use std::time::{Duration, Instant};
 /// How long the login shell may take to say where gcloud is.
 const SHELL_BOUND: Duration = Duration::from_secs(5);
 
+/// How long gcloud may take to say its version, the first time after an update included.
+const START_BOUND: Duration = Duration::from_secs(10);
+
 /// The file names gcloud's executable has here.
 fn executable_names(windows: bool) -> &'static [&'static str] {
     if windows {
@@ -147,9 +150,28 @@ pub fn locate() -> Option<PathBuf> {
     located.clone()
 }
 
-/// Forgets where gcloud was, so the next `locate` looks again (the page's **Check again**).
+/// Forgets where gcloud was and that it started, so that both are looked at again (the page's **Check again**).
 pub fn relocate() {
     *LOCATED.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    *STARTED.lock().unwrap_or_else(PoisonError::into_inner) = None;
+}
+
+/// The gcloud that started for `installed`, with its version, for the app's run.
+static STARTED: Mutex<Option<(PathBuf, String)>> = Mutex::new(None);
+
+/// gcloud on this computer and whether it starts, or none when `locate` finds none. Once it has started it is not asked again until
+/// `relocate`, or until it is another file; one that does not start is asked every time, since the person may have repaired it.
+pub fn installed() -> Option<Installed> {
+    let path = locate()?;
+    let known = STARTED.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    if let Some((_, version)) = known.filter(|(started, _)| *started == path) {
+        return Some(Installed { path, starts: Ok(Some(version)) });
+    }
+    let starts = starts(&path, START_BOUND);
+    if let Ok(Some(version)) = &starts {
+        *STARTED.lock().unwrap_or_else(PoisonError::into_inner) = Some((path.clone(), version.clone()));
+    }
+    Some(Installed { path, starts })
 }
 
 /// One gcloud run: the executable, its arguments (never one string a shell would split), how long it may take and the configuration
@@ -161,6 +183,8 @@ pub struct Run {
     pub bound: Duration,
     /// A named profile's directory; `None` leaves gcloud to find its own, as in a terminal.
     pub config_dir: Option<PathBuf>,
+    /// What else its environment says.
+    pub env: &'static [(&'static str, &'static str)],
 }
 
 /// What of Lunport's own environment would have gcloud work as another account than the one the directory it is given holds: an active
@@ -234,6 +258,35 @@ pub fn sign_in_url(line: &str) -> Option<String> {
     line.split_whitespace().find(|word| word.starts_with("https://accounts.google.com/")).map(str::to_string)
 }
 
+/// gcloud on this computer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Installed {
+    pub path: PathBuf,
+    /// Whether it starts (`starts`).
+    pub starts: Result<Option<String>, String>,
+}
+
+/// A run that only asks gcloud its version leaves no log behind and asks Google nothing.
+const QUIET: &[(&str, &str)] = &[
+    ("CLOUDSDK_CORE_DISABLE_FILE_LOGGING", "1"),
+    ("CLOUDSDK_CORE_DISABLE_USAGE_REPORTING", "1"),
+    ("CLOUDSDK_COMPONENT_MANAGER_DISABLE_UPDATE_CHECK", "1"),
+    ("CLOUDSDK_SURVEY_DISABLE_PROMPTS", "1"),
+];
+
+/// Whether the gcloud at `path` starts, as `run` would start it: the version it gives, or what it says is wrong (empty when it names no
+/// error). Being there is not enough: gcloud needs a Python it supports. `Ok(None)` when it cannot be told, since gcloud took longer than
+/// `bound` or is running an action already; it may well work then.
+pub fn starts(path: &Path, bound: Duration) -> Result<Option<String>, String> {
+    let version = Run { path: path.to_path_buf(), args: vec!["version".into()], bound, config_dir: None, env: QUIET };
+    match run(&version, &AtomicBool::new(false), &mut |_| {}) {
+        Ok(output) => Ok(output.stdout.lines().map(str::trim).find(|line| line.starts_with("Google Cloud SDK ")).map(str::to_string)),
+        Err(CliError::Busy | CliError::Cancelled | CliError::TimedOut { .. }) => Ok(None),
+        Err(CliError::Failed { line }) => Err(line),
+        Err(CliError::Spawn(reason)) => Err(reason),
+    }
+}
+
 /// Whether a run is going on: gcloud's actions change gcloud's own files, so they never overlap.
 static RUNNING: AtomicBool = AtomicBool::new(false);
 
@@ -263,7 +316,7 @@ impl Drop for Turn {
 pub fn run(run: &Run, cancel: &AtomicBool, on_line: &mut dyn FnMut(&str)) -> Result<Output, CliError> {
     let _turn = Turn::take().ok_or(CliError::Busy)?;
     let mut command = crate::process::background_command(&run.path);
-    command.args(&run.args).env("CLOUDSDK_CORE_DISABLE_PROMPTS", "1").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    command.args(&run.args).env("CLOUDSDK_CORE_DISABLE_PROMPTS", "1").envs(run.env.iter().copied()).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     if !cfg!(windows) {
         if let Some(path) = child_path(std::env::var_os("PATH").as_deref(), &run.path, dirs::home_dir().as_deref()) {
             command.env("PATH", path);
@@ -471,6 +524,26 @@ mod tests {
         assert_eq!(child_path(None, &gcloud, Some(&home)), None, "without a PATH the system's own default stands");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_gcloud_that_is_there_may_still_not_start() {
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        let root = tempfile::tempdir().unwrap();
+        let bound = Duration::from_secs(10);
+        let good = script(root.path(), "good", "test \"$*\" = version && test \"$CLOUDSDK_CORE_DISABLE_FILE_LOGGING\" = 1 && printf 'Google Cloud SDK 596.0.1\\r\\nbq 2.1.43\\n'");
+        assert_eq!(starts(&good, bound), Ok(Some("Google Cloud SDK 596.0.1".into())));
+        let old_python = script(root.path(), "old", "echo 'ERROR: gcloud failed to load. You are running gcloud with Python 3.9.' >&2; echo 'more' >&2; exit 1");
+        assert_eq!(starts(&old_python, bound), Err("gcloud failed to load. You are running gcloud with Python 3.9.".into()));
+        let silent = script(root.path(), "silent", "exit 1");
+        assert_eq!(starts(&silent, bound), Err(String::new()), "it fails without an error of its own");
+        let not_a_program = root.path().join("gone");
+        assert!(starts(&not_a_program, bound).is_err_and(|why| !why.is_empty()));
+        let slow = script(root.path(), "slow", "sleep 5");
+        assert_eq!(starts(&slow, Duration::from_millis(300)), Ok(None), "a slow one may still work");
+        let _turn = Turn::take().unwrap();
+        assert_eq!(starts(&old_python, bound), Ok(None), "gcloud is running something else, so it starts");
+    }
+
     /// gcloud is a script that looks for its Python on `PATH`, for the default profile's folder as for a named one's.
     #[cfg(unix)]
     #[test]
@@ -507,7 +580,7 @@ mod tests {
 
     #[cfg(unix)]
     fn quick(path: PathBuf, args: &[&str], bound: Duration) -> Run {
-        Run { path, args: args.iter().map(|arg| arg.to_string()).collect(), bound, config_dir: None }
+        Run { path, args: args.iter().map(|arg| arg.to_string()).collect(), bound, config_dir: None, env: &[] }
     }
 
     #[cfg(unix)]

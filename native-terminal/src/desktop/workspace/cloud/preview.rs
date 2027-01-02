@@ -38,7 +38,11 @@ fn sign_ins(found: bool) -> CloudSignIns {
         profiles.push(profile(Some(ACME), ProfileFolder::Ready("/home/frank/acme/gcloud".into()), 2, Some(held), OPS));
         profiles.push(profile(Some(PARTNER), ProfileFolder::NotSetUp, 1, None, ""));
     }
-    CloudSignIns { cli: found.then(|| "/opt/homebrew/bin/gcloud".into()), profiles }
+    let gcloud = InstalledGcloud {
+        path: "/opt/homebrew/bin/gcloud".into(),
+        starts: Ok(Some("Google Cloud SDK 596.0.1".into())),
+    };
+    CloudSignIns { cli: found.then_some(gcloud), profiles }
 }
 
 /// The preview's library, with a route on each host when `routes`: the first synced, the second kept on this computer.
@@ -189,6 +193,11 @@ pub(super) fn show(doc: &mut CloudDocument, state: &str, w: &mut Window, cx: &mu
     doc.overview = Some(overview(doc.library.as_ref()));
     match state {
         "no-gcloud" => doc.accounts = Some(sign_ins(false)),
+        "broken-gcloud" => {
+            if let Some(gcloud) = doc.accounts.as_mut().and_then(|accounts| accounts.cli.as_mut()) {
+                gcloud.starts = Err("gcloud failed to load. You are running gcloud with Python 3.9, which is no longer supported by gcloud.".into());
+            }
+        }
         "loading" => {
             doc.accounts = None;
             doc.pending = Some(waiting(false, None));

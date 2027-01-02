@@ -25,7 +25,7 @@ pub(in super::super) fn smoke(w: &mut Window, cx: &mut App) {
             profile: CloudProfile { name: name.map(str::to_owned), folder, uses: 1 },
         };
         v.accounts = Some(CloudSignIns {
-            cli: Some("gcloud".into()),
+            cli: Some(InstalledGcloud { path: "gcloud".into(), starts: Ok(None) }),
             profiles: vec![
                 held(None, ProfileFolder::Ready("/home/frank/.config/gcloud".into())),
                 held(Some("acme"), ProfileFolder::Ready("/home/frank/acme/gcloud".into())),

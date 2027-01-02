@@ -5,7 +5,10 @@ use std::{
     path::PathBuf,
 };
 
-use super::{cli, CloudAccounts, DesktopCore, GcloudAccountsView};
+use super::{
+    cli::{self, Installed},
+    CloudAccounts, DesktopCore, GcloudAccountsView,
+};
 use crate::{
     gcp::{
         auth::AuthError,
@@ -48,9 +51,10 @@ pub struct ProfileAccounts {
     pub accounts: Option<Result<GcloudAccountsView, String>>,
 }
 
-/// Every profile of this computer with its accounts, and where gcloud is.
+/// Every profile of this computer with its accounts, and the gcloud that changes them: where it is and whether it starts; none when Lunport
+/// does not find it.
 pub struct CloudSignIns {
-    pub cli: Option<String>,
+    pub cli: Option<Installed>,
     pub profiles: Vec<ProfileAccounts>,
 }
 
@@ -78,9 +82,15 @@ impl DesktopCore {
         if relocate {
             cli::relocate();
         }
+        self.sign_ins(runtime, cli::installed)
+    }
+
+    /// The same with the gcloud that `gcloud` finds, which is asked while the accounts are read.
+    fn sign_ins(&self, runtime: &tokio::runtime::Handle, gcloud: impl FnOnce() -> Option<Installed> + Send) -> Result<CloudSignIns, String> {
         let profiles = self.cloud_profiles()?;
         let read = |profile: &CloudProfile| self.cloud_accounts(runtime, profile.name.as_deref(), false).map(|CloudAccounts { accounts, .. }| accounts);
-        let profiles = std::thread::scope(|scope| {
+        Ok(std::thread::scope(|scope| {
+            let gcloud = scope.spawn(gcloud);
             let reading: Vec<_> = profiles
                 .into_iter()
                 .map(|profile| {
@@ -91,15 +101,15 @@ impl DesktopCore {
                     (profile, accounts)
                 })
                 .collect();
-            reading
+            let profiles = reading
                 .into_iter()
                 .map(|(profile, accounts)| ProfileAccounts {
                     profile,
                     accounts: accounts.map(|read| read.join().unwrap_or_else(|_| Err("The accounts could not be read.".into()))),
                 })
-                .collect()
-        });
-        Ok(CloudSignIns { cli: cli::locate().map(|path| path.display().to_string()), profiles })
+                .collect();
+            CloudSignIns { cli: gcloud.join().unwrap_or_default(), profiles }
+        }))
     }
 
     /// Saves, on this computer only, the typed `folder` as the gcloud configuration folder of a new profile `name`, or with `replace` of the

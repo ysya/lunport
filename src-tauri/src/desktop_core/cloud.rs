@@ -15,7 +15,7 @@ use std::{
 };
 
 mod profiles;
-pub use crate::gcp::{profiles::validate_name as check_profile_name, GoogleIdentity};
+pub use crate::gcp::{cli::Installed as InstalledGcloud, profiles::validate_name as check_profile_name, GoogleIdentity};
 pub use profiles::{CloudProfile, CloudSignIns, ProfileAccounts, ProfileFolder};
 
 pub use crate::session::{
