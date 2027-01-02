@@ -9,11 +9,12 @@ use super::database_url::{self, CaFiles, ParsedUrl};
 use super::database_upstream::CloudSqlUpstream;
 use super::auth::label;
 use super::auth_window::{NativeOwner};
-use super::pam::checked_account;
+use super::pam::checked_google;
 use super::protocol::{AiAsker, HostQuery};
 use super::transports::{pam_status_for, PamStatusView};
 use crate::gcp::cloudsql::{InstanceSummary, SqlAdmin};
 use crate::gcp::rest::GcpClient;
+use crate::gcp::GoogleIdentity;
 use crate::os_auth::{self, UnlockMethod};
 use crate::{
     error::AppError,
@@ -103,12 +104,12 @@ pub struct DatabaseView {
 }
 
 /// Whether `saved` differs from `running`, the database a port started with, in anything connecting or locking reads: where the instance
-/// is, how it is reached (its network and the host it connects through), the Google account, the environment, the grant check and the
-/// local port. Its name and its default database are only shown.
+/// is, how it is reached (its network and the host it connects through), the Google Cloud profile and account, the environment, the grant
+/// check and the local port. Its name and its default database are only shown.
 fn changed_for_port(running: &SavedDatabase, saved: &SavedDatabase) -> bool {
     let (was, now) = (running, saved);
-    was.server != now.server || (&was.project, &was.region, &was.instance, was.network, &was.via_host, &was.account, was.environment, &was.pam, was.local_port)
-        != (&now.project, &now.region, &now.instance, now.network, &now.via_host, &now.account, now.environment, &now.pam, now.local_port)
+    was.server != now.server || (&was.project, &was.region, &was.instance, was.network, &was.via_host, was.google(), was.environment, &was.pam, was.local_port)
+        != (&now.project, &now.region, &now.instance, now.network, &now.via_host, now.google(), now.environment, &now.pam, now.local_port)
 }
 
 /// Every saved database with what this device runs for it (`ports`), by name and then by identity. A database that runs here although its
@@ -251,20 +252,20 @@ fn route_host(state: &SyncStateV3, id: &str) -> Result<String, String> {
 /// on a PAM call for each entitlement, so it runs on a blocking thread.
 fn grant_status(gcp: &dyn GcpClient, state: &SyncStateV3, id: &str) -> Result<PamStatusView, String> {
     let database = saved(state, id)?;
-    Ok(pam_status_for(gcp, database.account.as_deref(), &database.project, database.pam.as_ref()))
+    Ok(pam_status_for(gcp, &database.google(), &database.project, database.pam.as_ref()))
 }
 
-/// The PostgreSQL instances of `project` that `account` (none: gcloud's active account) can list, for the New database dialog's picker. The
+/// The PostgreSQL instances of `project` that `who` can list, for the New database dialog's picker. The
 /// dialog asks as the person types a project, so text that is not a project id lists none and asks Google nothing, and an account that is
 /// not an address is refused as the entitlement suggestions refuse it. Any other failure is its sentence, so that the dialog can say why
 /// the list is empty (the Cloud SQL Admin API not enabled in the project, a sign-in that expired). Blocks on the Admin API, so it runs on
 /// a blocking thread.
-pub(crate) fn list_instances(sql: &dyn SqlAdmin, account: Option<&str>, project: &str) -> Result<Vec<InstanceSummary>, String> {
-    checked_account(account)?;
+pub(crate) fn list_instances(sql: &dyn SqlAdmin, who: &GoogleIdentity, project: &str) -> Result<Vec<InstanceSummary>, String> {
+    checked_google(who)?;
     if !transports::is_project(project) {
         return Ok(Vec::new());
     }
-    sql.list_instances(account, project).map_err(|error| error.to_string())
+    sql.list_instances(who, project).map_err(|error| error.to_string())
 }
 
 /// A password as the page receives it: the command answers with a plain string, so this is where it leaves its `Zeroizing` wrapper.

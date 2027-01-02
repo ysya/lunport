@@ -20,6 +20,7 @@ use x509_cert::der::Decode;
 use zeroize::Zeroizing;
 
 use super::auth::{user_agent, Token, TokenSource};
+use super::profiles::GoogleIdentity;
 use super::rest::{describe, query, GcpError, HTTP_TIMEOUT};
 
 const SQLADMIN_BASE: &str = "https://sqladmin.googleapis.com";
@@ -132,18 +133,18 @@ impl EphemeralKey {
     }
 }
 
-/// The Cloud SQL Admin API calls a database connection makes. `account` names a Google account (an email) or asks for the default one,
+/// The Cloud SQL Admin API calls a database connection makes. `who` names a profile's Google account or asks for the default one,
 /// as for `TokenSource`. The calls block on network round trips (and on the token source), so they are made from a blocking context,
 /// `spawn_blocking` or a worker thread, never on an async task's own thread, as the token source's are.
 pub trait SqlAdmin: Send + Sync {
     /// The instance's public and private addresses, server certificate authority and DNS name.
-    fn connect_settings(&self, account: Option<&str>, at: &InstanceRef) -> Result<ConnectSettings, GcpError>;
+    fn connect_settings(&self, who: &GoogleIdentity, at: &InstanceRef) -> Result<ConnectSettings, GcpError>;
     /// Has Cloud SQL sign a client certificate for `key`, with the caller's access token inside it: that is what lets the instance sign the
     /// caller in with Google IAM. The certificate's `expires_at` is capped at the token's end, after which the instance no longer signs
     /// anyone in with it.
-    fn ephemeral_cert(&self, account: Option<&str>, at: &InstanceRef, key: &EphemeralKey) -> Result<EphemeralCert, GcpError>;
+    fn ephemeral_cert(&self, who: &GoogleIdentity, at: &InstanceRef, key: &EphemeralKey) -> Result<EphemeralCert, GcpError>;
     /// The PostgreSQL instances of `project`, in the order the API lists them (ten pages at most).
-    fn list_instances(&self, account: Option<&str>, project: &str) -> Result<Vec<InstanceSummary>, GcpError>;
+    fn list_instances(&self, who: &GoogleIdentity, project: &str) -> Result<Vec<InstanceSummary>, GcpError>;
 }
 
 /// `SqlAdmin` over HTTPS. It is separate from `RestClient`, which the broker's `GcpClient` fakes stand for.
@@ -176,8 +177,8 @@ impl RestSqlAdmin {
         RestSqlAdmin { tokens, http, base: base.trim_end_matches('/').to_string() }
     }
 
-    fn token(&self, account: Option<&str>) -> Result<Token, GcpError> {
-        self.tokens.access_token(account).map_err(GcpError::Auth)
+    fn token(&self, who: &GoogleIdentity) -> Result<Token, GcpError> {
+        self.tokens.access_token(who).map_err(GcpError::Auth)
     }
 
     /// Sends `request` with `token` as its bearer and answers the JSON of a success; any other answer is the error for it.
@@ -194,8 +195,8 @@ impl RestSqlAdmin {
 }
 
 impl SqlAdmin for RestSqlAdmin {
-    fn connect_settings(&self, account: Option<&str>, at: &InstanceRef) -> Result<ConnectSettings, GcpError> {
-        let token = self.token(account)?;
+    fn connect_settings(&self, who: &GoogleIdentity, at: &InstanceRef) -> Result<ConnectSettings, GcpError> {
+        let token = self.token(who)?;
         let url = format!("{}/v1/projects/{}/instances/{}/connectSettings", self.base, segment(&at.project), segment(&at.instance));
         let answer = self.send(&token, &Subject::Instance(at), self.http.get(url))?;
         let settings: ConnectSettingsAnswer = read(answer, "the connect settings")?;
@@ -218,8 +219,8 @@ impl SqlAdmin for RestSqlAdmin {
         })
     }
 
-    fn ephemeral_cert(&self, account: Option<&str>, at: &InstanceRef, key: &EphemeralKey) -> Result<EphemeralCert, GcpError> {
-        let token = self.token(account)?;
+    fn ephemeral_cert(&self, who: &GoogleIdentity, at: &InstanceRef, key: &EphemeralKey) -> Result<EphemeralCert, GcpError> {
+        let token = self.token(who)?;
         // The colon before the method name is the API's own, not part of the instance name.
         let url = format!("{}/v1/projects/{}/instances/{}:generateEphemeralCert", self.base, segment(&at.project), segment(&at.instance));
         let body = EphemeralRequest { public_key: key.public_pem(), access_token: token.value.as_str() };
@@ -233,8 +234,8 @@ impl SqlAdmin for RestSqlAdmin {
         Ok(EphemeralCert { cert_pem, expires_at, account: token.account })
     }
 
-    fn list_instances(&self, account: Option<&str>, project: &str) -> Result<Vec<InstanceSummary>, GcpError> {
-        let token = self.token(account)?;
+    fn list_instances(&self, who: &GoogleIdentity, project: &str) -> Result<Vec<InstanceSummary>, GcpError> {
+        let token = self.token(who)?;
         let list = format!("{}/v1/projects/{}/instances", self.base, segment(project));
         let mut found = Vec::new();
         let mut page_token: Option<String> = None;

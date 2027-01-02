@@ -23,6 +23,7 @@ use futures_util::FutureExt;
 use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose};
 use serde_json::json;
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::time::Instant;
 use zeroize::Zeroizing;
@@ -61,20 +62,20 @@ impl Pam {
 }
 
 impl GcpClient for Pam {
-    fn login_profile(&self, _: Option<&str>, _: &str) -> Result<LoginProfile, GcpError> {
+    fn login_profile(&self, _: &crate::gcp::GoogleIdentity, _: &str) -> Result<LoginProfile, GcpError> {
         Err(GcpError::Network("OS Login is not scripted".into()))
     }
 
-    fn import_ssh_public_key(&self, _: Option<&str>, _: &str, _: &str) -> Result<LoginProfile, GcpError> {
+    fn import_ssh_public_key(&self, _: &crate::gcp::GoogleIdentity, _: &str, _: &str) -> Result<LoginProfile, GcpError> {
         Err(GcpError::Network("OS Login is not scripted".into()))
     }
 
-    fn grants(&self, _: Option<&str>, _: &str) -> Result<Vec<Grant>, GcpError> {
+    fn grants(&self, _: &crate::gcp::GoogleIdentity, _: &str) -> Result<Vec<Grant>, GcpError> {
         self.looked.fetch_add(1, Ordering::SeqCst);
         Ok(self.held.lock().unwrap().clone())
     }
 
-    fn create_grant(&self, _: Option<&str>, entitlement: &str, duration_secs: u32, justification: &str) -> Result<Grant, GcpError> {
+    fn create_grant(&self, _: &crate::gcp::GoogleIdentity, entitlement: &str, duration_secs: u32, justification: &str) -> Result<Grant, GcpError> {
         self.created.fetch_add(1, Ordering::SeqCst);
         let grant = Grant {
             name: format!("{entitlement}/grants/requested"),
@@ -87,7 +88,7 @@ impl GcpClient for Pam {
         Ok(grant)
     }
 
-    fn get_grant(&self, _: Option<&str>, name: &str) -> Result<Grant, GcpError> {
+    fn get_grant(&self, _: &crate::gcp::GoogleIdentity, name: &str) -> Result<Grant, GcpError> {
         self.held.lock().unwrap().iter().find(|grant| grant.name == name).cloned().ok_or_else(|| GcpError::Network("no such grant".into()))
     }
 }
@@ -139,7 +140,7 @@ impl Admin {
 }
 
 impl SqlAdmin for Admin {
-    fn connect_settings(&self, _: Option<&str>, at: &InstanceRef) -> Result<ConnectSettings, GcpError> {
+    fn connect_settings(&self, _: &crate::gcp::GoogleIdentity, at: &InstanceRef) -> Result<ConnectSettings, GcpError> {
         self.settings.fetch_add(1, Ordering::SeqCst);
         if let Some(error) = self.failing.lock().unwrap().clone() {
             return Err(error);
@@ -154,7 +155,7 @@ impl SqlAdmin for Admin {
         })
     }
 
-    fn ephemeral_cert(&self, _: Option<&str>, _: &InstanceRef, key: &EphemeralKey) -> Result<EphemeralCert, GcpError> {
+    fn ephemeral_cert(&self, _: &crate::gcp::GoogleIdentity, _: &InstanceRef, key: &EphemeralKey) -> Result<EphemeralCert, GcpError> {
         let first = self.certificates.fetch_add(1, Ordering::SeqCst) == 0;
         if first && self.holding.load(Ordering::SeqCst) {
             let end = Instant::now() + LIMIT;
@@ -170,7 +171,7 @@ impl SqlAdmin for Admin {
         Ok(EphemeralCert { cert_pem: cert.pem(), expires_at: clock.now() + HOUR, account: self.account.lock().unwrap().clone() })
     }
 
-    fn list_instances(&self, _: Option<&str>, _: &str) -> Result<Vec<InstanceSummary>, GcpError> {
+    fn list_instances(&self, _: &crate::gcp::GoogleIdentity, _: &str) -> Result<Vec<InstanceSummary>, GcpError> {
         Ok(Vec::new())
     }
 }
@@ -450,7 +451,10 @@ impl Cloud {
         );
         CloudSqlUpstream {
             now: Arc::new(move || clock.now()),
-            active_account: Arc::new(move || active.lock().unwrap().clone()),
+            sign_in: Arc::new(move |who| {
+                let dir = PathBuf::from("/gcloud").join(who.profile.as_deref().unwrap_or_default());
+                Ok(SignIn { dir, account: who.account.clone().or_else(|| active.lock().unwrap().clone()) })
+            }),
             dial: Arc::new(move |address: SocketAddr, _config: Arc<ClientConfig>, name: ServerName<'static>| -> BoxFuture<'static, io::Result<BoxStream>> {
                 dialled.lock().unwrap().push((address, name));
                 let failure = failing.lock().unwrap().clone();
@@ -1516,3 +1520,6 @@ fn a_grant_asked_for_on_the_way_ends_the_material_for_a_cancel_request_with_it()
     cloud.clock.at(30 * MINUTE);
     assert_eq!(upstream.connect(ID, None).material, None, "the grant asked for ended");
 }
+
+#[path = "database_upstream_profiles_tests.rs"]
+mod profiles;

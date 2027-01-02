@@ -2,6 +2,7 @@
 use crate::session::directory::{DirectoryError, GrantNeed, GrantReceipt, HostDirectory, PinnedKey, Prepared};
 use crate::session::protocol::HostQuery;
 use crate::gcp::rest::GcpClient;
+use crate::gcp::GoogleIdentity;
 use crate::ssh::{AuthMethod, Hop, HopRef, HostId, HostKey, IapTarget, Target, Transport};
 use crate::sync::transports::{self, HostTransport, TransportKind};
 use crate::sync::record_repository::{
@@ -147,7 +148,7 @@ impl RecordDirectory {
     ) -> Result<GrantReceipt, DirectoryError> {
         let gcp = self.gcp.as_deref().ok_or_else(|| DirectoryError::Failed("Google Cloud access is not configured in this build.".into()))?;
         let name = crate::gcp::pam::EntitlementName::in_project(&need.project, &need.location, &need.entitlement).full();
-        let place = crate::gcp::pam::Entitlement { account: need.account.as_deref(), name: &name };
+        let place = crate::gcp::pam::Entitlement { who: &need.google, name: &name };
         // A failed memory write does not fail the request: the grant exists either way.
         let remember = || {
             if let Some(remember) = &self.grant_memory {
@@ -338,8 +339,8 @@ fn first_transport(
         return Err(DirectoryError::Unsupported(format!("{alias} connects through {provider} and cannot be reached through a jump host.")));
     }
     Ok(match kind {
-        TransportKind::GcpIap { project, zone, instance, interface, account, .. } =>
-            Transport::GcpIap(IapTarget { project, zone, instance, interface, account, url_root: None }),
+        TransportKind::GcpIap { project, zone, instance, interface, profile, account, .. } =>
+            Transport::GcpIap(IapTarget { project, zone, instance, interface, google: GoogleIdentity { profile, account }, url_root: None }),
         TransportKind::AwsSsm { account_id, region, instance } => {
             let profile = local_profile(&account_id, &region, &instance).map_err(DirectoryError::Unsupported)?;
             Transport::AwsSsm { account_id, region, instance, profile }
@@ -368,7 +369,7 @@ impl HostDirectory for RecordDirectory {
             return Ok(nothing);
         }
         let state = (self.sources.snapshot)()?;
-        let Some(HostTransport { kind: TransportKind::GcpIap { project, account, os_login, pam, .. }, .. }) = transports::get(&state, hop.id.as_str()) else {
+        let Some(HostTransport { kind: TransportKind::GcpIap { project, profile, account, os_login, pam, .. }, .. }) = transports::get(&state, hop.id.as_str()) else {
             return Ok(nothing);
         };
         if !os_login && pam.is_none() {
@@ -380,10 +381,11 @@ impl HostDirectory for RecordDirectory {
         if cancel.is_cancelled() {
             return Err(cancelled());
         }
-        let who = account.as_deref().unwrap_or("the active gcloud account");
+        let google = GoogleIdentity { profile, account };
+        let who = google.label();
         let mut prepared = nothing;
         if let Some(pam) = &pam {
-            let current = super::grants::current_grant(gcp, account.as_deref(), &project, pam, SystemTime::now()).map_err(denied)?;
+            let current = super::grants::current_grant(gcp, &google, &project, pam, SystemTime::now()).map_err(denied)?;
             // IAP can take about 1½ minutes to see a grant: the broker waits on IAP, and says so, after a grant this young.
             prepared.recent_grant = current.is_some_and(|current| current.recent);
             prepared.granted_at = current.and_then(|current| current.granted_at);
@@ -397,7 +399,7 @@ impl HostDirectory for RecordDirectory {
                     .or_else(|| transports::grant_memory(&state, hop.id.as_str()));
                 return Err(DirectoryError::GrantNeeded(Box::new(GrantNeed {
                     host: hop.id.clone(),
-                    account: account.clone(),
+                    google: google.clone(),
                     project: project.clone(),
                     location: pam.location.clone(),
                     entitlement: pam.entitlements[0].clone(),
@@ -411,14 +413,14 @@ impl HostDirectory for RecordDirectory {
             }
         }
         if os_login {
-            let mut profile = gcp.login_profile(account.as_deref(), &project).map_err(denied)?;
+            let mut profile = gcp.login_profile(&google, &project).map_err(denied)?;
             if let AuthMethod::Key { key_id } = &hop.auth {
                 if let Some(line) = public_key(key_id) {
                     if profile.username().is_none() || !profile.has_key(&line) {
                         if cancel.is_cancelled() {
                             return Err(cancelled());
                         }
-                        profile = gcp.import_ssh_public_key(account.as_deref(), &project, &line).map_err(denied)?;
+                        profile = gcp.import_ssh_public_key(&google, &project, &line).map_err(denied)?;
                     }
                 }
             }
@@ -442,7 +444,7 @@ impl HostDirectory for RecordDirectory {
     }
     fn grant_max_secs(&self, need: &GrantNeed) -> Option<u32> {
         let name = crate::gcp::pam::EntitlementName::in_project(&need.project, &need.location, &need.entitlement).full();
-        super::grants::entitlement_max_secs(self.gcp.clone()?, need.account.as_deref(), &name, super::grants::MAX_LOOKUP_WAIT)
+        super::grants::entitlement_max_secs(self.gcp.clone()?, &need.google, &name, super::grants::MAX_LOOKUP_WAIT)
     }
     fn pinned(&self, host: &HostId) -> Result<Option<PinnedKey>, DirectoryError> {
         self.host(host)?

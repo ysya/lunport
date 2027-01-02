@@ -1,7 +1,7 @@
 //! One Privileged Access Manager grant request at a time for each grant that several connections may need at once.
 //! The in-app terminal reconnects every prod tab when the network returns, a saved tunnel and a tab start together:
 //! the first connection to need a grant asks the person and requests it; the others wait for how that comes out instead of asking again.
-//! A gate is keyed by what names the grant (account, project, location, entitlement) and lives as long as the request; a connection that
+//! A gate is keyed by what names the grant (profile and account, project, location, entitlement) and lives as long as the request; a connection that
 //! needs the grant after the request came out finds no gate and leads anew (a grant that is active never gets this far: `prepare` passes).
 //!
 //! The steps of a request are here too, so that a saved host and a saved database take the same ones: the look for a grant in flight
@@ -19,6 +19,7 @@ use super::directory::{GrantNeed, GrantReceipt};
 use super::protocol::{GrantAnswer, GrantPrompt, QuestionKind};
 use crate::gcp::pam::{self, EntitlementName};
 use crate::gcp::rest::{GcpClient, GcpError};
+use crate::gcp::GoogleIdentity;
 use crate::sync::transports::PamCheck;
 
 /// How long the person has to answer the Request-a-grant question: five minutes, the window's own limit.
@@ -37,7 +38,7 @@ const RECENT_GRANT: Duration = Duration::from_secs(120);
 /// What names a grant: the connections that need the same one share a gate.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct GateKey {
-    pub account: Option<String>,
+    pub google: GoogleIdentity,
     pub project: String,
     pub location: String,
     pub entitlement: String,
@@ -45,13 +46,13 @@ pub struct GateKey {
 
 impl GateKey {
     /// The key of the grant on the entitlement `entitlement` (its id, as a route lists it, not its full name) in `location` of `project`,
-    /// for `account` (`None`: gcloud's active account). Whatever asks for that grant, a host or a database, names it through here.
-    pub fn new(account: Option<&str>, project: &str, location: &str, entitlement: &str) -> GateKey {
-        GateKey { account: account.map(str::to_string), project: project.to_string(), location: location.to_string(), entitlement: entitlement.to_string() }
+    /// for `google`, the profile's account. Whatever asks for that grant, a host or a database, names it through here.
+    pub fn new(google: &GoogleIdentity, project: &str, location: &str, entitlement: &str) -> GateKey {
+        GateKey { google: google.clone(), project: project.to_string(), location: location.to_string(), entitlement: entitlement.to_string() }
     }
 
     pub fn of(need: &GrantNeed) -> GateKey {
-        GateKey::new(need.account.as_deref(), &need.project, &need.location, &need.entitlement)
+        GateKey::new(&need.google, &need.project, &need.location, &need.entitlement)
     }
 }
 
@@ -301,16 +302,16 @@ pub(crate) fn pause(cancel: &CancelToken, span: Duration) -> bool {
 /// How long the Request-a-grant window waits for the entitlement's maximum before it opens without it.
 pub(crate) const MAX_LOOKUP_WAIT: Duration = Duration::from_secs(3);
 
-/// The longest grant Privileged Access Manager lets `account` request on the entitlement `name` (its full name), as its search for
+/// The longest grant Privileged Access Manager lets `who` request on the entitlement `name` (its full name), as its search for
 /// entitlements the caller may request states it. `None` when the name is not an entitlement's, the search fails or finds nothing that
 /// says, or it has not answered within `wait`: the search goes on by itself on a thread of its own, and its late answer is dropped.
-pub(crate) fn entitlement_max_secs(gcp: Arc<dyn GcpClient>, account: Option<&str>, name: &str, wait: Duration) -> Option<u32> {
+pub(crate) fn entitlement_max_secs(gcp: Arc<dyn GcpClient>, who: &GoogleIdentity, name: &str, wait: Duration) -> Option<u32> {
     let parts = EntitlementName::parse(name)?;
     let scope = format!("{}/locations/{}", parts.parent, parts.location);
-    let (account, name) = (account.map(str::to_string), name.to_string());
+    let (who, name) = (who.clone(), name.to_string());
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     std::thread::spawn(move || {
-        let found = gcp.search_entitlements(account.as_deref(), &scope).ok().and_then(|found| found.into_iter().find(|info| info.name == name));
+        let found = gcp.search_entitlements(&who, &scope).ok().and_then(|found| found.into_iter().find(|info| info.name == name));
         let _ = tx.send(found.and_then(|info| info.max_duration_secs));
     });
     rx.recv_timeout(wait).ok().flatten()
@@ -377,13 +378,13 @@ pub(crate) struct CurrentGrant {
     pub until: Option<SystemTime>,
 }
 
-/// The first of the route's entitlements (`pam`, in `project`) that `account` holds a grant in flight on, and what the freshest of that
+/// The first of the route's entitlements (`pam`, in `project`) that `who` holds a grant in flight on, and what the freshest of that
 /// entitlement's grants says; `None` when no entitlement has one. The freshest in-flight grant dates it: one still activating, or timed
 /// by a clock ahead of this one, is as fresh as `now`. Blocks on a Google call for each entitlement it looks at.
-pub(crate) fn current_grant(gcp: &dyn GcpClient, account: Option<&str>, project: &str, pam: &PamCheck, now: SystemTime) -> Result<Option<CurrentGrant>, GcpError> {
+pub(crate) fn current_grant(gcp: &dyn GcpClient, who: &GoogleIdentity, project: &str, pam: &PamCheck, now: SystemTime) -> Result<Option<CurrentGrant>, GcpError> {
     for entitlement in &pam.entitlements {
         let name = EntitlementName::in_project(project, &pam.location, entitlement).full();
-        let grants = gcp.grants(account, &name)?;
+        let grants = gcp.grants(who, &name)?;
         let current = pam::in_flight(&grants);
         if current.is_empty() {
             continue;
@@ -408,7 +409,7 @@ mod tests {
     use std::time::SystemTime;
 
     fn key(project: &str) -> GateKey {
-        GateKey { account: None, project: project.into(), location: "global".into(), entitlement: "prod-operate".into() }
+        GateKey { google: GoogleIdentity::default(), project: project.into(), location: "global".into(), entitlement: "prod-operate".into() }
     }
 
     fn receipt() -> GrantReceipt {
@@ -461,22 +462,22 @@ mod tests {
     }
 
     impl GcpClient for Search {
-        fn login_profile(&self, _: Option<&str>, _: &str) -> Result<crate::gcp::oslogin::LoginProfile, GcpError> {
+        fn login_profile(&self, _: &crate::gcp::GoogleIdentity, _: &str) -> Result<crate::gcp::oslogin::LoginProfile, GcpError> {
             unreachable!()
         }
-        fn import_ssh_public_key(&self, _: Option<&str>, _: &str, _: &str) -> Result<crate::gcp::oslogin::LoginProfile, GcpError> {
+        fn import_ssh_public_key(&self, _: &crate::gcp::GoogleIdentity, _: &str, _: &str) -> Result<crate::gcp::oslogin::LoginProfile, GcpError> {
             unreachable!()
         }
-        fn grants(&self, _: Option<&str>, _: &str) -> Result<Vec<pam::Grant>, GcpError> {
+        fn grants(&self, _: &crate::gcp::GoogleIdentity, _: &str) -> Result<Vec<pam::Grant>, GcpError> {
             unreachable!()
         }
-        fn create_grant(&self, _: Option<&str>, _: &str, _: u32, _: &str) -> Result<pam::Grant, GcpError> {
+        fn create_grant(&self, _: &crate::gcp::GoogleIdentity, _: &str, _: u32, _: &str) -> Result<pam::Grant, GcpError> {
             unreachable!()
         }
-        fn get_grant(&self, _: Option<&str>, _: &str) -> Result<pam::Grant, GcpError> {
+        fn get_grant(&self, _: &crate::gcp::GoogleIdentity, _: &str) -> Result<pam::Grant, GcpError> {
             unreachable!()
         }
-        fn search_entitlements(&self, _: Option<&str>, scope: &str) -> Result<Vec<pam::EntitlementInfo>, GcpError> {
+        fn search_entitlements(&self, _: &crate::gcp::GoogleIdentity, scope: &str) -> Result<Vec<pam::EntitlementInfo>, GcpError> {
             self.scopes.lock().unwrap().push(scope.to_string());
             std::thread::sleep(self.delay);
             self.found.clone().map_err(|()| GcpError::Http { api: "Privileged Access Manager", status: 500 })
@@ -497,15 +498,15 @@ mod tests {
     fn the_maximum_is_the_searched_entitlements_or_none() {
         let wait = Duration::from_secs(2);
         let found = search(Ok(vec![info(&OPERATE.replace("operate", "admin"), Some(600)), info(OPERATE, Some(3600))]), Duration::ZERO);
-        assert_eq!(entitlement_max_secs(found.clone(), None, OPERATE, wait), Some(3600));
+        assert_eq!(entitlement_max_secs(found.clone(), &GoogleIdentity::default(), OPERATE, wait), Some(3600));
         assert_eq!(found.scopes.lock().unwrap().as_slice(), ["projects/acme-prod-123456/locations/global"]);
-        assert_eq!(entitlement_max_secs(search(Ok(vec![info(OPERATE, None)]), Duration::ZERO), None, OPERATE, wait), None);
-        assert_eq!(entitlement_max_secs(search(Ok(vec![]), Duration::ZERO), None, OPERATE, wait), None);
-        assert_eq!(entitlement_max_secs(search(Err(()), Duration::ZERO), None, OPERATE, wait), None);
-        assert_eq!(entitlement_max_secs(search(Ok(vec![]), Duration::ZERO), None, "not a name", wait), None);
+        assert_eq!(entitlement_max_secs(search(Ok(vec![info(OPERATE, None)]), Duration::ZERO), &GoogleIdentity::default(), OPERATE, wait), None);
+        assert_eq!(entitlement_max_secs(search(Ok(vec![]), Duration::ZERO), &GoogleIdentity::default(), OPERATE, wait), None);
+        assert_eq!(entitlement_max_secs(search(Err(()), Duration::ZERO), &GoogleIdentity::default(), OPERATE, wait), None);
+        assert_eq!(entitlement_max_secs(search(Ok(vec![]), Duration::ZERO), &GoogleIdentity::default(), "not a name", wait), None);
         let slow = search(Ok(vec![info(OPERATE, Some(3600))]), Duration::from_millis(500));
         let started = Instant::now();
-        assert_eq!(entitlement_max_secs(slow, None, OPERATE, Duration::from_millis(50)), None);
+        assert_eq!(entitlement_max_secs(slow, &GoogleIdentity::default(), OPERATE, Duration::from_millis(50)), None);
         assert!(started.elapsed() < Duration::from_millis(300), "a slow search is not waited out");
         assert_eq!(MAX_LOOKUP_WAIT, Duration::from_secs(3));
     }

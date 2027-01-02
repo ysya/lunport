@@ -22,6 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
+use crate::gcp::GoogleIdentity;
 
 use super::central::{
     self,
@@ -69,7 +70,12 @@ pub enum TransportKind {
         instance: String,
         #[serde(default = "default_interface")]
         interface: String,
-        /// The Google account whose gcloud credentials are used; `None` for gcloud's active account.
+        /// The Google Cloud profile whose gcloud directory holds the credentials, by name; `None`, and left out of the record, for
+        /// gcloud's own directory. Each device chooses the directory a name stands for (`gcp::profiles`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        profile: Option<String>,
+        /// The Google account whose gcloud credentials are used; `None` for the profile's active account.
         #[serde(default)]
         account: Option<String>,
         /// Register the host's key with OS Login when needed and check the username before connecting.
@@ -85,6 +91,16 @@ pub enum TransportKind {
         region: String,
         instance: String,
     },
+}
+
+impl TransportKind {
+    /// Who the route's Google calls are made as; `None` for a route that is not Google Cloud's.
+    pub fn google(&self) -> Option<GoogleIdentity> {
+        match self {
+            TransportKind::GcpIap { profile, account, .. } => Some(GoogleIdentity { profile: profile.clone(), account: account.clone() }),
+            TransportKind::AwsSsm { .. } => None,
+        }
+    }
 }
 
 /// Which PAM entitlements may carry the grant, and where they live.
@@ -166,9 +182,9 @@ impl HostTransport {
         if !records_v3::is_host_id(&self.host_id) {
             return Err("Invalid host identity.".into());
         }
-        let (project, zone, instance, interface, account, pam) = match &self.kind {
+        let (project, zone, instance, interface, profile, account, pam) = match &self.kind {
             TransportKind::AwsSsm { account_id, region, instance } => return crate::aws::validate_target(account_id, region, instance),
-            TransportKind::GcpIap { project, zone, instance, interface, account, pam, .. } => (project, zone, instance, interface, account, pam),
+            TransportKind::GcpIap { project, zone, instance, interface, profile, account, pam, .. } => (project, zone, instance, interface, profile, account, pam),
         };
         if !is_project(project) {
             return Err("Enter the Google Cloud project id.".into());
@@ -182,6 +198,9 @@ impl HostTransport {
         if !is_interface(interface) {
             return Err("Enter a network interface such as nic0.".into());
         }
+        if let Some(profile) = profile {
+            crate::gcp::profiles::validate_name(profile)?;
+        }
         if account.as_deref().is_some_and(|account| !is_email(account)) {
             return Err("Enter the Google account as an email address.".into());
         }
@@ -194,6 +213,7 @@ impl HostTransport {
     /// The minimum readable format for this device's own copy of the route.
     pub(crate) fn state_version(&self) -> u32 {
         match self.kind {
+            TransportKind::GcpIap { profile: Some(_), .. } => records_v3::GOOGLE_PROFILE_STATE_VERSION,
             TransportKind::GcpIap { .. } => STATE_VERSION,
             TransportKind::AwsSsm { .. } => records_v3::AWS_SSM_STATE_VERSION,
         }

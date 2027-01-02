@@ -4,7 +4,7 @@ use super::super::cloud::{IapFields, blank_route};
 use super::*;
 use gpui::{ElementId, FontWeight, Subscription, Task, px};
 use lunport_service::desktop_core::cloud::{
-    CloudHost, GcloudAccountsView, HostRoute, HostTransport, OsLoginProfileView, RouteChange,
+    CloudHost, GoogleIdentity, HostRoute, HostTransport, OsLoginProfileView, RouteChange,
     TransportKind, route_problem,
 };
 
@@ -14,8 +14,8 @@ const SYNC_PAUSED: &str = "Sync changes are paused while account data is reviewe
 const SYNCED: &str = "Saved with the host, so it syncs wherever the host does.";
 const LOCAL: &str = "Saved on this computer only.";
 
-/// The account, project and OS Login setting a Use OS Login username note speaks of.
-type NoteKey = (Option<String>, String, bool);
+/// The Google sign-in, project and OS Login setting a Use OS Login username note speaks of.
+type NoteKey = (GoogleIdentity, String, bool);
 
 /// What can keep a host's route from being saved.
 #[derive(Default)]
@@ -76,10 +76,8 @@ pub(super) struct ConnectVia {
     /// Why the saved route could not be read. The route is then left as it is.
     failed: Option<String>,
     fields: Option<IapFields>,
-    /// What the last use of the OS Login username learned, while it still speaks of the route's account, project and OS Login.
+    /// What the last use of the OS Login username learned, while it still speaks of the route's sign-in, project and OS Login.
     note: Option<(NoteKey, String)>,
-    /// Whether gcloud's accounts were asked for.
-    accounts: bool,
     _watch: Vec<Subscription>,
 }
 
@@ -112,6 +110,7 @@ fn preview_route(host: &str) -> HostRoute {
                 zone: "asia-east1-b".into(),
                 instance: "web-2".into(),
                 interface: "nic0".into(),
+                profile: Some("acme".into()),
                 account: Some("frank@example.com".into()),
                 os_login: true,
                 pam: Some(PamCheck {
@@ -129,8 +128,18 @@ fn preview_route(host: &str) -> HostRoute {
 }
 
 #[cfg(debug_assertions)]
-fn preview_accounts() -> GcloudAccountsView {
-    use lunport_service::desktop_core::cloud::GcloudAccountView;
+fn preview_profiles() -> Vec<lunport_service::desktop_core::cloud::CloudProfile> {
+    use lunport_service::desktop_core::cloud::{CloudProfile, ProfileFolder};
+    vec![
+        CloudProfile { name: None, folder: ProfileFolder::Ready("/home/frank/.config/gcloud".into()), uses: 0 },
+        CloudProfile { name: Some("acme".into()), folder: ProfileFolder::Ready("/home/frank/acme/gcloud".into()), uses: 1 },
+        CloudProfile { name: Some("partner".into()), folder: ProfileFolder::NotSetUp, uses: 1 },
+    ]
+}
+
+#[cfg(debug_assertions)]
+fn preview_accounts() -> lunport_service::desktop_core::cloud::GcloudAccountsView {
+    use lunport_service::desktop_core::cloud::{GcloudAccountView, GcloudAccountsView};
     let account = |account: &str, state: &str| GcloudAccountView {
         account: account.into(),
         state: state.into(),
@@ -161,7 +170,6 @@ impl ConnectVia {
             ssm: None,
             fields: None,
             note: None,
-            accounts: false,
             _watch: Vec::new(),
         }
     }
@@ -394,20 +402,16 @@ impl RecordsEditor {
                 #[cfg(debug_assertions)]
                 if preview_document().is_some_and(|d| d.starts_with("host-iap")) {
                     if let Some(fields) = &mut self.route.fields {
-                        fields.offer_accounts(Some(&preview_accounts()), window, cx);
+                        fields.show_google(&preview_profiles(), &preview_accounts(), window, cx);
                         fields.show_found(vec!["prod-operate".into(), "prod-deploy".into()], cx);
                     }
-                    if let Some(fields) = &self.route.fields {
-                        self.route._watch = fields.watch(Self::route_changed, cx);
-                    }
-                    self.route.accounts = true;
                     if preview_document().as_deref() == Some("host-iap-options") {
                         // The route's fields at the top of the drawer, with their options unfolded below them.
                         self.scroll.set_offset(gpui::point(px(0.), px(-430.)));
                     }
                 }
                 if self.route.via == Via::Iap {
-                    self.read_accounts(window, cx);
+                    self.read_google(window, cx);
                 }
                 self.route_changed(cx);
             }
@@ -416,34 +420,11 @@ impl RecordsEditor {
         cx.notify();
     }
 
-    /// Offers gcloud's accounts in the Google account field, read once the route is shown.
-    fn read_accounts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.route.accounts || previewing() {
-            return;
+    /// Offers this computer's Google Cloud profiles and accounts, read once the route is shown.
+    fn read_google(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(fields) = &self.route.fields {
+            fields.read_google(&self.core, &self.runtime, window, cx);
         }
-        self.route.accounts = true;
-        let core = self.core.clone();
-        let runtime = self.runtime.clone();
-        let work = cx
-            .background_executor()
-            .spawn(async move { core.cloud_accounts(&runtime, false) });
-        cx.spawn_in(window, async move |view, cx| {
-            let Ok(accounts) = work.await else {
-                return;
-            };
-            let _ = cx.update(|window, cx| {
-                view.update(cx, |this, cx| {
-                    if let Some(fields) = &mut this.route.fields {
-                        fields.offer_accounts(Some(&accounts.accounts), window, cx);
-                    }
-                    if let Some(fields) = &this.route.fields {
-                        this.route._watch = fields.watch(Self::route_changed, cx);
-                    }
-                    cx.notify();
-                })
-            });
-        })
-        .detach();
     }
 
     /// Looks up the entitlements the route's account may request as the fields name them.
@@ -474,7 +455,7 @@ impl RecordsEditor {
         }
         self.route.via = via;
         if via == Via::Iap && self.route.fields.is_some() {
-            self.read_accounts(window, cx);
+            self.read_google(window, cx);
             self.route_changed(cx);
         }
         if via == Via::Ssm && self.route.ssm.is_none() {
@@ -486,7 +467,7 @@ impl RecordsEditor {
     /// What the note under Use OS Login username speaks of now.
     fn note_key(&self, cx: &App) -> Option<NoteKey> {
         let fields = self.route.fields.as_ref()?;
-        Some((fields.account(cx), fields.project(cx), fields.os_login()))
+        Some((fields.google(cx), fields.project(cx), fields.os_login()))
     }
 
     /// Asks OS Login for the POSIX username of the route's account in the route's project and puts it in the Username field, saved
@@ -504,7 +485,7 @@ impl RecordsEditor {
             return;
         }
         let project = fields.project(cx);
-        let account = fields.account(cx);
+        let who = fields.google(cx);
         let host = match &self.edit {
             Edit::Host(host) => Some(CloudHost {
                 host: (**host).clone(),
@@ -518,7 +499,7 @@ impl RecordsEditor {
         self.route.note = None;
         let core = self.core.clone();
         let work = cx.background_executor().spawn(async move {
-            core.cloud_os_login(&project, account.as_deref(), host.as_ref())
+            core.cloud_os_login(&project, &who, host.as_ref())
         });
         cx.spawn_in(window, async move |view, cx| {
             let result = work.await;

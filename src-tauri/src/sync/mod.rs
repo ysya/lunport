@@ -45,6 +45,7 @@ pub mod state_v2;
 #[cfg(test)]
 pub mod testkit;
 pub mod databases;
+pub(crate) mod google_profiles;
 pub mod pam_records;
 pub mod transports;
 pub mod tunnel_rules;

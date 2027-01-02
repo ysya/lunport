@@ -1094,7 +1094,7 @@ impl Connections {
                             }),
                     )
                     .when_some(host.cloud.as_ref(), |content, route| {
-                        let account = crate::ai_request::reveal(route.label());
+                        let account = crate::ai_request::reveal(&route.label());
                         content.child(
                             div()
                                 .id(ElementId::NamedInteger("host-cloud-account".into(), index as u64))

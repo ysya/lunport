@@ -253,6 +253,7 @@ mod tests {
             zone: "asia-east1-b".into(),
             instance: "web-1".into(),
             interface: "nic0".into(),
+            profile: None,
             account: None,
             os_login: false,
             pam: None,

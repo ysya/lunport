@@ -22,6 +22,7 @@ use gpui_component::{
 use crate::settings::access;
 use lunport_service::desktop_core::{
     DesktopCore,
+    cloud::GoogleIdentity,
     earlier_connections::{EarlierConnectionsStatus, earlier_connections_notice},
     database_editor::{
         DatabaseKind, DatabaseNetwork, EditableDatabase, LoginChange, PasswordState,
@@ -901,9 +902,10 @@ fn search_text(view: &DatabaseView) -> String {
     let aws = database.rds().map(|rds| format!("Amazon RDS {} {} {} {}", rds.account_id, rds.region,
         if rds.iam { "IAM" } else { "Password" }, rds.ssm_instance.as_deref().unwrap_or_default())).unwrap_or_default();
     format!(
-        "{aws} {} {} {} {} {} {} {} {} {}",
+        "{aws} {} {} {} {} {} {} {} {} {} {}",
         database.default_database,
         database.account.as_deref().unwrap_or_default(),
+        database.profile.as_deref().unwrap_or_default(),
         database.server.as_ref().map_or("", |server| server.user.as_str()),
         database.name,
         kind_label(database.kind()),
@@ -1266,7 +1268,7 @@ impl DatabasesPage {
             if let Some(rds) = database.rds() {
                 first = first.child(line(format!("Amazon RDS · {} · {}", rds.region, if rds.iam { "IAM" } else { tr("Password") }), muted));
             } else if kind == DatabaseKind::CloudSql {
-                first = first.child(line(crate::ai_request::reveal(database.account.as_deref().unwrap_or(tr("System default account"))), muted));
+                first = first.child(line(crate::ai_request::reveal(&crate::workspace::identity_label(&database.google())), muted));
             }
             // A server's row marks the missing host with the warning sign, a Cloud SQL row in words alone.
             if unavailable && kind == DatabaseKind::CloudSql {
@@ -1998,12 +2000,16 @@ impl DatabasesPage {
                 (tr("Instance"), Some(database.instance.as_str())),
                 (tr("Project"), Some(database.project.as_str())),
                 (tr("Region"), Some(database.region.as_str())),
-                (tr("Google account"), database.account.as_deref()),
             ]);
+            if database.profile.is_some() {
+                fields.push((tr("Google Cloud profile"), database.profile.as_deref()));
+            }
+            fields.push((tr("Google account"), database.account.as_deref()));
         }
+        let default_account = crate::workspace::account_label(&GoogleIdentity::new(database.profile.as_deref(), None));
         div().flex_none().flex().flex_col()
             .children(fields.into_iter().enumerate().map(|(index, (label, text))| {
-                let value = crate::ai_request::reveal(text.unwrap_or(tr("System default account")));
+                let value = crate::ai_request::reveal(text.unwrap_or(&default_account));
                 let copyable = text.is_some_and(|raw| !raw.is_empty() && value == raw);
                 div().flex().items_center().min_h(rems(1.6)).gap(rems(0.5))
                     .text_size(rems(0.8))
@@ -2341,6 +2347,8 @@ mod tests {
         view.database.default_database = "Orders".into();
         assert!(search_text(&view).contains("frank@example.com"));
         assert!(search_text(&view).contains("orders"));
+        view.database.profile = Some("Acme".into());
+        assert!(search_text(&view).contains("acme"));
         view.database.account = None;
         assert!(!search_text(&view).contains("frank@example.com"));
     }

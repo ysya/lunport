@@ -23,6 +23,7 @@ fn route(host: &str, account: Option<&str>, entitlements: &[&str]) -> HostTransp
             zone: "asia-east1-b".into(),
             instance: "jumpbox".into(),
             interface: "nic0".into(),
+            profile: None,
             account: account.map(str::to_string),
             os_login: false,
             pam: Some(PamCheck { entitlements: entitlements.iter().map(|e| e.to_string()).collect(), location: "global".into(), duration_secs: 2700, justification: None }),
@@ -31,11 +32,17 @@ fn route(host: &str, account: Option<&str>, entitlements: &[&str]) -> HostTransp
 }
 
 fn scope(id: &str, parent: &str, account: Option<&str>) -> PamScope {
-    PamScope { id: id.into(), parent: parent.into(), location: "global".into(), account: account.map(str::to_string) }
+    PamScope { id: id.into(), parent: parent.into(), location: "global".into(), profile: None, account: account.map(str::to_string) }
 }
 
 fn info(name: &str, approval: bool) -> EntitlementInfo {
     EntitlementInfo { name: name.into(), max_duration_secs: Some(3600), needs_approval: approval, roles: vec![("roles/container.developer".into(), "projects/acme-dev-654321".into())] }
+}
+
+/// Who a call was made as, for `Google::calls`: the account, after the profile unless that is the default one.
+fn caller(who: &GoogleIdentity) -> String {
+    let account = who.account.as_deref().unwrap_or("-");
+    who.profile.as_ref().map_or_else(|| account.to_string(), |profile| format!("{profile}/{account}"))
 }
 
 /// Google as the Access tab sees it: what each scope's search finds (or the API's refusal), each entitlement's grants, and every call.
@@ -47,24 +54,24 @@ struct Google {
 }
 
 impl GcpClient for Google {
-    fn login_profile(&self, _: Option<&str>, _: &str) -> Result<LoginProfile, GcpError> {
+    fn login_profile(&self, _: &crate::gcp::GoogleIdentity, _: &str) -> Result<LoginProfile, GcpError> {
         panic!("the Access tab never reads OS Login")
     }
-    fn import_ssh_public_key(&self, _: Option<&str>, _: &str, _: &str) -> Result<LoginProfile, GcpError> {
+    fn import_ssh_public_key(&self, _: &crate::gcp::GoogleIdentity, _: &str, _: &str) -> Result<LoginProfile, GcpError> {
         panic!("the Access tab never imports a key")
     }
-    fn grants(&self, account: Option<&str>, name: &str) -> Result<Vec<Grant>, GcpError> {
-        self.calls.lock().unwrap().push(format!("grants {} {name}", account.unwrap_or("-")));
+    fn grants(&self, who: &crate::gcp::GoogleIdentity, name: &str) -> Result<Vec<Grant>, GcpError> {
+        self.calls.lock().unwrap().push(format!("grants {} {name}", caller(who)));
         Ok(self.grants.get(name).cloned().unwrap_or_default())
     }
-    fn create_grant(&self, _: Option<&str>, _: &str, _: u32, _: &str) -> Result<Grant, GcpError> {
+    fn create_grant(&self, _: &crate::gcp::GoogleIdentity, _: &str, _: u32, _: &str) -> Result<Grant, GcpError> {
         panic!("the overview requests nothing")
     }
-    fn get_grant(&self, _: Option<&str>, _: &str) -> Result<Grant, GcpError> {
+    fn get_grant(&self, _: &crate::gcp::GoogleIdentity, _: &str) -> Result<Grant, GcpError> {
         panic!("the overview reads no grant back")
     }
-    fn search_entitlements(&self, account: Option<&str>, scope: &str) -> Result<Vec<EntitlementInfo>, GcpError> {
-        self.calls.lock().unwrap().push(format!("search {} {scope}", account.unwrap_or("-")));
+    fn search_entitlements(&self, who: &crate::gcp::GoogleIdentity, scope: &str) -> Result<Vec<EntitlementInfo>, GcpError> {
+        self.calls.lock().unwrap().push(format!("search {} {scope}", caller(who)));
         match self.found.get(scope) {
             Some(Ok(found)) => Ok(found.clone()),
             Some(Err(message)) => Err(GcpError::Refused { api: "Privileged Access Manager", message: message.clone() }),
@@ -77,6 +84,11 @@ fn grant(state: &str) -> Grant {
     Grant { name: "g".into(), state: state.into(), requested_duration: Some("1800s".into()), access_grant_time: None, justification: None }
 }
 
+/// The default profile's active account; no other profile has one.
+fn active(profile: Option<&str>) -> Option<String> {
+    profile.is_none().then(|| FRANK.to_string())
+}
+
 fn later() -> Instant {
     Instant::now() + Duration::from_secs(60)
 }
@@ -85,9 +97,9 @@ fn later() -> Instant {
 fn aws_ssm_does_not_add_a_google_scope_or_entitlement() {
     let google = Google::default();
     let routes = [crate::sync::transports::tests::ssm(H1)];
-    let view = overview(&google, Some(FRANK), &routes, &[], &[], later());
+    let view = overview(&google, &active, &routes, &[], &[], later());
     assert!(view.scopes.is_empty() && view.entitlements.is_empty());
-    assert!(!listed(OPERATE, Some(FRANK), Some(FRANK), &routes, &[]));
+    assert!(!listed(OPERATE, &GoogleIdentity::new(None, Some(FRANK)), &active, &routes, &[]));
     assert!(google.calls.lock().unwrap().is_empty());
 }
 
@@ -105,7 +117,7 @@ fn the_overview_searches_route_and_added_scopes_and_lists_each_entitlement_once_
     google.found.insert("folders/123456789012/locations/global".into(), Ok(vec![info(BREAK_GLASS, true)]));
     let routes = [route(H1, None, &["prod-operate", "prod-admin"]), route(H2, Some(FRANK), &["prod-operate"])];
     let added = [scope("00000000000000a1", "projects/acme-dev-654321", None), scope("00000000000000a2", "folders/123456789012", Some(OPS))];
-    let overview = overview(&google, Some(FRANK), &routes, &added, &[], later());
+    let overview = overview(&google, &active, &routes, &added, &[], later());
     let searches: Vec<String> = google.calls.lock().unwrap().iter().filter(|call| call.starts_with("search")).cloned().collect::<std::collections::BTreeSet<_>>().into_iter().collect();
     assert_eq!(
         searches,
@@ -138,7 +150,7 @@ fn the_overview_searches_route_and_added_scopes_and_lists_each_entitlement_once_
 fn a_failed_search_is_said_on_its_scope_and_the_routes_entitlements_stay() {
     let mut google = Google::default();
     google.found.insert("projects/acme-prod-123456/locations/global".into(), Err("frank@example.com lacks privilegedaccessmanager.entitlements.search".into()));
-    let overview = overview(&google, Some(FRANK), &[route(H1, None, &["prod-operate"])], &[], &[], later());
+    let overview = overview(&google, &active, &[route(H1, None, &["prod-operate"])], &[], &[], later());
     assert!(overview.scopes[0].message.as_deref().is_some_and(|message| message.contains("lacks")));
     assert_eq!(names(&overview), [(Some(FRANK), OPERATE)]);
 }
@@ -149,7 +161,7 @@ fn each_row_has_its_grants_state_and_memory() {
     google.grants.insert(OPERATE.into(), vec![grant("ENDED"), grant("APPROVAL_AWAITED")]);
     google.grants.insert(ADMIN.into(), vec![grant("ACTIVATING")]);
     let memory = GrantRequestMemory { name: OPERATE.into(), justification: "restart app-api".into(), duration_secs: 3600 };
-    let overview = overview(&google, Some(FRANK), &[route(H1, None, &["prod-operate", "prod-admin"])], &[], std::slice::from_ref(&memory), later());
+    let overview = overview(&google, &active, &[route(H1, None, &["prod-operate", "prod-admin"])], &[], std::slice::from_ref(&memory), later());
     let state = |name: &str| overview.entitlements.iter().find(|row| row.name == name).map(|row| (row.state.clone(), row.memory.clone())).unwrap();
     assert_eq!(state(OPERATE), ("approval_awaited".into(), Some(memory)));
     assert_eq!(state(ADMIN), ("activating".into(), None));
@@ -158,7 +170,7 @@ fn each_row_has_its_grants_state_and_memory() {
 #[test]
 fn past_the_deadline_nothing_more_is_asked_and_every_row_says_so() {
     let google = Google::default();
-    let overview = overview(&google, Some(FRANK), &[route(H1, None, &["prod-operate"])], &[], &[], Instant::now());
+    let overview = overview(&google, &active, &[route(H1, None, &["prod-operate"])], &[], &[], Instant::now());
     assert!(google.calls.lock().unwrap().is_empty());
     assert_eq!(overview.scopes[0].message.as_deref(), Some(LATE));
     assert_eq!((overview.entitlements[0].state.as_str(), overview.entitlements[0].message.as_deref()), ("error", Some(LATE)));
@@ -169,21 +181,53 @@ fn past_the_deadline_nothing_more_is_asked_and_every_row_says_so() {
 fn only_a_listed_entitlement_may_be_requested() {
     let routes = [route(H1, None, &["prod-operate"])];
     let added = [scope("00000000000000a1", "folders/123456789012", Some(OPS))];
-    assert!(listed(OPERATE, Some(FRANK), Some(FRANK), &routes, &added), "a route's, as the active account");
-    assert!(listed(OPERATE, None, Some(FRANK), &routes, &added), "none is the active account");
-    assert!(listed(ADMIN, Some(FRANK), Some(FRANK), &routes, &added), "in the place the route uses");
-    assert!(!listed(OPERATE, Some(OPS), Some(FRANK), &routes, &added), "another account");
-    assert!(listed(BREAK_GLASS, Some(OPS), Some(FRANK), &routes, &added), "in an added scope, as its account");
-    assert!(!listed(BREAK_GLASS, Some(FRANK), Some(FRANK), &routes, &added));
-    assert!(!listed(DEV, Some(FRANK), Some(FRANK), &routes, &added), "a place nobody listed");
-    assert!(!listed("projects/x", Some(FRANK), Some(FRANK), &routes, &added));
+    assert!(listed(OPERATE, &GoogleIdentity::new(None, Some(FRANK)), &active, &routes, &added), "a route's, as the active account");
+    assert!(listed(OPERATE, &GoogleIdentity::new(None, None), &active, &routes, &added), "none is the active account");
+    assert!(listed(ADMIN, &GoogleIdentity::new(None, Some(FRANK)), &active, &routes, &added), "in the place the route uses");
+    assert!(!listed(OPERATE, &GoogleIdentity::new(None, Some(OPS)), &active, &routes, &added), "another account");
+    assert!(listed(BREAK_GLASS, &GoogleIdentity::new(None, Some(OPS)), &active, &routes, &added), "in an added scope, as its account");
+    assert!(!listed(BREAK_GLASS, &GoogleIdentity::new(None, Some(FRANK)), &active, &routes, &added));
+    assert!(!listed(DEV, &GoogleIdentity::new(None, Some(FRANK)), &active, &routes, &added), "a place nobody listed");
+    assert!(!listed("projects/x", &GoogleIdentity::new(None, Some(FRANK)), &active, &routes, &added));
 }
 
 #[test]
 fn suggestions_are_the_ids_the_search_finds_and_none_when_it_fails() {
     let mut google = Google::default();
     google.found.insert("projects/acme-dev-654321/locations/global".into(), Ok(vec![info(DEV, false), info("projects/acme-dev-654321/locations/global/entitlements/dev-admin", true)]));
-    assert_eq!(suggestions(&google, Some(FRANK), "acme-dev-654321", "global"), ["dev-admin", "dev-operate"]);
+    assert_eq!(suggestions(&google, &GoogleIdentity::new(None, Some(FRANK)), "acme-dev-654321", "global"), ["dev-admin", "dev-operate"]);
     google.found.insert("projects/acme-dev-654321/locations/global".into(), Err("no".into()));
-    assert!(suggestions(&google, Some(FRANK), "acme-dev-654321", "global").is_empty());
+    assert!(suggestions(&google, &GoogleIdentity::new(None, Some(FRANK)), "acme-dev-654321", "global").is_empty());
+}
+
+/// The same email signed in under two profiles is two people to Google: each looks as itself, and neither may ask for what the other lists.
+#[test]
+fn one_email_in_two_profiles_is_listed_and_asked_for_as_each() {
+    let mut named = route(H2, Some(FRANK), &["prod-admin"]);
+    let TransportKind::GcpIap { profile, .. } = &mut named.kind else { panic!("expected a Google Cloud IAP route") };
+    *profile = Some("acme".into());
+    let routes = [route(H1, Some(FRANK), &["prod-operate"]), named];
+    let added = [PamScope { profile: Some("acme".into()), ..scope("00000000000000a1", "folders/123456789012", Some(FRANK)) }];
+    let mut google = Google::default();
+    google.found.insert("folders/123456789012/locations/global".into(), Ok(vec![info(BREAK_GLASS, true)]));
+    let view = overview(&google, &active, &routes, &added, &[], later());
+    let mut rows: Vec<_> = view.entitlements.iter().map(|row| (row.profile.as_deref(), row.account.as_deref(), row.name.as_str())).collect();
+    rows.sort();
+    assert_eq!(rows, [(None, Some(FRANK), OPERATE), (Some("acme"), Some(FRANK), BREAK_GLASS), (Some("acme"), Some(FRANK), ADMIN)]);
+    let mut calls = google.calls.lock().unwrap().clone();
+    calls.sort();
+    let project = "projects/acme-prod-123456/locations/global";
+    assert_eq!(calls, [
+        format!("grants acme/{FRANK} {BREAK_GLASS}"),
+        format!("grants acme/{FRANK} {ADMIN}"),
+        format!("grants {FRANK} {OPERATE}"),
+        format!("search acme/{FRANK} folders/123456789012/locations/global"),
+        format!("search acme/{FRANK} {project}"),
+        format!("search {FRANK} {project}"),
+    ]);
+
+    let (default, acme) = (GoogleIdentity::new(None, Some(FRANK)), GoogleIdentity::new(Some("acme"), Some(FRANK)));
+    assert!(listed(BREAK_GLASS, &acme, &active, &routes, &added));
+    assert!(!listed(BREAK_GLASS, &default, &active, &routes, &added), "what the profile lists is not the default one's to ask for");
+    assert!(!listed(BREAK_GLASS, &GoogleIdentity::new(Some("other"), Some(FRANK)), &active, &routes, &added));
 }

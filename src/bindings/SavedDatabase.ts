@@ -28,7 +28,12 @@ instance: string, environment: DatabaseEnvironment, network: DatabaseNetwork,
  */
 via_host?: string,
 /**
- * The Google account whose gcloud credentials are used; `None` for gcloud's active account.
+ * The Google Cloud profile whose gcloud directory holds the credentials, by name; `None`, and left out of the record, for gcloud's
+ * own directory. Each device chooses the directory a name stands for (`gcp::profiles`).
+ */
+profile?: string,
+/**
+ * The Google account whose gcloud credentials are used; `None` for the profile's active account.
  */
 account: string | null,
 /**

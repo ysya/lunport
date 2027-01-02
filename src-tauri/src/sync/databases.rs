@@ -8,7 +8,8 @@
 //! device kept alone into the library once it uses central sync (`publish_local`), as it moves routes. Either way the records need
 //! `STATE_VERSION`, which an older Lunport refuses to open, `ROUTE_STATE_VERSION` once one is reached through a host of the library
 //! (`via_host`), which a Lunport that knows only `STATE_VERSION` cannot read, and `SOURCE_STATE_VERSION` once one is a server or a file
-//! rather than a Cloud SQL instance (`SavedDatabase::kind`). Amazon RDS targets require `RDS_STATE_VERSION`.
+//! rather than a Cloud SQL instance (`SavedDatabase::kind`). Amazon RDS targets require `RDS_STATE_VERSION`,
+//! and an instance reached with a named Google Cloud profile `records_v3::GOOGLE_PROFILE_STATE_VERSION`.
 //!
 //! A justification is never stored on a database record: every write leaves it out (`payload_of`), and a Catalog that carries one is
 //! refused, as one with such a route is. The justification of a grant request goes to the entitlement's grant memory (`pam_records`),
@@ -24,6 +25,7 @@ use super::record_repository::{self as repo, RepositoryError};
 use super::records_v3::{self, SyncStateV3};
 use super::transports::{self, PamCheck};
 use crate::gcp::pam::is_resource_id;
+use crate::gcp::GoogleIdentity;
 
 pub const PREFIX: &str = "database:";
 /// The local state version of saved databases, local or the library's.
@@ -186,7 +188,12 @@ pub struct SavedDatabase {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub via_host: Option<String>,
-    /// The Google account whose gcloud credentials are used; `None` for gcloud's active account.
+    /// The Google Cloud profile whose gcloud directory holds the credentials, by name; `None`, and left out of the record, for gcloud's
+    /// own directory. Each device chooses the directory a name stands for (`gcp::profiles`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub profile: Option<String>,
+    /// The Google account whose gcloud credentials are used; `None` for the profile's active account.
     #[serde(default)]
     pub account: Option<String>,
     /// The database to open, such as `postgres`; may be empty for a MySQL server, and is empty for a SQLite file.
@@ -223,6 +230,11 @@ impl SavedDatabase {
         self.kind() == DatabaseKind::CloudSql
     }
 
+    /// Who the instance's Google calls are made as.
+    pub fn google(&self) -> GoogleIdentity {
+        GoogleIdentity { profile: self.profile.clone(), account: self.account.clone() }
+    }
+
     pub fn rds(&self) -> Option<&RdsTarget> {
         self.server.as_ref()?.rds.as_ref()
     }
@@ -257,6 +269,9 @@ impl SavedDatabase {
         }
         if !self.routed() {
             return Err("Invalid database route.".into());
+        }
+        if let Some(profile) = &self.profile {
+            crate::gcp::profiles::validate_name(profile)?;
         }
         if self.account.as_deref().is_some_and(|account| !transports::is_email(account)) {
             return Err("Enter the Google account as an email address.".into());
@@ -359,6 +374,8 @@ impl SavedDatabase {
             "has no Cloud SQL region"
         } else if !self.instance.is_empty() {
             "has no Cloud SQL instance"
+        } else if self.profile.is_some() {
+            "has no Google Cloud profile"
         } else if self.account.is_some() {
             "has no Google account"
         } else if self.pam.is_some() {
@@ -400,7 +417,9 @@ impl SavedDatabase {
 /// The newest state format required by any saved database.
 pub fn version_for<'a>(databases: impl IntoIterator<Item = &'a SavedDatabase>) -> u32 {
     databases.into_iter().map(|database| {
-        if database.rds().is_some() {
+        if database.profile.is_some() {
+            records_v3::GOOGLE_PROFILE_STATE_VERSION
+        } else if database.rds().is_some() {
             RDS_STATE_VERSION
         } else if !database.is_cloud_sql() {
             SOURCE_STATE_VERSION

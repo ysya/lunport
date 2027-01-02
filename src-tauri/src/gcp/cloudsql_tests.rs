@@ -8,6 +8,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
 
 const ACCOUNT: &str = "frank@example.com";
+
+fn frank() -> GoogleIdentity {
+    GoogleIdentity::new(None, Some(ACCOUNT))
+}
 const PROJECT: &str = "acme-dev-654321";
 const SETTINGS_PATH: &str = "/v1/projects/acme-dev-654321/instances/orders-pg/connectSettings";
 const CERT_PATH: &str = "/v1/projects/acme-dev-654321/instances/orders-pg:generateEphemeralCert";
@@ -57,7 +61,8 @@ struct Expiring {
 }
 
 impl TokenSource for Expiring {
-    fn access_token(&self, account: Option<&str>) -> Result<Token, AuthError> {
+    fn access_token(&self, who: &crate::gcp::GoogleIdentity) -> Result<Token, AuthError> {
+        let account = who.account.as_deref();
         Ok(Token { value: Zeroizing::new("t0k".into()), account: account.unwrap_or("static@example.com").into(), expires_at: self.expires_at })
     }
 }
@@ -66,7 +71,8 @@ impl TokenSource for Expiring {
 struct SignedOut;
 
 impl TokenSource for SignedOut {
-    fn access_token(&self, account: Option<&str>) -> Result<Token, AuthError> {
+    fn access_token(&self, who: &crate::gcp::GoogleIdentity) -> Result<Token, AuthError> {
+        let account = who.account.as_deref();
         Err(AuthError::SignInExpired { account: account.unwrap_or("static@example.com").into() })
     }
 }
@@ -104,7 +110,7 @@ fn settings_with_dns(dns_names: Option<serde_json::Value>, legacy: Option<&str>)
 fn read_settings(body: serde_json::Value) -> Result<ConnectSettings, GcpError> {
     let mut server = mockito::Server::new();
     server.mock("GET", SETTINGS_PATH).with_header("content-type", "application/json").with_body(body.to_string()).create();
-    admin(&server).connect_settings(Some(ACCOUNT), &instance())
+    admin(&server).connect_settings(&frank(), &instance())
 }
 
 /// A `generateEphemeralCert` answer as Cloud SQL gives one: the certificate, its serial number and its kind, with no `createTime` or
@@ -122,7 +128,7 @@ fn cert_json_with_expiry(cert: &str, expiration_time: &str) -> serde_json::Value
 fn issue_cert(tokens: Arc<dyn TokenSource>, body: serde_json::Value) -> Result<EphemeralCert, GcpError> {
     let mut server = mockito::Server::new();
     server.mock("POST", CERT_PATH).with_header("content-type", "application/json").with_body(body.to_string()).create();
-    RestSqlAdmin::with_base(tokens, &server.url()).ephemeral_cert(Some(ACCOUNT), &instance(), key())
+    RestSqlAdmin::with_base(tokens, &server.url()).ephemeral_cert(&frank(), &instance(), key())
 }
 
 /// One instance of an instance list.
@@ -147,11 +153,11 @@ fn answer_every_call(server: &mut mockito::Server, status: usize, body: &str) {
 }
 
 /// The errors of the three calls (the connect settings, the certificate, the instance list) against `admin`.
-fn errors_of(admin: &RestSqlAdmin, account: Option<&str>) -> [GcpError; 3] {
+fn errors_of(admin: &RestSqlAdmin, who: &GoogleIdentity) -> [GcpError; 3] {
     [
-        admin.connect_settings(account, &instance()).unwrap_err(),
-        admin.ephemeral_cert(account, &instance(), key()).unwrap_err(),
-        admin.list_instances(account, PROJECT).unwrap_err(),
+        admin.connect_settings(who, &instance()).unwrap_err(),
+        admin.ephemeral_cert(who, &instance(), key()).unwrap_err(),
+        admin.list_instances(who, PROJECT).unwrap_err(),
     ]
 }
 
@@ -174,7 +180,7 @@ fn connect_settings_reads_the_public_ip_ca_and_dns_name() {
         .with_body(settings_json().to_string())
         .expect(1)
         .create();
-    let settings = admin(&server).connect_settings(Some(ACCOUNT), &instance()).unwrap();
+    let settings = admin(&server).connect_settings(&frank(), &instance()).unwrap();
     mock.assert();
     assert_eq!(
         settings,
@@ -291,7 +297,7 @@ fn connect_settings_that_cannot_be_used_are_malformed() {
 fn an_answer_that_is_not_json_is_malformed_and_quotes_none_of_it() {
     let mut server = mockito::Server::new();
     server.mock("GET", SETTINGS_PATH).with_body("<html>secret-looking-text</html>").create();
-    let error = admin(&server).connect_settings(Some(ACCOUNT), &instance()).unwrap_err();
+    let error = admin(&server).connect_settings(&frank(), &instance()).unwrap_err();
     assert_eq!(error, GcpError::Malformed("the Cloud SQL Admin API did not answer with JSON".into()));
     assert!(!error.to_string().contains("secret-looking-text"));
 }
@@ -312,7 +318,7 @@ fn ephemeral_cert_sends_the_public_key_and_the_token_and_reads_the_expiry_from_t
         .with_body(cert_json().to_string())
         .expect(1)
         .create();
-    let cert = admin(&server).ephemeral_cert(Some(ACCOUNT), &instance(), key).unwrap();
+    let cert = admin(&server).ephemeral_cert(&frank(), &instance(), key).unwrap();
     mock.assert();
     assert_eq!(cert, EphemeralCert { cert_pem: client_cert().into(), expires_at: UNIX_EPOCH + CERT_EXPIRES, account: ACCOUNT.into() });
 }
@@ -322,7 +328,7 @@ fn the_certificate_belongs_to_the_account_the_token_resolved_to() {
     // No account asked for: the token source decides, and the certificate says who it is for.
     let mut server = mockito::Server::new();
     server.mock("POST", CERT_PATH).with_body(cert_json().to_string()).create();
-    let cert = admin(&server).ephemeral_cert(None, &instance(), key()).unwrap();
+    let cert = admin(&server).ephemeral_cert(&GoogleIdentity::default(), &instance(), key()).unwrap();
     assert_eq!(cert.account, "static@example.com");
 }
 
@@ -395,7 +401,7 @@ fn list_instances_keeps_postgres_instances_and_reads_the_iam_flag() {
         )
         .expect(1)
         .create();
-    let found = admin(&server).list_instances(Some(ACCOUNT), PROJECT).unwrap();
+    let found = admin(&server).list_instances(&frank(), PROJECT).unwrap();
     mock.assert();
     assert_eq!(
         found,
@@ -413,7 +419,7 @@ fn list_instances_tolerates_instances_without_settings_or_addresses() {
     // An instance with no settings and no addresses is listed with everything off; one with no version is not PostgreSQL.
     let versionless = json!({ "name": "legacy-box", "region": "asia-east1" });
     server.mock("GET", LIST_PATH).with_body(json!({ "items": [bare, versionless] }).to_string()).create();
-    let found = admin(&server).list_instances(Some(ACCOUNT), PROJECT).unwrap();
+    let found = admin(&server).list_instances(&frank(), PROJECT).unwrap();
     assert_eq!(
         found,
         vec![InstanceSummary { name: "analytics-pg".into(), region: "asia-east1".into(), database_version: "POSTGRES_14".into(), public_ip: false, private_ip: false, iam_authentication: false }]
@@ -424,7 +430,7 @@ fn list_instances_tolerates_instances_without_settings_or_addresses() {
 fn list_instances_of_a_project_without_instances_is_empty() {
     let mut server = mockito::Server::new();
     server.mock("GET", LIST_PATH).with_body(json!({ "kind": "sql#instancesList" }).to_string()).create();
-    assert_eq!(admin(&server).list_instances(Some(ACCOUNT), PROJECT).unwrap(), vec![]);
+    assert_eq!(admin(&server).list_instances(&frank(), PROJECT).unwrap(), vec![]);
 }
 
 #[test]
@@ -445,7 +451,7 @@ fn list_instances_follows_page_tokens() {
         .with_body(json!({ "items": [instance_json("reports-pg", "POSTGRES_15", Some("off"), &[])] }).to_string())
         .expect(1)
         .create();
-    let found = admin(&server).list_instances(Some(ACCOUNT), PROJECT).unwrap();
+    let found = admin(&server).list_instances(&frank(), PROJECT).unwrap();
     first.assert();
     second.assert();
     assert_eq!(found.iter().map(|summary| summary.name.as_str()).collect::<Vec<_>>(), ["orders-pg", "reports-pg"]);
@@ -461,7 +467,7 @@ fn list_instances_reads_at_most_ten_pages() {
         .with_body(json!({ "items": [instance_json("orders-pg", "POSTGRES_16", Some("on"), &[])], "nextPageToken": "more" }).to_string())
         .expect(10)
         .create();
-    let found = admin(&server).list_instances(Some(ACCOUNT), PROJECT).unwrap();
+    let found = admin(&server).list_instances(&frank(), PROJECT).unwrap();
     pages.assert();
     assert_eq!(found.len(), 10, "one instance a page, ten pages");
 }
@@ -484,7 +490,7 @@ fn a_disabled_api_names_the_api_and_project() {
     });
     answer_every_call(&mut server, 403, &body.to_string());
     let message = "The Cloud SQL Admin API is not enabled in acme-dev-654321. Enable it in the Google Cloud console, then try again.";
-    for error in errors_of(&admin(&server), Some(ACCOUNT)) {
+    for error in errors_of(&admin(&server), &frank()) {
         assert_eq!(error, GcpError::Refused { api: "Cloud SQL Admin", message: message.into() });
         assert_eq!(error.to_string(), format!("Cloud SQL Admin refused the request: {message}"), "one period at the end");
     }
@@ -495,7 +501,7 @@ fn an_unknown_instance_names_the_connection() {
     let mut server = mockito::Server::new();
     let body = json!({ "error": { "code": 404, "message": "The Cloud SQL instance does not exist.", "errors": [{ "domain": "global", "reason": "instanceDoesNotExist" }] } });
     answer_every_call(&mut server, 404, &body.to_string());
-    let [settings, cert, list] = errors_of(&admin(&server), Some(ACCOUNT));
+    let [settings, cert, list] = errors_of(&admin(&server), &frank());
     let message = "Cloud SQL has no instance acme-dev-654321:asia-east1:orders-pg.";
     for error in [settings, cert] {
         assert_eq!(error, GcpError::Refused { api: "Cloud SQL Admin", message: message.into() });
@@ -514,14 +520,14 @@ fn a_forbidden_call_is_denied_naming_the_account_the_token_belongs_to() {
         answer_every_call(&mut server, 403, &body);
         // `None` asks for the default account: the sentence names the one the token source resolved (`static@example.com` for the fake).
         for (asked, resolved) in [(Some("ops@example.com"), "ops@example.com"), (None, "static@example.com")] {
-            for error in errors_of(&admin(&server), asked) {
+            for error in errors_of(&admin(&server), &GoogleIdentity::new(None, asked)) {
                 assert_eq!(error, GcpError::Denied { api: "Cloud SQL Admin", status: 403, account: resolved.into() }, "{body}");
             }
         }
     }
     let mut unauthorized = mockito::Server::new();
     answer_every_call(&mut unauthorized, 401, "{}");
-    let error = admin(&unauthorized).connect_settings(Some(ACCOUNT), &instance()).unwrap_err();
+    let error = admin(&unauthorized).connect_settings(&frank(), &instance()).unwrap_err();
     assert_eq!(error, GcpError::Denied { api: "Cloud SQL Admin", status: 401, account: ACCOUNT.into() });
     assert_eq!(error.to_string(), "frank@example.com may not call the Cloud SQL Admin API (HTTP 401).");
 }
@@ -532,7 +538,7 @@ fn a_service_disabled_reason_on_a_401_is_still_a_denial() {
     let mut server = mockito::Server::new();
     let body = json!({ "error": { "code": 401, "details": [{ "reason": "SERVICE_DISABLED" }] } });
     answer_every_call(&mut server, 401, &body.to_string());
-    assert!(matches!(admin(&server).connect_settings(Some(ACCOUNT), &instance()), Err(GcpError::Denied { status: 401, .. })));
+    assert!(matches!(admin(&server).connect_settings(&frank(), &instance()), Err(GcpError::Denied { status: 401, .. })));
 }
 
 #[test]
@@ -540,7 +546,7 @@ fn a_400_carries_the_apis_words_on_one_line_cut_to_256_printable_characters() {
     let mut server = mockito::Server::new();
     let long = format!("Invalid request:\n\t{}\u{7} end.", "x".repeat(400));
     answer_every_call(&mut server, 400, &json!({ "error": { "code": 400, "message": long, "status": "INVALID_ARGUMENT" } }).to_string());
-    for error in errors_of(&admin(&server), Some(ACCOUNT)) {
+    for error in errors_of(&admin(&server), &frank()) {
         let GcpError::Refused { api, message } = error else { panic!("a refusal expected, got {error:?}") };
         assert_eq!(api, "Cloud SQL Admin");
         assert_eq!(message.chars().count(), 256);
@@ -550,7 +556,7 @@ fn a_400_carries_the_apis_words_on_one_line_cut_to_256_printable_characters() {
     // A short message is kept as it is, and the sentence ends in one period only.
     let mut short = mockito::Server::new();
     answer_every_call(&mut short, 400, &json!({ "error": { "code": 400, "message": "Invalid database version." } }).to_string());
-    let error = admin(&short).connect_settings(Some(ACCOUNT), &instance()).unwrap_err();
+    let error = admin(&short).connect_settings(&frank(), &instance()).unwrap_err();
     assert_eq!(error, GcpError::Refused { api: "Cloud SQL Admin", message: "Invalid database version.".into() });
     assert_eq!(error.to_string(), "Cloud SQL Admin refused the request: Invalid database version.");
 }
@@ -560,7 +566,7 @@ fn a_400_that_says_nothing_is_reported_by_its_number() {
     let mut server = mockito::Server::new();
     for body in ["", "{}", r#"{"error":{"code":400}}"#, r#"{"error":{"message":" \n "}}"#] {
         answer_every_call(&mut server, 400, body);
-        assert_eq!(admin(&server).connect_settings(Some(ACCOUNT), &instance()).unwrap_err(), GcpError::Http { api: "Cloud SQL Admin", status: 400 }, "{body:?}");
+        assert_eq!(admin(&server).connect_settings(&frank(), &instance()).unwrap_err(), GcpError::Http { api: "Cloud SQL Admin", status: 400 }, "{body:?}");
     }
 }
 
@@ -571,7 +577,7 @@ fn a_refusal_never_repeats_the_access_token() {
     let message = format!("Invalid access_token {token} in the request ({token}).");
     answer_every_call(&mut server, 400, &json!({ "error": { "code": 400, "message": message } }).to_string());
     let admin = RestSqlAdmin::with_base(Arc::new(StaticToken(token.into())), &server.url());
-    for error in errors_of(&admin, Some(ACCOUNT)) {
+    for error in errors_of(&admin, &frank()) {
         assert!(!format!("{error:?} {error}").contains(token), "{error}");
         assert_eq!(error, GcpError::Refused { api: "Cloud SQL Admin", message: "Invalid access_token [redacted] in the request ([redacted]).".into() });
     }
@@ -582,7 +588,7 @@ fn other_statuses_are_reported_by_number() {
     for status in [409, 429, 500, 503] {
         let mut server = mockito::Server::new();
         answer_every_call(&mut server, status, r#"{"error":{"message":"details that are not repeated"}}"#);
-        for error in errors_of(&admin(&server), Some(ACCOUNT)) {
+        for error in errors_of(&admin(&server), &frank()) {
             assert_eq!(error, GcpError::Http { api: "Cloud SQL Admin", status: status as u16 });
         }
     }
@@ -601,7 +607,7 @@ fn a_redirect_is_not_followed_and_is_reported_by_its_number() {
         }
         // Where the answers point: nothing may arrive there.
         let arrivals = ["GET", "POST"].map(|method| server.mock(method, "/elsewhere").with_body("{}").expect(0).create());
-        for error in errors_of(&admin(&server), Some(ACCOUNT)) {
+        for error in errors_of(&admin(&server), &frank()) {
             assert_eq!(error, GcpError::Http { api: "Cloud SQL Admin", status: status as u16 });
         }
         for arrival in &arrivals {
@@ -615,7 +621,7 @@ fn a_server_that_cannot_be_reached_is_a_network_error_without_its_address() {
     // A port that was free a moment ago and has no listener now.
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let admin = RestSqlAdmin::with_base(Arc::new(StaticToken("t0k".into())), &format!("http://127.0.0.1:{port}"));
-    for error in errors_of(&admin, Some(ACCOUNT)) {
+    for error in errors_of(&admin, &frank()) {
         assert!(matches!(error, GcpError::Network(_)), "{error:?}");
         assert!(!error.to_string().contains("127.0.0.1"), "{error}");
     }
@@ -641,7 +647,7 @@ fn a_call_that_does_not_answer_in_time_fails_as_a_network_error() {
     });
     let admin = RestSqlAdmin::with_timeout(Arc::new(StaticToken("t0k".into())), &base, Duration::from_millis(300));
     let started = Instant::now();
-    let error = admin.connect_settings(Some(ACCOUNT), &instance()).unwrap_err();
+    let error = admin.connect_settings(&frank(), &instance()).unwrap_err();
     assert!(matches!(error, GcpError::Network(_)), "{error:?}");
     assert!(started.elapsed() < Duration::from_millis(1500), "{:?}", started.elapsed());
     // The shipped client waits as long as the other Google calls do.
@@ -653,7 +659,7 @@ fn a_sign_in_problem_is_reported_before_any_call_is_made() {
     let mut server = mockito::Server::new();
     let calls = [("GET", SETTINGS_PATH), ("POST", CERT_PATH), ("GET", LIST_PATH)].map(|(method, path)| server.mock(method, path).match_query(Matcher::Any).expect(0).create());
     let admin = RestSqlAdmin::with_base(Arc::new(SignedOut), &server.url());
-    for error in errors_of(&admin, Some(ACCOUNT)) {
+    for error in errors_of(&admin, &frank()) {
         assert_eq!(error, GcpError::Auth(AuthError::SignInExpired { account: ACCOUNT.into() }));
     }
     for call in &calls {
@@ -678,9 +684,9 @@ fn names_cannot_add_a_segment_or_a_query_to_the_request() {
     let cert = server.mock("POST", "/v1/projects/acme%2Fdev%3Fx%3D1/instances/orders%20pg%231:generateEphemeralCert").with_body(cert_json().to_string()).expect(1).create();
     let list = server.mock("GET", "/v1/projects/acme%2Fdev%3Fx%3D1/instances").with_body(json!({}).to_string()).expect(1).create();
     let admin = admin(&server);
-    admin.connect_settings(Some(ACCOUNT), &odd).unwrap();
-    admin.ephemeral_cert(Some(ACCOUNT), &odd, key()).unwrap();
-    admin.list_instances(Some(ACCOUNT), &odd.project).unwrap();
+    admin.connect_settings(&frank(), &odd).unwrap();
+    admin.ephemeral_cert(&frank(), &odd, key()).unwrap();
+    admin.list_instances(&frank(), &odd.project).unwrap();
     for mock in [settings, cert, list] {
         mock.assert();
     }

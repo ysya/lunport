@@ -1126,6 +1126,9 @@ pub(super) fn validate_method(method: &str) -> Result<(), String> {
             | "stop_database"
             | "query_database"
             | "execute_database"
+            | "list_google_cloud_profiles"
+            | "set_google_cloud_profile"
+            | "remove_google_cloud_profile"
     ) {
         Ok(())
     } else {
@@ -1270,6 +1273,13 @@ pub(crate) fn dispatch<H: super::host::Host>(
         "stop_database" => host
             .with_env(|env| super::databases::stop(env, runtime, host.databases(), params, context, cancel))
             .map_err(|e| e.to_string())?,
+        "list_google_cloud_profiles" => super::google_profiles::list(runtime, params),
+        "set_google_cloud_profile" | "remove_google_cloud_profile" => host
+            .with_env(|env| {
+                let tool = if method == "set_google_cloud_profile" { super::google_profiles::set } else { super::google_profiles::remove };
+                tool(env, runtime, params, context, cancel, &approve)
+            })
+            .map_err(|e| e.to_string())?,
         "verify_host_key" => {
             if params
                 .as_object()
@@ -1399,15 +1409,21 @@ pub(super) fn transport_view(transport: &crate::sync::transports::HostTransport)
             "region": region,
             "instance": instance,
         }),
-        TransportKind::GcpIap { project, zone, instance, interface, account, os_login, pam } => json!({
-            "project": project,
-            "zone": zone,
-            "instance": instance,
-            "interface": interface,
-            "account": account,
-            "os_login": os_login,
-            "pam": pam.as_ref().map(|pam| json!({"entitlements": pam.entitlements, "location": pam.location, "duration_minutes": pam.duration_secs / 60})),
-        }),
+        TransportKind::GcpIap { project, zone, instance, interface, profile, account, os_login, pam } => {
+            let mut view = json!({
+                "project": project,
+                "zone": zone,
+                "instance": instance,
+                "interface": interface,
+                "account": account,
+                "os_login": os_login,
+                "pam": pam.as_ref().map(|pam| json!({"entitlements": pam.entitlements, "location": pam.location, "duration_minutes": pam.duration_secs / 60})),
+            });
+            if let Some(profile) = profile {
+                view["google_cloud_profile"] = profile.clone().into();
+            }
+            view
+        }
     }
 }
 
@@ -1435,6 +1451,7 @@ mod behavior_tests {
                 zone: "asia-east1-b".into(),
                 instance: "jumpbox".into(),
                 interface: "nic0".into(),
+                profile: None,
                 account: Some("frank@example.com".into()),
                 os_login: false,
                 pam: Some(PamCheck { entitlements: vec!["prod-operate".into(), "prod-admin".into()], location: "global".into(), duration_secs: 1800, justification: Some("restart app-api".into()) }),

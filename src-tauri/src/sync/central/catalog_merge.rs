@@ -194,7 +194,7 @@ pub fn merge(common: Option<&Catalog>, local: &Catalog, remote: &Catalog, keep: 
     );
     // The synced side's scopes come first, so of two that look in the same place the synced one stays.
     let mut places = BTreeSet::new();
-    let pam_scopes: Vec<PamScope> = pam_scopes.into_iter().filter(|s| places.insert((s.parent.clone(), s.location.clone(), s.account.clone()))).collect();
+    let pam_scopes: Vec<PamScope> = pam_scopes.into_iter().filter(|s| places.insert(s.place())).collect();
     let new_routes = match common {
         Some(common) => local
             .transports
@@ -580,7 +580,7 @@ pub(super) mod tests {
     }
 
     fn scope(id: &str, parent: &str) -> PamScope {
-        PamScope { id: id.into(), parent: parent.into(), location: "global".into(), account: None }
+        PamScope { id: id.into(), parent: parent.into(), location: "global".into(), profile: None, account: None }
     }
 
     fn memory(name: &str, justification: &str) -> GrantRequestMemory {

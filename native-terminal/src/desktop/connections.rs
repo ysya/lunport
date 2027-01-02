@@ -1,6 +1,8 @@
 //! The library window: browse and search what is saved, edit a host or a key in the drawer over its right edge, and send
 //! everything else to the shared Workspace window.
 use crate::i18n::{message, tr};
+#[cfg(feature = "owned-core")]
+use lunport_service::desktop_core::cloud::GoogleIdentity;
 use crate::{
     backend::{self, Catalog, Host},
     databases,
@@ -543,13 +545,14 @@ pub(crate) fn preview(document: &str, cx: &mut App) {
                                 zone: "asia-east1-b".into(),
                                 instance: "web-1".into(),
                                 interface: "nic0".into(),
+                                profile: None,
                                 account: Some("frank@example.com".into()),
                                 os_login: true,
                                 pam: None,
                             },
                         });
                         if let Some(card) = entries.hosts.iter_mut().find(|card| card.id == HOST) {
-                            card.cloud = Some(CloudRoute::Iap(Some("frank@example.com".into())));
+                            card.cloud = Some(CloudRoute::Iap(GoogleIdentity::new(None, Some("frank@example.com"))));
                         }
                         if inspect {
                             view.selected = Some(HOST.into());
@@ -889,7 +892,8 @@ fn show_workspace(action: Open, display: Option<DisplayId>, cx: &mut App) -> Res
 }
 
 enum CloudRoute {
-    Iap(Option<String>),
+    /// Who the host's route signs in to Google as.
+    Iap(GoogleIdentity),
     Ssm { label: String, profile: Option<String> },
 }
 
@@ -897,7 +901,7 @@ impl CloudRoute {
     fn from_kind(kind: &lunport_service::desktop_core::cloud::TransportKind, profile: Option<String>) -> Self {
         use lunport_service::desktop_core::cloud::TransportKind;
         match kind {
-            TransportKind::GcpIap { account, .. } => Self::Iap(account.clone()),
+            TransportKind::GcpIap { .. } => Self::Iap(kind.google().unwrap_or_default()),
             TransportKind::AwsSsm { account_id, region, instance } =>
                 Self::Ssm { label: format!("{account_id} · {region} · {instance}"), profile },
         }
@@ -910,10 +914,10 @@ impl CloudRoute {
         }
     }
 
-    fn label(&self) -> &str {
+    fn label(&self) -> String {
         match self {
-            Self::Iap(account) => account.as_deref().unwrap_or_else(|| tr("System default account")),
-            Self::Ssm { label, .. } => label,
+            Self::Iap(who) => crate::workspace::identity_label(who),
+            Self::Ssm { label, .. } => label.clone(),
         }
     }
 }
@@ -1217,7 +1221,7 @@ impl HostCard {
         matches_text(
             query,
             &[&self.name, &self.address, &self.user, &self.path, &self.tags.join(" "),
-                self.cloud.as_ref().map_or("", CloudRoute::label), self.cloud.as_ref().map_or("", CloudRoute::provider)],
+                &self.cloud.as_ref().map(CloudRoute::label).unwrap_or_default(), self.cloud.as_ref().map_or("", CloudRoute::provider)],
         )
     }
 }
@@ -2110,11 +2114,14 @@ mod tests {
     fn only_iap_cards_show_and_match_their_own_google_account() {
         let mut card = host("web-1", None, &[], true);
         assert!(!card.matches("default"));
-        card.cloud = Some(CloudRoute::Iap(None));
+        card.cloud = Some(CloudRoute::Iap(GoogleIdentity::default()));
         assert!(card.matches("system default"));
-        card.cloud = Some(CloudRoute::Iap(Some("frank@example.com".into())));
+        card.cloud = Some(CloudRoute::Iap(GoogleIdentity::new(None, Some("frank@example.com"))));
         assert!(card.matches("web-1 frank@example.com"));
-        assert!(!card.matches("default") && !card.matches("ops@example.com"));
+        assert!(!card.matches("default") && !card.matches("ops@example.com") && !card.matches("acme"));
+        // The same account under another profile is another sign-in, and the card says which.
+        card.cloud = Some(CloudRoute::Iap(GoogleIdentity::new(Some("acme"), Some("frank@example.com"))));
+        assert!(card.matches("frank@example.com acme"));
     }
 
     #[test]

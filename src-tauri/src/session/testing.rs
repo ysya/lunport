@@ -366,7 +366,7 @@ impl HostDirectory for FakeDirectory {
 pub fn grant_need(host: &str, project: &str) -> super::directory::GrantNeed {
     super::directory::GrantNeed {
         host: HostId::from(format!("id-{host}")),
-        account: None,
+        google: Default::default(),
         project: project.into(),
         location: "global".into(),
         entitlement: "prod-operate".into(),

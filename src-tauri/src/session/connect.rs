@@ -1869,7 +1869,7 @@ mod tests {
     fn need() -> GrantNeed {
         GrantNeed {
             host: HostId::from("id-web"),
-            account: Some("frank@example.com".into()),
+            google: crate::gcp::GoogleIdentity::new(None, Some("frank@example.com")),
             project: "acme-prod-123456".into(),
             location: "global".into(),
             entitlement: "prod-operate".into(),

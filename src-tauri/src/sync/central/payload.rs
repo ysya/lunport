@@ -685,6 +685,7 @@ mod tests {
                 zone: "asia-east1-b".into(),
                 instance: "jumpbox".into(),
                 interface: "nic0".into(),
+                profile: None,
                 account: Some("person@example.com".into()),
                 os_login: true,
                 pam: None,
@@ -711,6 +712,7 @@ mod tests {
                 zone: format!("z{}", "x".repeat(62)),
                 instance: format!("i{}", "x".repeat(62)),
                 interface: "nic7".into(),
+                profile: None,
                 account: Some(format!("{}@{}.example.com", "a".repeat(64), "b".repeat(63))),
                 os_login: true,
                 pam: Some(PamCheck {

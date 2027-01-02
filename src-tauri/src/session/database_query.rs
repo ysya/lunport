@@ -681,6 +681,7 @@ mod tests {
             environment: DatabaseEnvironment::Dev,
             network: DatabaseNetwork::Public,
             via_host: None,
+            profile: None,
             account: None,
             default_database: "orders".into(),
             pam: None,

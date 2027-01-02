@@ -122,12 +122,14 @@ pub fn finished(action: &AccountAction, before: &[String], after: &[String], std
     }
 }
 
-/// Runs `action` with the gcloud at `path` over gcloud's directory `dir`, handing each sign-in page address gcloud prints to
+/// Runs `action` with the gcloud at `path` over the gcloud directory `dir`, the one of `profile`, handing each sign-in page address gcloud prints to
 /// `on_url`, and then has `tokens` forget what it cached: gcloud's credentials changed under it. Blocks.
-pub fn perform(action: &AccountAction, path: PathBuf, dir: &Path, tokens: &dyn auth::TokenSource, cancel: &AtomicBool, on_url: &mut dyn FnMut(String)) -> Result<AccountActionView, String> {
+/// gcloud finds the default profile's directory (`None`) by itself, as in a terminal; a named profile's is given to it.
+#[allow(clippy::too_many_arguments)]
+pub fn perform(action: &AccountAction, path: PathBuf, profile: Option<&str>, dir: &Path, tokens: &dyn auth::TokenSource, cancel: &AtomicBool, on_url: &mut dyn FnMut(String)) -> Result<AccountActionView, String> {
     let args = action.args()?;
     let before = listed_accounts(dir);
-    let run = cli::Run { path, args, bound: action.bound() };
+    let run = cli::Run { path, args, bound: action.bound(), config_dir: profile.map(|_| dir.to_path_buf()) };
     let output = cli::run(&run, cancel, &mut |line| {
         if let Some(url) = cli::sign_in_url(line) {
             on_url(url);
@@ -192,7 +194,7 @@ mod tests {
     struct Counting(AtomicUsize);
 
     impl TokenSource for Counting {
-        fn access_token(&self, _account: Option<&str>) -> Result<Token, AuthError> {
+        fn access_token(&self, _who: &crate::gcp::GoogleIdentity) -> Result<Token, AuthError> {
             Err(AuthError::Network("unused".into()))
         }
         fn forget(&self) {
@@ -228,7 +230,7 @@ mod tests {
         );
         let tokens = Counting(AtomicUsize::new(0));
         let mut urls = vec![];
-        let view = perform(&AccountAction::Add, gcloud, &config, &tokens, &AtomicBool::new(false), &mut |url| urls.push(url)).unwrap();
+        let view = perform(&AccountAction::Add, gcloud, None, &config, &tokens, &AtomicBool::new(false), &mut |url| urls.push(url)).unwrap();
         assert_eq!(view.account.as_deref(), Some("ops@example.com"));
         assert_eq!(urls, ["https://accounts.google.com/o/oauth2/auth?state=1"]);
         assert_eq!(tokens.0.load(Ordering::SeqCst), 1, "the token cache is dropped");
@@ -241,8 +243,28 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let gcloud = fake_gcloud(root.path(), "echo 'ERROR: (gcloud.auth.revoke) Could not revoke.' >&2; exit 1");
         let tokens = Counting(AtomicUsize::new(0));
-        let error = perform(&action("remove", Some("frank@example.com")), gcloud, root.path(), &tokens, &AtomicBool::new(false), &mut |_| {}).unwrap_err();
+        let error = perform(&action("remove", Some("frank@example.com")), gcloud, None, root.path(), &tokens, &AtomicBool::new(false), &mut |_| {}).unwrap_err();
         assert_eq!(error, "gcloud could not remove frank@example.com: (gcloud.auth.revoke) Could not revoke.");
         assert_eq!(tokens.0.load(Ordering::SeqCst), 1);
+    }
+
+    /// A named profile's folder is given to gcloud; for the default one Lunport sets nothing, so gcloud finds its folder as in a terminal.
+    #[cfg(unix)]
+    #[test]
+    fn gcloud_works_in_the_folder_of_the_profile_alone() {
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        let root = tempfile::tempdir().unwrap();
+        let acme = root.path().join("acme");
+        std::fs::create_dir(&acme).unwrap();
+        let calls = root.path().join("calls");
+        let gcloud = fake_gcloud(root.path(), &format!("echo \"${{CLOUDSDK_CONFIG-none}} $*\" >> '{}'", calls.display()));
+        let tokens = Counting(AtomicUsize::new(0));
+        let activate = action("activate", Some("frank@example.com"));
+        for (profile, dir) in [(Some("acme"), acme.as_path()), (None, root.path())] {
+            perform(&activate, gcloud.clone(), profile, dir, &tokens, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        }
+        let inherited = std::env::var("CLOUDSDK_CONFIG").unwrap_or_else(|_| "none".into());
+        let command = "config set account frank@example.com";
+        assert_eq!(std::fs::read_to_string(calls).unwrap(), format!("{} {command}\n{inherited} {command}\n", acme.display()));
     }
 }

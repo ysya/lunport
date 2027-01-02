@@ -178,6 +178,7 @@ fn profiles_become_saved_databases_with_their_passwords() {
         environment: DatabaseEnvironment::Prod,
         network: DatabaseNetwork::Public,
         via_host: None,
+        profile: None,
         account: None,
         default_database: "orders".into(),
         pam: None,

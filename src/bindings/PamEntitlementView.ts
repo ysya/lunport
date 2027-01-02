@@ -3,9 +3,13 @@ import type { GrantRequestMemory } from "./GrantRequestMemory";
 import type { PamRoleView } from "./PamRoleView";
 
 /**
- * One entitlement the person may request, as one account (none: gcloud's active account, when it has none either).
+ * One entitlement the person may request, as one account of a profile (none: the profile's active account, when it has none either).
  */
-export type PamEntitlementView = { account: string | null,
+export type PamEntitlementView = {
+/**
+ * The Google Cloud profile the account is in; none is the default one.
+ */
+profile?: string, account: string | null,
 /**
  * The full name, `<parent>/locations/<location>/entitlements/<id>`.
  */

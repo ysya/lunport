@@ -23,6 +23,7 @@ pub(crate) mod records;
 mod adapter;
 mod databases;
 mod database_sql;
+mod google_profiles;
 pub(crate) mod host;
 mod management;
 mod permissions;
@@ -161,6 +162,10 @@ pub struct McpAuditEntry {
     #[serde(default)]
     #[cfg_attr(test, ts(optional = nullable))]
     pub database: Option<String>,
+    /// The Google Cloud profile's name, for a request about one of this computer's profiles (`alias` is empty).
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub google_cloud_profile: Option<String>,
     #[serde(default)]
     #[cfg_attr(test, ts(optional = nullable))]
     #[cfg_attr(test, ts(type = "number | null"))]
@@ -216,6 +221,10 @@ pub mod proposal_kinds {
     /// Deleting a database without a local port, such as a PostgreSQL connection.
     pub const DELETE_SERVER_DATABASE: &str = "delete_server_database";
     pub const START_DATABASE: &str = "start_database";
+    /// Google Cloud profiles of this computer: each change always asks.
+    pub const ADD_GOOGLE_PROFILE: &str = "add_google_cloud_profile";
+    pub const CHANGE_GOOGLE_PROFILE: &str = "change_google_cloud_profile";
+    pub const REMOVE_GOOGLE_PROFILE: &str = "remove_google_cloud_profile";
 }
 
 fn create_host_kind() -> String {
@@ -971,7 +980,7 @@ fn handle_mcp_message(message: Value) -> Option<Value> {
                 "protocolVersion": MCP_PROTOCOL_VERSION,
                 "capabilities": { "tools": { "listChanged": false } },
                 "serverInfo": { "name": "lunport", "version": env!("CARGO_PKG_VERSION") },
-                "instructions": "Existing hosts are exposed when allowed individually or through an explicitly allowed Group and its descendants in Lunport AI Access. Records create_host always needs native human approval; a saved host can inherit access from an already allowed Group, or the person can allow it in the approval window. Its answer's ai_access_allowed says whether the host can be used; no argument asks for access. verify_host_key requests native human review of a new or changed server fingerprint without destination login. ssh_exec, scp_upload and scp_download follow Ask or Auto-log; Auto-log skips per-operation approval. ssh_sudo_exec always asks the person to approve one command, even in Auto-log, and asks for a sudo password only in Lunport's native window when needed. SCP transfers one file at a time, with an absolute local path, and never overwrites an existing local download target. Lunport follows links in the local path and always asks the person, in Auto-log too, when the file is hidden, in a hidden folder or the application data of the home folder, in a Git repository's own files, or outside the home and temporary folders. In both modes, credentials, a new or changed server key and a Privileged Access Manager grant the host needs are asked in Lunport's native windows, which name the AI client, and the call continues once the user agrees. Tools that may need a grant accept an optional grant argument ({justification, minutes}) that Lunport only prefills in its Request-a-grant window, capped at the entitlement's maximum; the user reviews it and presses Request, and Lunport never returns the justification the user sent or remembers. Tunnels through permitted hosts can be listed; create_tunnel, update_tunnel and delete_tunnel always need native human approval; start_tunnel follows Ask or Auto-log like ssh_exec, and stop_tunnel never asks. Remote tmux uses the allowed host's saved SSH route. list_tmux_sessions, list_tmux_panes and read_tmux_pane follow Ask or Auto-log; create_tmux_session and send_tmux_input always require native human approval. Copy the discovered session and pane targets rather than guessing IDs. Lunport never retries tmux writes automatically. Never ask for or send passwords, passphrases, private keys or secrets in tool arguments. Databases on a public IP, and databases reached through permitted hosts, can be listed; create_database, update_database and delete_database always need native human approval; start_database follows Ask or Auto-log like start_tunnel, and stop_database never asks. No tool returns or accepts a database port password."
+                "instructions": "Existing hosts are exposed when allowed individually or through an explicitly allowed Group and its descendants in Lunport AI Access. Records create_host always needs native human approval; a saved host can inherit access from an already allowed Group, or the person can allow it in the approval window. Its answer's ai_access_allowed says whether the host can be used; no argument asks for access. verify_host_key requests native human review of a new or changed server fingerprint without destination login. ssh_exec, scp_upload and scp_download follow Ask or Auto-log; Auto-log skips per-operation approval. ssh_sudo_exec always asks the person to approve one command, even in Auto-log, and asks for a sudo password only in Lunport's native window when needed. SCP transfers one file at a time, with an absolute local path, and never overwrites an existing local download target. Lunport follows links in the local path and always asks the person, in Auto-log too, when the file is hidden, in a hidden folder or the application data of the home folder, in a Git repository's own files, or outside the home and temporary folders. In both modes, credentials, a new or changed server key and a Privileged Access Manager grant the host needs are asked in Lunport's native windows, which name the AI client, and the call continues once the user agrees. Tools that may need a grant accept an optional grant argument ({justification, minutes}) that Lunport only prefills in its Request-a-grant window, capped at the entitlement's maximum; the user reviews it and presses Request, and Lunport never returns the justification the user sent or remembers. Tunnels through permitted hosts can be listed; create_tunnel, update_tunnel and delete_tunnel always need native human approval; start_tunnel follows Ask or Auto-log like ssh_exec, and stop_tunnel never asks. Remote tmux uses the allowed host's saved SSH route. list_tmux_sessions, list_tmux_panes and read_tmux_pane follow Ask or Auto-log; create_tmux_session and send_tmux_input always require native human approval. Copy the discovered session and pane targets rather than guessing IDs. Lunport never retries tmux writes automatically. Never ask for or send passwords, passphrases, private keys or secrets in tool arguments. Google Cloud profiles are separate gcloud folders on the user's computer, named in google_cloud_profile: list_google_cloud_profiles lists their names, and set_google_cloud_profile and remove_google_cloud_profile always need native human approval; no tool returns a profile's folder. Databases on a public IP, and databases reached through permitted hosts, can be listed; create_database, update_database and delete_database always need native human approval; start_database follows Ask or Auto-log like start_tunnel, and stop_database never asks. No tool returns or accepts a database port password."
             }
         })),
         "ping" => Some(json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
@@ -1053,6 +1062,7 @@ fn tool_definitions() -> Value {
     tools.as_array_mut().unwrap().extend(transfers::tool_definitions());
     tools.as_array_mut().unwrap().extend(databases::tool_definitions());
     tools.as_array_mut().unwrap().extend(database_sql::tool_definitions());
+    tools.as_array_mut().unwrap().extend(google_profiles::tool_definitions());
     tools.as_array_mut().unwrap().extend(tmux_tools::tool_definitions());
     // Every tool whose call may need a grant offers the same suggestion argument.
     for tool in tools.as_array_mut().unwrap() {

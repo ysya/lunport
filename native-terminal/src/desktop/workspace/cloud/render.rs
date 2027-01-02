@@ -1,8 +1,8 @@
 //! The Google Cloud page as the web interface lays it out: its header and tabs, the Accounts, Access and IAP hosts tabs, the
 //! route of a host in the editor's drawer, and the dialogs an account action, a search scope and a grant request open in.
 use crate::i18n::{message, tr};
-use super::form::{AccountPick, SCOPE_KINDS};
-use super::words::{self, ACTIVE_ACCOUNT, SignIn};
+use super::form::SCOPE_KINDS;
+use super::words::{self, SignIn};
 use super::*;
 use crate::ui;
 use gpui::{AnyElement, Div, ElementId, FontWeight, Stateful, relative, rems};
@@ -159,12 +159,6 @@ impl CloudDocument {
 
     /// The Accounts tab: gcloud on this computer, and its Google accounts.
     fn accounts_panel(&self, cx: &mut Context<Self>) -> Div {
-        let theme = cx.theme();
-        let (success, warning, muted) = (
-            theme.success,
-            theme.warning,
-            theme.muted_foreground,
-        );
         let data = self.accounts.as_ref();
         let gcloud = data.and_then(|data| data.cli.clone());
         let usable = gcloud.is_some() && !self.busy() && self.running.is_none();
@@ -236,136 +230,268 @@ impl CloudDocument {
         )
         .child(found);
 
-        let add = ui::small_button("cloud-account-add", Some("plus"), tr("Add account"))
+        let add = ui::small_button("cloud-profile-add", Some("plus"), tr("Add profile"))
             .outline()
-            .disabled(!usable)
-            .on_click(cx.listener(|v, _, w, cx| v.account_action(AccountAction::Add, 0, false, w, cx)));
+            .disabled(data.is_none() || self.busy() || self.running.is_some())
+            .on_click(cx.listener(|v, _, w, cx| v.edit_profile(None, w, cx)));
         let list: Div = match (&failed, data) {
             (Some(error), _) => failure(error.clone(), 0.875, cx),
             (None, None) => quiet(tr("Checking Google sign-ins…"), cx),
-            (None, Some(data)) => {
-                let routes = words::route_accounts(self.library.as_ref());
-                let rows = if data.accounts.config_found {
-                    words::sign_in_rows(&data.accounts, &routes)
-                } else {
-                    Vec::new()
-                };
-                if rows.is_empty() {
-                    match gcloud {
-                        Some(_) => quiet(tr("gcloud has no Google account on this computer yet."), cx),
-                        None => div()
-                            .flex()
-                            .flex_wrap()
-                            .items_baseline()
-                            .gap(rems(0.3))
-                            .text_size(rems(0.875))
-                            .text_color(muted)
-                            .child(tr("gcloud has no signed-in Google account on this computer. Run"))
-                            .child(div().font_family(ui::mono(cx)).child("gcloud auth login"))
-                            .child(tr("to sign in.")),
-                    }
-                } else {
-                    let rows = rows
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, row)| {
-                            let id = |name: &'static str| ElementId::NamedInteger(name.into(), index as u64);
-                            let color = match row.sign_in {
-                                SignIn::SignedIn => success,
-                                SignIn::Expired | SignIn::Missing => warning,
-                                SignIn::Unknown => ui::mix(muted, gpui::transparent_black(), 0.5),
-                            };
-                            let name = div()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap_x(rems(0.5))
-                                .gap_y(rems(0.25))
-                                .text_size(rems(0.875))
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(ui::dot(color))
-                                .child(div().min_w_0().child(row.account.clone()))
-                                .when(row.active, |name| name.child(ui::badge(tr("System default account"), ui::Tone::Secondary, cx)));
-                            let mut about = div()
-                                .flex_1().min_w(rems(12.))
-                                .flex()
-                                .flex_col()
-                                .gap(rems(0.25))
-                                .child(name)
-                                .child(small(
-                                    format!("{} · {}", row.sign_in.label(), words::route_count(row.routes)),
-                                    cx,
-                                ));
-                            if gcloud.is_none() && row.sign_in.lapsed() {
-                                about = about.child(
-                                    div()
-                                        .text_size(rems(0.75))
-                                        .font_family(ui::mono(cx))
-                                        .child(format!("gcloud auth login {}", row.account)),
-                                );
-                            }
-                            if row.sign_in == SignIn::Unknown {
-                                about = about.children(row.message.clone().map(|message| small(message, cx)));
-                            }
-                            let (routes, active) = (row.routes, row.active);
-                            let account = row.account.clone();
-                            let sign_in = ui::small_button(id("cloud-sign-in"), None, tr("Sign in again"))
-                                .disabled(!usable)
-                                .on_click(cx.listener(move |v, _, w, cx| {
-                                    let action = AccountAction::SignIn { account: account.clone() };
-                                    v.account_action(action, routes, active, w, cx)
-                                }));
-                            let sign_in = if row.sign_in.lapsed() { sign_in.primary() } else { sign_in.outline() };
-                            let mut buttons = div()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap(rems(0.5))
-                                .child(sign_in);
-                            if row.sign_in != SignIn::Missing {
-                                let account = row.account.clone();
-                                let view = cx.weak_entity();
-                                buttons = buttons.child(
-                                    ui::icon_button(id("cloud-actions"), "ellipsis", tr("Account actions"))
-                                        .disabled(!usable)
-                                        .dropdown_menu_with_anchor(gpui::Corner::TopRight, move |mut menu: PopupMenu, _, cx| {
-                                            if !active {
-                                                let (account, view) = (account.clone(), view.clone());
-                                                menu = menu.item(PopupMenuItem::new(tr("Set as default")).icon(ui::icon("check"))
-                                                    .on_click(move |_, window, cx| {
-                                                        let action = AccountAction::Activate { account: account.clone() };
-                                                        let _ = view.update(cx, |v, cx| v.account_action(action, routes, active, window, cx));
-                                                    })).separator();
-                                            }
-                                            let (account, view) = (account.clone(), view.clone());
-                                            menu.item(ui::danger_item(tr("Remove from gcloud…"), Some("trash-2"), false, cx)
-                                                .on_click(move |_, window, cx| {
-                                                    let action = AccountAction::Remove { account: account.clone() };
-                                                    let _ = view.update(cx, |v, cx| v.account_action(action, routes, active, window, cx));
-                                                }))
-                                        }),
-                                );
-                            }
-                            review_row().child(about).child(buttons).into_any_element()
-                        })
-                        .collect();
-                    review_list(rows, true, cx)
-                }
-            }
+            (None, Some(data)) => div().flex().flex_col().gap(rems(1.5)).children(
+                data.profiles
+                    .iter()
+                    .enumerate()
+                    .map(|(index, held)| self.profile_block(index, held, data, usable, cx))
+                    .collect::<Vec<_>>(),
+            ),
         };
-        let accounts = ui::section(
+        let mut accounts = ui::section(
             tr("Google accounts"),
-            Some(tr("Each IAP host and Cloud SQL database can use a different account at the same time. Changes here affect gcloud on this computer only.").into()),
+            Some(tr("Each IAP host and Cloud SQL database can use a different account at the same time. A profile is another gcloud folder on this computer with sign-ins of its own.").into()),
             Some(add.into_any_element()),
             cx,
-        )
-        .child(list);
+        );
+        // What a change of the profiles answered, while no dialog is open to say it.
+        if failed.is_none() && self.form.is_none() {
+            accounts = accounts.children(self.error.clone().map(|error| failure(error, 0.875, cx)));
+        }
         div()
             .flex()
             .flex_col()
             .gap(rems(1.5))
             .child(cli)
-            .child(accounts)
+            .child(accounts.child(list))
+    }
+
+    /// A profile of the Accounts tab: its name and folder, then its accounts, or what keeps them from being read.
+    fn profile_block(&self, index: usize, held: &ProfileAccounts, data: &CloudSignIns, usable: bool, cx: &mut Context<Self>) -> Div {
+        let (foreground, muted) = (cx.theme().foreground, cx.theme().muted_foreground);
+        let profile = &held.profile;
+        let id = |name: &'static str| ElementId::NamedInteger(name.into(), index as u64);
+        let idle = !self.busy() && self.running.is_none();
+        let folder = match &profile.folder {
+            ProfileFolder::Ready(folder) | ProfileFolder::Missing(folder) => Some(folder.display().to_string()),
+            ProfileFolder::NotSetUp => None,
+        };
+        let title = div()
+            .flex_1()
+            .min_w(rems(12.))
+            .flex()
+            .flex_col()
+            .gap(rems(0.25))
+            .child(lead(profile.name.clone().unwrap_or_else(|| tr("Default").into())))
+            .children(folder.map(|folder| {
+                div()
+                    .min_w_0()
+                    .font_family(ui::mono(cx))
+                    .text_size(rems(0.75))
+                    .text_color(muted)
+                    .child(crate::ai_request::reveal(&folder))
+            }));
+        let mut buttons = div().flex().flex_wrap().items_center().gap(rems(0.5));
+        if profile.ready() {
+            let of = profile.name.clone();
+            buttons = buttons.child(
+                ui::small_button(id("cloud-account-add"), Some("plus"), tr("Add account"))
+                    .outline()
+                    .disabled(!usable)
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        v.account_action(AccountAction::Add, of.clone(), words::Standing::default(), w, cx)
+                    })),
+            );
+        } else {
+            let of = profile.clone();
+            buttons = buttons.child(
+                ui::small_button(id("cloud-profile-folder"), Some("folder"), tr("Choose folder…"))
+                    .outline()
+                    .disabled(!idle)
+                    .on_click(cx.listener(move |v, _, w, cx| v.edit_profile(Some(&of), w, cx))),
+            );
+        }
+        // The default profile is gcloud's own folder, and one without a folder here has nothing to forget.
+        if let (Some(name), true) = (&profile.name, profile.folder != ProfileFolder::NotSetUp) {
+            let (of, name, uses, view) = (profile.clone(), name.clone(), profile.uses, cx.weak_entity());
+            buttons = buttons.child(
+                ui::icon_button(id("cloud-profile-actions"), "ellipsis", tr("Profile actions"))
+                    .disabled(!idle)
+                    .dropdown_menu_with_anchor(gpui::Corner::TopRight, move |menu: PopupMenu, _, cx| {
+                        let (change, forget) = (view.clone(), view.clone());
+                        let (of, name) = (of.clone(), name.clone());
+                        menu.item(
+                            PopupMenuItem::new(tr("Change folder…"))
+                                .icon(ui::icon("folder"))
+                                .on_click(move |_, window, cx| {
+                                    let _ = change.update(cx, |v, cx| v.edit_profile(Some(&of), window, cx));
+                                }),
+                        )
+                        .separator()
+                        .item(
+                            ui::danger_item(tr("Remove profile…"), Some("trash-2"), false, cx).on_click(move |_, window, cx| {
+                                let name = name.clone();
+                                let _ = forget.update(cx, |v, cx| v.remove_profile(name, uses, window, cx));
+                            }),
+                        )
+                    }),
+            );
+        }
+        let content: AnyElement = match &held.accounts {
+            None => quiet(words::folder_problem(profile).unwrap_or_default(), cx).into_any_element(),
+            Some(Err(error)) => failure(crate::ai_request::reveal(tr(error)), 0.875, cx).into_any_element(),
+            Some(Ok(accounts)) => self.account_list(index, profile, accounts, data, usable, cx),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(rems(0.6))
+            .text_color(foreground)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_start()
+                    .justify_between()
+                    .gap_x(rems(1.))
+                    .gap_y(rems(0.6))
+                    .child(title)
+                    .child(buttons),
+            )
+            .child(content)
+    }
+
+    /// The accounts of a profile, each with its sign-in and what can be done about it.
+    fn account_list(
+        &self,
+        block: usize,
+        profile: &CloudProfile,
+        accounts: &GcloudAccountsView,
+        data: &CloudSignIns,
+        usable: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let (success, warning, muted) = (theme.success, theme.warning, theme.muted_foreground);
+        let named = profile.name.is_some();
+        let routes = words::route_accounts(self.library.as_ref(), profile.name.as_deref());
+        // A named profile shows the accounts its routes need even before anything is signed in to it: its folder was chosen for them.
+        let rows = if accounts.config_found || named {
+            words::sign_in_rows(accounts, &routes)
+        } else {
+            Vec::new()
+        };
+        if rows.is_empty() {
+            return match (named, &data.cli) {
+                (true, _) => quiet(tr("gcloud has no Google account in this profile yet."), cx),
+                (false, Some(_)) => quiet(tr("gcloud has no Google account on this computer yet."), cx),
+                (false, None) => div()
+                    .flex()
+                    .flex_wrap()
+                    .items_baseline()
+                    .gap(rems(0.3))
+                    .text_size(rems(0.875))
+                    .text_color(muted)
+                    .child(tr("gcloud has no signed-in Google account on this computer. Run"))
+                    .child(div().font_family(ui::mono(cx)).child("gcloud auth login"))
+                    .child(tr("to sign in.")),
+            }
+            .into_any_element();
+        }
+        let rows = rows
+            .into_iter()
+            .enumerate()
+            .map(|(index, row)| {
+                let id = |name: &str| ElementId::NamedInteger(format!("{name}-{block}").into(), index as u64);
+                let color = match row.sign_in {
+                    SignIn::SignedIn => success,
+                    SignIn::Expired | SignIn::Missing => warning,
+                    SignIn::Unknown => ui::mix(muted, gpui::transparent_black(), 0.5),
+                };
+                let name = div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_x(rems(0.5))
+                    .gap_y(rems(0.25))
+                    .text_size(rems(0.875))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(ui::dot(color))
+                    .child(div().min_w_0().child(row.account.clone()))
+                    .when(row.active, |name| {
+                        name.child(ui::badge(words::active_account(profile.name.as_deref()), ui::Tone::Secondary, cx))
+                    });
+                let mut about = div()
+                    .flex_1()
+                    .min_w(rems(12.))
+                    .flex()
+                    .flex_col()
+                    .gap(rems(0.25))
+                    .child(name)
+                    .child(small(
+                        format!("{} · {}", row.sign_in.label(named), words::route_count(row.routes)),
+                        cx,
+                    ));
+                // The command as it stands signs in to gcloud's own folder, so a named profile does not offer it.
+                if data.cli.is_none() && !named && row.sign_in.lapsed() {
+                    about = about.child(
+                        div()
+                            .text_size(rems(0.75))
+                            .font_family(ui::mono(cx))
+                            .child(format!("gcloud auth login {}", row.account)),
+                    );
+                }
+                if row.sign_in == SignIn::Unknown {
+                    about = about.children(row.message.clone().map(|message| small(message, cx)));
+                }
+                let standing = words::Standing {
+                    routes: row.routes,
+                    active: row.active,
+                    elsewhere: data.profiles.iter().any(|other| {
+                        other.profile.name != profile.name
+                            && matches!(&other.accounts, Some(Ok(held)) if held.accounts.iter().any(|held| held.account == row.account))
+                    }),
+                };
+                let (account, of) = (row.account.clone(), profile.name.clone());
+                let sign_in = ui::small_button(id("cloud-sign-in"), None, tr("Sign in again"))
+                    .disabled(!usable)
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        let action = AccountAction::SignIn { account: account.clone() };
+                        v.account_action(action, of.clone(), standing, w, cx)
+                    }));
+                let sign_in = if row.sign_in.lapsed() { sign_in.primary() } else { sign_in.outline() };
+                let mut buttons = div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(rems(0.5))
+                    .child(sign_in);
+                if row.sign_in != SignIn::Missing {
+                    let (account, of, view) = (row.account.clone(), profile.name.clone(), cx.weak_entity());
+                    buttons = buttons.child(
+                        ui::icon_button(id("cloud-actions"), "ellipsis", tr("Account actions"))
+                            .disabled(!usable)
+                            .dropdown_menu_with_anchor(gpui::Corner::TopRight, move |mut menu: PopupMenu, _, cx| {
+                                if !standing.active {
+                                    let (account, of, view) = (account.clone(), of.clone(), view.clone());
+                                    menu = menu.item(PopupMenuItem::new(tr("Set as default")).icon(ui::icon("check"))
+                                        .on_click(move |_, window, cx| {
+                                            let action = AccountAction::Activate { account: account.clone() };
+                                            let of = of.clone();
+                                            let _ = view.update(cx, |v, cx| v.account_action(action, of, standing, window, cx));
+                                        })).separator();
+                                }
+                                let (account, of, view) = (account.clone(), of.clone(), view.clone());
+                                menu.item(ui::danger_item(tr("Remove from gcloud…"), Some("trash-2"), false, cx)
+                                    .on_click(move |_, window, cx| {
+                                        let action = AccountAction::Remove { account: account.clone() };
+                                        let of = of.clone();
+                                        let _ = view.update(cx, |v, cx| v.account_action(action, of, standing, window, cx));
+                                    }))
+                            }),
+                    );
+                }
+                review_row().child(about).child(buttons).into_any_element()
+            })
+            .collect();
+        review_list(rows, block + 1 == data.profiles.len(), cx).into_any_element()
     }
 
     /// The aliases of the hosts with these ids, as the library has them.
@@ -395,7 +521,10 @@ impl CloudDocument {
             .outline()
             .disabled(busy || !writable)
             .on_click(cx.listener(|v, _, w, cx| {
-                let form = Form::scope(v.accounts.as_ref().map(|a| &a.accounts), w, cx);
+                let form = Form::scope(w, cx);
+                if let Form::Scope { google, .. } = &form {
+                    google.update(cx, |google, cx| google.read(&v.core, &v.runtime, w, cx));
+                }
                 v.open_form(form, w, cx);
             }));
         let mut scopes = ui::section(
@@ -439,11 +568,7 @@ impl CloudDocument {
                                     }),
                             )
                             .child(small(
-                                format!(
-                                    "{} · {}",
-                                    scope.location,
-                                    scope.account.as_deref().unwrap_or(tr(ACTIVE_ACCOUNT))
-                                ),
+                                format!("{} · {}", scope.location, words::identity(&words::scope_identity(scope))),
                                 cx,
                             ));
                         if !used.is_empty() {
@@ -503,7 +628,7 @@ impl CloudDocument {
                                 "{} · {} · {}",
                                 words::parent_label(&row.parent),
                                 row.location,
-                                row.account.as_deref().unwrap_or(tr(ACTIVE_ACCOUNT))
+                                words::identity(&words::entitlement_identity(row))
                             ),
                             cx,
                         ));
@@ -645,13 +770,8 @@ impl CloudDocument {
             .into_iter()
             .enumerate()
             .map(|(index, host)| {
-                let TransportKind::GcpIap {
-                    project,
-                    zone,
-                    instance,
-                    account,
-                    ..
-                } = &host.route.as_ref().expect("only routed hosts are listed").kind else {
+                let kind = &host.route.as_ref().expect("only routed hosts are listed").kind;
+                let TransportKind::GcpIap { project, zone, instance, .. } = kind else {
                     unreachable!("only Google Cloud IAP hosts are listed");
                 };
                 let chosen = host.clone();
@@ -674,7 +794,7 @@ impl CloudDocument {
                     .gap(rems(0.25))
                     .child(alias)
                     .child(small(format!("{project} / {instance} · {zone}"), cx))
-                    .child(small(account.clone().unwrap_or_else(|| tr(ACTIVE_ACCOUNT).into()), cx));
+                    .child(small(words::identity(&kind.google().unwrap_or_default()), cx));
                 if apart(host) {
                     about = about.child(
                         small(
@@ -706,13 +826,13 @@ impl CloudDocument {
         ui::layer(
             ElementId::Name(format!("{id}-layer").into()),
             window,
-            move |_, cx| {
+            move |w, cx| {
                 let _ = view.update(cx, |v, cx| {
                     if v.running.as_ref().is_some_and(|running| running.ended.is_some()) {
                         v.running = None;
                         cx.notify();
                     } else if v.running.is_none() {
-                        v.close_form(cx);
+                        v.close_form(w, cx);
                     }
                 });
             },
@@ -727,7 +847,7 @@ impl CloudDocument {
             kind,
             id,
             location,
-            account,
+            google,
         }) = &self.form
         else {
             return None;
@@ -739,14 +859,6 @@ impl CloudDocument {
             .find(|(value, ..)| *value == chosen)
             .copied()
             .unwrap_or(SCOPE_KINDS[0]);
-        let account_control: AnyElement = match account {
-            AccountPick::Choose(choice) => ui::field_size(Select::new(choice))
-                .h(rems(2.25))
-                .text_size(rems(0.875))
-                .disabled(busy)
-                .into_any_element(),
-            AccountPick::Type(input) => plain(Input::new(input)).disabled(busy).into_any_element(),
-        };
         let mut body = ui::dialog_body("cloud-scope-body")
             .gap(rems(0.75))
             .child(
@@ -775,20 +887,14 @@ impl CloudDocument {
                     }),
             )
             .child(
-                div()
-                    .grid()
-                    .grid_cols(3)
-                    .gap(rems(0.75))
-                    .child(
-                        dialog_field(tr("PAM location"), plain(Input::new(location)).disabled(busy))
-                            .child(small(tr("Usually global."), cx)),
-                    )
-                    .child(
-                        dialog_field(tr("Google account"), account_control)
-                            .col_span(2)
-                            .child(small(tr("Use the system default to follow this computer's gcloud account."), cx)),
-                    ),
-            );
+                dialog_field(tr("PAM location"), plain(Input::new(location)).disabled(busy))
+                    .child(small(tr("Usually global."), cx)),
+            )
+            .child(google.read(cx).fields(
+                busy,
+                tr("Use the system default to follow this computer's gcloud account."),
+                cx,
+            ));
         if let Some(error) = &self.error {
             body = body.child(failure(error.clone(), 0.75, cx));
         }
@@ -798,7 +904,7 @@ impl CloudDocument {
                     ui::button("cloud-cancel-scope", None, tr("Cancel"))
                         .outline()
                         .disabled(busy)
-                        .on_click(cx.listener(|v, _, _, cx| v.close_form(cx))),
+                        .on_click(cx.listener(|v, _, w, cx| v.close_form(w, cx))),
                 )
                 .child(
                     ui::button("cloud-save-scope", None, if busy { tr("Adding…") } else { tr("Add location") })
@@ -827,6 +933,83 @@ impl CloudDocument {
         )
     }
 
+    /// The dialog that adds a profile, or chooses the gcloud folder of one.
+    fn profile_dialog(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let Some(Form::Profile { of, name, folder, .. }) = &self.form else {
+            return None;
+        };
+        let busy = self.busy();
+        let named = of.is_some() || !form::text(name, cx).is_empty();
+        let title = match of {
+            Some(profile) => message("gcloud folder of profile {0}", &[profile]),
+            None => tr("Add a Google Cloud profile").to_owned(),
+        };
+        let mut body = ui::dialog_body("cloud-profile-body").gap(rems(0.75));
+        if of.is_none() {
+            body = body.child(
+                dialog_field(tr("Name"), plain(Input::new(name)).disabled(busy)).child(small(
+                    tr("Saved with the hosts and databases that use the profile, so use the same name on your other computers."),
+                    cx,
+                )),
+            );
+        }
+        body = body.child(
+            dialog_field(
+                tr("gcloud folder on this computer"),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(rems(0.5))
+                    .child(div().flex_1().min_w_0().child(plain(Input::new(folder)).font_family(ui::mono(cx)).disabled(busy)))
+                    .child(
+                        ui::button("cloud-browse-folder", None, tr("Browse"))
+                            .outline()
+                            .h(rems(2.))
+                            .disabled(busy)
+                            .on_click(cx.listener(|v, _, w, cx| v.browse_folder(w, cx))),
+                    ),
+            )
+            .child(small(
+                tr("The folder CLOUDSDK_CONFIG names when you use this profile in a terminal. Lunport reads its sign-ins there and copies nothing."),
+                cx,
+            )),
+        );
+        if let Some(error) = &self.error {
+            body = body.child(failure(error.clone(), 0.75, cx));
+        }
+        let footer = ui::dialog_footer(
+            div()
+                .child(
+                    ui::button("cloud-cancel-profile", None, tr("Cancel"))
+                        .outline()
+                        .disabled(busy)
+                        .on_click(cx.listener(|v, _, w, cx| v.close_form(w, cx))),
+                )
+                .child(
+                    ui::button("cloud-save-profile", None, if of.is_some() { tr("Save") } else { tr("Add profile") })
+                        .primary()
+                        .disabled(busy || !named || form::text(folder, cx).is_empty())
+                        .on_click(cx.listener(|v, _, w, cx| v.submit(w, cx))),
+                ),
+            cx,
+        );
+        Some(self.dialog(
+            "cloud-profile-dialog",
+            vec![
+                ui::dialog_header(
+                    title,
+                    Some(tr("A profile uses the Google sign-ins of a gcloud folder of its own, beside the default one. The folder stays this computer's choice and does not sync.").into()),
+                    cx,
+                )
+                .into_any_element(),
+                body.into_any_element(),
+                footer.into_any_element(),
+            ],
+            window,
+            cx,
+        ))
+    }
+
     /// The dialog that requests a grant on an entitlement.
     fn grant_dialog(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let Some(Form::Grant {
@@ -840,7 +1023,7 @@ impl CloudDocument {
         };
         let busy = self.busy();
         let settled = answer.is_some();
-        let description = message("A Privileged Access Manager grant on {0} ({1}), requested as {2}. Lunport waits until it is active, or until it waits for an approver; the entitlement's own maximum applies.", &[&row.entitlement, &words::parent_label(&row.parent), &row.account.as_deref().unwrap_or(tr(ACTIVE_ACCOUNT))]);
+        let description = message("A Privileged Access Manager grant on {0} ({1}), requested as {2}. Lunport waits until it is active, or until it waits for an approver; the entitlement's own maximum applies.", &[&row.entitlement, &words::parent_label(&row.parent), &words::identity(&words::entitlement_identity(row))]);
         let mut body = ui::dialog_body("cloud-grant-body")
             .gap(rems(0.75))
             .child(dialog_field(
@@ -872,7 +1055,7 @@ impl CloudDocument {
                 .disabled(!self.pending.as_ref().is_some_and(|p| p.cancellable))
                 .on_click(cx.listener(|v, _, _, cx| v.cancel_pending(cx)))
         } else {
-            cancel.on_click(cx.listener(|v, _, _, cx| v.close_form(cx)))
+            cancel.on_click(cx.listener(|v, _, w, cx| v.close_form(w, cx)))
         };
         let mut buttons = div().child(cancel);
         if !settled {
@@ -909,7 +1092,7 @@ impl CloudDocument {
             Some(Err(error)) => body.child(failure(error.clone(), 0.875, cx)),
             None => {
                 let url = self.pending.as_ref().and_then(|p| p.url.lock().unwrap().clone());
-                body.child(words::running_line(&running.action)).children(url.map(|url| {
+                body.child(words::running_line(&running.action, running.profile.as_deref())).children(url.map(|url| {
                     div()
                         .flex()
                         .flex_wrap()
@@ -943,7 +1126,7 @@ impl CloudDocument {
                 vec![
                     ui::dialog_header(
                         words::running_title(&running.action),
-                        Some(tr("Lunport runs gcloud on this computer; the change applies to every tool that uses gcloud.").into()),
+                        Some(words::running_reach(running.profile.as_deref()).into()),
                         cx,
                     )
                     .into_any_element(),
@@ -990,6 +1173,7 @@ impl Render for CloudDocument {
         };
         let overlay = match &self.form {
             Some(Form::Scope { .. }) => self.scope_dialog(window, cx),
+            Some(Form::Profile { .. }) => self.profile_dialog(window, cx),
             Some(Form::Grant { .. }) => self.grant_dialog(window, cx),
             None => None,
         };

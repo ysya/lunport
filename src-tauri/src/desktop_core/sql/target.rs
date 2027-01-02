@@ -230,7 +230,13 @@ impl Target {
                 .as_deref()
                 .map(label)
                 .unwrap_or_else(|| "active Google account".into());
-            format!("{} · {}", label(&self.db.connection_name()), account)
+            let profile = self
+                .db
+                .profile
+                .as_deref()
+                .map(|name| format!(" · Google Cloud profile {}", label(name)))
+                .unwrap_or_default();
+            format!("{} · {account}{profile}", label(&self.db.connection_name()))
         } else if let Some(server) = &self.db.server {
             format!(
                 "{}@{}:{}",

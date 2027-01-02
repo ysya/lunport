@@ -33,6 +33,9 @@ pub const DATABASE_SOURCE_STATE_VERSION: u32 = 14;
 pub const AWS_SSM_STATE_VERSION: u32 = 15;
 /// Amazon RDS records require a reader that enforces the saved authentication, TLS and route.
 pub const AWS_RDS_STATE_VERSION: u32 = 16;
+/// A route, a Cloud SQL database or a PAM search scope names a Google Cloud profile. An older reader would use its default gcloud directory,
+/// that is another identity, so it refuses the state (and a Catalog that holds one) instead.
+pub const GOOGLE_PROFILE_STATE_VERSION: u32 = 17;
 pub const MAX_JUMPS: usize = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

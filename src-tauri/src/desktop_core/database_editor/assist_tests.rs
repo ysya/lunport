@@ -82,10 +82,10 @@ fn listed_instances_read_as_the_editor_shows_them() {
 fn instances_are_not_asked_for_without_a_project_or_for_an_account_that_is_no_address() {
     let root = tempfile::tempdir().unwrap();
     let core = open_fixture(root.path(), Arc::new(MemKeychain::default())).unwrap();
-    let listed = core.cloud_sql_instances(None, "acme").unwrap();
+    let listed = core.cloud_sql_instances(&GoogleIdentity::default(), "acme").unwrap();
     assert!(listed.instances.is_empty() && listed.jump_hosts.is_empty());
     assert_eq!(
-        core.cloud_sql_instances(Some("frank"), "acme-dev-654321")
+        core.cloud_sql_instances(&GoogleIdentity::new(None, Some("frank")), "acme-dev-654321")
             .err()
             .as_deref(),
         Some("Enter the Google account as an email address.")
@@ -107,6 +107,7 @@ fn jump_hosts_are_the_hosts_whose_own_iap_route_is_in_the_project() {
         zone: "asia-east1-b".into(),
         instance: "web-1".into(),
         interface: "nic0".into(),
+        profile: None,
         account: Some("frank@example.com".into()),
         os_login: false,
         pam: None,

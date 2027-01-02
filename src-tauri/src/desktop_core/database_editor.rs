@@ -123,6 +123,7 @@ pub fn new_database(kind: DatabaseKind) -> SavedDatabase {
             _ => DatabaseEngine::Postgres,
         },
         via_host: None,
+        profile: None,
         account: None,
         default_database: if pg { "postgres".into() } else { String::new() },
         pam: None,

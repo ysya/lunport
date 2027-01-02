@@ -20,6 +20,7 @@ use super::record_repository as repo;
 use super::records_v3::{self, SyncStateV3};
 use super::transports;
 use crate::gcp::pam::{is_parent, is_resource_id, EntitlementName};
+use crate::gcp::GoogleIdentity;
 
 pub const SCOPE_PREFIX: &str = "pam_scope:";
 pub const REQUEST_PREFIX: &str = "pam_request:";
@@ -41,6 +42,10 @@ pub struct PamScope {
     pub id: String,
     pub parent: String,
     pub location: String,
+    /// The Google Cloud profile the account is in, by name; `None`, and left out of the record, for gcloud's own directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub profile: Option<String>,
     pub account: Option<String>,
 }
 
@@ -55,15 +60,23 @@ impl PamScope {
         if !is_resource_id(&self.location) {
             return Err("Enter the PAM location, such as global.".into());
         }
+        if let Some(profile) = &self.profile {
+            crate::gcp::profiles::validate_name(profile)?;
+        }
         if self.account.as_deref().is_some_and(|account| !transports::is_email(account)) {
             return Err("Enter the Google account as an email address.".into());
         }
         Ok(())
     }
 
-    /// What makes two scopes the same place to look: the parent, the location and the account together.
-    fn place(&self) -> (&str, &str, Option<&str>) {
-        (&self.parent, &self.location, self.account.as_deref())
+    /// Who the search is made as.
+    pub fn google(&self) -> GoogleIdentity {
+        GoogleIdentity { profile: self.profile.clone(), account: self.account.clone() }
+    }
+
+    /// What makes two scopes the same place to look: the parent, the location and who looks, together.
+    pub(crate) fn place(&self) -> (String, String, GoogleIdentity) {
+        (self.parent.clone(), self.location.clone(), self.google())
     }
 }
 
@@ -197,7 +210,28 @@ pub fn memory(state: &SyncStateV3, name: &str) -> Option<GrantRequestMemory> {
     row.and_then(|row| decode_request(&row.record)).filter(|memory| memory.name == name)
 }
 
-/// Whether the state holds any of these records, tombstones included, anywhere: they need `STATE_VERSION`.
+/// The local state version the record needs: a search scope that names a Google Cloud profile one an older Lunport cannot read.
+pub(crate) fn row_version(record: &Record) -> u32 {
+    version_for(decode_scope(record).as_ref())
+}
+
+/// The local state version search scopes need, at least the one every one of these records does.
+pub(crate) fn version_for<'a>(scopes: impl IntoIterator<Item = &'a PamScope>) -> u32 {
+    if scopes.into_iter().any(|scope| scope.profile.is_some()) { records_v3::GOOGLE_PROFILE_STATE_VERSION } else { STATE_VERSION }
+}
+
+/// The local state version every one of these records the state holds needs, this device's own and the library's rows alike.
+pub(crate) fn state_version(state: &SyncStateV3) -> u32 {
+    state.local.pam_records.values().map(|row| row_version(&row.record)).max().unwrap_or(STATE_VERSION).max(library_version(state))
+}
+
+/// The local state version the library's rows of these records need.
+pub(crate) fn library_version(state: &SyncStateV3) -> u32 {
+    let rows = state.account.iter().flat_map(|account| account.records.values());
+    rows.filter(|row| row.record.kind == RecordKind::Meta && is_id(&row.record.id)).map(|row| row_version(&row.record)).max().unwrap_or(STATE_VERSION)
+}
+
+/// Whether the state holds any of these records, tombstones included, anywhere: they need `STATE_VERSION` at least (`state_version`).
 pub fn has_data(state: &SyncStateV3) -> bool {
     !state.local.pam_records.is_empty() || has_library_rows(state)
 }
@@ -231,6 +265,7 @@ fn write(state: &SyncStateV3, wire: &str, payload: Option<serde_json::Value>, no
     } else {
         next.local.pam_records.insert(key, row);
     }
+    next.version = next.version.max(state_version(&next));
     Ok(next)
 }
 
@@ -359,7 +394,7 @@ pub fn preserve_on_leave(before: &SyncStateV3, next: &mut SyncStateV3, now: u64)
         next.local.pam_records.insert(key, LocalRecord { record, seq: 0, dirty: false });
     }
     if !next.local.pam_records.is_empty() {
-        next.version = next.version.max(STATE_VERSION);
+        next.version = next.version.max(state_version(next));
     }
     Ok(())
 }

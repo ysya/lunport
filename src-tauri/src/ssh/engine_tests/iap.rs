@@ -24,7 +24,7 @@ fn iap_target(relay: &FakeRelay) -> IapTarget {
         zone: "asia-east1-b".into(),
         instance: "jumpbox".into(),
         interface: "nic0".into(),
-        account: Some("frank@example.com".into()),
+        google: crate::gcp::GoogleIdentity::new(None, Some("frank@example.com")),
         url_root: Some(relay.url_root.clone()),
     }
 }
@@ -204,4 +204,46 @@ fn an_engine_without_a_token_source_says_so() {
     let text = tunnel_text(&engine_with(None).connect(&target, &*TestPolicy::trusting(), &VaultAuth::new()).err().expect("refused"));
     assert_eq!(text, "Google Cloud credentials are not configured.");
     assert_eq!(relay.connects(), 0);
+}
+
+/// Two routes of one engine at once, the one saved before there were profiles and one of a named profile, with the same email in both:
+/// each relay accepts the access token of its own gcloud folder alone.
+#[test]
+fn routes_of_two_google_cloud_profiles_are_up_at_the_same_time_as_themselves() {
+    use crate::gcp::auth::FileStore;
+    use crate::gcp::profiles::tests::{ops, token_service, Computer};
+    let Some(tools) = tools() else { return };
+    let computer = Computer::new(&["default", "acme"]);
+    computer.profiles().save("acme", &computer.dir("acme"), false).unwrap();
+    let mut google = mockito::Server::new();
+    let _tokens = token_service(&mut google, &["default", "acme"]);
+    let engine = engine_with(Some(Arc::new(FileStore::over(computer.profiles(), &format!("{}/token", google.url())))));
+    let server = Server::start(&tools, SHELL_SERVER);
+    let hop_as = |relay: &FakeRelay, profile: Option<&str>| {
+        let mut hop = iap_hop(&server, relay, "jumpbox", "k1");
+        let Transport::GcpIap(target) = &mut hop.transport else { panic!("an IAP hop") };
+        target.google = ops(profile);
+        Target { hops: vec![hop] }
+    };
+    let (first, second) = (FakeRelay::start(server.sshd.port, "access-default"), FakeRelay::start(server.sshd.port, "access-acme"));
+    let (one, other) = std::thread::scope(|scope| {
+        let connect = |target: Target| engine.connect(&target, &*TestPolicy::trusting(), &server.vault("k1")).expect("the route connects as its own profile");
+        let (one, other) = (hop_as(&first, None), hop_as(&second, Some("acme")));
+        let (one, other) = (scope.spawn(move || connect(one)), scope.spawn(move || connect(other)));
+        (one.join().unwrap(), other.join().unwrap())
+    });
+    for session in [&one, &other] {
+        let result = session.exec("echo hop-$((20+22))", Duration::from_secs(20), MIB).unwrap();
+        assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "hop-42");
+    }
+    assert!(one.is_alive() && other.is_alive());
+
+    // Without a folder for the profile the route is not tried at all, as the default account or otherwise; the other one stays up.
+    computer.profiles().remove("acme").unwrap();
+    let error = engine.connect(&hop_as(&second, Some("acme")), &*TestPolicy::trusting(), &server.vault("k1")).err().expect("no folder, no route");
+    assert!(tunnel_text(&error).contains("“acme” is not set up on this computer"), "{error}");
+    assert_eq!((first.connects(), second.connects()), (1, 1));
+    assert!(one.is_alive());
+    one.close();
+    other.close();
 }

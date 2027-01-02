@@ -182,6 +182,9 @@ impl DatabaseEditor {
         self.url = (form.draft.kind() == DatabaseKind::Postgres && form.rds.is_none())
             .then(|| url::UrlField::new(0, window, cx));
         self.instances = instances::Instances::new(&form, self.original.is_none(), window, cx);
+        if let Some((_, google)) = form.cloud_lookup_inputs() {
+            google.update(cx, |google, cx| google.read(&self.core, &self.runtime, window, cx));
+        }
         self._checks = form
             .checked_inputs()
             .into_iter()

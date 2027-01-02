@@ -158,6 +158,7 @@ fn preview_databases(mut state: SyncStateV3) -> Result<SyncStateV3, AppError> {
         environment,
         network: DatabaseNetwork::Public,
         via_host: None,
+        profile: None,
         account: None,
         default_database: "orders".into(),
         pam: None,

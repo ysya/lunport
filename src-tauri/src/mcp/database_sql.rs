@@ -344,6 +344,7 @@ mod tests {
             environment: DatabaseEnvironment::Dev,
             network: DatabaseNetwork::Public,
             via_host: None,
+            profile: None,
             account: Some("frank@example.com".into()),
             default_database: "postgres".into(),
             pam: None,

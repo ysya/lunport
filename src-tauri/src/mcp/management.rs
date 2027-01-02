@@ -134,8 +134,8 @@ impl ProfileChoice {
     }
 }
 
-/// The row of a route that older versions of Lunport cannot read.
-fn format_row(before: &SyncStateV3, after: &SyncStateV3) -> Option<(String, String)> {
+/// The row of a change that older versions of Lunport cannot read.
+pub(super) fn format_row(before: &SyncStateV3, after: &SyncStateV3) -> Option<(String, String)> {
     (after.version > before.version).then(|| ("Library format".into(), "Upgraded; older versions of Lunport cannot open this library afterwards".into()))
 }
 
@@ -797,11 +797,36 @@ const OTHER_ROUTE: &str = "This host uses AWS Session Manager. Remove its transp
 const AWS_ONLY: &str = "Pass aws_ssm without the Google Cloud IAP settings.";
 const AWS_ADDRESS: &str = "Provide the hostname this host is reached at without AWS Session Manager.";
 const TRANSPORT_CHANGED: &str = "The transport changed while the request was open; read it again and retry.";
-const TRANSPORT_ONLY: &str = "Provide the transport's settings only: project, zone, instance, interface, account, os_login and pam, or aws_ssm with account_id, region, instance and profile.";
+const TRANSPORT_ONLY: &str = "Provide the transport's settings only: project, zone, instance, interface, google_cloud_profile, account, os_login and pam, or aws_ssm with account_id, region, instance and profile.";
 
 /// `null` and an absent field apart: `None` absent, `Some(None)` given as null.
 pub(super) fn given<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
     T::deserialize(d).map(Some)
+}
+
+/// The Google Cloud profile a client names for a record that has `before`, trimmed; null is the default one. A name this computer has no
+/// gcloud folder for is refused here, before the person is asked.
+pub(super) fn named_profile(name: Option<&str>, before: Option<&str>) -> Result<Option<String>, String> {
+    use crate::gcp::auth::AuthError;
+    use crate::gcp::profiles::{validate_name, Profiles};
+    const PROPOSE_PROFILE: &str = "You can also propose its folder with set_google_cloud_profile.";
+    let Some(name) = name.map(str::trim) else { return Ok(None) };
+    validate_name(name)?;
+    if before != Some(name) {
+        Profiles::of_this_computer().dir(Some(name)).map_err(|error| match error {
+            AuthError::ProfileNotSetUp { .. } | AuthError::ProfileFolderMissing { .. } => format!("{error} {PROPOSE_PROFILE}"),
+            error => error.to_string(),
+        })?;
+    }
+    Ok(Some(name.to_string()))
+}
+
+/// Who a record's Google calls are made as, as the windows name it: the account, and the profile it is in unless that is the default one.
+pub(super) fn google_label(google: &crate::gcp::GoogleIdentity) -> String {
+    match (&google.profile, &google.account) {
+        (None, None) => "gcloud's active account".into(),
+        _ => google.label(),
+    }
 }
 
 /// A Privileged Access Manager check as a client sends it, for a host's transport or a saved database.
@@ -843,6 +868,8 @@ struct TransportInput {
     #[serde(default)]
     interface: Option<String>,
     #[serde(default, deserialize_with = "given")]
+    google_cloud_profile: Option<Option<String>>,
+    #[serde(default, deserialize_with = "given")]
     account: Option<Option<String>>,
     #[serde(default)]
     os_login: Option<bool>,
@@ -858,7 +885,7 @@ impl TransportInput {
     fn merged(&self, host_id: &str, current: Option<&crate::sync::transports::HostTransport>) -> Result<crate::sync::transports::HostTransport, String> {
         use crate::sync::transports::HostTransport;
         if let Some(aws) = &self.aws_ssm {
-            if self.project.is_some() || self.zone.is_some() || self.instance.is_some() || self.interface.is_some() || self.account.is_some() || self.os_login.is_some() || self.pam.is_some() {
+            if self.project.is_some() || self.zone.is_some() || self.instance.is_some() || self.interface.is_some() || self.google_cloud_profile.is_some() || self.account.is_some() || self.os_login.is_some() || self.pam.is_some() {
                 return Err(AWS_ONLY.into());
             }
             aws.checked()?;
@@ -872,6 +899,7 @@ impl TransportInput {
                     zone: zone.clone(),
                     instance: instance.clone(),
                     interface: "nic0".into(),
+                    profile: None,
                     account: None,
                     os_login: true,
                     pam: None,
@@ -879,7 +907,7 @@ impl TransportInput {
                 _ => return Err("Provide the project, zone and instance of a new transport.".into()),
             },
         };
-        let TransportKind::GcpIap { project, zone, instance, interface, account, os_login, pam } = &mut kind else {
+        let TransportKind::GcpIap { project, zone, instance, interface, profile, account, os_login, pam } = &mut kind else {
             return Err(OTHER_ROUTE.into());
         };
         if let Some(v) = &self.project {
@@ -893,6 +921,9 @@ impl TransportInput {
         }
         if let Some(v) = &self.interface {
             *interface = v.clone();
+        }
+        if let Some(v) = &self.google_cloud_profile {
+            *profile = named_profile(v.as_deref(), profile.as_deref())?;
         }
         if let Some(v) = &self.account {
             *account = v.clone();
@@ -913,18 +944,20 @@ impl TransportInput {
 
 /// A transport's fields as the window names them.
 fn transport_fields(transport: &crate::sync::transports::HostTransport) -> Vec<(&'static str, String)> {
-    let (project, zone, instance, interface, account, os_login, pam) = match &transport.kind {
+    let (project, zone, instance, interface, google, os_login, pam) = match &transport.kind {
         TransportKind::AwsSsm { account_id, region, instance } => {
             return vec![("AWS account", account_id.clone()), ("Region", region.clone()), ("Instance", instance.clone())];
         }
-        TransportKind::GcpIap { project, zone, instance, interface, account, os_login, pam } => (project, zone, instance, interface, account, os_login, pam),
+        TransportKind::GcpIap { project, zone, instance, interface, profile, account, os_login, pam } => {
+            (project, zone, instance, interface, crate::gcp::GoogleIdentity::new(profile.as_deref(), account.as_deref()), os_login, pam)
+        }
     };
     let mut fields = vec![
         ("Project", project.clone()),
         ("Zone", zone.clone()),
         ("Instance", instance.clone()),
         ("Interface", interface.clone()),
-        ("Account", account.clone().unwrap_or_else(|| "gcloud's active account".into())),
+        ("Account", google_label(&google)),
         ("OS Login", if *os_login { "on" } else { "off" }.into()),
         ("PAM entitlements", pam.as_ref().map(|pam| pam.entitlements.join(", ")).unwrap_or_else(|| "none".into())),
     ];
@@ -1018,7 +1051,8 @@ impl TransportEdit {
         // What the save would refuse is refused before the window: a library whose writes are blocked, or one whose Catalog has no
         // room for the route.
         next = transports::apply_route_change(&next, id, &change, now).map_err(transports::refusal)?;
-        if self.aws.is_some() {
+        let named = self.after.as_ref().and_then(|route| route.kind.google()).is_some_and(|google| google.profile.is_some());
+        if self.aws.is_some() || named {
             rows.extend(format_row(state, &next));
         }
         Ok((next, moved, rows))
@@ -1248,8 +1282,8 @@ pub(super) fn tool_definitions() -> Vec<Value> {
         json!({"name":"verify_host_key","title":"Verify and review a server fingerprint","description":"For an AI-approved host, perform the SSH handshake and show Lunport's native trust window for a new or changed server key. New or changed keys always need a human trust decision; never authenticates to the destination or runs a command. Jump hosts may require login, and a Privileged Access Manager grant the route needs is asked for in Lunport's Request a grant window. ssh_exec and start_tunnel open the same trust window for a new or changed key.","inputSchema":{"type":"object","properties":{"alias":{"type":"string","description":"AI-approved stable host ID or exact unambiguous alias."}},"required":["alias"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":true,"openWorldHint":true}}),
         json!({"name":"update_host","title":"Change an SSH host's connection settings","description":"Propose changes to the public connection settings of a host this client may use. Only the fields given change; a field the host takes from its Group becomes the host's own. Lunport always asks the user before saving, including in Auto-log mode, and shows each change as old → new. Never changes the server key, passwords or private keys; changing the hostname or port clears the pinned server key, which the next connection verifies again (run verify_host_key). Does not move the host between Groups.","inputSchema":{"type":"object","properties":{
         "alias":{"type":"string","description":"AI-approved stable host ID or exact unambiguous alias of the host to change."},"new_alias":{"type":"string","maxLength":128},"hostname":{"type":"string","maxLength":255},"port":{"type":"integer","minimum":1,"maximum":65535},"user":{"type":"string","maxLength":128},"auth":{"type":"string","enum":["password","key","interactive"]},"key_id":{"type":"string","description":"Existing Lunport key ID; no private key or password."},"jump":{"type":"array","items":{"type":"string"},"maxItems":5},"keepalive_secs":{"type":"integer","minimum":0},"keepalive_max_missed":{"type":"integer","minimum":0},"connect_timeout_secs":{"type":"integer","minimum":1},"tags":{"type":"array","maxItems":32,"items":{"type":"string","maxLength":64}}},"required":["alias"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}}),
-        json!({"name":"set_transport","title":"Set a host's Google Cloud IAP or AWS Session Manager transport","description":"Propose how a host this client may use is reached. For AWS Session Manager, pass only alias and aws_ssm: the host's address then names the instance, its pinned server key is cleared (run verify_host_key), and it must have no jump hosts. For Google Cloud IAP, propose the tunnel settings (project, zone, instance, network interface, Google account, OS Login, and the Privileged Access Manager check). A field given replaces that field only; a host without a transport needs project, zone and instance. pam as an object sets the grant check (entitlements, location, duration_minutes); pam as null removes the check. Lunport always asks the user before saving, including in Auto-log mode, and shows each change as old → new. Does not connect or request a grant.","inputSchema":{"type":"object","properties":{
-        "alias":{"type":"string","description":"AI-approved stable host ID or exact unambiguous alias."},"project":{"type":"string"},"zone":{"type":"string"},"instance":{"type":"string"},"interface":{"type":"string","description":"nic0 for the first interface."},"account":{"type":["string","null"],"description":"The Google account whose gcloud sign-in is used; null for gcloud's active account."},"os_login":{"type":"boolean"},"pam":{"anyOf":[{"type":"null"},{"type":"object","properties":{"entitlements":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":8},"location":{"type":"string"},"duration_minutes":{"type":"integer","minimum":1,"maximum":480}},"required":["entitlements"],"additionalProperties":false}]},"aws_ssm":aws_ssm},"required":["alias"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}}),
+        json!({"name":"set_transport","title":"Set a host's Google Cloud IAP or AWS Session Manager transport","description":"Propose how a host this client may use is reached. For AWS Session Manager, pass only alias and aws_ssm: the host's address then names the instance, its pinned server key is cleared (run verify_host_key), and it must have no jump hosts. For Google Cloud IAP, propose the tunnel settings (project, zone, instance, network interface, Google Cloud profile and account, OS Login, and the Privileged Access Manager check). A field given replaces that field only; a host without a transport needs project, zone and instance. pam as an object sets the grant check (entitlements, location, duration_minutes); pam as null removes the check. Lunport always asks the user before saving, including in Auto-log mode, and shows each change as old → new. Does not connect or request a grant.","inputSchema":{"type":"object","properties":{
+        "alias":{"type":"string","description":"AI-approved stable host ID or exact unambiguous alias."},"project":{"type":"string"},"zone":{"type":"string"},"instance":{"type":"string"},"interface":{"type":"string","description":"nic0 for the first interface."},"google_cloud_profile":{"type":["string","null"],"maxLength":64,"description":"The Google Cloud profile whose gcloud folder holds the account's sign-in, by the exact name the user gave it in Lunport; null for the default one. The name syncs, the folder does not: list_google_cloud_profiles lists the names of this computer, and set_google_cloud_profile proposes one."},"account":{"type":["string","null"],"description":"The Google account whose gcloud sign-in is used; null for the profile's active account."},"os_login":{"type":"boolean"},"pam":{"anyOf":[{"type":"null"},{"type":"object","properties":{"entitlements":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":8},"location":{"type":"string"},"duration_minutes":{"type":"integer","minimum":1,"maximum":480}},"required":["entitlements"],"additionalProperties":false}]},"aws_ssm":aws_ssm},"required":["alias"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}}),
         json!({"name":"remove_transport","title":"Remove a host's transport","description":"Propose removing a host's Google Cloud IAP or AWS Session Manager transport, so the host is reached at its address again. A host on AWS Session Manager has no other address, so give its hostname. Lunport always asks the user before saving, including in Auto-log mode.","inputSchema":{"type":"object","properties":{"alias":{"type":"string","description":"AI-approved stable host ID or exact unambiguous alias."},"hostname":{"type":"string","maxLength":255,"description":"The address the host is reached at from then on. Required for AWS Session Manager; otherwise the saved address stays."}},"required":["alias"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":true,"openWorldHint":false}}),
     ]
 }

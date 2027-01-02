@@ -2,8 +2,8 @@
 //! own port, the project and zone under them, and the rest folded into Google Cloud options. The host editor and the Google Cloud
 //! page's route both hold one; the view that holds it reaches it again through `Get`, and hears of every change through `Changed`.
 use crate::i18n::{message, tr};
-use super::form::{AccountPick, input, placeholder, text};
-use super::words::ACTIVE_ACCOUNT;
+use super::form::{input, placeholder, text};
+use super::identity::{IdentityChanged, IdentityPick};
 use crate::ui;
 use gpui::{
     AnyElement, App, Context, Div, ElementId, Entity, FontWeight, Subscription, Window, div,
@@ -13,22 +13,25 @@ use gpui_component::{
     ActiveTheme, Disableable, Sizable,
     button::Button,
     input::{Input, InputEvent, InputState},
-    select::Select,
     switch::Switch,
 };
 use lunport_service::desktop_core::{
     DesktopCore,
-    cloud::{GcloudAccountsView, PamCheck, TransportKind, pam_lookup_ready},
+    cloud::{GoogleIdentity, PamCheck, TransportKind, pam_lookup_ready},
 };
 use std::{sync::Arc, time::Duration};
+use tokio::runtime::Handle;
 
 /// How the view that holds the fields reaches them again, from a press or a call that answered.
 pub(crate) type Get<T> = fn(&mut T) -> Option<&mut IapFields>;
 /// What the view that holds the fields does once they changed.
 pub(crate) type Changed<T> = fn(&mut T, &mut Context<T>);
 
-/// What the entitlements the account may request are looked up for: the account, the project and the PAM location.
-type Lookup = (Option<String>, String, String);
+/// What the entitlements the sign-in may request are looked up for: the sign-in, the project and the PAM location.
+type Lookup = (GoogleIdentity, String, String);
+
+/// Where the profiles and accounts of a sign-in come from.
+pub(crate) const ACCOUNTS_HINT: &str = "Profiles are gcloud folders you add on the Google Cloud page. Each computer signs in on its own.";
 
 /// The most entitlements a route lists; no more are offered once it lists this many.
 const MAX_ENTITLEMENTS: usize = 8;
@@ -40,6 +43,7 @@ pub(crate) fn blank_route() -> TransportKind {
         zone: String::new(),
         instance: String::new(),
         interface: "nic0".into(),
+        profile: None,
         account: None,
         os_login: true,
         pam: None,
@@ -51,7 +55,7 @@ pub(crate) struct IapFields {
     pub(super) project: Entity<InputState>,
     pub(super) zone: Entity<InputState>,
     pub(super) interface: Entity<InputState>,
-    pub(super) account: AccountPick,
+    google: Entity<IdentityPick>,
     pub(super) os_login: bool,
     /// Whether connecting requires a Privileged Access Manager grant.
     pub(super) pam: bool,
@@ -76,6 +80,7 @@ impl IapFields {
             zone,
             instance,
             interface,
+            profile,
             account,
             os_login,
             pam,
@@ -87,7 +92,7 @@ impl IapFields {
             project: placeholder(project, "my-project-123456", window, cx),
             zone: placeholder(zone, "asia-east1-b", window, cx),
             interface: placeholder(interface, "nic0", window, cx),
-            account: AccountPick::new(None, account, true, window, cx),
+            google: IdentityPick::new(GoogleIdentity { profile, account }, window, cx),
             os_login,
             pam: pam.is_some(),
             entitlements: placeholder(
@@ -117,17 +122,9 @@ impl IapFields {
         }
     }
 
-    /// Offers gcloud's accounts in place of the typed account, once they are read.
-    pub(crate) fn offer_accounts(
-        &mut self,
-        accounts: Option<&GcloudAccountsView>,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        if accounts.is_some_and(|accounts| accounts.config_found) {
-            let account = self.account.value(cx);
-            self.account = AccountPick::new(accounts, account, true, window, cx);
-        }
+    /// Offers the profiles and accounts of this computer, once the route is shown.
+    pub(crate) fn read_google(&self, core: &Arc<DesktopCore>, runtime: &Handle, window: &mut Window, cx: &mut App) {
+        self.google.update(cx, |google, cx| google.read(core, runtime, window, cx));
     }
 
     /// Hears every change of the fields: `changed` runs, and the view is drawn again.
@@ -151,18 +148,8 @@ impl IapFields {
             })
         })
         .collect();
-        watched.push(match &self.account {
-            AccountPick::Choose(choice) => cx.observe(choice, move |view, _, cx| {
-                changed(view, cx);
-                cx.notify();
-            }),
-            AccountPick::Type(field) => cx.subscribe(field, move |view, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    changed(view, cx);
-                    cx.notify();
-                }
-            }),
-        });
+        watched.push(cx.observe(&self.google, |_, _, cx| cx.notify()));
+        watched.push(cx.subscribe(&self.google, move |view, _, _: &IdentityChanged, cx| changed(view, cx)));
         watched
     }
 
@@ -178,12 +165,14 @@ impl IapFields {
         } else {
             None
         };
+        let GoogleIdentity { profile, account } = self.google(cx);
         Ok(TransportKind::GcpIap {
             project: text(&self.project, cx),
             zone: text(&self.zone, cx),
             instance: text(&self.instance, cx),
             interface: text(&self.interface, cx),
-            account: self.account.value(cx),
+            profile,
+            account,
             os_login: self.os_login,
             pam,
         })
@@ -197,8 +186,8 @@ impl IapFields {
         text(&self.instance, cx)
     }
 
-    pub(crate) fn account(&self, cx: &App) -> Option<String> {
-        self.account.value(cx)
+    pub(crate) fn google(&self, cx: &App) -> GoogleIdentity {
+        self.google.read(cx).value()
     }
 
     pub(crate) fn os_login(&self) -> bool {
@@ -223,11 +212,11 @@ impl IapFields {
             .update(cx, |input, cx| input.set_value(joined, window, cx));
     }
 
-    /// The account, the project and the location to look up while a grant is required and the project and location read as ids.
+    /// The sign-in, the project and the location to look up while a grant is required and the project and location read as ids.
     fn lookup(&self, cx: &App) -> Option<Lookup> {
         let project = text(&self.project, cx);
         let location = text(&self.location, cx);
-        (self.pam && pam_lookup_ready(&project, &location)).then(|| (self.account.value(cx), project, location))
+        (self.pam && pam_lookup_ready(&project, &location)).then(|| (self.google(cx), project, location))
     }
 
     /// The entitlements found for the lookup the fields name now that the route does not list yet, while it can list more.
@@ -267,10 +256,10 @@ impl IapFields {
             if !view.update(cx, |v, _| asked(v, &lookup)).unwrap_or(false) {
                 return;
             }
-            let (account, project, location) = lookup.clone();
+            let (who, project, location) = lookup.clone();
             let found = cx
                 .background_executor()
-                .spawn(async move { core.cloud_pam_suggestions(&project, &location, account.as_deref()) })
+                .spawn(async move { core.cloud_pam_suggestions(&project, &location, &who) })
                 .await
                 .unwrap_or_default();
             let _ = view.update(cx, |v, cx| {
@@ -283,6 +272,18 @@ impl IapFields {
             });
         })
         .detach();
+    }
+
+    /// Puts synthetic profiles and accounts in the fields, for the preview.
+    #[cfg(debug_assertions)]
+    pub(crate) fn show_google(
+        &self,
+        profiles: &[lunport_service::desktop_core::cloud::CloudProfile],
+        accounts: &lunport_service::desktop_core::cloud::GcloudAccountsView,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.google.update(cx, |google, cx| google.show(profiles, accounts, window, cx));
     }
 
     /// The entitlements a lookup found, as the preview shows them.
@@ -299,7 +300,7 @@ impl IapFields {
     fn summary(&self, cx: &App) -> String {
         let entitlements = self.entitlement_list(cx);
         [
-            Some(self.account.value(cx).unwrap_or_else(|| tr(ACTIVE_ACCOUNT).into())),
+            Some(self.google.read(cx).label()),
             self.os_login.then(|| tr("OS Login").to_owned()),
             self.pam.then(|| {
                 format!(
@@ -371,10 +372,6 @@ impl IapFields {
             .bg(background)
             .child(fold);
         if self.options {
-            let account_control: AnyElement = match &self.account {
-                AccountPick::Choose(choice) => ui::field_size(Select::new(choice)).disabled(locked).into_any_element(),
-                AccountPick::Type(input) => field(input).into_any_element(),
-            };
             let switch = |part: &str, on: bool, title: &'static str, about: &'static str, toggle: fn(&mut IapFields, bool), cx: &mut Context<T>| {
                 div()
                     .flex()
@@ -402,10 +399,7 @@ impl IapFields {
                 .flex()
                 .flex_col()
                 .gap(rems(1.))
-                .child(
-                    ui::field(tr("Google account"), account_control)
-                        .child(ui::hint(tr("Accounts come from gcloud on this computer; each computer signs in on its own."), cx)),
-                )
+                .child(self.google.read(cx).fields(locked, tr(ACCOUNTS_HINT), cx))
                 .child(switch(
                     "os-login",
                     self.os_login,

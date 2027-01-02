@@ -1061,7 +1061,7 @@ fn a_scope_and_memory_another_device_published_reach_this_device_and_its_own_mem
     let f = fixture();
     round::sync_once(&f.d.env()).unwrap();
     assert_eq!(state(&f.d).version, CENTRAL_STATE_VERSION);
-    let scope = PamScope { id: "00000000000000a1".into(), parent: "projects/acme-dev-654321".into(), location: "global".into(), account: Some("frank@example.com".into()) };
+    let scope = PamScope { id: "00000000000000a1".into(), parent: "projects/acme-dev-654321".into(), location: "global".into(), profile: None, account: Some("frank@example.com".into()) };
     let theirs = GrantRequestMemory { name: "projects/acme-dev-654321/locations/global/entitlements/dev-operate".into(), justification: "debug".into(), duration_secs: 1800 };
     let (published_scope, published_memory) = (scope.clone(), theirs.clone());
     remote_catalog(&f, move |catalog| {
@@ -1149,6 +1149,35 @@ fn rds_delta_preserves_the_target_and_raises_the_version_above_ssm() {
     assert_eq!(databases::library_database(&after, &db.id).as_ref(), Some(&db));
 }
 
+/// A record of another device that names a Google Cloud profile this one has no folder for arrives as it is, at the version it needs.
+#[test]
+fn a_delta_that_names_a_google_cloud_profile_raises_the_state_version_whichever_record_names_it() {
+    use crate::sync::{databases::{self, tests::database}, pam_records::{self, PamScope}, records_v3, transports::{self, tests::iap_of_a_profile}};
+    let (host, scope_id) = ("0000000000000009", "00000000000000a1");
+    let named = Some("acme".to_string());
+    let db = databases::SavedDatabase { profile: named.clone(), ..database("00000000000000d1") };
+    let scope = PamScope { id: scope_id.into(), parent: "projects/acme-dev-654321".into(), location: "global".into(), profile: named.clone(), account: None };
+    for which in 0..3 {
+        let f = fixture_at(records_v3::AWS_RDS_STATE_VERSION);
+        round::sync_once(&f.d.env()).unwrap();
+        let (db, scope) = (db.clone(), scope.clone());
+        remote_catalog(&f, move |catalog| match which {
+            0 => catalog.transports.push(iap_of_a_profile(host)),
+            1 => catalog.databases.push(db),
+            _ => catalog.pam_scopes.push(scope),
+        });
+        round::sync_once(&f.d.env()).unwrap();
+        let after = state(&f.d);
+        assert_eq!(after.version, records_v3::GOOGLE_PROFILE_STATE_VERSION, "record {which}");
+        let arrived = match which {
+            0 => transports::get(&after, host).and_then(|route| route.kind.google()?.profile),
+            1 => databases::library_database(&after, "00000000000000d1").and_then(|database| database.profile),
+            _ => pam_records::scopes(&after).remove(0).profile,
+        };
+        assert_eq!(arrived, named, "record {which}");
+    }
+}
+
 /// Saved databases need a higher version than a search scope and an IAP route.
 #[test]
 fn the_databases_version_wins_when_a_delta_also_brings_scopes_and_routes() {
@@ -1157,7 +1186,7 @@ fn the_databases_version_wins_when_a_delta_also_brings_scopes_and_routes() {
         pam_records::{self, PamScope},
         transports,
     };
-    let (host, scope) = ("0000000000000009", PamScope { id: "00000000000000a1".into(), parent: "projects/acme-dev-654321".into(), location: "global".into(), account: None });
+    let (host, scope) = ("0000000000000009", PamScope { id: "00000000000000a1".into(), parent: "projects/acme-dev-654321".into(), location: "global".into(), profile: None, account: None });
     for previous in CENTRAL_STATE_VERSION..databases::STATE_VERSION {
         let f = fixture_at(previous);
         round::sync_once(&f.d.env()).unwrap();

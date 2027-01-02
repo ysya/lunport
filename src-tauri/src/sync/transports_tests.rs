@@ -19,6 +19,7 @@ pub(crate) fn iap(host: &str) -> HostTransport {
             zone: "asia-east1-b".into(),
             instance: "jumpbox".into(),
             interface: "nic0".into(),
+            profile: None,
             account: Some("frank@example.com".into()),
             os_login: true,
             pam: None,
@@ -829,6 +830,7 @@ fn big(host: &str) -> HostTransport {
             zone: format!("z{}", "x".repeat(62)),
             instance: format!("i{}", "x".repeat(62)),
             interface: "nic7".into(),
+            profile: None,
             account: Some(format!("{}@{}.example.com", "a".repeat(64), "b".repeat(63))),
             os_login: true,
             pam: Some(PamCheck {
@@ -934,4 +936,53 @@ fn the_publish_step_moves_nothing_outside_a_central_library_or_while_its_writes_
     let paused = blocked(with_local_route(in_central_mode(state()), &iap(A)));
     assert_eq!(publish_local(&paused, 2).unwrap(), None);
     assert_eq!(get(&paused, A), Some(iap(A)));
+}
+
+/// `iap(host)` with the same account in the profile `acme`.
+pub(crate) fn iap_of_a_profile(host: &str) -> HostTransport {
+    let mut route = iap(host);
+    let TransportKind::GcpIap { profile, .. } = &mut route.kind else { panic!("expected a Google Cloud IAP route") };
+    *profile = Some("acme".into());
+    route
+}
+
+/// A route saved before there were profiles reads as the default one's and is written back as it was, at the version it needed.
+#[test]
+fn a_route_without_a_profile_is_written_as_before_there_were_any() {
+    let saved = json!({"host_id": A, "kind": {
+        "type": "gcp_iap", "project": "acme-dev-654321", "zone": "asia-east1-b", "instance": "jumpbox", "interface": "nic0",
+        "account": "frank@example.com", "os_login": true, "pam": null,
+    }});
+    let route: HostTransport = serde_json::from_value(saved.clone()).unwrap();
+    assert_eq!(route, iap(A));
+    assert_eq!(route.kind.google(), Some(GoogleIdentity::new(None, Some("frank@example.com"))));
+    assert_eq!(serde_json::to_value(&route).unwrap(), saved);
+    assert_eq!(set(&state(), A, None, Some(route), 1).unwrap().version, STATE_VERSION);
+}
+
+#[test]
+fn a_route_of_a_named_profile_syncs_the_name_alone_and_needs_its_own_state_version() {
+    let route = iap_of_a_profile(A);
+    let wire = serde_json::to_value(&route).unwrap();
+    assert_eq!(wire["kind"]["profile"], "acme");
+    for (field, value) in [("profile", json!("default")), ("profile", json!(" acme")), ("profile", json!("")), ("config_dir", json!("/gcloud/acme"))] {
+        let mut wire = wire.clone();
+        wire["kind"][field] = value;
+        assert!(!serde_json::from_value::<HostTransport>(wire.clone()).is_ok_and(|route| route.validate().is_ok()), "{wire}");
+    }
+
+    let host = repo::create_host(&state(), A, records_v3::HostScope::Local, ssm_host(), 1).unwrap();
+    let local = set(&host, A, None, Some(route.clone()), 2).unwrap();
+    let published = publish_local(&in_central_mode(local.clone()), 3).unwrap().unwrap();
+    let catalog = central::catalog_of(&published, &Catalog::default()).unwrap();
+    catalog.validate().unwrap();
+    assert_eq!(catalog.transports, [route.clone()]);
+    for mut saved in [local, published] {
+        assert_eq!(saved.version, records_v3::GOOGLE_PROFILE_STATE_VERSION);
+        let DecodedState::V3(restored) = decode_state(&serde_json::to_string(&saved).unwrap()).unwrap() else { panic!("expected records") };
+        assert_eq!(get(&restored, A), Some(route.clone()));
+        // A release that does not know profiles refuses the library instead of reading the route as the default profile's.
+        saved.version = records_v3::AWS_RDS_STATE_VERSION;
+        assert!(validate_state(&saved).is_err());
+    }
 }

@@ -35,12 +35,15 @@ enum Subject {
     NewHost,
     Host,
     Database,
+    /// A Google Cloud profile of this computer.
+    Profile,
 }
 
 const EDIT_DESCRIPTION: &str = "Review what would change before saving. Saving does not connect, trust a server key or change AI access. The AI client cannot approve this request.";
 const SAVE_NOTE: &str = "Only public connection information is saved. Passwords and private keys are not accepted. Requests expire after 120 seconds; changed settings require fresh approval.";
 const TUNNEL_SAVE_NOTE: &str = "Tunnel rules hold no passwords or keys. Requests expire after 120 seconds; changed settings require fresh approval.";
 const DATABASE_SAVE_NOTE: &str = "Saved databases hold no passwords: the port password stays in this computer's keychain. Requests expire after 120 seconds; changed settings require fresh approval.";
+const PROFILE_SAVE_NOTE: &str = "The folder stays on this computer and never syncs. Check that it is the one you expect, with the account you expect. Requests expire after 120 seconds; a changed profile requires fresh approval.";
 const COMMAND: Words = Words {
     title: "Allow this AI SSH command?",
     description: "Lunport will run this command once. Review the complete command and resolved target; the AI client cannot approve it.",
@@ -63,6 +66,13 @@ fn words(kind: Option<&str>) -> Words {
         button,
         note,
         subject: Subject::Database,
+    };
+    let profile = |title, description, button, note| Words {
+        title,
+        description,
+        button,
+        note,
+        subject: Subject::Profile,
     };
     match kind {
         None => host(tr(COMMAND.title), tr(COMMAND.description), tr(COMMAND.button), tr(COMMAND.note)),
@@ -134,6 +144,24 @@ fn words(kind: Option<&str>) -> Words {
             tr("Lunport will execute this SQL once on the database. Review the full statement and database. This confirmation is required in Ask and Auto-log modes."),
             tr("Execute SQL"),
             tr("SQL text and outcome are saved in AI activity. A lost response may leave the write outcome uncertain; Lunport will not retry it."),
+        ),
+        Some("add_google_cloud_profile") => profile(
+            tr("Add this Google Cloud profile?"),
+            tr("Hosts and Cloud SQL databases that name this profile will use the gcloud sign-ins in this folder. Lunport copies and changes nothing in it. The AI client cannot approve this request."),
+            tr("Add profile"),
+            tr(PROFILE_SAVE_NOTE),
+        ),
+        Some("change_google_cloud_profile") => profile(
+            tr("Change the folder of this Google Cloud profile?"),
+            tr("Hosts and Cloud SQL databases that name this profile will use the gcloud sign-ins in the new folder. Lunport copies and changes nothing in either folder. The AI client cannot approve this request."),
+            tr("Change folder"),
+            tr(PROFILE_SAVE_NOTE),
+        ),
+        Some("remove_google_cloud_profile") => profile(
+            tr("Remove this Google Cloud profile?"),
+            tr("This computer forgets the profile's folder. The folder, its sign-ins and the hosts and databases that name the profile stay, but those cannot connect here until the profile has a folder again. The AI client cannot approve this request."),
+            tr("Remove profile"),
+            tr("Requests expire after 120 seconds."),
         ),
         Some("scp_upload") => host(
             tr("Upload this file?"),
@@ -485,6 +513,8 @@ impl Render for RequestView {
         let armed = self.armed(Instant::now());
         if words.subject == Subject::Database {
             target = target.child(line(message("Database: {0}", &[&reveal(&request.alias)]), foreground));
+        } else if words.subject == Subject::Profile {
+            target = target.child(line(message("Google Cloud profile: {0}", &[&reveal(&request.alias)]), foreground));
         } else {
             let id = if words.subject == Subject::NewHost {
                 tr("New record").to_owned()
@@ -892,6 +922,27 @@ pub(crate) fn preview(state: &str, cx: &mut App) {
                 ],
             );
         }
+        // A folder proposed for a new profile, and another one for a profile that saved hosts use.
+        "ai-google-profile" | "ai-google-profile-change" => {
+            request.alias = "acme".into();
+            request.host_id = None;
+            request.command = String::new();
+            request.host_proposal = if state == "ai-google-profile" {
+                proposal(
+                    "add_google_cloud_profile",
+                    &[("gcloud folder", "/home/frank/acme/gcloud"), ("Active account", "ops@example.com")],
+                )
+            } else {
+                proposal(
+                    "change_google_cloud_profile",
+                    &[
+                        ("gcloud folder", "/home/frank/acme/gcloud → /home/frank/project/acme/.gcloud"),
+                        ("Active account", "ops@example.com → frank@example.com"),
+                        ("Used by", "3 saved hosts, databases and search scopes"),
+                    ],
+                )
+            };
+        }
         "ai-tunnel" => {
             request.command = String::new();
             request.host_proposal = proposal(
@@ -1001,6 +1052,14 @@ mod tests {
         assert_eq!(words(Some("sudo_exec")).button, "Run with sudo");
         assert!(words(Some("execute_database")).subject == Subject::Database);
         assert!(words(Some("start_tunnel")).subject == Subject::Host);
+        for (kind, button) in [
+            ("add_google_cloud_profile", "Add profile"),
+            ("change_google_cloud_profile", "Change folder"),
+            ("remove_google_cloud_profile", "Remove profile"),
+        ] {
+            let words = words(Some(kind));
+            assert!(words.subject == Subject::Profile && words.button == button, "{kind}");
+        }
         assert!(words(Some("a_newer_kind")).subject == Subject::NewHost);
         assert_eq!(reveal("web-1"), "web-1");
         assert_eq!(reveal("a\u{202E}b\nc"), "a⟨U+202E⟩b⟨U+000A⟩c");

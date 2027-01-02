@@ -157,8 +157,8 @@ pub struct IapTarget {
     pub instance: String,
     /// The instance's network interface, `nic0` for the first.
     pub interface: String,
-    /// The Google account whose gcloud credentials open the tunnel; `None` for gcloud's active account.
-    pub account: Option<String>,
+    /// Whose gcloud credentials open the tunnel: the profile and the Google account in it.
+    pub google: crate::gcp::GoogleIdentity,
     /// Replaces the relay's URL root (tests point it at a fake relay); never set from a host record.
     pub url_root: Option<String>,
 }
@@ -418,7 +418,7 @@ mod tests {
             zone: "asia-east1-b".into(),
             instance: "jumpbox".into(),
             interface: "nic0".into(),
-            account: Some("frank@example.com".into()),
+            google: crate::gcp::GoogleIdentity::new(None, Some("frank@example.com")),
             url_root: Some("ws://127.0.0.1:1/v4".into()),
         };
         let endpoint = target.endpoint(2222);

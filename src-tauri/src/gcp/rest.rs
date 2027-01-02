@@ -15,6 +15,7 @@ use super::auth::{user_agent, AuthError, TokenSource};
 use super::credentials::credentials;
 use super::oslogin::{parse_profile, LoginProfile};
 use super::pam::{EntitlementInfo, Grant};
+use super::profiles::GoogleIdentity;
 
 const OSLOGIN_BASE: &str = "https://oslogin.googleapis.com";
 const PAM_BASE: &str = "https://privilegedaccessmanager.googleapis.com";
@@ -63,25 +64,25 @@ impl fmt::Display for GcpError {
 
 impl std::error::Error for GcpError {}
 
-/// The Google calls the broker makes before connecting. `account` names the Google account (an email) or asks for the default one; the
+/// The Google calls the broker makes before connecting. `who` names the profile and its Google account (an email), or asks for the default one; the
 /// calls block (the broker's threads are plain threads) and take a network round trip each.
 pub trait GcpClient: Send + Sync {
-    fn login_profile(&self, account: Option<&str>, project: &str) -> Result<LoginProfile, GcpError>;
+    fn login_profile(&self, who: &GoogleIdentity, project: &str) -> Result<LoginProfile, GcpError>;
     /// Registers `key_line` (an OpenSSH public key line) with OS Login for `project` and returns the profile as it is afterwards. OS Login
     /// creates the POSIX account on the first import, as `gcloud compute ssh` relies on.
-    fn import_ssh_public_key(&self, account: Option<&str>, project: &str, key_line: &str) -> Result<LoginProfile, GcpError>;
+    fn import_ssh_public_key(&self, who: &GoogleIdentity, project: &str, key_line: &str) -> Result<LoginProfile, GcpError>;
     /// The caller's own grants on the entitlement `entitlement` (its full name, `pam::EntitlementName::full`), whatever their state.
-    fn grants(&self, account: Option<&str>, entitlement: &str) -> Result<Vec<Grant>, GcpError>;
+    fn grants(&self, who: &GoogleIdentity, entitlement: &str) -> Result<Vec<Grant>, GcpError>;
     /// Requests a grant on the entitlement `entitlement` (its full name) for `duration_secs` with `justification`, and answers the grant
     /// as PAM created it (usually still `ACTIVATING`).
-    fn create_grant(&self, account: Option<&str>, entitlement: &str, duration_secs: u32, justification: &str) -> Result<Grant, GcpError>;
+    fn create_grant(&self, who: &GoogleIdentity, entitlement: &str, duration_secs: u32, justification: &str) -> Result<Grant, GcpError>;
     /// The entitlements in `scope` (`<parent>/locations/<location>`) the caller may request a grant on.
     /// The fakes of the tests that never search answer none.
-    fn search_entitlements(&self, _account: Option<&str>, _scope: &str) -> Result<Vec<EntitlementInfo>, GcpError> {
+    fn search_entitlements(&self, _who: &GoogleIdentity, _scope: &str) -> Result<Vec<EntitlementInfo>, GcpError> {
         Ok(Vec::new())
     }
     /// The grant `name` (`projects/…/grants/…`) as it is now.
-    fn get_grant(&self, account: Option<&str>, name: &str) -> Result<Grant, GcpError>;
+    fn get_grant(&self, who: &GoogleIdentity, name: &str) -> Result<Grant, GcpError>;
 }
 
 /// `GcpClient` over HTTPS: reqwest for OS Login, the client library for PAM.
@@ -92,8 +93,8 @@ pub struct RestClient {
     pam_base: String,
     /// The client library is asynchronous; the calls here block on this runtime, as reqwest's blocking client blocks on its own.
     runtime: Option<tokio::runtime::Runtime>,
-    /// One library client per account (the credentials differ), built on first use.
-    pam: Mutex<HashMap<String, pam_api::client::PrivilegedAccessManager>>,
+    /// One library client per identity (the credentials differ, between two profiles' sign-ins of one account too), built on first use.
+    pam: Mutex<HashMap<GoogleIdentity, pam_api::client::PrivilegedAccessManager>>,
     /// How long one call may take, OS Login's and the library's alike.
     timeout: Duration,
 }
@@ -144,16 +145,15 @@ impl RestClient {
         Arc::clone(&self.tokens)
     }
 
-    /// The account the token source resolves `account` to (the active gcloud account when none is named), for the sentences; a
+    /// The account the token source resolves `who` to (the active gcloud account when none is named), for the sentences; a
     /// credentials problem ends here, before the library is asked for anything.
-    fn pam_account(&self, account: Option<&str>) -> Result<String, GcpError> {
-        self.tokens.access_token(account).map(|token| token.account).map_err(GcpError::Auth)
+    fn pam_account(&self, who: &GoogleIdentity) -> Result<String, GcpError> {
+        self.tokens.access_token(who).map(|token| token.account).map_err(GcpError::Auth)
     }
 
-    /// The library's PAM client for `account`, built once.
-    fn pam_client(&self, account: Option<&str>) -> Result<pam_api::client::PrivilegedAccessManager, GcpError> {
-        let key = account.unwrap_or("").to_string();
-        if let Some(client) = self.pam.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&key) {
+    /// The library's PAM client for `who`, built once.
+    fn pam_client(&self, who: &GoogleIdentity) -> Result<pam_api::client::PrivilegedAccessManager, GcpError> {
+        if let Some(client) = self.pam.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(who) {
             return Ok(client.clone());
         }
         // One call, one timeout, as for OS Login: the library's own retries (ten attempts over a minute by default) are off, since the
@@ -161,7 +161,7 @@ impl RestClient {
         // session thread, and the grant gate with it, for as long as the socket lives.
         let built = self.runtime().block_on(async {
             pam_api::client::PrivilegedAccessManager::builder()
-                .with_credentials(credentials(Arc::clone(&self.tokens), account.map(str::to_string)))
+                .with_credentials(credentials(Arc::clone(&self.tokens), who.clone()))
                 .with_endpoint(self.pam_base.clone())
                 .with_attempt_timeout(self.timeout)
                 .with_retry_policy(google_cloud_gax::retry_policy::NeverRetry)
@@ -169,7 +169,7 @@ impl RestClient {
                 .await
         });
         let client = built.map_err(|error| GcpError::Network(format!("the {PAM_API} client could not be set up: {error}")))?;
-        self.pam.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(key, client.clone());
+        self.pam.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(who.clone(), client.clone());
         Ok(client)
     }
 
@@ -177,10 +177,10 @@ impl RestClient {
     fn call(
         &self,
         api: &'static str,
-        account: Option<&str>,
+        who: &GoogleIdentity,
         request: impl FnOnce(&reqwest::blocking::Client, &str) -> reqwest::blocking::RequestBuilder,
     ) -> Result<serde_json::Value, GcpError> {
-        let token = self.tokens.access_token(account).map_err(GcpError::Auth)?;
+        let token = self.tokens.access_token(who).map_err(GcpError::Auth)?;
         let response = request(&self.http, &token.account).bearer_auth(token.value.as_str()).send().map_err(|error| GcpError::Network(describe(&error)))?;
         let status = response.status().as_u16();
         let body = response.text().map_err(|error| GcpError::Network(describe(&error)))?;
@@ -212,25 +212,25 @@ pub(super) fn describe(error: &reqwest::Error) -> String {
 }
 
 impl GcpClient for RestClient {
-    fn login_profile(&self, account: Option<&str>, project: &str) -> Result<LoginProfile, GcpError> {
+    fn login_profile(&self, who: &GoogleIdentity, project: &str) -> Result<LoginProfile, GcpError> {
         let base = &self.oslogin_base;
-        let answer = self.call("OS Login", account, |http, account| http.get(format!("{base}/v1/users/{}/loginProfile?{}", segment(account), query(&[("projectId", project)]))))?;
+        let answer = self.call("OS Login", who, |http, account| http.get(format!("{base}/v1/users/{}/loginProfile?{}", segment(account), query(&[("projectId", project)]))))?;
         parse_profile(&answer)
     }
 
-    fn import_ssh_public_key(&self, account: Option<&str>, project: &str, key_line: &str) -> Result<LoginProfile, GcpError> {
+    fn import_ssh_public_key(&self, who: &GoogleIdentity, project: &str, key_line: &str) -> Result<LoginProfile, GcpError> {
         let base = &self.oslogin_base;
         let body = serde_json::json!({ "key": key_line.trim() });
-        let answer = self.call("OS Login", account, |http, account| {
+        let answer = self.call("OS Login", who, |http, account| {
             http.post(format!("{base}/v1/users/{}:importSshPublicKey?{}", segment(account), query(&[("projectId", project)]))).json(&body)
         })?;
         let profile = answer.get("loginProfile").ok_or_else(|| GcpError::Malformed("the key import answered without a login profile".to_string()))?;
         parse_profile(profile)
     }
 
-    fn grants(&self, account: Option<&str>, entitlement: &str) -> Result<Vec<Grant>, GcpError> {
-        let who = self.pam_account(account)?;
-        let client = self.pam_client(account)?;
+    fn grants(&self, who: &GoogleIdentity, entitlement: &str) -> Result<Vec<Grant>, GcpError> {
+        let account = self.pam_account(who)?;
+        let client = self.pam_client(who)?;
         self.runtime().block_on(async {
             let mut items = client
                 .search_grants()
@@ -240,7 +240,7 @@ impl GcpClient for RestClient {
                 .by_item();
             let mut grants = Vec::new();
             while let Some(item) = items.next().await {
-                grants.push(Grant::from(item.map_err(|error| gax_error(&who, error))?));
+                grants.push(Grant::from(item.map_err(|error| gax_error(&account, error))?));
                 if grants.len() >= GRANTS_PAGE as usize * GRANTS_PAGES {
                     break;
                 }
@@ -249,18 +249,18 @@ impl GcpClient for RestClient {
         })
     }
 
-    fn create_grant(&self, account: Option<&str>, entitlement: &str, duration_secs: u32, justification: &str) -> Result<Grant, GcpError> {
-        let who = self.pam_account(account)?;
-        let client = self.pam_client(account)?;
+    fn create_grant(&self, who: &GoogleIdentity, entitlement: &str, duration_secs: u32, justification: &str) -> Result<Grant, GcpError> {
+        let account = self.pam_account(who)?;
+        let client = self.pam_client(who)?;
         let grant = pam_api::model::Grant::new()
             .set_requested_duration(google_cloud_wkt::Duration::clamp(i64::from(duration_secs), 0))
             .set_justification(pam_api::model::Justification::new().set_unstructured_justification(justification));
-        self.runtime().block_on(client.create_grant().set_parent(entitlement).set_grant(grant).send()).map(Grant::from).map_err(|error| gax_error(&who, error))
+        self.runtime().block_on(client.create_grant().set_parent(entitlement).set_grant(grant).send()).map(Grant::from).map_err(|error| gax_error(&account, error))
     }
 
-    fn search_entitlements(&self, account: Option<&str>, scope: &str) -> Result<Vec<EntitlementInfo>, GcpError> {
-        let who = self.pam_account(account)?;
-        let client = self.pam_client(account)?;
+    fn search_entitlements(&self, who: &GoogleIdentity, scope: &str) -> Result<Vec<EntitlementInfo>, GcpError> {
+        let account = self.pam_account(who)?;
+        let client = self.pam_client(who)?;
         self.runtime().block_on(async {
             let mut items = client
                 .search_entitlements()
@@ -270,7 +270,7 @@ impl GcpClient for RestClient {
                 .by_item();
             let mut found = Vec::new();
             while let Some(item) = items.next().await {
-                found.push(EntitlementInfo::from(item.map_err(|error| gax_error(&who, error))?));
+                found.push(EntitlementInfo::from(item.map_err(|error| gax_error(&account, error))?));
                 if found.len() >= MAX_ENTITLEMENTS {
                     break;
                 }
@@ -279,10 +279,10 @@ impl GcpClient for RestClient {
         })
     }
 
-    fn get_grant(&self, account: Option<&str>, name: &str) -> Result<Grant, GcpError> {
-        let who = self.pam_account(account)?;
-        let client = self.pam_client(account)?;
-        self.runtime().block_on(client.get_grant().set_name(name).send()).map(Grant::from).map_err(|error| gax_error(&who, error))
+    fn get_grant(&self, who: &GoogleIdentity, name: &str) -> Result<Grant, GcpError> {
+        let account = self.pam_account(who)?;
+        let client = self.pam_client(who)?;
+        self.runtime().block_on(client.get_grant().set_name(name).send()).map(Grant::from).map_err(|error| gax_error(&account, error))
     }
 }
 
@@ -309,6 +309,10 @@ mod tests {
 
     const ACCOUNT: &str = "frank@example.com";
     const KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGvBwpCj0GQWLW0hG8bQ4qJ8r7ZcXx9x2nH0f0e3Q1aB";
+
+    fn frank() -> GoogleIdentity {
+        GoogleIdentity::new(None, Some(ACCOUNT))
+    }
 
     fn profile_json() -> serde_json::Value {
         json!({
@@ -345,7 +349,7 @@ mod tests {
         });
         let client = RestClient::with_bases_and_timeout(Arc::new(StaticToken("t0k".into())), &base, &base, Duration::from_millis(300));
         let started = std::time::Instant::now();
-        let result = client.grants(Some("frank@example.com"), "projects/acme-prod-123456/locations/global/entitlements/prod-operate");
+        let result = client.grants(&frank(), "projects/acme-prod-123456/locations/global/entitlements/prod-operate");
         assert!(matches!(result, Err(GcpError::Network(_))), "{result:?}");
         assert!(started.elapsed() < Duration::from_millis(1500), "the library must not retry on its own: {:?}", started.elapsed());
     }
@@ -360,7 +364,7 @@ mod tests {
             .with_header("content-type", "application/json")
             .with_body(profile_json().to_string())
             .create();
-        let profile = client(&server).login_profile(Some(ACCOUNT), "acme-dev-654321").unwrap();
+        let profile = client(&server).login_profile(&frank(), "acme-dev-654321").unwrap();
         assert_eq!(profile.username(), Some("frank_example_com"));
         mock.assert();
     }
@@ -378,7 +382,7 @@ mod tests {
             .with_header("content-type", "application/json")
             .with_body(json!({ "loginProfile": returned, "details": "Key imported" }).to_string())
             .create();
-        let profile = client(&server).import_ssh_public_key(Some(ACCOUNT), "acme-dev-654321", KEY).unwrap();
+        let profile = client(&server).import_ssh_public_key(&frank(), "acme-dev-654321", KEY).unwrap();
         assert!(profile.has_key(KEY));
         assert_eq!(profile.username(), Some("frank_example_com"));
         mock.assert();
@@ -388,11 +392,11 @@ mod tests {
     fn a_403_is_denied_naming_the_account_and_api() {
         let mut server = mockito::Server::new();
         server.mock("GET", "/v1/users/frank%40example.com/loginProfile").match_query(mockito::Matcher::Any).with_status(403).create();
-        let error = client(&server).login_profile(Some(ACCOUNT), "acme-dev-654321").unwrap_err();
+        let error = client(&server).login_profile(&frank(), "acme-dev-654321").unwrap_err();
         assert_eq!(error, GcpError::Denied { api: "OS Login", status: 403, account: ACCOUNT.into() });
         assert_eq!(error.to_string(), "frank@example.com may not call the OS Login API (HTTP 403).");
         server.mock("GET", "/v1/projects/p/locations/global/entitlements/e/grants:search").match_query(mockito::Matcher::Any).with_status(500).create();
-        let error = client(&server).grants(Some(ACCOUNT), "projects/p/locations/global/entitlements/e").unwrap_err();
+        let error = client(&server).grants(&frank(), "projects/p/locations/global/entitlements/e").unwrap_err();
         assert_eq!(error, GcpError::Http { api: "Privileged Access Manager", status: 500 });
         assert_eq!(error.to_string(), "The Privileged Access Manager API answered 500.");
     }
@@ -418,7 +422,7 @@ mod tests {
                 .to_string(),
             )
             .create();
-        let grants = client(&server).grants(Some(ACCOUNT), "projects/acme-prod-123456/locations/global/entitlements/prod-operate");
+        let grants = client(&server).grants(&frank(), "projects/acme-prod-123456/locations/global/entitlements/prod-operate");
         mock.assert();
         let grants = grants.unwrap();
         assert_eq!(grants.len(), 3);
@@ -446,7 +450,7 @@ mod tests {
             .with_body(json!({ "grants": [{ "name": "…/grants/3", "state": "ACTIVE" }] }).to_string())
             .expect(1)
             .create();
-        let grants = client(&server).grants(Some(ACCOUNT), "projects/acme-prod-123456/locations/global/entitlements/prod-operate").unwrap();
+        let grants = client(&server).grants(&frank(), "projects/acme-prod-123456/locations/global/entitlements/prod-operate").unwrap();
         assert_eq!(grants.iter().map(|grant| grant.state.as_str()).collect::<Vec<_>>(), vec!["ENDED", "ENDED", "ACTIVE"]);
         first.assert();
         second.assert();
@@ -475,7 +479,7 @@ mod tests {
             )
             .expect(1)
             .create();
-        let grant = client(&server).create_grant(Some(ACCOUNT), "projects/acme-prod-123456/locations/global/entitlements/prod-operate", 1800, "restart app-api").unwrap();
+        let grant = client(&server).create_grant(&frank(), "projects/acme-prod-123456/locations/global/entitlements/prod-operate", 1800, "restart app-api").unwrap();
         assert_eq!(grant.name, "projects/acme-prod-123456/locations/global/entitlements/prod-operate/grants/42");
         assert_eq!((grant.state.as_str(), grant.requested_duration.as_deref(), grant.justification.as_deref()), ("ACTIVATING", Some("1800s"), Some("restart app-api")));
         assert_eq!(grant.until(), None, "no grant time yet");
@@ -493,7 +497,7 @@ mod tests {
             .with_body(json!({ "grants": [] }).to_string())
             .expect(1)
             .create();
-        assert_eq!(client(&server).grants(Some(ACCOUNT), "folders/123456789012/locations/global/entitlements/break-glass").unwrap(), vec![]);
+        assert_eq!(client(&server).grants(&frank(), "folders/123456789012/locations/global/entitlements/break-glass").unwrap(), vec![]);
         mock.assert();
     }
 
@@ -542,7 +546,7 @@ mod tests {
             )
             .expect(1)
             .create();
-        let found = client(&server).search_entitlements(Some(ACCOUNT), "projects/acme-dev-654321/locations/global").unwrap();
+        let found = client(&server).search_entitlements(&frank(), "projects/acme-dev-654321/locations/global").unwrap();
         first.assert();
         second.assert();
         assert_eq!(
@@ -573,7 +577,7 @@ mod tests {
             .with_body(json!({ "error": { "code": 400, "message": "requested_duration exceeds the maximum", "status": "INVALID_ARGUMENT" } }).to_string())
             .expect(1)
             .create();
-        let error = client(&server).create_grant(Some(ACCOUNT), "projects/acme-prod-123456/locations/global/entitlements/prod-operate", 7200, "x").unwrap_err();
+        let error = client(&server).create_grant(&frank(), "projects/acme-prod-123456/locations/global/entitlements/prod-operate", 7200, "x").unwrap_err();
         mock.assert();
         assert_eq!(error, GcpError::Refused { api: "Privileged Access Manager", message: "requested_duration exceeds the maximum".into() });
         assert_eq!(error.to_string(), "Privileged Access Manager refused the request: requested_duration exceeds the maximum.");
@@ -601,7 +605,7 @@ mod tests {
             .with_header("content-type", "application/json")
             .with_body(json!({ "name": name, "state": "ACTIVE", "requestedDuration": "1800s", "auditTrail": { "accessGrantTime": "2027-01-15T08:00:00Z" } }).to_string())
             .create();
-        let grant = client(&server).get_grant(Some(ACCOUNT), name).unwrap();
+        let grant = client(&server).get_grant(&frank(), name).unwrap();
         assert_eq!(grant.state, "ACTIVE");
         assert_eq!(grant.access_grant_time.as_deref(), Some("2027-01-15T08:00:00Z"));
         assert_eq!(grant.until(), Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000 + 1800)));
@@ -612,7 +616,7 @@ mod tests {
         let tokens: Arc<dyn TokenSource> = Arc::new(StaticToken("t0k".into()));
         let client = RestClient::with_bases(Arc::clone(&tokens), "http://127.0.0.1", "http://127.0.0.1");
         assert!(Arc::ptr_eq(&client.tokens(), &tokens), "the same source, so the same token cache");
-        assert_eq!(client.tokens().access_token(Some(ACCOUNT)).unwrap().account, ACCOUNT);
+        assert_eq!(client.tokens().access_token(&frank()).unwrap().account, ACCOUNT);
     }
 
     #[test]
@@ -628,13 +632,14 @@ mod tests {
     fn a_credentials_problem_is_reported_as_such() {
         struct NoCredentials;
         impl TokenSource for NoCredentials {
-            fn access_token(&self, account: Option<&str>) -> Result<Token, AuthError> {
+            fn access_token(&self, who: &GoogleIdentity) -> Result<Token, AuthError> {
+                let account = who.account.as_deref();
                 Err(AuthError::NoCredentials { account: account.map(str::to_string), config_dir: "/d".into() })
             }
         }
         let server = mockito::Server::new();
         let client = RestClient::with_bases(Arc::new(NoCredentials), &server.url(), &server.url());
-        let error = client.login_profile(Some(ACCOUNT), "acme-dev-654321").unwrap_err();
+        let error = client.login_profile(&frank(), "acme-dev-654321").unwrap_err();
         assert_eq!(error, GcpError::Auth(AuthError::NoCredentials { account: Some(ACCOUNT.into()), config_dir: "/d".into() }));
         assert!(error.to_string().starts_with("No Google Cloud credentials for frank@example.com"));
     }

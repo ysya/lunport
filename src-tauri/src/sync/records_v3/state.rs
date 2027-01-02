@@ -73,7 +73,8 @@ pub struct LocalState {
     pub pam_records: BTreeMap<String, LocalRecord>,
     /// Saved databases kept on this device (`database:` Meta records) while the library does not use central sync; there they are the
     /// account's rows. Needs `DATABASE_STATE_VERSION`, `DATABASE_ROUTE_STATE_VERSION` once one is reached through a host, and
-    /// `DATABASE_SOURCE_STATE_VERSION` once one is a server or a file. An Amazon RDS target needs `AWS_RDS_STATE_VERSION`.
+    /// `DATABASE_SOURCE_STATE_VERSION` once one is a server or a file. An Amazon RDS target needs `AWS_RDS_STATE_VERSION`,
+    /// and a named Google Cloud profile `GOOGLE_PROFILE_STATE_VERSION`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub databases: BTreeMap<String, LocalRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -164,7 +165,7 @@ pub fn decode_state(text: &str) -> Result<DecodedState, RecordValidationError> {
             .map_err(state_decode_error),
         STATE_VERSION | GROUP_STATE_VERSION | NAVIGATION_STATE_VERSION | LOCAL_CREDENTIAL_STATE_VERSION | LOCAL_CONFLICT_STATE_VERSION | CENTRAL_STATE_VERSION
         | TRANSPORT_STATE_VERSION | TRANSPORT_SYNC_STATE_VERSION | PAM_STATE_VERSION | DATABASE_STATE_VERSION | DATABASE_ROUTE_STATE_VERSION
-        | DATABASE_SOURCE_STATE_VERSION | AWS_SSM_STATE_VERSION | AWS_RDS_STATE_VERSION => {
+        | DATABASE_SOURCE_STATE_VERSION | AWS_SSM_STATE_VERSION | AWS_RDS_STATE_VERSION | GOOGLE_PROFILE_STATE_VERSION => {
             let state = serde_json::from_str(text).map_err(state_decode_error)?;
             validate_state(&state)?;
             Ok(DecodedState::V3(Box::new(state)))
@@ -325,6 +326,7 @@ pub fn validate_state(state: &SyncStateV3) -> Result<(), RecordValidationError> 
             | DATABASE_SOURCE_STATE_VERSION
             | AWS_SSM_STATE_VERSION
             | AWS_RDS_STATE_VERSION
+            | GOOGLE_PROFILE_STATE_VERSION
     ) {
         return Err(RecordValidationError::UnsupportedSchema {
             kind: "state",
@@ -412,7 +414,9 @@ pub fn validate_state(state: &SyncStateV3) -> Result<(), RecordValidationError> 
             return Err(state_invalid("transport_grants", host_id, "invalid remembered grant request"));
         }
     }
-    if !state.local.pam_records.is_empty() && state.version < crate::sync::pam_records::STATE_VERSION {
+    if !state.local.pam_records.is_empty() && state.version < crate::sync::pam_records::STATE_VERSION
+        || state.local.pam_records.values().any(|row| state.version < crate::sync::pam_records::row_version(&row.record))
+    {
         return Err(state_invalid("pam", "local", "invalid access grant state version"));
     }
     for (key, row) in &state.local.pam_records {
@@ -534,7 +538,7 @@ pub fn validate_state(state: &SyncStateV3) -> Result<(), RecordValidationError> 
                     if !crate::sync::pam_records::valid(record) {
                         return Err(state_invalid("pam", &record.id, "invalid access grant metadata"));
                     }
-                    if state.version < crate::sync::pam_records::STATE_VERSION {
+                    if state.version < crate::sync::pam_records::row_version(record) {
                         return Err(state_invalid("pam", "account", "invalid access grant state version"));
                     }
                 }

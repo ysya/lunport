@@ -14,6 +14,10 @@ use std::{
     time::Instant,
 };
 
+mod profiles;
+pub use crate::gcp::{profiles::validate_name as check_profile_name, GoogleIdentity};
+pub use profiles::{CloudProfile, CloudSignIns, ProfileAccounts, ProfileFolder};
+
 pub use crate::session::{
     gcloud::AccountAction,
     pam::{PamEntitlementView, PamOverview, PamRoleView, PamScopeView},
@@ -162,38 +166,47 @@ impl DesktopCore {
         }
     }
 
+    /// The accounts of `profile` (none: the default one) and the state of each sign-in, or the sentence of why this computer cannot read
+    /// the profile.
     pub fn cloud_accounts(
         &self,
         runtime: &tokio::runtime::Handle,
+        profile: Option<&str>,
         relocate: bool,
     ) -> Result<CloudAccounts, String> {
         if relocate {
             cli::relocate();
         }
         let cli = cli::locate().map(|path| path.display().to_string());
-        let tokens = self.terminal_services().gcp.tokens();
+        let services = self.terminal_services();
+        let dir = services.google.dir(profile).map_err(|e| e.to_string())?;
         let accounts = runtime.block_on(google::gcloud_accounts(
-            google::gcloud_config_dir(),
-            tokens,
+            profile.map(str::to_owned),
+            dir,
+            services.gcp.tokens(),
             google::ACCOUNTS_BOUND,
         ))?;
         Ok(CloudAccounts { accounts, cli })
     }
 
+    /// Runs gcloud for `action` on the accounts of `profile` (none: the default one) alone.
     pub fn cloud_account_action(
         &self,
+        profile: Option<&str>,
         action: &AccountAction,
         cancel: &AtomicBool,
         on_url: &mut dyn FnMut(String),
     ) -> Result<String, String> {
         action.args()?;
         let path = cli::locate().ok_or(gcloud::NOT_FOUND)?;
-        let dir = google::gcloud_config_dir();
+        let services = self.terminal_services();
+        let dir = services.google.dir(profile).map_err(|e| e.to_string())?;
         run_account_action(
             action,
             path,
+            profile,
             &dir,
-            &*self.terminal_services().gcp.tokens(),
+            &*services.gcp.tokens(),
             cancel,
             on_url,
         )
@@ -202,27 +215,28 @@ impl DesktopCore {
     pub fn cloud_os_login(
         &self,
         project: &str,
-        account: Option<&str>,
+        who: &GoogleIdentity,
         host: Option<&CloudHost>,
     ) -> Result<OsLoginProfileView, String> {
         if !crate::gcp::pam::is_project_id(project) {
             return Err("Enter the Google Cloud project ID.".into());
         }
-        pam::checked_account(account)?;
+        pam::checked_google(who)?;
         let state = self.cloud_state()?;
         let key = host
             .and_then(|h| record_repository::get_host(&state, &h.host.id).ok())
             .and_then(|host| host.effective_payload.key_id)
             .and_then(|id| record_repository::resolve_key(&state, &id).ok()?.public)
             .map(|key| key.public_key);
-        let label = account
-            .map(str::to_owned)
-            .or_else(|| auth::active_account(&google::gcloud_config_dir()))
-            .unwrap_or_else(|| "the active gcloud account".into());
+        let label = self
+            .signed_in(who)
+            .map_err(|e| e.to_string())?
+            .account
+            .unwrap_or_else(|| who.label());
         google::os_login_profile(
             &*self.terminal_services().gcp,
             &label,
-            account,
+            who,
             project,
             key.as_deref(),
         )
@@ -232,15 +246,15 @@ impl DesktopCore {
         &self,
         project: &str,
         location: &str,
-        account: Option<&str>,
+        who: &GoogleIdentity,
     ) -> Result<Vec<String>, String> {
-        pam::checked_account(account)?;
+        pam::checked_google(who)?;
         if !crate::gcp::pam::is_project_id(project) || !crate::gcp::pam::is_resource_id(location) {
             return Err("Enter a valid project and PAM location.".into());
         }
         Ok(pam::suggestions(
             &*self.terminal_services().gcp,
-            account,
+            who,
             project,
             location,
         ))
@@ -276,13 +290,14 @@ impl DesktopCore {
         &self,
         parent: &str,
         location: &str,
-        account: Option<String>,
+        who: GoogleIdentity,
     ) -> Result<(), String> {
         let scope = PamScope {
             id: record_commands::new_host_id().map_err(|e| e.to_string())?,
             parent: parent.trim().into(),
             location: location.trim().into(),
-            account,
+            profile: who.profile,
+            account: who.account,
         };
         scope.validate()?;
         self.with_edit_env(|env| {
@@ -309,16 +324,26 @@ impl DesktopCore {
     }
 
     pub fn cloud_pam(&self) -> Result<PamCatalog, String> {
-        self.pam_overview_with(
-            &*self.terminal_services().gcp,
-            auth::active_account(&google::gcloud_config_dir()).as_deref(),
-        )
+        self.pam_overview_with(&*self.terminal_services().gcp, &|profile| {
+            self.active_account(profile)
+        })
+    }
+
+    /// The sign-in `who` stands for on this computer now, or why there is none.
+    fn signed_in(&self, who: &GoogleIdentity) -> Result<GoogleIdentity, auth::AuthError> {
+        let account = self.terminal_services().google.sign_in(who)?.account;
+        Ok(who.with_account(account))
+    }
+
+    /// The active account of `profile`; none also for one this computer does not have, which the call to Google then says.
+    fn active_account(&self, profile: Option<&str>) -> Option<String> {
+        self.signed_in(&GoogleIdentity::new(profile, None)).ok()?.account
     }
 
     fn pam_overview_with(
         &self,
         gcp: &dyn GcpClient,
-        active: Option<&str>,
+        active: pam::Active,
     ) -> Result<PamCatalog, String> {
         let state = self.cloud_state()?;
         let overview = pam::overview(
@@ -343,10 +368,9 @@ impl DesktopCore {
         duration: u32,
         cancel: &AtomicBool,
     ) -> Result<PamStatusView, String> {
-        let active = auth::active_account(&google::gcloud_config_dir());
         self.request_grant_with(
             &*self.terminal_services().gcp,
-            active.as_deref(),
+            &|profile| self.active_account(profile),
             catalog,
             entitlement,
             justification,
@@ -359,18 +383,18 @@ impl DesktopCore {
     fn request_grant_with(
         &self,
         gcp: &dyn GcpClient,
-        active: Option<&str>,
+        active: pam::Active,
         catalog: &PamCatalog,
         row: &PamEntitlementView,
         reason: &str,
         duration: u32,
         cancel: &AtomicBool,
     ) -> Result<PamStatusView, String> {
-        let account = row
-            .account
-            .as_deref()
-            .ok_or("Choose a signed-in Google account and refresh PAM access.")?;
-        pam::checked_account(Some(account))?;
+        if row.account.is_none() {
+            return Err("Choose a signed-in Google account and refresh PAM access.".into());
+        }
+        let who = GoogleIdentity::new(row.profile.as_deref(), row.account.as_deref());
+        pam::checked_google(&who)?;
         let justification = google::checked_request(reason, duration)?;
         if !catalog.overview.entitlements.contains(row)
             || row.max_duration_secs.is_some_and(|max| duration > max)
@@ -384,7 +408,7 @@ impl DesktopCore {
         if !matches_library(&state)
             || !pam::listed(
                 &row.name,
-                Some(account),
+                &who,
                 active,
                 &google::live_routes(&state)?,
                 &pam_records::scopes(&state),
@@ -412,7 +436,7 @@ impl DesktopCore {
         };
         google::request_on(
             gcp,
-            Some(account),
+            &who,
             &row.name,
             &id,
             &justification,
@@ -425,9 +449,11 @@ impl DesktopCore {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_account_action(
     action: &AccountAction,
     path: std::path::PathBuf,
+    profile: Option<&str>,
     dir: &std::path::Path,
     tokens: &dyn auth::TokenSource,
     cancel: &AtomicBool,
@@ -441,7 +467,7 @@ fn run_account_action(
     }) {
         return Err("The saved Google account changed. Refresh Accounts and try again.".into());
     }
-    gcloud::perform(action, path, dir, tokens, cancel, on_url)
+    gcloud::perform(action, path, profile, dir, tokens, cancel, on_url)
         .map(|v| v.message)
         .map_err(|_| {
             if cancel.load(Ordering::Acquire) {

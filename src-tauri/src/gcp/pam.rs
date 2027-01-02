@@ -4,6 +4,7 @@
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use super::profiles::GoogleIdentity;
 use super::rest::{GcpClient, GcpError};
 
 /// One grant, as much of it as the broker reads.
@@ -121,10 +122,10 @@ pub fn active_span(grant: &Grant, now: SystemTime, duration_secs: u32) -> (Syste
     (began, began.checked_add(length).unwrap_or(began + asked))
 }
 
-/// Where a grant lives: the caller's account (or gcloud's active one) and the entitlement's full name
+/// Where a grant lives: who the caller is and the entitlement's full name
 /// (`EntitlementName::full`).
 pub struct Entitlement<'a> {
-    pub account: Option<&'a str>,
+    pub who: &'a GoogleIdentity,
     pub name: &'a str,
 }
 
@@ -284,14 +285,14 @@ pub fn request_and_wait(
     if cancelled() {
         return Err(RequestError::Cancelled);
     }
-    let found = gcp.grants(place.account, place.name).map_err(RequestError::Api)?;
+    let found = gcp.grants(place.who, place.name).map_err(RequestError::Api)?;
     let now = SystemTime::now();
     let waiting = if approver { pending(&found).into_iter().next().cloned() } else { None };
     let mut grant = match in_flight(&found).into_iter().max_by_key(|grant| granted_at(grant, now).unwrap_or(UNIX_EPOCH)) {
         Some(existing) => existing.clone(),
         None if waiting.is_some() => return Ok(waiting.expect("checked")),
         None => {
-            let created = gcp.create_grant(place.account, place.name, duration_secs, justification).map_err(RequestError::Api)?;
+            let created = gcp.create_grant(place.who, place.name, duration_secs, justification).map_err(RequestError::Api)?;
             remember();
             created
         }
@@ -311,7 +312,7 @@ pub fn request_and_wait(
             return Err(RequestError::TimedOut { state: grant.state });
         }
         std::thread::sleep(poll_every);
-        grant = gcp.get_grant(place.account, &grant.name).map_err(RequestError::Api)?;
+        grant = gcp.get_grant(place.who, &grant.name).map_err(RequestError::Api)?;
     }
 }
 

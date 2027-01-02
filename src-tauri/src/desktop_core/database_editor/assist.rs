@@ -1,6 +1,7 @@
 //! What the native editor reads for the person while a database is filled in: a pasted connection URL, and a project's instances.
 use super::super::DesktopCore;
 use crate::gcp::cloudsql::RestSqlAdmin;
+use crate::gcp::GoogleIdentity;
 use crate::session::database_url::{self, CaFiles};
 use crate::sync::{
     databases::ServerTarget,
@@ -97,15 +98,15 @@ fn jump_hosts(state: &SyncStateV3, project: &str) -> Result<Vec<String>, String>
 }
 
 impl DesktopCore {
-    /// The PostgreSQL instances `account` (none: gcloud's active account) can list in `project`: none for text that is not a project,
+    /// The PostgreSQL instances `who` can list in `project`: none for text that is not a project,
     /// or the sentence of why the list could not be had. It asks the Cloud SQL Admin API, so it runs off the interface thread.
     pub fn cloud_sql_instances(
         &self,
-        account: Option<&str>,
+        who: &GoogleIdentity,
         project: &str,
     ) -> Result<ProjectInstances, String> {
         let admin = RestSqlAdmin::new(self.terminal_services().gcp.tokens());
-        let instances = crate::session::databases::list_instances(&admin, account, project)?;
+        let instances = crate::session::databases::list_instances(&admin, who, project)?;
         let state = self
             .with_env(|env| record_runtime::snapshot(env).map(|(state, _)| state))
             .map_err(|e| e.to_string())?;

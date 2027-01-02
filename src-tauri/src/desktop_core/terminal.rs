@@ -52,7 +52,24 @@ impl RecordContext for Arc<DesktopCore> {
 pub(super) struct Services {
     engine: Arc<crate::ssh::russh_engine::RusshEngine>,
     pub(super) gcp: Arc<crate::gcp::rest::RestClient>,
+    /// The Google Cloud profiles of this computer, which the token source of `gcp` and of the engine reads too.
+    pub(super) google: crate::gcp::profiles::Profiles,
     pub(super) grants: Arc<crate::session::grants::GrantGates>,
+}
+
+impl Services {
+    /// One token source for the IAP tunnels, the Google APIs and the account actions, so that what one of them learns of a sign-in (a
+    /// cached token, an account signed in again or removed) holds for all.
+    pub(super) fn over(google: crate::gcp::profiles::Profiles, token_url: &str) -> Services {
+        let tokens = Arc::new(crate::gcp::auth::FileStore::over(google.clone(), token_url));
+        let options = crate::ssh::russh_engine::EngineOptions { gcp_tokens: Some(tokens.clone()), ..Default::default() };
+        Services {
+            engine: Arc::new(crate::ssh::russh_engine::RusshEngine::with_options(options)),
+            gcp: Arc::new(crate::gcp::rest::RestClient::new(tokens)),
+            google,
+            grants: Arc::default(),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -128,13 +145,8 @@ pub use crate::ipc::server::Stream as TerminalStream;
 
 impl DesktopCore {
     pub(super) fn terminal_services(&self) -> &Services {
-        self.terminals.get_or_init(|| Services {
-            engine: Arc::new(crate::ssh::russh_engine::RusshEngine::new()),
-            gcp: Arc::new(crate::gcp::rest::RestClient::new(Arc::new(
-                crate::gcp::auth::FileStore::from_environment(),
-            ))),
-            grants: Arc::default(),
-        })
+        self.terminals
+            .get_or_init(|| Services::over(crate::gcp::profiles::Profiles::of_this_computer(), crate::gcp::auth::TOKEN_URL))
     }
 
     pub(super) fn human_broker(

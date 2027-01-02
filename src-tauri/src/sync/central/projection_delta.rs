@@ -266,7 +266,7 @@ pub(super) fn catalog(
     }
     // Search scopes and grant memory take the same path, and need their version too.
     replace_rows(
-        Rider { is_id: crate::sync::pam_records::is_id, kept: &mut state.local.pam_records, needs: crate::sync::pam_records::STATE_VERSION },
+        Rider { is_id: crate::sync::pam_records::is_id, kept: &mut state.local.pam_records, needs: crate::sync::pam_records::version_for(&value.pam_scopes) },
         crate::sync::pam_records::catalog_rows(value),
         account,
         &mut state.version,
@@ -1085,7 +1085,7 @@ pub(super) mod tests {
     #[test]
     fn scopes_and_memories_round_trip_through_both_projections() {
         use crate::sync::pam_records::{self, GrantRequestMemory, PamScope};
-        let scope = PamScope { id: "00000000000000a1".into(), parent: "folders/123456789012".into(), location: "global".into(), account: None };
+        let scope = PamScope { id: "00000000000000a1".into(), parent: "folders/123456789012".into(), location: "global".into(), profile: None, account: None };
         let memory = GrantRequestMemory { name: "projects/acme-prod-123456/locations/global/entitlements/prod-operate".into(), justification: "restart app-api".into(), duration_secs: 1800 };
         let catalog = Catalog { pam_scopes: vec![scope.clone()], pam_requests: vec![memory.clone()], ..Catalog::default() };
         for next in [project_initial(&cache_with_host(HOST), &catalog), project_delta(&cache_with_host(HOST), &catalog)] {
@@ -1167,7 +1167,7 @@ pub(super) mod tests {
     #[test]
     fn a_local_search_scope_the_catalog_holds_no_entry_for_stays() {
         use crate::sync::pam_records::{self, PamScope};
-        let scope = |id: &str, parent: &str| PamScope { id: id.into(), parent: parent.into(), location: "global".into(), account: None };
+        let scope = |id: &str, parent: &str| PamScope { id: id.into(), parent: parent.into(), location: "global".into(), profile: None, account: None };
         let (held, mine) = (scope("00000000000000a1", "projects/acme-dev-654321"), scope("00000000000000a2", "projects/acme-prod-123456"));
         let own = [&held, &mine].into_iter().fold(crate::sync::databases::tests::state(), |state, saved| pam_records::save_scope(&state, saved.clone(), 1).unwrap());
         let mut local = cache_with_host(HOST);

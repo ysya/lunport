@@ -19,16 +19,21 @@ impl<T: Clone> SelectItem for Choice<T> {
 
 pub(super) type Choices<T> = Entity<SelectState<Vec<Choice<T>>>>;
 
+/// The items of a choice, to replace what it offers.
+pub(super) fn choice_list<T>(options: impl IntoIterator<Item = (impl Into<SharedString>, T)>) -> Vec<Choice<T>> {
+    options
+        .into_iter()
+        .map(|(label, value)| Choice(label.into(), value))
+        .collect()
+}
+
 pub(super) fn choices<T: Clone + PartialEq + 'static>(
     options: impl IntoIterator<Item = (impl Into<SharedString>, T)>,
     selected: Option<&T>,
     window: &mut Window,
     cx: &mut App,
 ) -> Choices<T> {
-    let items: Vec<_> = options
-        .into_iter()
-        .map(|(label, value)| Choice(label.into(), value))
-        .collect();
+    let items = choice_list(options);
     let index = selected
         .and_then(|v| items.iter().position(|item| &item.1 == v))
         .map(IndexPath::new);

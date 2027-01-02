@@ -4,7 +4,7 @@
 //! deleting always ask the person; starting follows Ask or Auto-log as `start_tunnel` does; stopping never asks. No tool takes or returns
 //! a password: apps sign in to a port with its password, which only the person reads in Lunport, and Lunport asks the person for a
 //! server's. A database the client started keeps running when AI access to its host ends, since it serves the person's apps.
-use super::management::{active, given, live, PamInput};
+use super::management::{active, format_row, given, google_label, live, named_profile, PamInput};
 use super::tunnels::{enabled_policy, rows, safe, usable_host, Usable, Words};
 use super::*;
 use crate::session::{
@@ -36,7 +36,7 @@ const STOP_WAIT: Duration = Duration::from_secs(5);
 const FIRST_PORT: u16 = 6543;
 
 const SETTINGS_ONLY: &str =
-    "Provide the database's settings only: name, connection_name, environment, default_database, account, pam, local_port and via_host.";
+    "Provide the database's settings only: name, connection_name, environment, default_database, google_cloud_profile, account, pam, local_port and via_host.";
 const DATABASE_ONLY: &str = "Name the database only: its id from list_databases, or its exact name.";
 const NEEDS_REVIEW: &str = "This database needs a sync review in Lunport before it can start.";
 const CONNECTION_NAME: &str = "Enter the connection name as project:region:instance.";
@@ -56,6 +56,8 @@ struct CreateInput {
     #[serde(default)]
     default_database: Option<String>,
     #[serde(default)]
+    google_cloud_profile: Option<String>,
+    #[serde(default)]
     account: Option<String>,
     #[serde(default)]
     pam: Option<PamInput>,
@@ -65,7 +67,7 @@ struct CreateInput {
     via_host: Option<String>,
 }
 
-/// What `update_database` may change: a field given replaces that field only; `account`, `pam`, `via_host`, `ca_pem` and `options` given
+/// What `update_database` may change: a field given replaces that field only; `google_cloud_profile`, `account`, `pam`, `via_host`, `ca_pem` and `options` given
 /// as null remove theirs. A Cloud SQL instance takes the fields up to `local_port`, a server the ones from `url` on (`kinds::check_update`).
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -79,6 +81,8 @@ struct UpdateInput {
     environment: Option<DatabaseEnvironment>,
     #[serde(default)]
     default_database: Option<String>,
+    #[serde(default, deserialize_with = "given")]
+    google_cloud_profile: Option<Option<String>>,
     #[serde(default, deserialize_with = "given")]
     account: Option<Option<String>>,
     #[serde(default, deserialize_with = "given")]
@@ -174,7 +178,7 @@ fn view_json(usable: &Usable, view: &DatabaseView) -> Value {
     let live = &view.live;
     // While the port starts or runs, apps connect where it listens; otherwise where it will.
     let port = if live.phase.busy() { live.port.or(database.local_port) } else { database.local_port };
-    json!({
+    let mut described = json!({
         "id": database.id,
         "name": safe(&database.name),
         "kind": database.kind(),
@@ -191,7 +195,11 @@ fn view_json(usable: &Usable, view: &DatabaseView) -> Value {
             "duration_minutes": pam.duration_secs / 60,
         })),
         "synced": view.synced,
-    })
+    });
+    if let Some(profile) = &database.profile {
+        described["google_cloud_profile"] = safe(profile).into();
+    }
+    described
 }
 
 fn environment_label(environment: DatabaseEnvironment) -> String {
@@ -241,7 +249,7 @@ fn fields(state: &SyncStateV3, database: &SavedDatabase) -> Vec<(&'static str, S
         ("Environment", environment_label(database.environment)),
         ("Route", route_row(state, database)),
         ("Default database", database.default_database.clone()),
-        ("Google account", database.account.clone().unwrap_or_else(|| "gcloud's active account".into())),
+        ("Google account", google_label(&database.google())),
         ("Grant check", grant_label(database.pam.as_ref())),
         ("Local port", database.local_port.map(|port| format!("127.0.0.1:{port}")).unwrap_or_else(|| "Not shared".into())),
     ]
@@ -300,6 +308,7 @@ impl UpdateInput {
             && p.connection_name.is_none()
             && p.environment.is_none()
             && p.default_database.is_none()
+            && p.google_cloud_profile.is_none()
             && p.account.is_none()
             && p.pam.is_none()
             && p.local_port.is_none()
@@ -332,6 +341,9 @@ impl UpdateInput {
         }
         if let Some(default_database) = &self.default_database {
             database.default_database = default_database.trim().to_string();
+        }
+        if let Some(profile) = &self.google_cloud_profile {
+            database.profile = named_profile(profile.as_deref(), before.profile.as_deref())?;
         }
         if let Some(account) = &self.account {
             database.account = account.as_deref().map(|account| account.trim().to_string());
@@ -436,14 +448,17 @@ fn save(
     state: &SyncStateV3,
     before: Option<SavedDatabase>,
     after: Option<SavedDatabase>,
-    proposal: McpHostProposal,
+    mut proposal: McpHostProposal,
     words: &Words,
     commit: &dyn Fn(&dyn Fn() -> Result<(), String>) -> Result<(), String>,
 ) -> Result<Value, String> {
     let database = after.clone().or_else(|| before.clone()).ok_or("Nothing would change.")?;
     let id = database.id.clone();
     // What the save would refuse is refused before the window: a paused library, no room in the Catalog, too many databases.
-    databases::set(state, &id, before.as_ref(), after.clone(), env.now()).map_err(refusal)?;
+    let next = databases::set(state, &id, before.as_ref(), after.clone(), env.now()).map_err(refusal)?;
+    if after.as_ref().is_some_and(|database| database.profile.is_some()) {
+        proposal.settings.extend(format_row(state, &next));
+    }
     // Every host the database goes through, before the change and after it: the client must still be allowed each when it is saved.
     let hosts: Vec<String> = before.iter().chain(after.iter()).filter_map(|database| database.route_host().map(str::to_owned)).collect();
     // The host the request is about: the one the database goes through after the change, else the one it leaves.
@@ -552,6 +567,7 @@ fn new_cloud_sql(policy: &McpPolicy, env: &SyncEnv, ports: &DatabasePorts, input
         environment: p.environment,
         network,
         via_host,
+        profile: named_profile(p.google_cloud_profile.as_deref(), None)?,
         account: p.account.map(|account| account.trim().to_string()),
         default_database: p.default_database.map_or_else(|| "postgres".into(), |name| name.trim().to_string()),
         pam: p.pam.map(|pam| pam.merged(None)),
@@ -838,7 +854,8 @@ pub(super) fn tool_definitions() -> Vec<Value> {
     let connection_name = json!({"type":"string","description":"Cloud SQL: the instance's connection name, project:region:instance."});
     let environment = json!({"type":"string","enum":["dev","staging","prod"]});
     let default_database = json!({"type":"string","maxLength":63,"description":"The database to open."});
-    let account = json!({"type":["string","null"],"description":"Cloud SQL: the Google account whose gcloud sign-in connects; null for gcloud's active account."});
+    let account = json!({"type":["string","null"],"description":"Cloud SQL: the Google account whose gcloud sign-in connects; null for the profile's active account."});
+    let google_cloud_profile = json!({"type":["string","null"],"maxLength":64,"description":"Cloud SQL: the Google Cloud profile whose gcloud folder holds the account's sign-in, by the exact name the user gave it in Lunport; null for the default one. list_google_cloud_profiles lists the names of this computer, and set_google_cloud_profile proposes one."});
     let pam = json!({"anyOf":[{"type":"null"},{"type":"object","properties":{"entitlements":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":8},"location":{"type":"string","description":"Where the entitlements live; global unless given."},"duration_minutes":{"type":"integer","minimum":1,"maximum":480}},"required":["entitlements"],"additionalProperties":false}],"description":"Cloud SQL: the Privileged Access Manager grant needed before connecting; null for none."});
     let local_port = json!({"type":"integer","minimum":1024,"maximum":65535,"description":"Cloud SQL: the port on 127.0.0.1 where apps on this computer connect."});
     let url = json!({"type":"string","description":"PostgreSQL: a connection URL without a password, such as postgresql://app@db.example.com:5432/orders?sslmode=verify-full. Instead of the server's other fields; a CA file path is not accepted."});
@@ -868,8 +885,8 @@ pub(super) fn tool_definitions() -> Vec<Value> {
     options_or_null["description"] = json!("PostgreSQL: connection options sent at startup, such as -c search_path=app; null for none.");
     vec![
         json!({"name":"list_databases","title":"List databases","description":"List the saved databases this client may use, with their kind: a Cloud SQL instance with its connection name, status and local address, or a PostgreSQL server with its host, port, user, database and tls. A database reached through a host is listed only when that host is allowed for AI access. Never returns passwords or CA certificates.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}}),
-        json!({"name":"create_database","title":"Propose a new database","description":"Propose a new saved database: name, environment (dev, staging or prod) and, to connect through an allowed host, via_host. kind cloud_sql (the default) takes connection_name (project:region:instance), default_database, account, pam and local_port; kind postgres takes either url or host and user, with port, database, tls, ca_pem and options. Never send a password: Lunport asks the person for it when they connect. Lunport always asks the user before saving, including in Auto-log mode. Does not start the database or connect.","inputSchema":{"type":"object","properties":{"kind":kind,"name":name,"environment":environment,"connection_name":connection_name,"default_database":new_default_database,"account":account,"pam":pam,"local_port":new_local_port,"url":url,"host":server_host,"port":new_server_port,"user":user,"database":new_database,"tls":new_tls,"ca_pem":ca_pem,"options":options,"via_host":{"type":"string","description":"AI-approved stable host ID or exact unambiguous alias of the host to connect through (a Cloud SQL instance's private IP); omit it to connect directly (a Cloud SQL instance's public IP)."}},"required":["name","environment"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}}),
-        json!({"name":"update_database","title":"Change a database","description":"Propose changes to a saved database this client may use, with the fields of its kind as create_database takes them; default_database is the database to open for either kind. A field given replaces that field only: via_host null connects directly, pam, ca_pem or options null removes it. A url replaces the server's host, port, user, database and tls with what it says, a part it leaves out taking its default (port 5432, the database named after the user, tls prefer); it keeps ca_pem, and keeps options unless it gives some, and it cannot come with those fields. The kind cannot change. Lunport always asks the user before saving and shows each change as old → new. A running database must be stopped first.","inputSchema":{"type":"object","properties":{"database":database,"name":name,"environment":environment,"connection_name":connection_name,"default_database":default_database,"account":account,"pam":pam,"local_port":local_port,"url":url,"host":server_host,"port":server_port,"user":user,"tls":tls,"ca_pem":ca_pem_or_null,"options":options_or_null,"via_host":{"type":["string","null"],"description":"AI-approved stable host ID or exact unambiguous alias of the host to connect through; null to connect directly."}},"required":["database"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}}),
+        json!({"name":"create_database","title":"Propose a new database","description":"Propose a new saved database: name, environment (dev, staging or prod) and, to connect through an allowed host, via_host. kind cloud_sql (the default) takes connection_name (project:region:instance), default_database, google_cloud_profile, account, pam and local_port; kind postgres takes either url or host and user, with port, database, tls, ca_pem and options. Never send a password: Lunport asks the person for it when they connect. Lunport always asks the user before saving, including in Auto-log mode. Does not start the database or connect.","inputSchema":{"type":"object","properties":{"kind":kind,"name":name,"environment":environment,"connection_name":connection_name,"default_database":new_default_database,"google_cloud_profile":google_cloud_profile,"account":account,"pam":pam,"local_port":new_local_port,"url":url,"host":server_host,"port":new_server_port,"user":user,"database":new_database,"tls":new_tls,"ca_pem":ca_pem,"options":options,"via_host":{"type":"string","description":"AI-approved stable host ID or exact unambiguous alias of the host to connect through (a Cloud SQL instance's private IP); omit it to connect directly (a Cloud SQL instance's public IP)."}},"required":["name","environment"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}}),
+        json!({"name":"update_database","title":"Change a database","description":"Propose changes to a saved database this client may use, with the fields of its kind as create_database takes them; default_database is the database to open for either kind. A field given replaces that field only: via_host null connects directly, pam, ca_pem or options null removes it. A url replaces the server's host, port, user, database and tls with what it says, a part it leaves out taking its default (port 5432, the database named after the user, tls prefer); it keeps ca_pem, and keeps options unless it gives some, and it cannot come with those fields. The kind cannot change. Lunport always asks the user before saving and shows each change as old → new. A running database must be stopped first.","inputSchema":{"type":"object","properties":{"database":database,"name":name,"environment":environment,"connection_name":connection_name,"default_database":default_database,"google_cloud_profile":google_cloud_profile,"account":account,"pam":pam,"local_port":local_port,"url":url,"host":server_host,"port":server_port,"user":user,"tls":tls,"ca_pem":ca_pem_or_null,"options":options_or_null,"via_host":{"type":["string","null"],"description":"AI-approved stable host ID or exact unambiguous alias of the host to connect through; null to connect directly."}},"required":["database"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}}),
         json!({"name":"delete_database","title":"Delete a database","description":"Propose deleting a saved database this client may use, with its port password on this computer and its saved sign-in password. Lunport always asks the user. A running database must be stopped first.","inputSchema":only_database.clone(),"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":true,"openWorldHint":false}}),
         json!({"name":"start_database","title":"Start a database","description":"Start a saved Cloud SQL database's local port. MCP controls local ports for Cloud SQL only. Lunport requests the grants it needs, connects through its host and gets the Cloud SQL certificate, asking the user in its own windows. Follows Ask or Auto-log like start_tunnel. Answers when the port runs or fails, or after 90 seconds while it is still starting. Apps connect with the port password, which no tool returns.","inputSchema":only_database.clone(),"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":true}}),
         json!({"name":"stop_database","title":"Stop a database","description":"Stop a saved Cloud SQL database's local port and close its connections. Never asks.","inputSchema":only_database,"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":true,"openWorldHint":false}}),
