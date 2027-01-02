@@ -1,5 +1,29 @@
 # Changelog
 
+## [2.12.0](https://github.com/ysya/lunport/compare/v2.11.0...v2.12.0) (2027-01-02)
+
+
+### Features
+
+* **aws:** connect to EC2 over Session Manager and to Amazon RDS ([#62](https://github.com/ysya/lunport/issues/62)) ([3412d00](https://github.com/ysya/lunport/commit/3412d0059ae74e44bd06590296f9cb6b01a99036))
+* **aws:** group profiles by account and give each EC2 and RDS row one next step ([#68](https://github.com/ysya/lunport/issues/68)) ([0eaf443](https://github.com/ysya/lunport/commit/0eaf44316ddaaa6911c6490a2b044baa05650a8e))
+* **desktop:** open AI questions without raising Lunport and clarify AI access for new hosts ([#66](https://github.com/ysya/lunport/issues/66)) ([48f3998](https://github.com/ysya/lunport/commit/48f3998b9a571f19c30518262dfb240bae451412))
+* **desktop:** show AI access in host details and on cards, and open its settings on a row ([#67](https://github.com/ysya/lunport/issues/67)) ([9b32304](https://github.com/ysya/lunport/commit/9b32304f93e538aa8c3a59ca11a836e7d1f794fb))
+* **gcp:** use several gcloud folders side by side as Google Cloud profiles ([#73](https://github.com/ysya/lunport/issues/73)) ([7881759](https://github.com/ysya/lunport/commit/7881759b81df650c8928655c4cdf21c2e425f2c9))
+* **mcp:** let clients propose AWS Session Manager hosts ([#65](https://github.com/ysya/lunport/issues/65)) ([2ff920a](https://github.com/ysya/lunport/commit/2ff920a73acbd7e6026feeeb6be1310ddaeafcda))
+* **mcp:** offer AI access for a new host in its approval window ([#69](https://github.com/ysya/lunport/issues/69)) ([3689381](https://github.com/ysya/lunport/commit/368938194a696693578f5df286161a54ccdc4f05))
+
+
+### Bug Fixes
+
+* **desktop:** keep the gaps in the host selection bars and the Workspace header ([#72](https://github.com/ysya/lunport/issues/72)) ([db58adc](https://github.com/ysya/lunport/commit/db58adcdb14370a99d2eaeb73521b7c62debf679))
+* **desktop:** restart to install an update and keep the gaps beside its dot ([#71](https://github.com/ysya/lunport/issues/71)) ([cb64d31](https://github.com/ysya/lunport/commit/cb64d315122698f1fe061301b92bb34cdd535674))
+
+
+### Performance Improvements
+
+* **sync:** wake devices with change notifications and reduce relay storage reads ([#61](https://github.com/ysya/lunport/issues/61)) ([c238cfb](https://github.com/ysya/lunport/commit/c238cfbec3223f40cb935335d032c0f97501340a))
+
 ## [2.11.0](https://github.com/ysya/lunport/compare/v2.10.0...v2.11.0) (2026-12-17)
 
 
