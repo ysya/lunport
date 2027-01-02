@@ -103,7 +103,10 @@ fn each_profiles_accounts_are_checked_with_its_own_sign_in() {
     save_host(&owner, "web-1", Some("Elsewhere"));
 
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let signed_in = owner.cloud_sign_ins(runtime.handle(), false).unwrap();
+    // No test runs this computer's own gcloud: what is known of it is handed on as it is.
+    let gcloud = Installed { path: "/opt/tools/bin/gcloud".into(), starts: Err("gcloud failed to load.".into()) };
+    let signed_in = owner.sign_ins(runtime.handle(), || Some(gcloud.clone())).unwrap();
+    assert_eq!(signed_in.cli, Some(gcloud), "the accounts are read from the files, whether or not gcloud starts");
     let read: Vec<_> = signed_in
         .profiles
         .iter()

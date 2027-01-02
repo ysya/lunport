@@ -15,7 +15,7 @@ use std::{
 };
 
 mod profiles;
-pub use crate::gcp::{profiles::validate_name as check_profile_name, GoogleIdentity};
+pub use crate::gcp::{cli::Installed as InstalledGcloud, profiles::validate_name as check_profile_name, GoogleIdentity};
 pub use profiles::{CloudProfile, CloudSignIns, ProfileAccounts, ProfileFolder};
 
 pub use crate::session::{
@@ -469,13 +469,12 @@ fn run_account_action(
     }
     gcloud::perform(action, path, profile, dir, tokens, cancel, on_url)
         .map(|v| v.message)
-        .map_err(|_| {
+        .map_err(|why| {
             if cancel.load(Ordering::Acquire) {
-                "Google account action cancelled."
+                "Google account action cancelled.".to_owned()
             } else {
-                "gcloud could not finish this account action. Check the sign-in and retry."
+                why
             }
-            .to_owned()
         })
 }
 
